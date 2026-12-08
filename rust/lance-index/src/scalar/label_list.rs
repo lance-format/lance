@@ -562,22 +562,52 @@ impl ScalarIndex for LabelListIndex {
     }
 }
 
-/// Return the largest prefix of this child window that fits the byte target.
-/// A single oversized label goes to the sorter for normal memory admission.
-fn labels_that_fit(labels: &dyn Array, max_bytes: usize) -> Result<usize> {
-    let fits = |len| -> Result<bool> {
-        let slice = labels.slice(0, len);
-        let view_bytes = match slice.data_type() {
-            DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
-            DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
-            _ => 0,
-        };
-        let bytes = slice.to_data().get_slice_memory_size()?;
-        Ok(bytes + view_bytes + len * size_of::<u64>() <= max_bytes)
+/// Return the byte size of an unnested label slice plus its paired row addresses.
+fn label_slice_bytes(slice: &dyn Array) -> Result<usize> {
+    let view_bytes = match slice.data_type() {
+        DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
+        DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
+        _ => 0,
+    };
+    let bytes = slice.to_data().get_slice_memory_size()?;
+    Ok(bytes
+        .saturating_add(view_bytes)
+        .saturating_add(slice.len().saturating_mul(size_of::<u64>())))
+}
+
+/// Return the largest prefix of this contiguous child window that fits `max_bytes`,
+/// plus whether the result is an oversized singleton (`singleton_bytes > max_bytes`).
+///
+/// If even a single label exceeds `max_singleton_bytes` (the sort's memory pool),
+/// fail fast with `ResourcesExhausted` before allocating or copying the label.
+fn labels_that_fit(
+    labels: &dyn Array,
+    max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
+) -> datafusion_common::Result<(usize, bool)> {
+    let fits = |len| -> datafusion_common::Result<bool> {
+        let bytes =
+            label_slice_bytes(labels.slice(0, len).as_ref()).map_err(DataFusionError::from)?;
+        Ok(bytes <= max_bytes)
     };
     let mut upper = labels.len();
-    if upper <= 1 || fits(upper)? {
-        return Ok(upper);
+    if upper == 0 {
+        return Ok((0, false));
+    }
+    if fits(upper)? {
+        return Ok((upper, false));
+    }
+    let singleton_bytes =
+        label_slice_bytes(labels.slice(0, 1).as_ref()).map_err(DataFusionError::from)?;
+    if singleton_bytes > max_bytes {
+        if let Some(pool_bytes) = max_singleton_bytes
+            && singleton_bytes > pool_bytes
+        {
+            return Err(DataFusionError::ResourcesExhausted(format!(
+                "Single LabelList element requires {singleton_bytes} bytes, exceeding sort memory pool of {pool_bytes} bytes"
+            )));
+        }
+        return Ok((1, true));
     }
     let mut lower = 1;
     while upper - lower > 1 {
@@ -588,7 +618,7 @@ fn labels_that_fit(labels: &dyn Array, max_bytes: usize) -> Result<usize> {
             upper = middle;
         }
     }
-    Ok(lower)
+    Ok((lower, false))
 }
 
 fn expand_labels<O: OffsetSizeTrait>(
@@ -598,7 +628,22 @@ fn expand_labels<O: OffsetSizeTrait>(
     schema: Arc<Schema>,
     max_rows: usize,
     max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
 ) -> impl Iterator<Item = datafusion_common::Result<RecordBatch>> {
+    // Compute once per input batch so alternating visible/masked chunks stay O(n).
+    let view_has_unreferenced_bytes = match lists.values().data_type() {
+        DataType::Utf8View => {
+            let view = lists.values().as_string_view();
+            let allocated: usize = view.data_buffers().iter().map(|b| b.len()).sum();
+            allocated > view.total_buffer_bytes_used()
+        }
+        DataType::BinaryView => {
+            let view = lists.values().as_binary_view();
+            let allocated: usize = view.data_buffers().iter().map(|b| b.len()).sum();
+            allocated > view.total_buffer_bytes_used()
+        }
+        _ => false,
+    };
     let mut row = 0;
     let mut child = lists.value_offsets()[0].as_usize();
     std::iter::from_fn(move || {
@@ -618,26 +663,54 @@ fn expand_labels<O: OffsetSizeTrait>(
             return None;
         }
 
+        // Bound the candidate window to the contiguous visible child run before
+        // sizing or reserving row identifiers, so masked children in null lists
+        // cannot amplify identifier allocation capacity.
         let start = child;
-        let available = offsets[lists.len()].as_usize() - start;
-        let window = lists.values().slice(start, max_rows.min(available));
-        let count = match labels_that_fit(window.as_ref(), max_bytes) {
-            Ok(count) => count,
-            Err(err) => {
-                row = lists.len();
-                return Some(Err(err.into()));
+        let max_end = start.saturating_add(max_rows);
+        let mut contiguous_end = start;
+        let mut scan_row = row;
+        while scan_row < lists.len() && contiguous_end < max_end {
+            let end = offsets[scan_row + 1].as_usize();
+            if lists.is_null(scan_row) {
+                if contiguous_end < end {
+                    break;
+                }
+            } else {
+                contiguous_end = end.min(max_end);
             }
-        };
+            scan_row += 1;
+        }
+        let available = contiguous_end - start;
+        let values = lists.values();
+        let window = values.slice(start, available);
+        let (count, oversized_singleton) =
+            match labels_that_fit(window.as_ref(), max_bytes, max_singleton_bytes) {
+                Ok(res) => res,
+                Err(err) => {
+                    row = lists.len();
+                    return Some(Err(err));
+                }
+            };
+        let can_zero_copy_singleton = oversized_singleton
+            && !view_has_unreferenced_bytes
+            && values.get_array_memory_size() <= max_singleton_bytes.unwrap_or(usize::MAX);
+        if oversized_singleton
+            && !can_zero_copy_singleton
+            && let Some(pool_bytes) = max_singleton_bytes
+        {
+            row = lists.len();
+            return Some(Err(DataFusionError::ResourcesExhausted(format!(
+                "Oversized LabelList element exceeds per-batch target ({max_bytes} bytes) and cannot be detached zero-copy within sort memory pool ({pool_bytes} bytes)"
+            ))));
+        }
+
         let limit = start + count;
         let mut identifiers = Vec::with_capacity(count);
         while child < limit {
             let end = offsets[row + 1].as_usize();
             if lists.is_null(row) {
-                // Masked children make this window noncontiguous. Skip them
-                // when starting the next window.
-                if child < end {
-                    break;
-                }
+                debug_assert_eq!(child, end);
                 nulls.insert(rows.value(row));
             } else {
                 let next = end.min(limit);
@@ -651,18 +724,31 @@ fn expand_labels<O: OffsetSizeTrait>(
         drop(nulls);
 
         // Detach the output before the sorter can retain a whole scan batch.
-        let values = lists.values();
-        let labels: ArrayRef =
-            if start == 0 && child == values.len() && values.get_array_memory_size() <= max_bytes {
-                values.clone()
-            } else {
-                let labels = deep_copy_array_sliced(values.slice(start, child - start).as_ref());
-                match labels.data_type() {
-                    DataType::Utf8View => Arc::new(labels.as_string_view().gc()),
-                    DataType::BinaryView => Arc::new(labels.as_binary_view().gc()),
-                    _ => labels,
+        // For byte views, compact via `.gc()` before deep-copying so unreferenced
+        // backing buffers are never duplicated.
+        let whole_array = start == 0 && child == values.len();
+        let labels: ArrayRef = if whole_array
+            && !view_has_unreferenced_bytes
+            && values.get_array_memory_size() <= max_bytes
+        {
+            values.clone()
+        } else if can_zero_copy_singleton {
+            // Avoid doubling a large singleton buffer while the input batch is live.
+            values.slice(start, child - start)
+        } else {
+            let slice = values.slice(start, child - start);
+            match slice.data_type() {
+                DataType::Utf8View => {
+                    let compacted = slice.as_string_view().gc();
+                    deep_copy_array_sliced(&compacted)
                 }
-            };
+                DataType::BinaryView => {
+                    let compacted = slice.as_binary_view().gc();
+                    deep_copy_array_sliced(&compacted)
+                }
+                _ => deep_copy_array_sliced(slice.as_ref()),
+            }
+        };
         Some(
             RecordBatch::try_new(
                 schema.clone(),
@@ -680,6 +766,7 @@ fn unnest_labels(
     list_nulls: Arc<Mutex<RowAddrTreeMap>>,
     max_rows: usize,
     max_bytes: usize,
+    max_singleton_bytes: Option<usize>,
 ) -> Result<SendableRecordBatchStream> {
     let row_column = ROW_ADDR;
     let schema = source.schema();
@@ -727,6 +814,7 @@ fn unnest_labels(
                     output.clone(),
                     max_rows,
                     max_bytes,
+                    max_singleton_bytes,
                 )))
             } else {
                 Either::Right(futures::stream::iter(expand_labels(
@@ -736,6 +824,7 @@ fn unnest_labels(
                     output.clone(),
                     max_rows,
                     max_bytes,
+                    max_singleton_bytes,
                 )))
             };
             Ok(chunks)
@@ -942,7 +1031,16 @@ fn sort_labels_by_value(
     // Leave room for sort and merge overhead. Apply the byte limit before
     // copying labels, even when the row count is already within one chunk.
     let max_batch_bytes = (options.mem_pool_size() / 6).max(1) as usize;
-    let unnested = unnest_labels(data, list_nulls, chunk_rows, max_batch_bytes)?;
+    let max_singleton_bytes = options
+        .use_spilling()
+        .then(|| usize::try_from(options.mem_pool_size()).unwrap_or(usize::MAX));
+    let unnested = unnest_labels(
+        data,
+        list_nulls,
+        chunk_rows,
+        max_batch_bytes,
+        max_singleton_bytes,
+    )?;
 
     let input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::new(unnested));
     // Resolved by name: `Column::evaluate` only bounds-checks the index it is
@@ -2686,7 +2784,8 @@ mod tests {
             futures::stream::iter([Ok(batch), Ok(tail)]),
         ));
         let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-        let mut batches = unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES).unwrap();
+        let mut batches =
+            unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES, None).unwrap();
         let mut pairs = Vec::new();
         while let Some(batch) = batches.try_next().await.unwrap() {
             if pairs.is_empty() {
@@ -2714,6 +2813,244 @@ mod tests {
             *list_nulls.lock().unwrap(),
             [25, LAST + 2].into_iter().collect::<RowAddrTreeMap>()
         );
+    }
+
+    #[tokio::test]
+    async fn test_unnest_alternating_masked_null_gaps_bound_identifier_capacity() {
+        const PAIRS: usize = 64;
+        const MAX_ROWS: usize = 8_192;
+        const MAX_BYTES: usize = 1 << 20;
+
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        let mut row_ids = Vec::with_capacity(PAIRS * 2);
+        let mut expected_pairs = Vec::with_capacity(PAIRS);
+        let mut expected_nulls = RowAddrTreeMap::new();
+        for i in 0..PAIRS {
+            let valid_row = (i * 2) as u64;
+            let null_row = (i * 2 + 1) as u64;
+            let label = format!("k{i}");
+            lists.values().append_value(&label);
+            lists.append(true);
+            row_ids.push(valid_row);
+            expected_pairs.push((Some(label), valid_row));
+
+            // Null list with one physical masked child slot.
+            lists.values().append_value("masked");
+            lists.append(false);
+            row_ids.push(null_row);
+            expected_nulls.insert(null_row);
+        }
+
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(lists.finish()) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(row_ids))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches =
+            unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES, None).unwrap();
+        let mut actual_pairs = Vec::new();
+        while let Some(out) = batches.try_next().await.unwrap() {
+            assert_eq!(out.num_rows(), 1);
+            // Must reserve for the 1-element visible run, not the 8,192-row cap (64 KiB).
+            let id_bytes = out[ROW_ADDR].get_buffer_memory_size();
+            assert!(
+                id_bytes <= 64,
+                "identifier buffer amplified across null gap: {id_bytes} bytes for 1 row"
+            );
+            let values = out[VALUE_COLUMN_NAME].as_string::<i32>();
+            let addresses = out[ROW_ADDR].as_primitive::<UInt64Type>();
+            actual_pairs.push((values.value(0).to_string().into(), addresses.value(0)));
+        }
+        assert_eq!(actual_pairs, expected_pairs);
+        assert_eq!(*list_nulls.lock().unwrap(), expected_nulls);
+    }
+
+    #[tokio::test]
+    async fn test_oversized_singleton_errors_before_copy_and_fits_pool_zero_copy() {
+        // Case 1: Single label larger than the sort pool fails fast with ResourcesExhausted.
+        let mut lists = ListBuilder::new(StringBuilder::new());
+        lists.values().append_value("x".repeat(2_048));
+        lists.append(true);
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(lists.finish()) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![7_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch.clone())]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let err = batches.try_next().await.unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+
+        // Also verify full train_label_list_index_with_plan surfaces a controlled error.
+        let (_dir, store) = test_util::index_store();
+        let train_input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let train_err = train_label_list_index_with_plan(
+            train_input,
+            store.as_ref(),
+            Some(1_024),
+            &NoopIndexBuildProgress,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            train_err.to_string().contains("exceeding sort memory pool"),
+            "unexpected training error: {train_err}"
+        );
+
+        // Case 2: Singleton > max_bytes but <= pool with parent <= pool reuses the slice zero-copy.
+        let mut lists = ListBuilder::with_capacity(StringBuilder::with_capacity(1, 512), 1);
+        lists.values().append_value("y".repeat(512));
+        lists.append(true);
+        let list_array = lists.finish();
+        assert!(list_array.values().get_array_memory_size() <= 1_024);
+        let orig_ptr = list_array.values().as_string::<i32>().value_data().as_ptr();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(list_array) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![9_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 1);
+        assert_eq!(
+            out[VALUE_COLUMN_NAME]
+                .as_string::<i32>()
+                .value_data()
+                .as_ptr(),
+            orig_ptr,
+            "oversized singleton within pool should avoid doubling buffer"
+        );
+        assert!(batches.try_next().await.unwrap().is_none());
+
+        // Case 3: Singleton > max_bytes and <= pool, but parent buffer > pool:
+        // must fail fast with ResourcesExhausted instead of copying while parent is live.
+        let mut lists = ListBuilder::with_capacity(StringBuilder::with_capacity(3, 1_536), 3);
+        for _ in 0..3 {
+            lists.values().append_value("z".repeat(512));
+            lists.append(true);
+        }
+        let list_array = lists.finish();
+        assert!(list_array.values().get_array_memory_size() > 1_024);
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(list_array) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![1_u64, 2, 3]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256, Some(1_024)).unwrap();
+        let err = batches.try_next().await.unwrap_err();
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted when oversized singleton cannot detach zero-copy, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_unnest_compacts_short_byte_view_slices_from_large_buffers() {
+        const TOTAL_ITEMS: usize = 256;
+        let large_padding = "p".repeat(512);
+
+        // Utf8View: short visible slice backed by a >128 KiB buffer.
+        let mut str_items: Vec<String> = (0..TOTAL_ITEMS)
+            .map(|i| format!("{i:04}_{large_padding}"))
+            .collect();
+        str_items[10] = "visible_label_alpha_01".to_string();
+        str_items[11] = "visible_label_beta_02".to_string();
+        let full_str_views = arrow_array::StringViewArray::from_iter_values(&str_items);
+        let sliced_str_views: ArrayRef = Arc::new(full_str_views.slice(10, 2));
+        assert!(sliced_str_views.get_array_memory_size() > 64 * 1024);
+
+        let str_list = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", DataType::Utf8View, true)),
+            arrow::buffer::OffsetBuffer::from_lengths([2]),
+            sliced_str_views,
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(str_list) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![42_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        // Even with a large max_bytes ceiling, unreferenced view buffer bytes must be compacted.
+        let mut batches = unnest_labels(input, list_nulls, 64, 256 * 1024, None).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert!(
+            out[VALUE_COLUMN_NAME].get_array_memory_size() < 2_048,
+            "Utf8View slice retained oversized backing buffer: {} bytes",
+            out[VALUE_COLUMN_NAME].get_array_memory_size()
+        );
+        let vals = out[VALUE_COLUMN_NAME].as_string_view();
+        assert_eq!(vals.value(0), "visible_label_alpha_01");
+        assert_eq!(vals.value(1), "visible_label_beta_02");
+        assert!(batches.try_next().await.unwrap().is_none());
+
+        // BinaryView: short visible slice backed by a >128 KiB buffer.
+        let bin_items: Vec<Vec<u8>> = str_items.iter().map(|s| s.as_bytes().to_vec()).collect();
+        let full_bin_views =
+            arrow_array::BinaryViewArray::from_iter_values(bin_items.iter().map(|v| v.as_slice()));
+        let sliced_bin_views: ArrayRef = Arc::new(full_bin_views.slice(10, 2));
+        assert!(sliced_bin_views.get_array_memory_size() > 64 * 1024);
+
+        let bin_list = arrow_array::ListArray::try_new(
+            Arc::new(Field::new("item", DataType::BinaryView, true)),
+            arrow::buffer::OffsetBuffer::from_lengths([2]),
+            sliced_bin_views,
+            None,
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(bin_list) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![99_u64]))),
+        ])
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls, 64, 256 * 1024, None).unwrap();
+        let out = batches.try_next().await.unwrap().unwrap();
+        assert_eq!(out.num_rows(), 2);
+        assert!(
+            out[VALUE_COLUMN_NAME].get_array_memory_size() < 2_048,
+            "BinaryView slice retained oversized backing buffer: {} bytes",
+            out[VALUE_COLUMN_NAME].get_array_memory_size()
+        );
+        let vals = out[VALUE_COLUMN_NAME].as_binary_view();
+        assert_eq!(vals.value(0), b"visible_label_alpha_01");
+        assert_eq!(vals.value(1), b"visible_label_beta_02");
+        assert!(batches.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]
