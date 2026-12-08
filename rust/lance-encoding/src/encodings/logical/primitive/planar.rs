@@ -1183,7 +1183,7 @@ mod tests {
                 }),
                 values: Some(pb23::ValuePlane {
                     codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
-                        compression: Some(fixed_comp),
+                        compression: Some(fixed_comp.clone()),
                         levels: Some(pb23::DenseZipLevels {
                             bits_repetition: 0,
                             bits_definition: 1,
