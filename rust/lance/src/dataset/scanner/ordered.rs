@@ -1525,7 +1525,7 @@ mod tests {
         }
     }
 
-    async fn claim_updated_fragment() -> Dataset {
+    async fn claim_updated_fragment(covered: bool) -> Dataset {
         let dataset = dataset(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -1543,6 +1543,9 @@ mod tests {
             .unwrap();
         assert_eq!(updated.rows_updated, 6);
         let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let fragments = dataset
             .fragments()
             .iter()
@@ -1708,7 +1711,9 @@ mod tests {
                 full_text_query = Some((FullTextSearchQuery::new("even".into()), ordered_results));
                 dataset
             }
-            IndexShape::StableRowIdsClaimingAnUpdatedFragment => claim_updated_fragment().await,
+            IndexShape::StableRowIdsClaimingAnUpdatedFragment => {
+                claim_updated_fragment(covered).await
+            }
             IndexShape::FilterOnAnotherIndex => {
                 let mut dataset = dataset(WriteParams::default()).await;
                 dataset
@@ -1719,7 +1724,7 @@ mod tests {
                 dataset
             }
         };
-        if covered {
+        if covered && !matches!(shape, IndexShape::StableRowIdsClaimingAnUpdatedFragment) {
             cover_v(&mut dataset).await;
         }
         let fragments = match shape {

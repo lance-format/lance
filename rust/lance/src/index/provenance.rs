@@ -695,7 +695,7 @@ fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> boo
 const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
-    static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, StagedCoverageRecord>>;
+    static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -713,6 +713,12 @@ struct StagedIndexFile {
     version: Option<String>,
 }
 
+#[derive(Clone)]
+struct LocalCoverageRecord {
+    record: StagedCoverageRecord,
+    snapshot: Arc<Dataset>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct StagedCoverageRecord {
     uuid: Uuid,
@@ -722,7 +728,7 @@ struct StagedCoverageRecord {
     index_details: Option<String>,
     snapshot_version: u64,
     snapshot_path: String,
-    snapshot_etag: String,
+    snapshot_etag: Option<String>,
     files: Vec<StagedIndexFile>,
     fragments: Vec<u32>,
 }
@@ -764,9 +770,11 @@ pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
-    let Some(snapshot_etag) = &dataset.manifest_location().e_tag else {
+    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
+    let snapshot_etag = dataset.manifest_location().e_tag.clone();
+    if !is_local && snapshot_etag.is_none() {
         return Ok(());
-    };
+    }
     if segment.base_id.is_some() {
         return Ok(());
     }
@@ -790,14 +798,20 @@ pub(crate) async fn record_written_coverage(
         index_details: index_file_details(segment),
         snapshot_version: dataset.manifest.version,
         snapshot_path: dataset.manifest_location().path.to_string(),
-        snapshot_etag: snapshot_etag.clone(),
+        snapshot_etag,
         files,
         fragments: unverified.into_iter().collect(),
     };
-    if LOCAL_OPTIMIZE_COVERAGE
-        .try_with(|records| records.borrow_mut().insert(record.uuid, record.clone()))
-        .is_ok()
-    {
+    if is_local {
+        LOCAL_OPTIMIZE_COVERAGE.with(|records| {
+            records.borrow_mut().insert(
+                record.uuid,
+                LocalCoverageRecord {
+                    record,
+                    snapshot: Arc::new(dataset.clone()),
+                },
+            );
+        });
         return Ok(());
     }
     let payload = serde_json::to_vec(&record).map_err(|error| {
@@ -824,8 +838,8 @@ async fn check_staged_coverage_record(
         .try_with(|records| records.borrow().get(&segment.uuid).cloned())
         .ok()
         .flatten();
-    let record = match local_record {
-        Some(record) => record,
+    let (record, snapshot) = match local_record {
+        Some(local) => (local.record, Some(local.snapshot)),
         None => {
             let location = directory.clone().join(STAGED_COVERAGE_FILE);
             let result = match store.inner.get(&location).await {
@@ -837,7 +851,10 @@ async fn check_staged_coverage_record(
             let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
                 return Ok(empty);
             };
-            record
+            if record.snapshot_etag.is_none() {
+                return Ok(empty);
+            }
+            (record, None)
         }
     };
     if segment.uuid != record.uuid
@@ -850,13 +867,22 @@ async fn check_staged_coverage_record(
     {
         return Ok(empty);
     }
-    let built = match dataset.checkout_version(record.snapshot_version).await {
-        Ok(built) => built,
-        Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => return Ok(empty),
-        Err(error) => return Err(error),
+    let built = match snapshot {
+        Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
+        Some(_) => return Ok(empty),
+        None => {
+            let built = match dataset.checkout_version(record.snapshot_version).await {
+                Ok(built) => built,
+                Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => return Ok(empty),
+                Err(error) => return Err(error),
+            };
+            if built.manifest_location().e_tag != record.snapshot_etag {
+                return Ok(empty);
+            }
+            built
+        }
     };
     if built.manifest_location().path.as_ref() != record.snapshot_path
-        || built.manifest_location().e_tag.as_deref() != Some(record.snapshot_etag.as_str())
         || record.files != staged_index_file_identities(&store, &directory, segment).await?
     {
         return Ok(empty);

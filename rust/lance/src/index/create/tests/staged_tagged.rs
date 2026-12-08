@@ -2094,9 +2094,11 @@ async fn two_v0_deferred_rounds_merge_and_trim_after_upgrade() {
         merged.dataset_version, built_from,
         "the merge is stamped with the manifest it was built from"
     );
+    let mut expected_coverage = newer.fragment_bitmap.unwrap();
+    expected_coverage.insert(second_destination);
     assert_eq!(
         merged.fragment_bitmap.as_ref().unwrap(),
-        &(old_listed.fragment_bitmap.clone().unwrap() | newer.fragment_bitmap.clone().unwrap()),
+        &expected_coverage,
         "the merge commits the live coverage of both sources"
     );
     assert_scalar_queries_match(&dataset).await;

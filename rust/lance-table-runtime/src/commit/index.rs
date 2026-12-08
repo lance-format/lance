@@ -469,16 +469,14 @@ pub(super) async fn finalize_index_coverage(
         }
     }
 
-    let mut recovered = migrate_indices(table, indices, hook).await?;
+    let recovered = migrate_indices(table, indices, hook).await?;
     for index in indices.iter_mut() {
         if let Some((original, allowed)) = restore.get(&index.uuid) {
             // Migration may recover coverage from the files, but cannot undo
             // an invalidation the operation applied to this snapshot.
             let coverage = index.fragment_bitmap.get_or_insert_with(RoaringBitmap::new);
             *coverage &= allowed;
-            if restore_v0_sources(original, coverage, &groups) {
-                recovered.push(index.name.clone());
-            }
+            restore_v0_sources(original, coverage, &groups);
         }
     }
     Ok(recovered)
@@ -488,7 +486,7 @@ fn restore_v0_sources(
     original: &RoaringBitmap,
     coverage: &mut RoaringBitmap,
     groups: &[(RoaringBitmap, RoaringBitmap)],
-) -> bool {
+) {
     let mut projected = original.clone();
     let mut applied = Vec::new();
     for (sources, destinations) in groups {
@@ -503,17 +501,15 @@ fn restore_v0_sources(
             projected |= destinations;
         }
     }
-    let mut narrowed = false;
     for (sources, destinations, projected_only) in applied.into_iter().rev() {
         if !destinations.is_empty() && destinations.is_subset(coverage) {
             *coverage -= &projected_only;
             *coverage |= sources;
-        } else {
-            narrowed |= !destinations.is_disjoint(coverage);
-            *coverage -= destinations;
         }
+        // A subset of the outputs cannot be expressed using these source IDs.
+        // Keep only the surviving projected IDs. V0 retention keeps the
+        // mapping they require until this segment is remapped or dropped.
     }
-    narrowed
 }
 
 pub fn index_usability(hook: Option<&dyn CommitIndexHook>) -> fn(&IndexMetadata) -> bool {
@@ -589,12 +585,12 @@ mod tests {
         ];
         let stored = bitmap(&[0, 1, 2, 9]);
         let mut projected = bitmap(&[6, 7, 9]);
-        assert!(!restore_v0_sources(&stored, &mut projected, &groups));
+        restore_v0_sources(&stored, &mut projected, &groups);
         assert_eq!(projected, bitmap(&[0, 1, 9]));
 
         let mut invalidated = bitmap(&[7, 9]);
-        assert!(restore_v0_sources(&stored, &mut invalidated, &groups));
-        assert_eq!(invalidated, bitmap(&[9]));
+        restore_v0_sources(&stored, &mut invalidated, &groups);
+        assert_eq!(invalidated, bitmap(&[7, 9]));
     }
 
     #[rstest::rstest]
