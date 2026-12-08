@@ -911,6 +911,12 @@ pub struct AddIndexSegment {
     /// pruning of stale coverage, which would admit older segments.
     #[prost(uint64, optional, tag = "11")]
     pub dataset_version: ::core::option::Option<u64>,
+    ///
+    /// The minor version of the segment's layout, recorded as its
+    /// IndexMetadata.minor_version. Absent reads as 0. Dropped from a table that
+    /// does not set FLAG_INDEX_MINOR_VERSIONS.
+    #[prost(uint32, optional, tag = "13")]
+    pub minor_version: ::core::option::Option<u32>,
 }
 impl ::prost::Name for AddIndexSegment {
     const NAME: &'static str = "AddIndexSegment";
