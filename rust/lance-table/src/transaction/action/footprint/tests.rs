@@ -882,8 +882,8 @@ fn test_a_column_replacement_over_a_replacement_moving_it_to_another_base() {
 
 /// Row ids a named operation's new fragments arrive carrying are claimed as
 /// an `AddFragment`'s are: two writers that spend the same reserved ids would
-/// leave one row id live in two fragments. Ids that do not decode claim
-/// everything.
+/// leave one row id live in two fragments. Ids that do not decode, or that
+/// live in a row id column, claim everything.
 #[rstest]
 #[case::the_same_ids(10..15, Conflicts)]
 #[case::other_ids(15..20, Lands)]
@@ -937,6 +937,10 @@ fn test_named_new_fragments_claim_their_row_ids(
     let undecodable = named(RowIdMeta::Inline(vec![0xff; 3].into()));
     assert_eq!(window_outcome(&action_set, &undecodable), Conflicts);
     assert_eq!(window_outcome(&undecodable, &action_set), Conflicts);
+
+    let in_a_column = named(RowIdMeta::Column);
+    assert_eq!(window_outcome(&action_set, &in_a_column), Conflicts);
+    assert_eq!(window_outcome(&in_a_column, &action_set), Conflicts);
 }
 
 /// Row ids supplied twice collide whatever fragments carry them. A reserved
