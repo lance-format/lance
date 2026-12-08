@@ -139,9 +139,9 @@ impl<'a> Window<'a> {
 
     /// `fragment` without what the latest schema no longer has: a drop
     /// tombstones the dropped fields in every fragment's files and overlays,
-    /// and prunes those left with nothing live, which
-    /// is part of the drop rather than a write of the fragment. No reader
-    /// sees those columns either way.
+    /// and prunes those left with nothing live, which is part of the drop
+    /// rather than a write of the fragment. No reader sees those columns
+    /// either way.
     fn live(&self, fragment: &Fragment) -> Fragment {
         let schema = &self.latest.schema;
         let is_live = |field: &i32| *field >= 0 && schema.field_by_id(*field).is_some();
@@ -171,8 +171,8 @@ impl<'a> Window<'a> {
     }
 
     /// Whether the piece of fragment `id` that `part` names differs between
-    /// the `since` and the latest manifest, a fragment that is there in only one
-    /// of them included.
+    /// the `since` and the latest manifest, a fragment that is there in only
+    /// one of them included.
     fn piece_changed(&self, id: u64, part: &Part) -> bool {
         let live = |manifest: &Manifest| {
             self.fragment(manifest, id)
