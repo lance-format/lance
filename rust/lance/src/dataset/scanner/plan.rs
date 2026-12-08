@@ -777,7 +777,7 @@ impl Scanner {
                 .as_deref()
                 .unwrap_or_else(|| self.dataset.fragments().as_slice());
             if store.scheme() != "file"
-                || !store.has_direct_local_paths()
+                || !store.range_readers_may_pin_local_files()
                 || self.filter.expr_filter.is_some()
                 || self.filter.query_filter.is_some()
                 || self.nearest.is_some()
@@ -798,7 +798,7 @@ impl Scanner {
                 })
             {
                 return Err(Error::not_supported(
-                    "strict batch memory accounting requires a plain direct-local Lance 2.2 scan",
+                    "strict batch memory accounting requires a plain native local Lance 2.2 scan",
                 ));
             }
         }

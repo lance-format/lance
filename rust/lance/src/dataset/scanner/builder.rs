@@ -870,7 +870,7 @@ impl Scanner {
         self
     }
 
-    /// Share the execution pool between direct local scan reads and strict
+    /// Share the execution pool between native local scan reads and strict
     /// batch formation. Requires strict batching and a session read policy.
     /// This experimental mode supports plain Lance 2.2 scans of Int32 and Int64
     /// columns (including nulls).

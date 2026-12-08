@@ -25,6 +25,7 @@ use futures::TryStreamExt;
 use lance::{
     Dataset,
     dataset::{WriteParams, builder::DatasetBuilder},
+    io::exec::{LanceScanConfig, LanceScanExec},
     session::Session,
 };
 use lance_core::utils::{memory::MemoryReserver, tempfile::TempStrDir};
@@ -390,6 +391,36 @@ async fn strict_batch_freed_sibling_capacity_can_be_reused(
     assert!(narrow.is_null(2));
     drop(narrow);
     assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn scan_config_accepts_an_exhaustive_downstream_literal() {
+    let directory = TempStrDir::default();
+    let (dataset, _) = fixture(&directory, 16, false).await;
+    let dataset = Arc::new(dataset);
+    let config = LanceScanConfig {
+        batch_size: 16,
+        batch_readahead: 1,
+        fragment_readahead: Some(1),
+        io_buffer_size: 1024 * 1024,
+        materialization_readahead_bytes: None,
+        with_row_id: false,
+        with_row_address: false,
+        with_row_last_updated_at_version: false,
+        with_row_created_at_version: false,
+        with_make_deletions_null: false,
+        ordered_output: true,
+        file_reader_options: None,
+        parallelism_cap: None,
+    };
+    let plan = LanceScanExec::new(
+        dataset.clone(),
+        dataset.fragments().clone(),
+        None,
+        Arc::new(dataset.schema().clone()),
+        config,
+    );
+    assert_eq!(plan.config().batch_size, 16);
 }
 
 #[tokio::test]

@@ -385,7 +385,7 @@ impl TakeStream {
                     estimate = estimate.try_add(fragment_estimate)?;
                 }
                 let rows = unique_addrs.len() as u64;
-                Some(admission.reserve(rows, estimate).await)
+                Some(admission.reserve(rows, estimate).await?)
             }
             None => None,
         };

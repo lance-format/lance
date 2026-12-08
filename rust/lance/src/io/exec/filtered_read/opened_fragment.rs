@@ -189,7 +189,7 @@ impl OpenedFragmentRead {
                 self.batch_size,
                 unit_reservation
                     .as_ref()
-                    .and_then(UnitReservation::decode_resources),
+                    .and_then(|unit| unit.decode_resources()),
             )
             .await?
             .map(move |batch_fut: ReadBatchFut| {

@@ -24,9 +24,9 @@ use lance_encoding::{
     EncodingsIo,
     decoder::{
         ColumnInfo, DecodeResources, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding,
-        PageInfo, ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
-        StructuralPageSchedulerPool, schedule_and_decode, schedule_and_decode_blocking,
-        schedule_and_decode_with_resources,
+        PageInfo, ReadBatchTask, RequestedRows, ReusableStructuralScheduler,
+        SchedulerDecoderConfig, StructuralPageSchedulerPool, schedule_and_decode,
+        schedule_and_decode_blocking, schedule_and_decode_with_resources,
     },
     encoder::EncodedBatch,
 };
@@ -2881,10 +2881,6 @@ impl DecodeEngine {
 }
 
 impl ProjectedFileReader {
-    pub(crate) fn base_projection(&self) -> &ReaderProjection {
-        &self.core.base_projection
-    }
-
     /// Returns a clone of this reader using a different scheduler.
     pub fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {

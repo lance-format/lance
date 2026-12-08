@@ -156,7 +156,7 @@ pub(super) fn prepare_reader(
                     let estimate = reader
                         .estimate_read_for_budget(vec![0..rows].into())
                         .await?;
-                    let unit = admission.reserve(rows, estimate).await;
+                    let unit = admission.reserve(rows, estimate).await?;
                     let tasks = reader
                         .with_io_stats(unit.clone())
                         .read_all(batch_size)
