@@ -525,9 +525,76 @@ impl TagUpdate {
     }
 }
 
+/// The write half of the branch contents update started by
+/// [`Branches::read_for_update`]; see the tag counterpart for the design.
+enum BranchUpdate {
+    #[cfg(unix)]
+    Local(lance_io::object_store::LocalFileMutation),
+    Conditional {
+        path: Path,
+        version: UpdateVersion,
+    },
+    Overwrite(Path),
+}
+
+impl BranchUpdate {
+    async fn write(
+        self,
+        store: &ObjectStore,
+        branch: &str,
+        contents: &BranchContents,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec_pretty(contents)?;
+        match self {
+            #[cfg(unix)]
+            Self::Local(local) => {
+                local
+                    .publish(Some(bytes))
+                    .await
+                    .map_err(|error| match error.kind() {
+                        ErrorKind::WouldBlock => branch_conflict(branch),
+                        _ => error.into(),
+                    })
+            }
+            Self::Conditional { path, version } => store
+                .replace_if_current(&path, bytes.into(), version)
+                .await
+                .map(|_| ())
+                .map_err(|error| match error {
+                    ObjectStoreError::Precondition { .. } | ObjectStoreError::NotFound { .. } => {
+                        branch_conflict(branch)
+                    }
+                    error => error.into(),
+                }),
+            Self::Overwrite(path) => store.put(&path, &bytes).await.map(|_| ()),
+        }
+    }
+}
+
 fn tag_not_found(tag: &str) -> Error {
     Error::RefNotFound {
         message: format!("tag {tag} does not exist"),
+    }
+}
+
+fn branch_not_found(branch: &str) -> Error {
+    Error::RefNotFound {
+        message: format!("branch {branch} does not exist"),
+    }
+}
+
+fn branch_conflict(branch: &str) -> Error {
+    Error::RefConflict {
+        message: format!("branch {branch} changed during mutation"),
+    }
+}
+
+#[cfg(unix)]
+fn branch_io_error(error: std::io::Error, branch: &str) -> Error {
+    match error.kind() {
+        ErrorKind::NotFound => branch_not_found(branch),
+        ErrorKind::WouldBlock => branch_conflict(branch),
+        _ => error.into(),
     }
 }
 
@@ -716,27 +783,49 @@ impl Branches<'_> {
         branch: &str,
         metadata: HashMap<String, String>,
     ) -> Result<()> {
+        let (mut current, update) = self.read_for_update(branch).await?;
+        current.metadata = metadata;
+        update.write(self.object_store(), branch, &current).await
+    }
+
+    /// Read the branch contents together with an update handle bound to that
+    /// read, mirroring the tag path: on unix local stores the mutation is
+    /// file-locked; on stores with an e-tag mutation backend the write is
+    /// conditional on the read version, so a stale writer fails instead of
+    /// silently overwriting a concurrent update (or resurrecting a deleted
+    /// branch file). Stores with neither keep the plain read-then-put.
+    async fn read_for_update(&self, branch: &str) -> Result<(BranchContents, BranchUpdate)> {
         check_valid_branch(branch)?;
 
         let root_location = self.refs.root()?;
-        let branch_file = branch_contents_path(&root_location.path, branch);
-        if !self.object_store().exists(&branch_file).await? {
-            return Err(Error::RefNotFound {
-                message: format!("branch {} does not exist", branch),
-            });
-        }
-
-        let mut branch_contents =
-            BranchContents::from_path(&branch_file, self.object_store(), branch).await?;
-        branch_contents.metadata = metadata;
-
-        self.object_store()
-            .put(
-                &branch_file,
-                serde_json::to_string_pretty(&branch_contents)?.as_bytes(),
-            )
+        let path = branch_contents_path(&root_location.path, branch);
+        let store = self.object_store();
+        #[cfg(unix)]
+        if let Some(local) = store
+            .open_local_mutation(&path)
             .await
-            .map(|_| ())
+            .map_err(|e| branch_io_error(e, branch))?
+        {
+            let current = parse_ref_json(&path, &local.read_all().await?)?;
+            return Ok((current, BranchUpdate::Local(local)));
+        }
+        let snapshot = store
+            .read_for_update(&path)
+            .await
+            .map_err(|error| match error {
+                ObjectStoreError::NotFound { .. } => branch_not_found(branch),
+                ObjectStoreError::Precondition { .. } => branch_conflict(branch),
+                error => error.into(),
+            })?;
+        if let Some((bytes, version)) = snapshot {
+            let current = parse_ref_json(&path, &bytes)?;
+            return Ok((current, BranchUpdate::Conditional { path, version }));
+        }
+        if !store.exists(&path).await? {
+            return Err(branch_not_found(branch));
+        }
+        let current = BranchContents::from_path(&path, store, branch).await?;
+        Ok((current, BranchUpdate::Overwrite(path)))
     }
 
     /// Delete a branch
@@ -2740,5 +2829,140 @@ mod tests {
             a_id.collect_referenced_versions(&all_branches),
             vec![("b".to_string(), 2)]
         );
+    }
+
+    /// Two concurrent `replace_metadata` calls on one branch must not both
+    /// win: the branch contents file is written through an update bound to
+    /// the generation it read, so the second writer reports a conflict
+    /// instead of silently dropping one update. On a store without
+    /// conditional writes both writers succeed and one update is lost.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_concurrent_branch_metadata_replace_has_single_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir.path().to_str().unwrap();
+        let (store, base) = ObjectStore::from_uri(uri).await.unwrap();
+        let root = BranchLocation {
+            path: base,
+            uri: uri.to_string(),
+            branch: None,
+        };
+        let branch_file = branch_contents_path(&root.path, "dev");
+        let contents = BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        };
+        store
+            .put(&branch_file, &serde_json::to_vec_pretty(&contents).unwrap())
+            .await
+            .unwrap();
+
+        let refs = Refs::new(
+            store.clone(),
+            Arc::new(ConditionalPutCommitHandler),
+            root.clone(),
+        );
+        let peer_refs = Refs::new(store, Arc::new(ConditionalPutCommitHandler), root);
+        let ours_meta = HashMap::from([("owner".to_string(), "ours".to_string())]);
+        let peer_meta = HashMap::from([("owner".to_string(), "peer".to_string())]);
+
+        let branches = refs.branches();
+        let peer_branches = peer_refs.branches();
+        let (ours, peer) = tokio::join!(
+            branches.replace_metadata("dev", ours_meta.clone()),
+            peer_branches.replace_metadata("dev", peer_meta.clone()),
+        );
+
+        let winner_meta = match (&ours, &peer) {
+            (Ok(()), Err(error)) => {
+                assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+                ours_meta.clone()
+            }
+            (Err(error), Ok(())) => {
+                assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+                peer_meta.clone()
+            }
+            (Ok(()), Ok(())) => panic!(
+                "both concurrent branch metadata writes succeeded; one update was silently lost"
+            ),
+            (Err(_), Err(_)) => panic!("both branch metadata writes failed: {ours:?}, {peer:?}"),
+        };
+        let current = branches.get("dev").await.unwrap();
+        assert_eq!(current.metadata, winner_meta);
+    }
+
+    /// Mirrors the tag stale-update test: the branch contents update handle is
+    /// bound to the generation it read, so a write racing a concurrent
+    /// mutation fails with a conflict instead of clobbering it — and a stale
+    /// write cannot resurrect a branch whose contents file was deleted in
+    /// the window.
+    #[rstest]
+    #[case::replace_metadata(false)]
+    #[case::delete(true)]
+    #[tokio::test]
+    async fn test_stale_branch_update_on_conditional_store(
+        #[case] delete: bool,
+        #[values("memory", "shared-memory")] scheme: &str,
+    ) {
+        let uri = format!("{scheme}://stale-branch-{delete}/table");
+        let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
+        let peer = if scheme == "shared-memory" {
+            ObjectStore::from_uri(&uri).await.unwrap().0
+        } else {
+            // Each from_uri call for "memory" creates an independent store;
+            // reuse the instance to reach the same backend.
+            store.clone()
+        };
+        let root = BranchLocation {
+            path: base,
+            uri,
+            branch: None,
+        };
+        let branch_file = branch_contents_path(&root.path, "dev");
+        let contents = BranchContents {
+            parent_branch: None,
+            identifier: BranchIdentifier::main(),
+            parent_version: 1,
+            create_at: 0,
+            manifest_size: 12,
+            metadata: HashMap::new(),
+        };
+        store
+            .put(&branch_file, &serde_json::to_vec_pretty(&contents).unwrap())
+            .await
+            .unwrap();
+
+        let peer_refs = Refs::new(peer, Arc::new(ConditionalPutCommitHandler), root.clone());
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        let branches = refs.branches();
+        let (mut stale, update) = branches.read_for_update("dev").await.unwrap();
+        stale.manifest_size = 13;
+        let metadata = HashMap::from([("owner".to_string(), "review".to_string())]);
+        if delete {
+            peer_refs.branches().delete("dev", false).await.unwrap();
+        } else {
+            peer_refs
+                .branches()
+                .replace_metadata("dev", metadata.clone())
+                .await
+                .unwrap();
+        }
+        let error = update.write(&store, "dev", &stale).await.unwrap_err();
+        assert!(matches!(error, Error::RefConflict { .. }), "{error}");
+        assert!(error.to_string().contains("dev"), "{error}");
+        if delete {
+            assert!(
+                !store.exists(&branch_file).await.unwrap(),
+                "the stale write must not resurrect a deleted branch"
+            );
+        } else {
+            let current = branches.get("dev").await.unwrap();
+            assert_eq!(current.manifest_size, 12);
+            assert_eq!(current.metadata, metadata);
+        }
     }
 }
