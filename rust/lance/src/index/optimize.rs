@@ -2776,22 +2776,27 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::unchanged(false, None, None)]
-    #[case::changed_after_merge(false, Some(1), None)]
-    #[case::built_after_change(true, None, None)]
-    #[case::standalone_append(false, None, Some(false))]
-    #[case::detached_append(false, None, Some(true))]
-    #[case::standalone_stale_append(false, Some(1), Some(false))]
-    #[case::standalone_stale_build(false, Some(0), Some(false))]
-    #[case::detached_stale_build(false, Some(0), Some(true))]
+    #[case::unchanged(false, None, None, false)]
+    #[case::changed_after_merge(false, Some(1), None, false)]
+    #[case::built_after_change(true, None, None, false)]
+    #[case::standalone_append(false, None, Some(false), false)]
+    #[case::detached_append(false, None, Some(true), false)]
+    #[case::standalone_stale_append(false, Some(1), Some(false), false)]
+    #[case::standalone_stale_build(false, Some(0), Some(false), false)]
+    #[case::detached_stale_build(false, Some(0), Some(true), false)]
+    #[case::standalone_restore(true, None, Some(false), true)]
+    #[case::detached_restore(true, None, Some(true), true)]
     #[tokio::test]
     async fn test_mixed_version_zonemap_verifies_null_positions(
         #[case] change_before_build: bool,
         #[case] changed_after_merge: Option<u64>,
         #[case] standalone: Option<bool>,
+        #[case] restore_after_merge: bool,
     ) {
         let dir = TempStrDir::default();
-        let mut dataset = write_dataset(dir.as_str(), 50, 50).await;
+        let rows = if restore_after_merge { 100 } else { 50 };
+        let mut dataset = write_dataset(dir.as_str(), rows, 50).await;
+        let build_version = dataset.version_id();
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
             .with_params(&serde_json::json!({"rows_per_zone": 50, "store_null_bitmap": true}));
         let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
@@ -2799,7 +2804,9 @@ mod tests {
             .execute_uncommitted()
             .await
             .unwrap();
-        append(&mut dataset, 50, 50).await;
+        if !restore_after_merge {
+            append(&mut dataset, 50, 50).await;
+        }
         // Values at offsets 2 and 3 are NULL and 53. Swap their positions
         // without changing the zone span, extrema, or null count.
         if change_before_build {
@@ -2814,6 +2821,16 @@ mod tests {
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
+        if restore_after_merge {
+            assert_eq!(merged.dataset_version, build_version);
+            dataset
+                .checkout_version(build_version)
+                .await
+                .unwrap()
+                .restore()
+                .await
+                .unwrap();
+        }
         if let Some(fragment) = changed_after_merge {
             let values = if fragment == 0 {
                 [None, Some(2)]
@@ -2846,7 +2863,7 @@ mod tests {
                 .with_detached(detached)
                 .execute(transaction)
                 .await;
-            if changed_after_merge.is_some() {
+            if changed_after_merge.is_some() || restore_after_merge {
                 let error = committed.unwrap_err();
                 assert!(matches!(error, Error::InvalidInput { .. }));
                 assert!(error.to_string().contains("unverified coverage"), "{error}");

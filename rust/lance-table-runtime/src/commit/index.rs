@@ -592,7 +592,6 @@ async fn validate_unhooked_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
-    let mut build_snapshots = HashMap::new();
     for index in older {
         let Some(bitmap) = &index.fragment_bitmap else {
             continue;
@@ -610,26 +609,8 @@ async fn validate_unhooked_index_coverage(
         {
             unverified -= proven;
         }
-        if unverified.is_empty() {
-            continue;
-        }
-        if index.dataset_version < table.version_id() {
-            let mut appended = unverified.clone();
-            if let Some(build) =
-                build_snapshot(table, &mut build_snapshots, index.dataset_version).await?
-            {
-                let direct = &unverified & build.fragment_bitmap().as_ref();
-                appended -= &direct;
-                let fields = index.dependency_fields();
-                for id in direct {
-                    if indexed_fragment_unchanged(&build, table, u64::from(id), &fields).await? {
-                        unverified.remove(id);
-                    }
-                }
-            }
-            if !appended.is_empty() {
-                verify_appended_coverage(table, index, appended, &mut unverified).await?;
-            }
+        if !unverified.is_empty() && index.dataset_version < table.version_id() {
+            verify_coverage_history(table, index, &mut unverified).await?;
         }
         if !unverified.is_empty() {
             return Err(Error::invalid_input(format!(
@@ -639,19 +620,6 @@ async fn validate_unhooked_index_coverage(
         }
     }
     Ok(())
-}
-
-async fn build_snapshot(
-    table: &Table,
-    snapshots: &mut HashMap<u64, Option<Arc<Table>>>,
-    version: u64,
-) -> Result<Option<Arc<Table>>> {
-    if let Some(snapshot) = snapshots.get(&version) {
-        return Ok(snapshot.clone());
-    }
-    let snapshot = coverage_snapshot(table, version).await?.map(Arc::new);
-    snapshots.insert(version, snapshot.clone());
-    Ok(snapshot)
 }
 
 async fn coverage_snapshot(table: &Table, version: u64) -> Result<Option<Table>> {
@@ -664,16 +632,17 @@ async fn coverage_snapshot(table: &Table, version: u64) -> Result<Option<Table>>
     }
 }
 
-async fn verify_appended_coverage(
+async fn verify_coverage_history(
     table: &Table,
     index: &IndexMetadata,
-    mut pending: RoaringBitmap,
     unverified: &mut RoaringBitmap,
 ) -> Result<()> {
     let fields = index.dependency_fields();
+    let mut pending = unverified.clone();
     let mut later = table.clone();
-    // Each transition only needs the adjacent manifests. Keep older
-    // snapshots out of the build-version cache as this walk proceeds.
+    // A merged segment can reflect any snapshot at or after its oldest
+    // input version. Check each transition, since a restore can hide an
+    // intermediate change even when the endpoint manifests agree.
     for version in (index.dataset_version..table.version_id()).rev() {
         let Some(earlier) = coverage_snapshot(table, version).await? else {
             break;
@@ -693,6 +662,10 @@ async fn verify_appended_coverage(
             if indexed_fragment_unchanged(&earlier, &later, u64::from(id), &fields).await? {
                 pending.insert(id);
             }
+        }
+        if version == index.dataset_version {
+            *unverified -= &pending;
+            break;
         }
         if pending.is_empty() {
             break;
