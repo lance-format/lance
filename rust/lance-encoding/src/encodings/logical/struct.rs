@@ -1589,6 +1589,9 @@ mod tests {
         FixedSizeList {
             has_page_estimates: bool,
         },
+        StructuralFixedSizeList {
+            has_continuations: bool,
+        },
         RetainedDictionary {
             has_continuations: bool,
             drain_together: bool,
@@ -1612,7 +1615,9 @@ mod tests {
         );
         let is_list = matches!(
             case,
-            NestedEstimateCase::List { .. } | NestedEstimateCase::RetainedDictionary { .. }
+            NestedEstimateCase::List { .. }
+                | NestedEstimateCase::StructuralFixedSizeList { .. }
+                | NestedEstimateCase::RetainedDictionary { .. }
         );
         let has_continuations = matches!(
             case,
@@ -1622,6 +1627,8 @@ mod tests {
             } | NestedEstimateCase::RetainedDictionary {
                 has_continuations: true,
                 ..
+            } | NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: true,
             }
         );
         let has_dictionary = matches!(
@@ -1632,7 +1639,9 @@ mod tests {
             } | NestedEstimateCase::RetainedDictionary { .. }
         );
         let has_page_estimates = match case {
-            NestedEstimateCase::List { .. } | NestedEstimateCase::RetainedDictionary { .. } => true,
+            NestedEstimateCase::List { .. }
+            | NestedEstimateCase::StructuralFixedSizeList { .. }
+            | NestedEstimateCase::RetainedDictionary { .. } => true,
             NestedEstimateCase::FixedSizeList { has_page_estimates } => has_page_estimates,
         };
         let field = field.with_metadata(HashMap::from([(
@@ -1680,9 +1689,12 @@ mod tests {
                     Some(metadata::compressive_encoding::Compression::General(_))
                         | Some(metadata::compressive_encoding::Compression::Fsst(_))
                 ));
-                if is_list
-                    && let Some(metadata::compressive_encoding::Compression::Variable(variable)) =
-                        compression.compression.as_ref()
+                // Structural FSL can choose flat scalar offsets in either format.
+                if matches!(
+                    case,
+                    NestedEstimateCase::List { .. } | NestedEstimateCase::RetainedDictionary { .. }
+                ) && let Some(metadata::compressive_encoding::Compression::Variable(variable)) =
+                    compression.compression.as_ref()
                 {
                     let has_flat_offsets = matches!(
                         variable.offsets.as_ref().unwrap().compression,
@@ -1713,6 +1725,21 @@ mod tests {
             }));
         }
         let expected = arrow_select::concat::concat_batches(&batch.schema(), &expected).unwrap();
+        if matches!(case, NestedEstimateCase::StructuralFixedSizeList { .. }) {
+            // Establish that this reader composition works without byte planning.
+            let mut ordinary =
+                StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false)
+                    .unwrap();
+            for _ in 0..2 {
+                load_struct_pages(&mut ordinary, &encoded, ranges).await;
+            }
+            let decoded = ordinary
+                .drain(expected.num_rows() as u64)
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
+        }
         let mut start = 0;
         for requested in [1, 4, 16, expected.num_rows() as u64] {
             let remaining = expected.num_rows() as u64 - start;
@@ -1921,6 +1948,190 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_structural_fsl(
+        #[values(1, 3)] dimension: i32,
+        #[values(
+            DataType::Int32,
+            DataType::Boolean,
+            DataType::Utf8,
+            DataType::Binary,
+            DataType::LargeUtf8,
+            DataType::LargeBinary
+        )]
+        value_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let fields = vec![
+            list_estimate_field("number", DataType::Int32, false),
+            list_estimate_field("value", value_type, is_nullable),
+        ];
+        let items = list_estimate_field(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(list_estimate_field(
+                    "item",
+                    DataType::Struct(fields.into()),
+                    is_nullable,
+                )),
+                dimension,
+            ),
+            is_nullable,
+        );
+        let field = list_estimate_field(
+            "lists",
+            if is_large {
+                DataType::LargeList(Arc::new(items))
+            } else {
+                DataType::List(Arc::new(items))
+            },
+            is_nullable,
+        );
+        let array = list_estimate_array(&field, 49, false).slice(1, 48);
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &[0..2, 5..10, 14..20, 31..48],
+            NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::plain(0, false)]
+    #[case::struct_ancestors(8, false)]
+    #[case::list_ancestors(8, true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_structural_fsl_small_buffers(
+        #[case] depth: usize,
+        #[case] has_list_layers: bool,
+        #[values(1, 3)] dimension: i32,
+        #[values(false, true)] is_nullable: bool,
+        #[values(false, true)] is_large: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        // A Boolean-only Struct exposes bitmap allocations that a wide sibling
+        // could otherwise hide in the complete-chunk bound.
+        let fields = vec![list_estimate_field("value", DataType::Boolean, is_nullable)].into();
+        let mut child = list_estimate_field(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(list_estimate_field(
+                    "item",
+                    DataType::Struct(fields),
+                    is_nullable,
+                )),
+                dimension,
+            ),
+            is_nullable,
+        );
+        // Keep both Boolean values after discarding the first, null item so
+        // the current writer selects MiniBlock/Chunked rather than Constant.
+        let mut values = list_estimate_array(&child, 4, false);
+        for _ in 0..depth {
+            let nulls = Some(NullBuffer::from(vec![false, true, true, true]));
+            values = if has_list_layers {
+                Arc::new(ListArray::new(
+                    Arc::new(child),
+                    OffsetBuffer::new(vec![0_i32, 1, 2, 3, 4].into()),
+                    values,
+                    nulls,
+                ))
+            } else {
+                Arc::new(StructArray::new(vec![child].into(), vec![values], nulls))
+            };
+            child = list_estimate_field("items", values.data_type().clone(), true);
+        }
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                Arc::new(child),
+                OffsetBuffer::new(vec![0_i64, 4].into()),
+                values,
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                Arc::new(child),
+                OffsetBuffer::new(vec![0_i32, 4].into()),
+                values,
+                None,
+            ))
+        };
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), false),
+            array,
+            encoding,
+            &[0..1],
+            NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::single_row(true)]
+    #[case::disjoint_ranges(false)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_structural_fsl_continuation(
+        #[case] is_single_row: bool,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let fields = vec![
+            list_estimate_field("number", DataType::Int32, false),
+            list_estimate_field("value", DataType::Utf8, is_nullable),
+        ]
+        .into();
+        let items = Arc::new(list_estimate_field(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(list_estimate_field(
+                    "item",
+                    DataType::Struct(fields),
+                    is_nullable,
+                )),
+                3,
+            ),
+            is_nullable,
+        ));
+        let field = list_estimate_field(
+            "lists",
+            if is_large {
+                DataType::LargeList(items)
+            } else {
+                DataType::List(items)
+            },
+            is_nullable,
+        );
+        let array = list_estimate_array(&field, 48, true);
+        let (array, ranges) = if is_single_row {
+            (array.slice(7, 1), vec![0..1])
+        } else {
+            (array, vec![0..2, 6..10, 14..20, 31..48])
+        };
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &ranges,
+            NestedEstimateCase::StructuralFixedSizeList {
+                has_continuations: true,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
     #[case::null_items(&[0..1])]
     #[case::empty_and_null_lists(&[1..3])]
     #[case::all_rows(&[0..4])]
@@ -1928,11 +2139,19 @@ mod tests {
     async fn test_plan_decoded_bytes_list_fsl_null_selection(
         #[case] ranges: &[Range<u64>],
         #[values(DataType::Int32, DataType::Boolean)] leaf_type: DataType,
+        #[values(false, true)] has_struct_items: bool,
         #[values(false, true)] is_large: bool,
         #[values(false, true)] is_child_nullable: bool,
         #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
         encoding: TestEncoding,
     ) {
+        let leaf_type = if has_struct_items {
+            DataType::Struct(
+                vec![list_estimate_field("value", leaf_type, is_child_nullable)].into(),
+            )
+        } else {
+            leaf_type
+        };
         let items = Arc::new(list_estimate_field(
             "items",
             DataType::FixedSizeList(
@@ -1968,9 +2187,15 @@ mod tests {
             array,
             encoding,
             ranges,
-            NestedEstimateCase::List {
-                has_continuations: false,
-                has_dictionary: false,
+            if has_struct_items {
+                NestedEstimateCase::StructuralFixedSizeList {
+                    has_continuations: false,
+                }
+            } else {
+                NestedEstimateCase::List {
+                    has_continuations: false,
+                    has_dictionary: false,
+                }
             },
         )
         .await;
@@ -2666,7 +2891,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoded_bytes_fsl_repeated_parent_unsupported() {
+    fn test_decoded_bytes_fsl_repeated_parent_requires_loaded_pages() {
         let fields = vec![Field::new("value", DataType::Int32, false)].into();
         let fsl = Field::new(
             "lists",
@@ -2680,7 +2905,7 @@ mod tests {
         let decoder = StructuralStructDecoder::new(vec![list].into(), true, true, false).unwrap();
         let err = decoder.decoded_bytes(1).unwrap_err();
         assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-        assert!(err.to_string().contains("Repeated byte planning"));
+        assert!(err.to_string().contains("queued pages"));
     }
 
     #[rstest::rstest]
@@ -3154,7 +3379,12 @@ mod tests {
         #[values(
             DataType::Int32,
             DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Int32, true)), 3),
-            DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Boolean, true)), 3)
+            DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Boolean, true)), 3),
+            DataType::FixedSizeList(Arc::new(Field::new(
+                "item",
+                DataType::Struct(vec![list_estimate_field("value", DataType::Int32, true)].into()),
+                true
+            )), 3)
         )]
         item_type: DataType,
     ) {
