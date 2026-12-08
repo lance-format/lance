@@ -870,14 +870,11 @@ impl Transaction {
         .map_err(Error::from)
     }
 
-    /// [`Self::build_manifest_prepared`], keeping an action set's apply
-    /// failure typed so the commit path can tell a rejection from other
-    /// failures.
+    /// [`Self::build_manifest_prepared`], keeping an action set's apply failure
+    /// typed so the commit path can tell a rejection from other failures.
     ///
-    /// The outer `Err` is any failure outside applying actions: building a
-    /// named operation, or a check on the input before apply runs. The inner
-    /// `Err` is an [`ApplyError`] from applying an action set, and only a
-    /// [`Operation::CompositeOperation`] transaction returns one.
+    /// The inner `Err` is an [`ApplyError`] from applying a
+    /// [`Operation::CompositeOperation`]; any other failure is the outer `Err`.
     pub fn build_manifest_prepared_or_apply_error(
         &self,
         current_manifest: Option<&Manifest>,

@@ -575,10 +575,8 @@ impl<'a> CommitBuilder<'a> {
                     .into(),
             ));
         }
-        // Read version 0 lets the commit stand the handle's version in for the
-        // version read. An action set's committed ids, conflict window, and
-        // replay on a failed apply are all judged against its read version, so
-        // a stand-in would judge it against a version it never read.
+        // Read version 0 makes the commit substitute the handle's version, so an
+        // action set would be judged against a version it never read.
         if matches!(transaction.operation, Operation::CompositeOperation(_))
             && transaction.read_version == 0
         {

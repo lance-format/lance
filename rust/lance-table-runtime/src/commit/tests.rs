@@ -1191,10 +1191,8 @@ enum RejectedBy {
     NullableKeyParent,
 }
 
-/// An action set that applies to the version it read but not to the latest is
-/// a retryable conflict, whatever error the latest raised: the schema it
-/// publishes fails the shape check (`InvalidInput`) or the primary key check
-/// (`Error::Schema`).
+/// Retryable whatever error the latest version raised: the shape check's
+/// `InvalidInput` or the primary key check's `Error::Schema`.
 #[rstest::rstest]
 #[case::emptied_struct(RejectedBy::EmptiedStruct)]
 #[case::nullable_key_parent(RejectedBy::NullableKeyParent)]
@@ -1246,9 +1244,8 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     );
 }
 
-/// The replay runs at the version the set read: not at a version committed
-/// since, and not at the handle the set was submitted through. Ours drops the
-/// last child of `s` from version 2 on, so either mistake keeps the error.
+/// Ours is valid only at version 1, so replaying at version 2 or at the
+/// handle's version 3 would report a rejection, not a conflict.
 #[tokio::test]
 async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits() {
     let read = Arc::new(nested_table(true, &["k1", "k2"]).await);
@@ -1338,9 +1335,7 @@ async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_comm
     );
 }
 
-/// Read version 0 names no version: the commit would stand the handle's version
-/// in for it, so committed ids, the conflict window, and the replay would all
-/// be judged against a version the set never claimed to read.
+/// Read version 0 names no version, so an action set cannot use it.
 #[rstest::rstest]
 #[tokio::test]
 async fn standalone_action_set_without_a_read_version_is_rejected(

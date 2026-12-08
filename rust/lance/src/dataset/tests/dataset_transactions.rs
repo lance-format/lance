@@ -6553,10 +6553,8 @@ mod composite {
             scan.try_into_batch().await.unwrap().num_rows()
         }
 
-        /// Only a rejection is replayed at the read version. The overlay
-        /// applies to the version it read, but a concurrent compaction tags the
-        /// fragment reuse history, and overlays are unsupported on a tagged
-        /// table: a retry would meet the same refusal, so it is not a conflict.
+        /// A concurrent compaction tags the fragment reuse history, where
+        /// overlays are unsupported, so a retry would fail the same way.
         #[tokio::test]
         async fn test_an_overlay_unsupported_after_a_concurrent_compaction_is_not_retryable() {
             let dataset = four_fragments().await;

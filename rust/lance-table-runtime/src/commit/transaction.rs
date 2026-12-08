@@ -85,9 +85,9 @@ pub(super) async fn build_config_for_attempt(
     Ok(config)
 }
 
-/// Applies `submitted` to `read`, the version it read, to judge a
-/// rejection at a later version with [`classify_failed_apply`]. The outer
-/// error is a failure to prepare or build the replay at all.
+/// Applies `submitted` to `read`, the version it read, for
+/// [`classify_failed_apply`]. The outer error means the replay could not be
+/// prepared or built.
 async fn replay_at_read_version(
     read: &Table,
     submitted: &Transaction,
@@ -115,18 +115,14 @@ async fn replay_at_read_version(
     Ok(replayed.map(|_| ()))
 }
 
-/// Decides how the commit reports `rejected`, the [`ApplyError::Rejected`]
-/// raised when the set was applied to the latest version, given `replay`, the
-/// result of [`replay_at_read_version`].
+/// Decides how to report `rejected`, the latest version's
+/// [`ApplyError::Rejected`], given `replay`, the result of
+/// [`replay_at_read_version`].
 ///
-/// An action set the latest version rejects after its own read version
-/// accepted it failed because of what committed in between: a fragment or
-/// field it names is gone, a name it adds is now taken, or the schema it
-/// publishes no longer holds. That is a conflict to retry, not invalid input.
-/// A set its read version rejects too was malformed to begin with, and keeps
-/// its error. Any other failure of the replay, preparing or applying it, is
-/// reported as itself: the set was never judged at its read version, so
-/// neither verdict holds.
+/// If the read version accepts the set, what committed since broke it, so it
+/// is a retryable conflict. If the read version rejects it too, the set was
+/// malformed and keeps its error. Any other replay failure is reported as
+/// itself, since the set was never judged at its read version.
 fn classify_failed_apply(
     rejected: Error,
     replay: Result<std::result::Result<(), ApplyError>>,
@@ -1073,15 +1069,12 @@ async fn commit_transaction_inner(
                     &attempt_build_config,
                     read_version_state,
                 )?;
-                // Only a rejection judges the set against the table, so only a
-                // rejection can be an artifact of what committed since the
-                // read. Unsupported and Internal say this build cannot apply
-                // to the latest version at all, which a retry would meet again.
-                // At the read version itself the replay would be this same
-                // apply, so there is nothing to compare.
+                // Only a rejection can come from a concurrent commit; Unsupported
+                // and Internal would recur on retry. At the read version the
+                // replay would repeat this apply.
                 //
-                // Boxed whole, the failed build's error included, so nothing
-                // it holds sits in the commit future across the await.
+                // Boxed with the failed build's error so neither is held in the
+                // commit future across the await.
                 let built = match built {
                     Err(ApplyError::Rejected(error))
                         if dataset.manifest.version != read_version_dataset.manifest.version =>
@@ -1089,10 +1082,8 @@ async fn commit_transaction_inner(
                         Err(Box::pin(async {
                             let replay = replay_at_read_version(
                                 &read_version_dataset,
-                                // The question is whether the set as written
-                                // was valid where it was written, so the replay
-                                // takes it as submitted, not as rebased for
-                                // this attempt.
+                                // Judge the set as written, not as rebased
+                                // for this attempt.
                                 submitted_transaction,
                                 build_config,
                                 transaction_file,
@@ -1484,8 +1475,6 @@ mod tests {
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
     }
 
-    /// A set its read version accepts failed at the latest version because of
-    /// what committed in between, so the rejection is reported as a conflict.
     #[test]
     fn test_a_failed_apply_its_read_version_accepts_is_a_conflict() {
         let classified = classify_failed_apply(
@@ -1511,9 +1500,6 @@ mod tests {
         );
     }
 
-    /// Only a rejection at the read version too keeps the latest version's
-    /// rejection. Any other replay failure is reported as itself, since the
-    /// set was never judged at its read version.
     #[rstest::rstest]
     #[case::rejected_at_read_too(
         Ok(Err(ApplyError::Rejected(Error::invalid_input("rejected at the read version")))),
