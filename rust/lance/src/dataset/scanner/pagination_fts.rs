@@ -1,0 +1,1689 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Physical execution and canonical fingerprinting for cursor-paginated
+//! full-text search (`CursorState::FtsSearchAfter`).
+//!
+//! All FTS pagination modes share the single canonical total order
+//! `(normalize_fts_score(_score) DESC, _rowaddr ASC)`:
+//! - **Path 3A (`try_execute_indexed_fts_search_after`)**: single-column
+//!   fully-indexed `Match(boost == 1.0)` and `Phrase` queries execute directly
+//!   via `InvertedIndex::bm25_search_prepared_after` using WAND/MaxScore/
+//!   BulkConjunction with `CompetitiveFloorMode::Inclusive` and `O(k)` memory.
+//! - **Path 3B (`execute_general_fts_search_after`)**: flat, mixed
+//!   indexed+unindexed, overlay-backed, `boost != 1.0`, `MultiMatch`,
+//!   `Boolean`, `Boost`, and `CombinedFields` queries evaluate the exact
+//!   unbounded FTS plan, resolve `_rowid -> _rowaddr` under `stable_row_ids`,
+//!   filter strictly after `FtsSearchAfter`, and retain the top `page_limit + 1`
+//!   rows in an `O(k)` heap.
+
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::sync::Arc;
+
+use arrow_array::cast::AsArray;
+use arrow_array::types::{Float32Type, UInt64Type};
+use datafusion::config::ConfigOptions;
+use datafusion::execution::TaskContext;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
+use futures::TryStreamExt;
+use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::{Error, ROW_ID, Result};
+use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_context};
+use lance_index::scalar::FullTextSearchQuery;
+use lance_index::scalar::inverted::query::{
+    FtsQuery, FtsSearchAfter, MatchQuery, Operator, normalize_fts_score,
+};
+use lance_index::scalar::inverted::{DocumentGranularity, SCORE_COL};
+use lance_index::vector::graph::OrderedFloat;
+
+use crate::dataset::SnapshotIdentity;
+use crate::dataset::rowids::get_row_id_index;
+use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
+use crate::io::exec::fts::search_after::{IndexedFtsLeaf, execute_indexed_fts_search_after};
+use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
+
+use super::Scanner;
+use super::fts::FtsOverlayPlan;
+use super::metadata::{CountSource, MetadataExecutionError, QueryResult};
+use super::pagination::{CursorState, PageRequest, PageTokenV1, encode_page_token};
+use super::pagination_exec::{encode_len_bytes, pagination_err};
+
+fn encode_opt_str(val: Option<&str>, out: &mut Vec<u8>) {
+    match val {
+        Some(s) => {
+            out.push(1);
+            encode_len_bytes(out, s.as_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn encode_opt_u32(val: Option<u32>, out: &mut Vec<u8>) {
+    match val {
+        Some(v) => {
+            out.push(1);
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        None => out.push(0),
+    }
+}
+
+fn encode_granularity(g: Option<DocumentGranularity>, out: &mut Vec<u8>) {
+    let tag = match g {
+        None => 0u8,
+        Some(DocumentGranularity::Row) => 1u8,
+        Some(DocumentGranularity::ListElement) => 2u8,
+    };
+    out.push(tag);
+}
+
+fn encode_operator(op: Operator, out: &mut Vec<u8>) {
+    let tag = match op {
+        Operator::And => 1u8,
+        Operator::Or => 2u8,
+    };
+    out.push(tag);
+}
+
+fn encode_match_query(m: &MatchQuery, out: &mut Vec<u8>) {
+    encode_len_bytes(out, b"Match");
+    encode_opt_str(m.column.as_deref(), out);
+    encode_len_bytes(out, m.terms.as_bytes());
+    out.extend_from_slice(&normalize_fts_score(m.boost).to_bits().to_le_bytes());
+    encode_opt_u32(m.fuzziness, out);
+    out.extend_from_slice(&(m.max_expansions as u64).to_le_bytes());
+    encode_operator(m.operator, out);
+    out.extend_from_slice(&m.prefix_length.to_le_bytes());
+    encode_granularity(m.document_granularity, out);
+}
+
+/// Lossless, boundary-preserving canonical encoding of an [`FtsQuery`] for
+/// pagination query fingerprinting.
+pub(super) fn encode_fts_query_canonical(query: &FtsQuery, out: &mut Vec<u8>) {
+    match query {
+        FtsQuery::Match(m) => encode_match_query(m, out),
+        FtsQuery::Phrase(p) => {
+            encode_len_bytes(out, b"Phrase");
+            encode_opt_str(p.column.as_deref(), out);
+            encode_len_bytes(out, p.terms.as_bytes());
+            out.extend_from_slice(&p.slop.to_le_bytes());
+            encode_granularity(p.document_granularity, out);
+        }
+        FtsQuery::Boost(b) => {
+            encode_len_bytes(out, b"Boost");
+            out.extend_from_slice(
+                &normalize_fts_score(b.negative_boost)
+                    .to_bits()
+                    .to_le_bytes(),
+            );
+            encode_fts_query_canonical(&b.positive, out);
+            encode_fts_query_canonical(&b.negative, out);
+        }
+        FtsQuery::MultiMatch(mm) => {
+            encode_len_bytes(out, b"MultiMatch");
+            out.extend_from_slice(&(mm.match_queries.len() as u64).to_le_bytes());
+            for mq in &mm.match_queries {
+                encode_match_query(mq, out);
+            }
+        }
+        FtsQuery::Boolean(b) => {
+            encode_len_bytes(out, b"Boolean");
+            out.extend_from_slice(&(b.must.len() as u64).to_le_bytes());
+            for child in &b.must {
+                encode_fts_query_canonical(child, out);
+            }
+            out.extend_from_slice(&(b.should.len() as u64).to_le_bytes());
+            for child in &b.should {
+                encode_fts_query_canonical(child, out);
+            }
+            out.extend_from_slice(&(b.must_not.len() as u64).to_le_bytes());
+            for child in &b.must_not {
+                encode_fts_query_canonical(child, out);
+            }
+        }
+        FtsQuery::CombinedFields(cf) => {
+            encode_len_bytes(out, b"CombinedFields");
+            encode_len_bytes(out, cf.terms().as_bytes());
+            encode_operator(cf.operator(), out);
+            out.extend_from_slice(&normalize_fts_score(cf.boost()).to_bits().to_le_bytes());
+            let weighted = cf.weighted_columns();
+            out.extend_from_slice(&(weighted.len() as u64).to_le_bytes());
+            for (col, weight) in weighted {
+                encode_len_bytes(out, col.as_bytes());
+                out.extend_from_slice(&normalize_fts_score(weight).to_bits().to_le_bytes());
+            }
+        }
+    }
+}
+
+impl Scanner {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn execute_fts_search_after_page(
+        &self,
+        base_scanner: &Self,
+        resolved_fts: &FullTextSearchQuery,
+        page_req: &PageRequest,
+        page_limit: usize,
+        emitted_before: u64,
+        after: Option<FtsSearchAfter>,
+        snapshot_version: u64,
+        snapshot_id: &SnapshotIdentity,
+        query_fp: String,
+        counter: Option<CountSource>,
+        options: LanceExecutionOptions,
+        context: Arc<TaskContext>,
+    ) -> std::result::Result<QueryResult, MetadataExecutionError> {
+        let filter_plan = base_scanner
+            .create_filter_plan(
+                base_scanner.use_scalar_index,
+                None,
+                Some(DocumentGranularity::Row),
+            )
+            .await?;
+        if filter_plan.post_materialization_expr().is_some() {
+            return Err(Error::invalid_input(
+                "Post-materialization _rowoffset predicates cannot be combined with full text search",
+            )
+            .into());
+        }
+
+        let probe_limit = page_limit.saturating_add(1);
+
+        // Phase A: select up to `page_limit + 1` `(row_addr, score)` pairs strictly
+        // after `after` in canonical `(score DESC, _rowaddr ASC)` order.
+        let mut hits = if let Some(indexed_hits) = self
+            .try_execute_indexed_fts_search_after(
+                base_scanner,
+                &filter_plan.expr_filter_plan,
+                resolved_fts,
+                probe_limit,
+                after,
+                context.clone(),
+            )
+            .await?
+        {
+            indexed_hits
+        } else {
+            self.execute_general_fts_search_after(
+                base_scanner,
+                &filter_plan.expr_filter_plan,
+                resolved_fts,
+                probe_limit,
+                after,
+                options.clone(),
+                context.clone(),
+            )
+            .await?
+        };
+
+        let has_more_after_probe = hits.len() > page_limit;
+        hits.truncate(page_limit);
+
+        let mut winner_addrs = Vec::with_capacity(hits.len());
+        let mut winner_scores = Vec::with_capacity(hits.len());
+        for (addr, score) in hits {
+            let norm = normalize_fts_score(score);
+            if !norm.is_finite() {
+                return Err(Error::internal(format!(
+                    "FTS pagination encountered non-finite score {norm} for row_addr={addr}"
+                ))
+                .into());
+            }
+            winner_addrs.push(addr);
+            winner_scores.push(norm);
+        }
+
+        // Phase B: respect soft `max_page_bytes` before Blob hydration and hydrate
+        // user-projected columns (carrying `_score`) ONLY for the deliverable prefix.
+        let (deliverable_addrs, row_known_bytes, truncated_by_bytes, incremental_hydration) = self
+            .inspect_blob_page_plan(
+                &winner_addrs,
+                Some(&winner_scores),
+                page_req.max_page_bytes,
+                options.clone(),
+                context.clone(),
+            )
+            .await?;
+        let deliverable_scores = &winner_scores[..deliverable_addrs.len()];
+
+        let (batches, delivered_rows, truncated_during_stream, out_schema) = self
+            .hydrate_ordered_addrs(
+                base_scanner,
+                &deliverable_addrs,
+                Some(deliverable_scores),
+                &row_known_bytes,
+                page_req.max_page_bytes,
+                incremental_hydration,
+                options,
+                context,
+            )
+            .await?;
+
+        let truncated_early = truncated_by_bytes || truncated_during_stream;
+        let new_emitted = emitted_before.saturating_add(delivered_rows as u64);
+        let reached_max_results = page_req
+            .max_results
+            .is_some_and(|cap| new_emitted >= cap as u64);
+        let has_more =
+            !reached_max_results && delivered_rows > 0 && (has_more_after_probe || truncated_early);
+
+        let next_token = if has_more {
+            let last_idx = delivered_rows - 1;
+            let last_score = normalize_fts_score(winner_scores[last_idx]);
+            let tok = PageTokenV1::new(
+                snapshot_version,
+                snapshot_id,
+                query_fp,
+                new_emitted,
+                CursorState::FtsSearchAfter {
+                    score_bits: last_score.to_bits(),
+                    row_addr: winner_addrs[last_idx],
+                },
+            );
+            Some(encode_page_token(&tok).map_err(pagination_err)?)
+        } else {
+            None
+        };
+
+        Ok(self.build_paginated_query_result(batches, out_schema, counter, next_token))
+    }
+
+    /// Path 3A: direct indexed WAND/MaxScore/BulkConjunction search-after for
+    /// single-column fully-indexed `Match(boost == 1.0)` or `Phrase` queries
+    /// with no row-level overlays.
+    async fn try_execute_indexed_fts_search_after(
+        &self,
+        base_scanner: &Self,
+        filter_plan: &ExprFilterPlan,
+        resolved_fts: &FullTextSearchQuery,
+        probe_limit: usize,
+        after: Option<FtsSearchAfter>,
+        context: Arc<TaskContext>,
+    ) -> Result<Option<Vec<(u64, f32)>>> {
+        let (column, leaf, is_phrase) = match &resolved_fts.query {
+            FtsQuery::Match(m) if m.boost == 1.0 => {
+                let Some(col) = m.column.as_deref() else {
+                    return Ok(None);
+                };
+                if m.document_granularity != Some(DocumentGranularity::Row) {
+                    return Ok(None);
+                }
+                (col, IndexedFtsLeaf::Match(m), false)
+            }
+            FtsQuery::Phrase(p) => {
+                let Some(col) = p.column.as_deref() else {
+                    return Ok(None);
+                };
+                if p.document_granularity != Some(DocumentGranularity::Row) {
+                    return Ok(None);
+                }
+                (col, IndexedFtsLeaf::Phrase(p), true)
+            }
+            _ => return Ok(None),
+        };
+
+        resolve_fts_field(self.dataset.schema(), column, DocumentGranularity::Row)?;
+
+        let Some(index) = self
+            .fts_index_metadata(column, DocumentGranularity::Row)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let target_fragments = self.dataset.fragments();
+        if target_fragments.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        let unindexed_fragments = self.dataset.unindexed_fragments(&index.name).await?;
+        if unindexed_fragments.len() == target_fragments.len() {
+            if self.fast_search {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(None);
+        }
+        if !unindexed_fragments.is_empty() && !self.fast_search {
+            return Ok(None);
+        }
+
+        let preset_segments = match self
+            .fts_overlay_plan(column, DocumentGranularity::Row, target_fragments)
+            .await?
+        {
+            FtsOverlayPlan::Unchanged(segments) => segments,
+            FtsOverlayPlan::RowLevel { .. } | FtsOverlayPlan::FullScan => return Ok(None),
+        };
+
+        let segments = match preset_segments {
+            Some(segments) => segments,
+            None => match self.fts_segments(column, DocumentGranularity::Row).await? {
+                Some(segments) => segments,
+                None => return Ok(None),
+            },
+        };
+        if segments.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+
+        if is_phrase {
+            let details = load_segment_details(&self.dataset, column, &segments).await?;
+            if !details.with_position {
+                return Err(Error::invalid_input(
+                    "position is not found but required for phrase queries, try recreating the index with position"
+                        .to_string(),
+                ));
+            }
+        }
+
+        let covered_fragments = base_scanner
+            .fragments_covered_by_fts_query(&resolved_fts.query)
+            .await?;
+        let prefilter_source = base_scanner
+            .prefilter_source(filter_plan, covered_fragments)
+            .await?;
+
+        let hits = execute_indexed_fts_search_after(
+            self.dataset.clone(),
+            column,
+            leaf,
+            &segments,
+            &prefilter_source,
+            probe_limit,
+            after,
+            context,
+        )
+        .await?;
+        Ok(Some(hits))
+    }
+
+    /// Path 3B: exact fallback for flat, mixed indexed+unindexed, overlay-backed,
+    /// `boost != 1.0`, `MultiMatch`, `Boolean`, `Boost`, and `CombinedFields` FTS
+    /// queries. Streams the unbounded FTS plan into an `O(probe_limit)` heap in
+    /// canonical `(score DESC, _rowaddr ASC)` order.
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_general_fts_search_after(
+        &self,
+        base_scanner: &Self,
+        filter_plan: &ExprFilterPlan,
+        resolved_fts: &FullTextSearchQuery,
+        probe_limit: usize,
+        after: Option<FtsSearchAfter>,
+        options: LanceExecutionOptions,
+        context: Arc<TaskContext>,
+    ) -> Result<Vec<(u64, f32)>> {
+        if probe_limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let unlimited_params = resolved_fts.params().with_limit(None);
+        let mut plan = base_scanner
+            .fts(filter_plan, resolved_fts, unlimited_params)
+            .await?;
+
+        // Optimize the FTS sub-plan (inserts required repartition/coalesce edges
+        // for compound `MultiMatch`/`Boolean`/`Boost` trees).
+        let optimizer = get_physical_optimizer();
+        let mut cfg = ConfigOptions::default();
+        cfg.execution.target_partitions = self
+            .target_parallelism
+            .unwrap_or_else(get_num_compute_intensive_cpus);
+        for rule in optimizer.rules {
+            plan = rule.optimize(plan, &cfg).map_err(Error::from)?;
+        }
+        if plan.properties().output_partitioning().partition_count() > 1 {
+            plan = Arc::new(CoalescePartitionsExec::new(plan));
+        }
+
+        let row_id_index = if self.dataset.manifest.uses_stable_row_ids() {
+            get_row_id_index(&self.dataset).await?
+        } else {
+            None
+        };
+
+        let mut stream = execute_plan_with_context(plan, options, context)?;
+        let mut heap: BinaryHeap<Reverse<(OrderedFloat, Reverse<u64>)>> =
+            BinaryHeap::with_capacity(probe_limit.min(4096));
+
+        while let Some(batch) = stream.try_next().await.map_err(Error::from)? {
+            if batch.num_rows() == 0 {
+                continue;
+            }
+            let row_ids = batch
+                .column_by_name(ROW_ID)
+                .ok_or_else(|| Error::internal("FTS plan batch missing _rowid column"))?
+                .as_primitive::<UInt64Type>();
+            let scores = batch
+                .column_by_name(SCORE_COL)
+                .ok_or_else(|| Error::internal("FTS plan batch missing _score column"))?
+                .as_primitive::<Float32Type>();
+
+            for i in 0..batch.num_rows() {
+                let raw_id = row_ids.value(i);
+                let row_addr = match &row_id_index {
+                    Some(idx) => match idx.get(raw_id)? {
+                        Some(ra) => u64::from(ra),
+                        None => continue,
+                    },
+                    None => raw_id,
+                };
+                let score = normalize_fts_score(scores.value(i));
+                if !score.is_finite() {
+                    return Err(Error::internal(format!(
+                        "FTS plan produced non-finite score {score} for row_addr={row_addr}"
+                    )));
+                }
+                if let Some(after_cursor) = after
+                    && !after_cursor.accepts(score, row_addr)
+                {
+                    continue;
+                }
+                let key = (OrderedFloat(score), Reverse(row_addr));
+                if heap.len() < probe_limit {
+                    heap.push(Reverse(key));
+                } else if heap.peek().is_some_and(|worst| worst.0 < key) {
+                    heap.pop();
+                    heap.push(Reverse(key));
+                }
+            }
+        }
+
+        let mut out: Vec<(u64, f32)> = heap
+            .into_iter()
+            .map(|Reverse((score, Reverse(row_addr)))| (row_addr, score.0))
+            .collect();
+        out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::{NonZeroU64, NonZeroUsize};
+    use std::sync::Arc;
+
+    use arrow_array::{
+        Int32Array, LargeBinaryArray, RecordBatch, RecordBatchIterator, StringArray, UInt64Array,
+        cast::AsArray,
+        types::{Float32Type, Int32Type, UInt64Type},
+    };
+    use arrow_schema::{DataType, Field, Schema};
+    use futures::TryStreamExt;
+    use lance_core::ROW_ADDR;
+    use lance_core::datatypes::BlobHandling;
+    use lance_index::IndexType;
+    use lance_index::scalar::inverted::DocumentGranularity;
+    use lance_index::scalar::inverted::query::{
+        BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, MatchQuery, MultiMatchQuery,
+        Operator, PhraseQuery, normalize_fts_score,
+    };
+    use lance_index::scalar::{FullTextSearchQuery, InvertedIndexParams};
+    use rstest::rstest;
+
+    use super::*;
+    use crate::Dataset;
+    use crate::dataset::scanner::{
+        ColumnOrdering, HitRelation, MetadataRequest, PaginationError, TotalHits, TrackTotalHits,
+        decode_page_token,
+    };
+    use crate::dataset::{WriteMode, WriteParams};
+    use crate::index::DatasetIndexExt;
+
+    fn init_mock_clock() {
+        mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(
+            1_700_000_000,
+        ));
+    }
+
+    async fn collect_fts_pages(
+        dataset: &Arc<Dataset>,
+        page_size: usize,
+        configure: impl Fn(&mut Scanner),
+        max_results: Option<usize>,
+        max_page_bytes: Option<usize>,
+        total_hits_mode: TrackTotalHits,
+    ) -> (Vec<RecordBatch>, Vec<Option<TotalHits>>, usize) {
+        let mut token: Option<String> = None;
+        let mut all_batches = Vec::new();
+        let mut hits_per_page = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let mut scan = dataset.scan();
+            configure(&mut scan);
+            let mut req = PageRequest::new(NonZeroUsize::new(page_size).unwrap());
+            if let Some(tok) = token.take() {
+                req = req.with_page_token(tok);
+            }
+            if let Some(cap) = max_results {
+                req = req.with_max_results(cap);
+            }
+            if let Some(bytes) = max_page_bytes {
+                req = req.with_max_page_bytes(bytes);
+            }
+            scan.paginate(req);
+            let mut res = scan
+                .try_into_stream_with_metadata(
+                    MetadataRequest::new().track_total_hits(total_hits_mode),
+                )
+                .await
+                .expect("paginated FTS execution succeeds");
+            while let Some(batch) = res.try_next().await.expect("page batch") {
+                if batch.num_rows() > 0 {
+                    all_batches.push(batch);
+                }
+            }
+            let meta = res.metadata().expect("metadata at EOF").clone();
+            hits_per_page.push(meta.total_hits);
+            pages += 1;
+            match meta.next_page_token {
+                Some(next) => {
+                    assert!(pages < 500, "pagination loop exceeded safety limit");
+                    token = Some(next);
+                }
+                None => break,
+            }
+        }
+        (all_batches, hits_per_page, pages)
+    }
+
+    async fn collect_fts_oracle(
+        dataset: &Arc<Dataset>,
+        configure: impl Fn(&mut Scanner),
+    ) -> Vec<(i32, u64, u32)> {
+        let mut scan = dataset.scan();
+        configure(&mut scan);
+        scan.with_row_address();
+        let batches: Vec<RecordBatch> = scan
+            .try_into_stream()
+            .await
+            .expect("oracle stream")
+            .try_collect()
+            .await
+            .expect("oracle collect");
+        let mut rows = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            let addrs = batch
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_primitive::<UInt64Type>();
+            let scores = batch
+                .column_by_name(SCORE_COL)
+                .unwrap()
+                .as_primitive::<Float32Type>();
+            for i in 0..batch.num_rows() {
+                let norm = normalize_fts_score(scores.value(i));
+                rows.push((ids.value(i), addrs.value(i), norm.to_bits()));
+            }
+        }
+        rows.sort_unstable_by(|a, b| {
+            f32::from_bits(b.2)
+                .total_cmp(&f32::from_bits(a.2))
+                .then_with(|| a.1.cmp(&b.1))
+        });
+        rows
+    }
+
+    fn extract_id_addr_score(batches: &[RecordBatch]) -> Vec<(i32, u64, u32)> {
+        let mut out = Vec::new();
+        for batch in batches {
+            let ids = batch
+                .column_by_name("id")
+                .unwrap()
+                .as_primitive::<Int32Type>();
+            let addrs = batch
+                .column_by_name(ROW_ADDR)
+                .unwrap()
+                .as_primitive::<UInt64Type>();
+            let scores = batch
+                .column_by_name(SCORE_COL)
+                .unwrap()
+                .as_primitive::<Float32Type>();
+            for i in 0..batch.num_rows() {
+                out.push((
+                    ids.value(i),
+                    addrs.value(i),
+                    normalize_fts_score(scores.value(i)).to_bits(),
+                ));
+            }
+        }
+        out
+    }
+
+    async fn create_fts_test_dataset(enable_stable_row_ids: bool) -> Arc<Dataset> {
+        init_mock_clock();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("cat", DataType::Utf8, false),
+            Field::new("title", DataType::Utf8, false),
+            Field::new("body", DataType::Utf8, false),
+        ]));
+        let mut ids = Vec::new();
+        let mut cats = Vec::new();
+        let mut titles = Vec::new();
+        let mut bodies = Vec::new();
+        for i in 0..60i32 {
+            ids.push(i);
+            cats.push(if i % 2 == 0 { "a" } else { "b" });
+            let (title, body) = match i % 6 {
+                // 10 identical-score tie rows
+                0 => ("quick brown fox", "quick brown fox jumps"),
+                1 => ("quick brown fox", "quick brown fox jumps"),
+                2 => ("quick fox", "lazy dog brown"),
+                3 => ("quick silver", "brown quick fox alpha"),
+                4 => ("quik brwn", "fuzzy candidate fox"),
+                _ => ("unrelated topic", "completely different words"),
+            };
+            titles.push(title);
+            bodies.push(body);
+        }
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(cats)),
+                Arc::new(StringArray::from(titles)),
+                Arc::new(StringArray::from(bodies)),
+            ],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://fts_pagination_test",
+            Some(WriteParams {
+                max_rows_per_file: 20,
+                enable_stable_row_ids,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Delete a few rows so deletion vectors are active across fragments.
+        ds.delete("id IN (0, 21, 42)").await.unwrap();
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .remove_stop_words(false);
+        ds.create_index(&["body"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        ds.create_index(&["title"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        Arc::new(ds)
+    }
+
+    #[rstest]
+    #[case(false)]
+    #[case(true)]
+    #[tokio::test]
+    async fn test_fts_pagination_indexed_match_phrase_fuzzy_and_max_results(
+        #[case] stable_row_ids: bool,
+    ) {
+        let dataset = create_fts_test_dataset(stable_row_ids).await;
+
+        let queries: Vec<FullTextSearchQuery> = vec![
+            // Exact Match OR (Path 3A, heavy tie plateau)
+            FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick fox".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_operator(Operator::Or),
+            )),
+            // Exact Match AND (Path 3A, BulkConjunction)
+            FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick brown".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_operator(Operator::And),
+            )),
+            // Fuzzy Match OR (Path 3A)
+            FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick".to_owned())
+                    .with_column(Some("title".to_owned()))
+                    .with_fuzziness(Some(1))
+                    .with_operator(Operator::Or),
+            )),
+            // Fuzzy Match AND (Path 3A grouped_expansions exact fallback)
+            FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick brown".to_owned())
+                    .with_column(Some("title".to_owned()))
+                    .with_fuzziness(Some(1))
+                    .with_operator(Operator::And),
+            )),
+            // Match with boost != 1.0 (Path 3B)
+            FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick fox".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_boost(2.5),
+            )),
+            // Phrase slop = 0 (Path 3A)
+            FullTextSearchQuery::new_query(FtsQuery::Phrase(
+                PhraseQuery::new("quick brown".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_slop(0),
+            )),
+            // Phrase slop = 1 (Path 3A)
+            FullTextSearchQuery::new_query(FtsQuery::Phrase(
+                PhraseQuery::new("quick fox".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_slop(1),
+            )),
+        ];
+
+        for q in &queries {
+            let oracle = collect_fts_oracle(&dataset, |s| {
+                s.full_text_search(q.clone()).unwrap();
+            })
+            .await;
+            assert!(!oracle.is_empty(), "oracle should be non-empty for {q:?}");
+
+            for page_size in [3usize, 7] {
+                let (batches, _, _) = collect_fts_pages(
+                    &dataset,
+                    page_size,
+                    |s| {
+                        s.full_text_search(q.clone()).unwrap().with_row_address();
+                    },
+                    None,
+                    None,
+                    TrackTotalHits::Off,
+                )
+                .await;
+                let got = extract_id_addr_score(&batches);
+                assert_eq!(
+                    got, oracle,
+                    "mismatch for query={q:?} page_size={page_size}"
+                );
+            }
+        }
+
+        // max_results cap stops cleanly with next_page_token = None.
+        let q = &queries[0];
+        let oracle = collect_fts_oracle(&dataset, |s| {
+            s.full_text_search(q.clone()).unwrap();
+        })
+        .await;
+        let (capped, _, _) = collect_fts_pages(
+            &dataset,
+            4,
+            |s| {
+                s.full_text_search(q.clone()).unwrap().with_row_address();
+            },
+            Some(10),
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&capped), oracle[..10].to_vec());
+
+        // max_results(0) returns 0 rows, valid schema with `_score`, and no token.
+        let mut scan = dataset.scan();
+        scan.full_text_search(q.clone())
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(5).unwrap()).with_max_results(0));
+        let mut res = scan
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        assert!(res.schema().field_with_name(SCORE_COL).is_ok());
+        assert!(res.try_next().await.unwrap().is_none());
+        let meta = res.metadata().unwrap();
+        assert!(meta.next_page_token.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_flat_mixed_and_fast_search() {
+        init_mock_clock();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let make_batch = |start: i32, count: i32| {
+            let ids: Vec<i32> = (start..start + count).collect();
+            let texts: Vec<&str> = ids
+                .iter()
+                .map(|i| match i % 3 {
+                    0 => "quick brown fox",
+                    1 => "quick fox",
+                    _ => "lazy dog",
+                })
+                .collect();
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from(ids)),
+                    Arc::new(StringArray::from(texts)),
+                ],
+            )
+            .unwrap()
+        };
+
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0, 18))], schema.clone()),
+            "memory://fts_pagination_flat_mixed",
+            Some(WriteParams {
+                max_rows_per_file: 9,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick fox".to_owned()).with_column(Some("text".to_owned())),
+        ));
+
+        // 1. Flat unindexed FTS pagination (Path 3B).
+        let ds_arc = Arc::new(ds.clone());
+        let flat_oracle = collect_fts_oracle(&ds_arc, |s| {
+            s.full_text_search(q.clone()).unwrap();
+        })
+        .await;
+        let (flat_batches, _, _) = collect_fts_pages(
+            &ds_arc,
+            3,
+            |s| {
+                s.full_text_search(q.clone()).unwrap().with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&flat_batches), flat_oracle);
+
+        // 2. Index first 18 rows, append 12 unindexed rows -> mixed (fast_search=false) vs indexed-only (fast_search=true).
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .remove_stop_words(false);
+        ds.create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(18, 12))], schema),
+            "memory://fts_pagination_flat_mixed",
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let ds_arc = Arc::new(ds);
+
+        let mixed_oracle = collect_fts_oracle(&ds_arc, |s| {
+            s.full_text_search(q.clone()).unwrap();
+        })
+        .await;
+        let (mixed_batches, _, _) = collect_fts_pages(
+            &ds_arc,
+            4,
+            |s| {
+                s.full_text_search(q.clone()).unwrap().with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&mixed_batches), mixed_oracle);
+
+        let fast_oracle = collect_fts_oracle(&ds_arc, |s| {
+            s.full_text_search(q.clone()).unwrap().fast_search();
+        })
+        .await;
+        assert!(fast_oracle.len() < mixed_oracle.len());
+        let (fast_batches, _, _) = collect_fts_pages(
+            &ds_arc,
+            4,
+            |s| {
+                s.full_text_search(q.clone())
+                    .unwrap()
+                    .fast_search()
+                    .with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&fast_batches), fast_oracle);
+
+        // fast_search + TrackTotalHits::Exact fails with UnsupportedMetadata.
+        let mut scan = ds_arc.scan();
+        scan.full_text_search(q.clone())
+            .unwrap()
+            .fast_search()
+            .paginate(PageRequest::new(NonZeroUsize::new(4).unwrap()));
+        assert!(matches!(
+            scan.try_into_stream_with_metadata(
+                MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+            )
+            .await,
+            Err(MetadataExecutionError::UnsupportedMetadata(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_compound_and_negative_scores() {
+        let dataset = create_fts_test_dataset(true).await;
+
+        let multi_match = FullTextSearchQuery::new_query(FtsQuery::MultiMatch(
+            MultiMatchQuery::try_new(
+                "quick fox".to_owned(),
+                vec!["title".to_owned(), "body".to_owned()],
+            )
+            .unwrap()
+            .try_with_boosts(vec![2.0, 1.0])
+            .unwrap(),
+        ));
+
+        let boolean = FullTextSearchQuery::new_query(FtsQuery::Boolean(BooleanQuery::new([
+            (
+                lance_index::scalar::inverted::query::Occur::Must,
+                FtsQuery::Match(
+                    MatchQuery::new("quick".to_owned()).with_column(Some("body".to_owned())),
+                ),
+            ),
+            (
+                lance_index::scalar::inverted::query::Occur::Should,
+                FtsQuery::Match(
+                    MatchQuery::new("fox".to_owned()).with_column(Some("title".to_owned())),
+                ),
+            ),
+            (
+                lance_index::scalar::inverted::query::Occur::MustNot,
+                FtsQuery::Match(
+                    MatchQuery::new("alpha".to_owned()).with_column(Some("body".to_owned())),
+                ),
+            ),
+        ])));
+
+        // Large negative_boost produces strictly negative scores alongside positive scores.
+        let boost_neg = FullTextSearchQuery::new_query(FtsQuery::Boost(BoostQuery::new(
+            FtsQuery::Match(
+                MatchQuery::new("quick".to_owned()).with_column(Some("body".to_owned())),
+            ),
+            FtsQuery::Match(
+                MatchQuery::new("brown".to_owned()).with_column(Some("body".to_owned())),
+            ),
+            Some(5.0),
+        )));
+
+        let combined = FullTextSearchQuery::new_query(FtsQuery::CombinedFields(
+            CombinedFieldsQuery::try_new(
+                "quick fox".to_owned(),
+                vec!["title".to_owned(), "body".to_owned()],
+            )
+            .unwrap()
+            .try_with_boosts(vec![2.0, 1.0])
+            .unwrap()
+            .try_with_boost(1.5)
+            .unwrap(),
+        ));
+
+        for (label, q) in [
+            ("multi_match", multi_match),
+            ("boolean", boolean),
+            ("boost_neg", boost_neg),
+            ("combined_fields", combined),
+        ] {
+            let oracle = collect_fts_oracle(&dataset, |s| {
+                s.full_text_search(q.clone()).unwrap();
+            })
+            .await;
+            assert!(!oracle.is_empty(), "{label} oracle must not be empty");
+            if label == "boost_neg" {
+                assert!(
+                    oracle
+                        .iter()
+                        .any(|(_, _, bits)| f32::from_bits(*bits) < 0.0),
+                    "boost_neg test must exercise negative scores"
+                );
+            }
+            let (batches, _, _) = collect_fts_pages(
+                &dataset,
+                3,
+                |s| {
+                    s.full_text_search(q.clone()).unwrap().with_row_address();
+                },
+                None,
+                None,
+                TrackTotalHits::Off,
+            )
+            .await;
+            assert_eq!(
+                extract_id_addr_score(&batches),
+                oracle,
+                "failed for {label}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_prefilter_total_hits_projections_and_blobs() {
+        let dataset = create_fts_test_dataset(false).await;
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick".to_owned()).with_column(Some("body".to_owned())),
+        ));
+
+        // Prefiltered FTS + TrackTotalHits::Exact and UpTo(5).
+        let oracle = collect_fts_oracle(&dataset, |s| {
+            s.full_text_search(q.clone())
+                .unwrap()
+                .filter("cat = 'a'")
+                .unwrap()
+                .prefilter(true);
+        })
+        .await;
+        let expected_total = oracle.len() as u64;
+        assert!(expected_total > 5);
+
+        let (batches, hits_exact, pages) = collect_fts_pages(
+            &dataset,
+            4,
+            |s| {
+                s.full_text_search(q.clone())
+                    .unwrap()
+                    .filter("cat = 'a'")
+                    .unwrap()
+                    .prefilter(true)
+                    .with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Exact,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&batches), oracle);
+        assert!(pages >= 2);
+        for h in hits_exact {
+            assert_eq!(
+                h,
+                Some(TotalHits {
+                    value: expected_total,
+                    relation: HitRelation::Exact,
+                })
+            );
+        }
+
+        let (_, hits_upto, _) = collect_fts_pages(
+            &dataset,
+            4,
+            |s| {
+                s.full_text_search(q.clone())
+                    .unwrap()
+                    .filter("cat = 'a'")
+                    .unwrap()
+                    .prefilter(true)
+                    .with_row_address();
+            },
+            Some(4),
+            None,
+            TrackTotalHits::UpTo(NonZeroU64::new(5).unwrap()),
+        )
+        .await;
+        assert_eq!(
+            hits_upto[0],
+            Some(TotalHits {
+                value: 5,
+                relation: HitRelation::GreaterThanOrEqual,
+            })
+        );
+
+        // Projection modes: disable_scoring_autoprojection, `_score`-only, and custom `_score` expr.
+        let mut scan_no_score = dataset.scan();
+        scan_no_score
+            .full_text_search(q.clone())
+            .unwrap()
+            .project(&["id"])
+            .unwrap()
+            .disable_scoring_autoprojection()
+            .paginate(PageRequest::new(NonZeroUsize::new(5).unwrap()));
+        let res = scan_no_score
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        assert!(res.schema().field_with_name(SCORE_COL).is_err());
+        assert_eq!(res.schema().fields().len(), 1);
+        let _ = res.finish().await.unwrap();
+
+        let mut scan_score_only = dataset.scan();
+        scan_score_only
+            .full_text_search(q.clone())
+            .unwrap()
+            .project(&[SCORE_COL])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(5).unwrap()));
+        let mut res = scan_score_only
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        assert_eq!(res.schema().fields().len(), 1);
+        assert_eq!(res.schema().field(0).name(), SCORE_COL);
+        let first_batch = res.try_next().await.unwrap().unwrap();
+        assert_eq!(first_batch.num_rows(), 5);
+
+        let (expr_batches, _, _) = collect_fts_pages(
+            &dataset,
+            5,
+            |s| {
+                s.full_text_search(q.clone())
+                    .unwrap()
+                    .project_with_transform(&[("id", "id"), ("s2", "_score * 2.0")])
+                    .unwrap();
+            },
+            Some(8),
+            Some(64),
+            TrackTotalHits::Off,
+        )
+        .await;
+        let expr_rows: usize = expr_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(expr_rows, 8);
+
+        // Blob + max_page_bytes soft truncation.
+        let mut blob_meta = std::collections::HashMap::new();
+        blob_meta.insert("lance-encoding:blob".to_owned(), "true".to_owned());
+        let blob_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+            Field::new("payload", DataType::LargeBinary, true).with_metadata(blob_meta),
+        ]));
+        let blob_batch = RecordBatch::try_new(
+            blob_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..10i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(vec!["quick brown fox"; 10])),
+                Arc::new(LargeBinaryArray::from_iter_values(
+                    (0..10).map(|i| vec![i as u8; 512]),
+                )),
+            ],
+        )
+        .unwrap();
+        let mut blob_ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(blob_batch)], blob_schema),
+            "memory://fts_pagination_blob",
+            None,
+        )
+        .await
+        .unwrap();
+        blob_ds
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let blob_ds = Arc::new(blob_ds);
+        let blob_q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick".to_owned()).with_column(Some("text".to_owned())),
+        ));
+        let (blob_pages, _, num_pages) = collect_fts_pages(
+            &blob_ds,
+            10,
+            |s| {
+                s.full_text_search(blob_q.clone())
+                    .unwrap()
+                    .blob_handling(BlobHandling::AllBinary);
+            },
+            None,
+            Some(1200), // fits ~2 rows per page
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert!(
+            num_pages >= 4,
+            "expected byte-budget truncation into multiple pages"
+        );
+        let total_blob_rows: usize = blob_pages.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_blob_rows, 10);
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_query_mismatch_and_fail_closed_guards() {
+        let dataset = create_fts_test_dataset(false).await;
+        let q1 = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick".to_owned()).with_column(Some("body".to_owned())),
+        ));
+
+        // Obtain a real page token from page 1.
+        let mut s1 = dataset.scan();
+        s1.full_text_search(q1.clone())
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        let tok1 = s1
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap()
+            .finish()
+            .await
+            .unwrap()
+            .next_page_token
+            .expect("page 1 token");
+
+        // Changing query terms -> QueryMismatch.
+        let mut s_diff_terms = dataset.scan();
+        s_diff_terms
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("brown".to_owned()).with_column(Some("body".to_owned())),
+            )))
+            .unwrap()
+            .paginate(
+                PageRequest::new(NonZeroUsize::new(3).unwrap()).with_page_token(tok1.clone()),
+            );
+        assert!(matches!(
+            s_diff_terms
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+
+        // Changing operator -> QueryMismatch.
+        let mut s_diff_op = dataset.scan();
+        s_diff_op
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick".to_owned())
+                    .with_column(Some("body".to_owned()))
+                    .with_operator(Operator::And),
+            )))
+            .unwrap()
+            .paginate(
+                PageRequest::new(NonZeroUsize::new(3).unwrap()).with_page_token(tok1.clone()),
+            );
+        assert!(matches!(
+            s_diff_op
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+
+        // Reusing FTS token on plain ScanKeyset -> QueryMismatch.
+        let mut s_scan = dataset.scan();
+        s_scan.paginate(
+            PageRequest::new(NonZeroUsize::new(3).unwrap()).with_page_token(tok1.clone()),
+        );
+        assert!(matches!(
+            s_scan
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::QueryMismatch { .. }
+            ))
+        ));
+
+        // Invalid FTS score_bits (NaN, +inf, -inf, -0.0) fail decode with InvalidPageToken.
+        let snap = dataset.snapshot_identity().unwrap();
+        let fp = "a".repeat(64);
+        for bad_bits in [
+            f32::NAN.to_bits(),
+            f32::INFINITY.to_bits(),
+            f32::NEG_INFINITY.to_bits(),
+            (-0.0_f32).to_bits(),
+        ] {
+            let bad_tok = PageTokenV1::new(
+                dataset.manifest().version,
+                &snap,
+                fp.clone(),
+                1,
+                CursorState::FtsSearchAfter {
+                    score_bits: bad_bits,
+                    row_addr: 0,
+                },
+            );
+            let encoded = encode_page_token(&bad_tok).unwrap();
+            assert!(
+                matches!(
+                    decode_page_token(&encoded),
+                    Err(PaginationError::InvalidPageToken { .. })
+                ),
+                "expected InvalidPageToken for score_bits=0x{bad_bits:08x}"
+            );
+        }
+
+        // Fail-closed guard: FullTextSearchQuery::limit is forbidden with paginate().
+        let mut q_lim = q1.clone();
+        q_lim.limit = Some(5);
+        let mut s_lim = dataset.scan();
+        s_lim
+            .full_text_search(q_lim)
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_lim
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Execution(_))
+        ));
+
+        // Fail-closed guard: wand_factor != 1.0 is Unsupported.
+        let mut q_wand = q1.clone();
+        q_wand.wand_factor = Some(1.5);
+        let mut s_wand = dataset.scan();
+        s_wand
+            .full_text_search(q_wand)
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_wand
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        // Fail-closed guard: postfilter (filter without prefilter(true)) is Unsupported.
+        let mut s_post = dataset.scan();
+        s_post
+            .full_text_search(q1.clone())
+            .unwrap()
+            .filter("cat = 'a'")
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_post
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        // Fail-closed guard: filter referencing `_score` is Unsupported.
+        let mut s_score_filter = dataset.scan();
+        s_score_filter
+            .full_text_search(q1.clone())
+            .unwrap()
+            .filter("_score > 0.1")
+            .unwrap()
+            .prefilter(true)
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_score_filter
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        // Fail-closed guard: FTS + order_by is Unsupported.
+        let mut s_ord = dataset.scan();
+        s_ord
+            .full_text_search(q1.clone())
+            .unwrap()
+            .order_by(Some(vec![ColumnOrdering::asc_nulls_last("id".to_owned())]))
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_ord
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+
+        // Fail-closed guard: ListElement granularity on a real List<Utf8> column is Unsupported.
+        let list_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]));
+        let mut list_builder =
+            arrow_array::builder::ListBuilder::new(arrow_array::builder::StringBuilder::new());
+        list_builder.values().append_value("quick");
+        list_builder.append(true);
+        let list_batch = RecordBatch::try_new(
+            list_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0])),
+                Arc::new(list_builder.finish()),
+            ],
+        )
+        .unwrap();
+        let list_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(list_batch)], list_schema),
+                "memory://fts_pagination_list_element",
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let mut s_list = list_ds.scan();
+        s_list
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick".to_owned())
+                    .with_column(Some("tags".to_owned()))
+                    .with_document_granularity(DocumentGranularity::ListElement),
+            )))
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(3).unwrap()));
+        assert!(matches!(
+            s_list
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Pagination(
+                PaginationError::Unsupported { .. }
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_legacy_rowid_segment_on_stable_row_ids() {
+        init_mock_clock();
+        use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
+        use crate::index::scalar::inverted::load_segments;
+        use crate::utils::test::as_legacy_row_id_fts_segment;
+        use lance_core::cache::LanceCache;
+        use lance_core::utils::tempfile::TempStrDir;
+        use lance_index::scalar::IndexStore;
+        use lance_index::scalar::inverted::METADATA_FILE;
+        use lance_index::scalar::inverted::builder::doc_file_path;
+        use lance_index::scalar::lance_format::LanceIndexStore;
+
+        let tmp = TempStrDir::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from((0..30i32).collect::<Vec<_>>())),
+                Arc::new(StringArray::from(
+                    (0..30)
+                        .map(|i| match i % 3 {
+                            0 => "quick brown fox",
+                            1 => "quick fox",
+                            _ => "other words",
+                        })
+                        .collect::<Vec<_>>(),
+                )),
+            ],
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            tmp.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 15,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("text_idx".to_owned()),
+                &InvertedIndexParams::default()
+                    .with_position(true)
+                    .stem(false)
+                    .remove_stop_words(false),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .unwrap();
+        let addr_to_rowid = live_row_addr_to_row_id_lookup(
+            &dataset,
+            dataset.fragments().iter().map(|f| f.id as u32),
+        )
+        .await
+        .unwrap();
+        let mut legacy_segs = Vec::with_capacity(segments.len());
+        for seg in segments {
+            let store = LanceIndexStore::new(
+                dataset.table_state.object_store.clone(),
+                dataset.indices_dir().join(seg.uuid.to_string()),
+                Arc::new(LanceCache::no_cache()),
+            );
+            let meta_reader = store.open_index_file(METADATA_FILE).await.unwrap();
+            let parts: Vec<u64> =
+                serde_json::from_str(meta_reader.schema().metadata.get("partitions").unwrap())
+                    .unwrap();
+            for part in parts {
+                let path = doc_file_path(part);
+                let reader = store.open_index_file(&path).await.unwrap();
+                let batch = reader.read_range(0..reader.num_rows(), None).await.unwrap();
+                let mut fields = Vec::with_capacity(batch.num_columns());
+                let mut cols: Vec<arrow_array::ArrayRef> = Vec::with_capacity(batch.num_columns());
+                for (idx, field) in batch.schema().fields().iter().enumerate() {
+                    if field.name() == ROW_ADDR {
+                        let addrs = batch.column(idx).as_primitive::<UInt64Type>();
+                        let rids: UInt64Array = addrs
+                            .values()
+                            .iter()
+                            .map(|&addr| addr_to_rowid(addr).expect("live row addr"))
+                            .collect();
+                        fields.push(Arc::new(Field::new(
+                            ROW_ID,
+                            DataType::UInt64,
+                            field.is_nullable(),
+                        )));
+                        cols.push(Arc::new(rids));
+                    } else {
+                        fields.push(field.clone());
+                        cols.push(batch.column(idx).clone());
+                    }
+                }
+                let new_schema = Arc::new(Schema::new(fields));
+                let rewritten = RecordBatch::try_new(new_schema.clone(), cols).unwrap();
+                let mut writer = store.new_index_file(&path, new_schema).await.unwrap();
+                writer.write_record_batch(rewritten).await.unwrap();
+                writer
+                    .finish_with_metadata(reader.schema().metadata.clone())
+                    .await
+                    .unwrap();
+            }
+            legacy_segs.push(as_legacy_row_id_fts_segment(&dataset, seg).await.unwrap());
+        }
+        dataset.drop_index("text_idx").await.unwrap();
+        dataset
+            .commit_existing_index_segments("text_idx", "text", legacy_segs)
+            .await
+            .unwrap();
+
+        let ds = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+        assert!(ds.manifest.uses_stable_row_ids());
+        let committed = load_segments(&ds, "text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(committed.iter().all(|s| !s.results_are_row_addrs()));
+
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("quick fox".to_owned()).with_column(Some("text".to_owned())),
+        ));
+        let oracle = collect_fts_oracle(&ds, |s| {
+            s.full_text_search(q.clone()).unwrap();
+        })
+        .await;
+        assert!(!oracle.is_empty());
+
+        let (batches, _, _) = collect_fts_pages(
+            &ds,
+            3,
+            |s| {
+                s.full_text_search(q.clone()).unwrap().with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&batches), oracle);
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_phrase_without_positions_fails() {
+        init_mock_clock();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "quick brown fox",
+                    "quick fox",
+                    "brown fox",
+                ])),
+            ],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://fts_pagination_no_pos",
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default().with_position(false),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+        let mut scan = ds.scan();
+        scan.full_text_search(FullTextSearchQuery::new_query(FtsQuery::Phrase(
+            PhraseQuery::new("quick brown".to_owned()).with_column(Some("text".to_owned())),
+        )))
+        .unwrap()
+        .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()));
+        assert!(matches!(
+            scan.try_into_stream_with_metadata(MetadataRequest::new())
+                .await,
+            Err(MetadataExecutionError::Execution(_))
+        ));
+    }
+}

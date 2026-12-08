@@ -55,6 +55,7 @@ pub(super) use posting::{
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
+pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
@@ -354,6 +355,7 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // -- a lower bound on the global k-th, so it never drops a real top-k doc.
     shared_threshold: Option<Arc<AtomicU32>>,
     shared_norm_addends: Option<SharedNormAddends>,
+    search_after: Option<SearchAfterConfig<'a>>,
 }
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
@@ -470,6 +472,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             scorer,
             shared_threshold: None,
             shared_norm_addends: None,
+            search_after: None,
         }
     }
 
@@ -514,6 +517,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     fn with_floor_mode(mut self, mode: CompetitiveFloorMode) -> Self {
         self.floor_mode = mode;
         self.requested_floor_mode = mode;
+        self
+    }
+
+    /// Configure exact `(score DESC, _rowaddr ASC)` search-after pagination,
+    /// forcing [`CompetitiveFloorMode::Inclusive`] so equal-score ties are
+    /// never pruned by WAND, MaxScore, or BulkConjunction kernels.
+    pub(crate) fn with_search_after(mut self, config: SearchAfterConfig<'a>) -> Self {
+        self.search_after = Some(config);
+        self.floor_mode = CompetitiveFloorMode::Inclusive;
+        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
         self
     }
 
@@ -668,7 +681,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.and_bulk_search(params, metrics);
         }
 
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+        );
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
@@ -790,7 +807,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new(limit, 0);
+        let mut candidates = TopKCollector::new_with_search_after(limit, 0, self.search_after);
         for (doc_id, document_key) in documents {
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);

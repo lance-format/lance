@@ -230,7 +230,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
         let mut soa_scratch = MaxScoreSoaScratch::new();
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+        );
         let norm_k = self.norm_k_cache();
         let norm_k_ref = norm_k
             .as_ref()
@@ -1205,7 +1209,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         essential_chunk: &mut Vec<(u64, u32)>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {
@@ -1326,7 +1330,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {

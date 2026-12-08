@@ -1566,6 +1566,32 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
     ) -> Result<Vec<DocCandidate<u64>>> {
+        self.bm25_search_legacy_with_search_after(
+            docs,
+            params,
+            operator,
+            mask,
+            postings,
+            impact_scorer,
+            metrics,
+            shared_threshold,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bm25_search_legacy_with_search_after(
+        &self,
+        docs: &DocSet,
+        params: &FtsSearchParams,
+        operator: Operator,
+        mask: &RowAddrMask,
+        postings: Vec<PostingIterator>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+    ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         self.bm25_search_with_documents(
             &documents,
@@ -1576,6 +1602,7 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
+            search_after,
         )
     }
 
@@ -1594,6 +1621,34 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
+        self.bm25_search_modern_with_search_after(
+            lengths,
+            visibility,
+            params,
+            operator,
+            postings,
+            impact_scorer,
+            shared_norm_addends,
+            metrics,
+            shared_threshold,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn bm25_search_modern_with_search_after(
+        &self,
+        lengths: &DocLengths,
+        visibility: &DocVisibility,
+        params: &FtsSearchParams,
+        operator: Operator,
+        postings: Vec<PostingIterator>,
+        impact_scorer: Option<Arc<MemBM25Scorer>>,
+        shared_norm_addends: SharedNormAddends,
+        metrics: &dyn MetricsCollector,
+        shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
+    ) -> Result<Vec<DocCandidate<DocId>>> {
         if visibility.is_all() {
             let documents = ModernWandDocuments::all(lengths);
             self.bm25_search_with_documents(
@@ -1605,6 +1660,7 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                search_after,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility);
@@ -1617,6 +1673,7 @@ impl InvertedPartition {
                 Some(shared_norm_addends),
                 metrics,
                 shared_threshold,
+                search_after,
             )
         }
     }
@@ -1633,6 +1690,7 @@ impl InvertedPartition {
         shared_norm_addends: Option<SharedNormAddends>,
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
+        search_after: Option<SearchAfterConfig<'_>>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         if postings.is_empty() {
             return Ok(Vec::new());
@@ -1644,11 +1702,17 @@ impl InvertedPartition {
             if let Some(shared_norm_addends) = shared_norm_addends {
                 wand = wand.with_shared_norm_addends(shared_norm_addends);
             }
+            if let Some(search_after) = search_after {
+                wand = wand.with_search_after(search_after);
+            }
             wand.search(params, metrics)?
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
                 .with_shared_threshold(shared_threshold);
+            if let Some(search_after) = search_after {
+                wand = wand.with_search_after(search_after);
+            }
             wand.search(params, metrics)?
         };
         Ok(hits)

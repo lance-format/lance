@@ -9,27 +9,31 @@ use std::collections::BinaryHeap;
 use lance_core::{Error, Result};
 
 use crate::scalar::inverted::builder::ScoredDoc;
+use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
 
 use super::doc_source::DocCandidate;
 
-/// Top-k heap entry: (scored doc, posting doc id, doc length, frequency slot).
-/// The (term, freq) pairs live outside the heap so heap churn moves a compact
-/// tuple instead of a `Vec`.
+/// Resolves a candidate's `document_key` (`DocId` on modern partitions, stored
+/// `row_id`/`row_addr` on legacy partitions) to its canonical snapshot `_rowaddr`.
+pub type RowAddrResolver<'a> = &'a (dyn Fn(u64) -> Result<Option<u64>> + Sync);
+
+/// Pagination search-after filter configuring exact `(score DESC, _rowaddr ASC)`
+/// top-k selection inside [`TopKCollector`] and [`super::Wand`].
+#[derive(Clone, Copy)]
+pub struct SearchAfterConfig<'a> {
+    /// Optional exclusive cursor from the previous page (`None` on page 1,
+    /// where ties still break by `_rowaddr ASC`).
+    pub after: Option<FtsSearchAfter>,
+    /// Resolves a candidate's `document_key` to its canonical snapshot `_rowaddr`.
+    pub resolve_row_addr: RowAddrResolver<'a>,
+}
+
+/// Top-k heap entry: (scored doc, tie key reversed, posting doc id, doc length, frequency slot).
 ///
-/// The cut's key is the whole order a partition's consumer ranks on: score
-/// first, then the lower posting doc id. `ScoredDoc` compares the score alone,
-/// so the posting doc id sits next in the tuple and carries the tie -- and it
-/// is stored *reversed*, so the derived lexicographic order ranks a higher doc
-/// id lower. The heap's smallest element is then the lowest score with the
-/// highest doc id, which is exactly the candidate a full heap should evict.
-/// Lucene's `HitQueue.lessThan` breaks its own ties the same way round.
-///
-/// Get that direction wrong and a full heap evicts the *best* member of a tie
-/// rather than the worst: with `limit = 2` and arrivals `(5, doc 0)`,
-/// `(5, doc 1)`, `(9, doc 2)`, popping the lowest doc id leaves `{(5, 1),
-/// (9, 2)}` when `{(5, 0), (9, 2)}` is the top two. Doc lengths and slots never
-/// decide anything here, because a doc id is unique within a partition.
-type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u32, u32)>>;
+/// In standard mode (`search_after.is_none()`), `tie_key` is `posting_doc_id`,
+/// matching Lucene's `(score DESC, doc_id ASC)`. In search-after mode, `tie_key`
+/// is the resolved canonical snapshot `_rowaddr`, matching `(score DESC, _rowaddr ASC)`.
+type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u64, u32, u32)>>;
 
 /// Reusable (term, freq) storage for live heap candidates. Replacing the k-th
 /// result reuses its slot and retained `Vec` capacity, so memory stays bounded
@@ -82,19 +86,30 @@ impl FrequencySlots {
 }
 
 /// Owns the top-k heap and the frequency slots referenced by its entries.
-pub(super) struct TopKCollector {
+pub(super) struct TopKCollector<'a> {
     limit: usize,
     heap: TopKHeap,
     frequency_slots: FrequencySlots,
+    search_after: Option<SearchAfterConfig<'a>>,
 }
 
-impl TopKCollector {
+impl<'a> TopKCollector<'a> {
+    #[cfg(test)]
     pub(super) fn new(limit: usize, initial_capacity: usize) -> Self {
+        Self::new_with_search_after(limit, initial_capacity, None)
+    }
+
+    pub(super) fn new_with_search_after(
+        limit: usize,
+        initial_capacity: usize,
+        search_after: Option<SearchAfterConfig<'a>>,
+    ) -> Self {
         let initial_capacity = initial_capacity.min(limit);
         Self {
             limit,
             heap: BinaryHeap::with_capacity(initial_capacity),
             frequency_slots: FrequencySlots::with_capacity(initial_capacity),
+            search_after,
         }
     }
 
@@ -102,7 +117,7 @@ impl TopKCollector {
     /// frequency slot is cleared and reused before the replacement is pushed.
     pub(super) fn insert(
         &mut self,
-        doc: ScoredDoc,
+        mut doc: ScoredDoc,
         doc_length: u32,
         posting_doc_id: u64,
         pairs: impl Iterator<Item = (u32, u32)>,
@@ -118,24 +133,48 @@ impl TopKCollector {
             )));
         }
 
+        let tie_key = if let Some(cfg) = self.search_after {
+            let norm_score = normalize_fts_score(doc.score.0);
+            if norm_score.is_nan() {
+                return Ok(false);
+            }
+            let Some(row_addr) = (cfg.resolve_row_addr)(doc.row_id)? else {
+                return Ok(false);
+            };
+            if let Some(after) = cfg.after
+                && !after.accepts(norm_score, row_addr)
+            {
+                return Ok(false);
+            }
+            doc.score = crate::vector::graph::OrderedFloat(norm_score);
+            row_addr
+        } else {
+            posting_doc_id
+        };
+
         let frequency_slot = if self.heap.len() == self.limit {
-            let Some(kth_score) = self.heap.peek().map(|entry| entry.0.0.score.0) else {
+            let Some(worst) = self.heap.peek() else {
                 return Err(Error::internal(
                     "FTS top-k heap is empty while its nonzero limit is reached",
                 ));
             };
-            // Preserve the existing collector semantics for non-finite custom
-            // scorer output: only a strictly greater raw f32 replaces k-th.
-            //
-            // Rejecting a candidate that *ties* k-th is also what the cut's key
-            // asks for, not merely a cheap approximation of it: a partition
-            // discovers candidates in ascending doc id order, so a tie arriving
-            // now has a higher doc id than every incumbent and loses to all of
-            // them under `(score DESC, doc id ASC)`.
-            if doc.score.0.partial_cmp(&kth_score) != Some(std::cmp::Ordering::Greater) {
+            let kth_score = worst.0.0.score.0;
+            let kth_tie = worst.0.1.0;
+            let beats_worst = if self.search_after.is_some() {
+                match doc.score.0.total_cmp(&kth_score) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => tie_key < kth_tie,
+                    std::cmp::Ordering::Less => false,
+                }
+            } else {
+                // Preserve the existing collector semantics for non-finite custom
+                // scorer output: only a strictly greater raw f32 replaces k-th.
+                doc.score.0.partial_cmp(&kth_score) == Some(std::cmp::Ordering::Greater)
+            };
+            if !beats_worst {
                 return Ok(false);
             }
-            let Some(Reverse((_, _, _, frequency_slot))) = self.heap.pop() else {
+            let Some(Reverse((_, _, _, _, frequency_slot))) = self.heap.pop() else {
                 return Err(Error::internal(
                     "FTS top-k heap entry disappeared during replacement",
                 ));
@@ -148,7 +187,8 @@ impl TopKCollector {
 
         self.heap.push(Reverse((
             doc,
-            Reverse(posting_doc_id),
+            Reverse(tie_key),
+            posting_doc_id,
             doc_length,
             frequency_slot,
         )));
@@ -156,6 +196,26 @@ impl TopKCollector {
     }
 
     pub(super) fn rejects_score(&self, score: f32) -> bool {
+        if let Some(cfg) = self.search_after {
+            let norm = normalize_fts_score(score);
+            if norm.is_nan() {
+                return true;
+            }
+            if let Some(after) = cfg.after
+                && norm.total_cmp(&after.score()) == std::cmp::Ordering::Greater
+            {
+                return true;
+            }
+            if self.heap.len() < self.limit {
+                return false;
+            }
+            let Some(kth_score) = self.heap.peek().map(|entry| entry.0.0.score.0) else {
+                return false;
+            };
+            // Under search-after mode, ties at `kth_score` may beat the worst
+            // incumbent on `_rowaddr ASC`, so reject only strictly `< kth_score`.
+            return norm.total_cmp(&kth_score) == std::cmp::Ordering::Less;
+        }
         if self.heap.len() < self.limit {
             return false;
         }
@@ -184,7 +244,7 @@ impl TopKCollector {
         } = self;
         heap.into_iter()
             .map(
-                |Reverse((doc, Reverse(posting_doc_id), doc_length, frequency_slot))| {
+                |Reverse((doc, _, posting_doc_id, doc_length, frequency_slot))| {
                     Ok(DocCandidate {
                         document: to_candidate(doc.row_id),
                         posting_doc_id,
