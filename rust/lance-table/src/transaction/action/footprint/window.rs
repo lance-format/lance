@@ -297,11 +297,15 @@ impl Footprint {
                     .map(|index| Self::whole_conflict(ConflictCause::CommittedUnstated, index));
             }
         };
-        // A changed part could be any commit's doing, so only a lone commit,
-        // or a lone offender when no part changed, is named.
+        // A changed part could be any commit's doing, and an opaque commit
+        // trips no forbid, so only a lone commit, or a lone offender when no
+        // part changed and no commit is opaque, is named.
         let culprit = if committed.len() == 1 {
             Some(0)
-        } else if changed.is_none() && offenders.len() == 1 {
+        } else if changed.is_none()
+            && offenders.len() == 1
+            && !committed.iter().any(|theirs| theirs.did.opaque)
+        {
             offenders.first().copied()
         } else {
             None
