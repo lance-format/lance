@@ -1,24 +1,76 @@
 name: Area Labeler
 
+# Scheduled to avoid pull_request_target which is blocked by GitHub
+# for public repositories by default. Based on Apache Spark's approach.
+# Labels in .github/labeler-area.yml are authoritative and must already exist.
 on:
-  # pull_request_target is required so labels can be applied to PRs from forks.
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  schedule:
+    # Every 10 minutes
+    - cron: "7-59/10 * * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
+  list:
+    name: List pull requests
+    if: github.repository == 'lance-format/lance'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      pull-requests: read
+    outputs:
+      groups: ${{ steps.prs.outputs.groups }}
+    steps:
+      - name: List PRs
+        id: prs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          last_success=$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow labeler.yml --branch main --status success --limit 1 \
+            --json createdAt --jq '.[0].createdAt // empty')
+          if [ -n "$last_success" ]; then
+            # Keep a short overlap to cover updates around the run's creation time.
+            since=$(date -u -d "$last_success - 10 minutes" +%Y-%m-%dT%H:%M:%SZ)
+          else
+            since=$(date -u -d "12 hours ago" +%Y-%m-%dT%H:%M:%SZ)
+          fi
+          echo "Listing PRs updated since $since"
+          numbers=$(gh api --method GET --paginate "repos/$GITHUB_REPOSITORY/issues" \
+            -f state=open -f since="$since" -f sort=updated -f direction=desc \
+            -f per_page=100 --jq '.[] | select(.pull_request != null) | .number')
+          # Dedupe, since updates during pagination can shift PRs across page boundaries.
+          numbers=$(sort -nu <<< "$numbers")
+          echo "PRs to label: $(tr '\n' ' ' <<< "$numbers")"
+          # Groups of 100 PRs
+          groups=$(jq -Rnc '[inputs | select(. != "")] | [range(0; length; 100) as $i | .[$i:$i+100] | join("\n")]' <<< "$numbers")
+          echo "groups=$groups" >> "$GITHUB_OUTPUT"
+
   label:
-    name: Apply area labels
+    name: Label pull requests (group ${{ strategy.job-index }})
+    needs: list
+    if: needs.list.outputs.groups != '[]'
+    runs-on: ubuntu-latest
     permissions:
       contents: read
       pull-requests: write
-    runs-on: ubuntu-latest
+    strategy:
+      max-parallel: 10
+      matrix:
+        prs: ${{ fromJSON(needs.list.outputs.groups) }}
     steps:
-      - uses: actions/labeler@8558fd74291d67161a8a78ce36a881fa63b766a9 # v5.0.0
+      - name: Checkout labeler configuration
+        uses: actions/checkout@v4
         with:
+          persist-credentials: false
+          sparse-checkout: .github
+      - name: Label PRs
+        uses: actions/labeler@v5
+        with:
+          pr-number: ${{ matrix.prs }}
           configuration-path: .github/labeler-area.yml
-          # Match dotfiles/dot-folders (e.g. .github/**) for A-ci.
           dot: true
+          sync-labels: true

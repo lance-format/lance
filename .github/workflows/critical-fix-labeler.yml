@@ -5,28 +5,32 @@ name: Critical Fix Labeler
 # the label added to an issue that already has linked PRs, and a PR opened or
 # edited to close an issue that is already labeled.
 #
-# pull_request_target is required to write labels on PRs from forks. This
-# workflow never checks out or runs PR code; it only reads GraphQL metadata.
+# Uses schedule to avoid pull_request_target which is blocked by GitHub
+# for public repositories by default. The issues trigger still works for
+# non-fork issues. This workflow never checks out or runs PR code; it only
+# reads GraphQL metadata.
 on:
   issues:
     types: [labeled]
-  pull_request_target:
-    types: [opened, edited, reopened]
+  schedule:
+    # Every 15 minutes to catch PR events that would otherwise be missed
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.issue.number || github.event.pull_request.number }}
+  group: ${{ github.workflow }}-${{ github.event.issue.number || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   label:
     name: Propagate critical-fix label
-    if: github.event_name == 'pull_request_target' || github.event.label.name == 'critical-fix'
+    if: github.event_name == 'issues' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     permissions:
       issues: write
       pull-requests: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+      - uses: actions/github-script@v7
         with:
           script: |
             const LABEL = 'critical-fix';
@@ -56,19 +60,29 @@ jobs:
               return;
             }
 
-            const pr = context.payload.pull_request;
-            if (pr.labels.some(l => l.name === LABEL)) return;
-            const { repository } = await github.graphql(`
-              query($owner: String!, $repo: String!, $number: Int!) {
-                repository(owner: $owner, name: $repo) {
-                  pullRequest(number: $number) {
-                    closingIssuesReferences(first: 50) {
-                      nodes { number labels(first: 100) { nodes { name } } }
+            // For schedule/workflow_dispatch, check all open PRs
+            const allPrs = await github.paginate(github.rest.pulls.list, {
+              owner, repo, state: 'open', per_page: 100
+            });
+
+            for (const pr of allPrs) {
+              // Skip if already has the label
+              if (pr.labels.some(l => l.name === LABEL)) continue;
+
+              // Check if it closes an issue with the label
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      closingIssuesReferences(first: 50) {
+                        nodes { number labels(first: 100) { nodes { name } } }
+                      }
                     }
                   }
-                }
-              }`, { owner, repo, number: pr.number });
-            const issues = repository.pullRequest.closingIssuesReferences.nodes;
-            if (issues.some(i => i.labels.nodes.some(l => l.name === LABEL))) {
-              await addLabel(pr.number);
+                }`, { owner, repo, number: pr.number });
+
+              const issues = repository.pullRequest.closingIssuesReferences.nodes;
+              if (issues.some(i => i.labels.nodes.some(l => l.name === LABEL))) {
+                await addLabel(pr.number);
+              }
             }
