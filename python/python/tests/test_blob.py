@@ -18,6 +18,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import lance
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pytest
@@ -624,6 +625,36 @@ def test_blob_by_indices(tmp_path, dataset_with_blobs):
     blobs2 = dataset_with_blobs.take_blobs("blobs", ids=[0, (1 << 32) + 1])
     assert len(blobs) == len(blobs2)
     for b1, b2 in zip(blobs, blobs2):
+        with b1 as f1, b2 as f2:
+            assert f1.read() == f2.read()
+
+
+@pytest.mark.parametrize("selection_kind", ["ids", "addresses", "indices"])
+@pytest.mark.parametrize(
+    "values",
+    [
+        pytest.param([0, -1], id="list"),
+        pytest.param((0, -1), id="tuple"),
+        pytest.param(range(0, -2, -1), id="range"),
+        pytest.param([np.int64(0), np.int64(-1)], id="numpy-scalars"),
+        pytest.param(np.array([0, -1]), id="numpy-array"),
+        pytest.param(pa.array([0, -1], pa.int64()), id="arrow-array"),
+        pytest.param(pa.chunked_array([[0], [-1]]), id="chunked-array"),
+    ],
+)
+def test_take_blobs_rejects_negative_selection(
+    dataset_with_blobs, selection_kind, values
+):
+    match = f"{selection_kind} must be non-negative integers, got -1"
+    with pytest.raises(ValueError, match=match):
+        dataset_with_blobs.take_blobs("blobs", **{selection_kind: values})
+
+
+def test_take_blobs_accepts_range(dataset_with_blobs):
+    from_range = dataset_with_blobs.take_blobs("blobs", indices=range(2))
+    from_list = dataset_with_blobs.take_blobs("blobs", indices=[0, 1])
+    assert len(from_range) == len(from_list) == 2
+    for b1, b2 in zip(from_range, from_list):
         with b1 as f1, b2 as f2:
             assert f1.read() == f2.read()
 
@@ -3604,6 +3635,38 @@ def test_scanner_to_pandas_blob_empty_result(dataset_for_pandas_blob_tests):
 
 
 @pytest.mark.parametrize(
+    ("name", "limit", "ignore_metadata", "expected_index"),
+    [
+        ("doc", None, False, pd.RangeIndex(10, 14, 2, name="doc")),
+        ("doc", 1, False, pd.RangeIndex(1)),
+        ("doc", 0, False, pd.RangeIndex(0)),
+        ("doc", None, True, pd.RangeIndex(2)),
+        (("feed", "id"), None, False, pd.RangeIndex(2)),
+    ],
+)
+def test_to_pandas_blob_only_range_index(
+    tmp_path, name, limit, ignore_metadata, expected_index
+):
+    columns = pd.MultiIndex.from_tuples(
+        [("meta", pd.Timestamp("2000-01-01", tz="UTC"))]
+    )
+    frame = pd.DataFrame(
+        [[1], [2]], columns=columns, index=pd.RangeIndex(10, 14, 2, name=name)
+    )
+    table = pa.Table.from_pandas(frame).append_column(
+        lance.blob_field("payload"), lance.blob_array([b"a", b"b"])
+    )
+    ds = lance.write_dataset(
+        table, tmp_path, max_rows_per_file=1, data_storage_version="2.2"
+    )
+    scan = ds.scanner(columns=["payload"], limit=limit)
+    actual = scan.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
+    pd.testing.assert_index_equal(actual.index, expected_index, exact=True)
+    assert actual.columns.tolist() == ["payload"]
+    assert [blob.readall() for blob in actual["payload"]] == [b"a", b"b"][:limit]
+
+
+@pytest.mark.parametrize(
     "index",
     [
         pd.Index([71, 93], name="docid"),
@@ -3626,6 +3689,25 @@ def test_to_pandas_lazy_blob_with_stored_index(tmp_path, index, ignore_metadata)
     actual = ds.to_pandas(blob_mode="lazy", ignore_metadata=ignore_metadata)
     actual["attachment"] = [blob.readall() for blob in actual["attachment"]]
     pd.testing.assert_frame_equal(actual, expected)
+
+
+@pytest.mark.parametrize("blob_mode", ["descriptions", "bytes", "lazy"])
+def test_fragment_to_pandas_preserves_scan_ordering(tmp_path, blob_mode):
+    dataset = lance.write_dataset(
+        _complete_blob_table([2, 1, 4, 3], [b"two", b"one", b"four", b"three"]),
+        tmp_path,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    fragment = dataset.get_fragments()[0]
+    ordering = ColumnOrdering("id")
+    scanner = fragment.scanner(order_by=[ordering], limit=1)
+
+    ordering.ascending = False
+    descending = fragment.scanner(order_by=[ordering], limit=1)
+    assert descending.to_table()["id"].to_pylist() == [2]
+    assert scanner.to_table()["id"].to_pylist() == [1]
+    assert scanner.to_pandas(blob_mode=blob_mode)["id"].tolist() == [1]
 
 
 def test_fragment_to_pandas_blob(dataset_for_pandas_blob_tests):

@@ -408,6 +408,10 @@ harness = false
 name = "stable_row_ids"
 harness = false
 
+[[bench]]
+name = "srid_workloads"
+harness = false
+
 [lints]
 workspace = true
 

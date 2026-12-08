@@ -388,6 +388,39 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        if old_data_filters.len() != old_segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted merge: expected one old-data filter per source segment \
+                 (segments={}, filters={})",
+                old_segments.len(),
+                old_data_filters.len()
+            )));
+        }
+        let total = old_segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = futures::stream::iter(
+            old_segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
+            .await
+    }
+
+    pub(super) async fn update_from_source_stream(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -399,7 +432,7 @@ impl InvertedIndexBuilder {
         }
 
         let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filters)
+            .merge_existing_segments(dest_store, sources, total_partitions)
             .await?;
 
         let new_data = document_input(new_data, doc_col)?;
@@ -417,30 +450,21 @@ impl InvertedIndexBuilder {
     async fn merge_existing_segments(
         &mut self,
         dest_store: &dyn IndexStore,
-        old_segments: &[Arc<InvertedIndex>],
-        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
+        mut sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
-        if old_data_filters.len() != old_segments.len() {
-            return Err(Error::invalid_input(format!(
-                "inverted merge: expected one old-data filter per source segment \
-                 (segments={}, filters={})",
-                old_segments.len(),
-                old_data_filters.len()
-            )));
-        }
         let num_workers = resolve_num_workers(&self.params);
         let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        let total = old_segments
-            .iter()
-            .map(|index| index.partitions.len() as u64)
-            .sum();
         self.progress
-            .stage_start("merge_fts_partitions", Some(total), "partitions")
+            .stage_start("merge_fts_partitions", total_partitions, "partitions")
             .await?;
         let mut processed = 0;
-        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
+        while let Some((index, old_data_filter)) = sources.try_next().await? {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
@@ -451,7 +475,7 @@ impl InvertedIndexBuilder {
                     .clone()
                     .into_builder_for_format(self.format_version)
                     .await?;
-                if let Some(filter) = old_data_filter {
+                if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
                 if !partition_builder.is_empty() {
