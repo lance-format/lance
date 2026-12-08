@@ -423,8 +423,8 @@ impl StartGate {
     }
 }
 
-/// The unit a [`StartGate`] let through to be measured. Opens the gate for
-/// the reader's next unit when dropped: once measured, or if the unit is
+/// The unit the scan's start gate let through to be measured. Opens the gate
+/// for the reader's next unit when dropped: once measured, or if the unit is
 /// dropped first.
 #[derive(Debug)]
 pub struct GateProbe {

@@ -166,8 +166,8 @@ struct ChunkGatherState {
     scan_budget: ScanBudget,
     read_data: Option<MaterializedBlobBatch>,
     unique_fetched_bytes: u64,
-    new_fields_data: RecordBatch,
-    carried_data: RecordBatch,
+    new_fields_data: Option<RecordBatch>,
+    carried_data: Option<RecordBatch>,
     all_indices: Vec<u32>,
     chunks: VecDeque<(Range<usize>, u64)>,
     total_chunks: usize,
@@ -175,7 +175,64 @@ struct ChunkGatherState {
     pending_splits: VecDeque<MaterializedBlobBatch>,
 }
 
+#[cfg(test)]
+impl FilteredReadOptions {
+    pub(crate) fn with_gather_probe(mut self, probe: Arc<GatherProbe>) -> Self {
+        self.gather_probe = Some(probe);
+        self
+    }
+}
+
 impl RowStreamRead {
+    pub(super) async fn execute_batch(
+        self: Arc<Self>,
+        batch: RecordBatch,
+        batch_index: u32,
+        admission: crate::dataset::blob::BlobMaterializationAdmission,
+        decode_parallelism: usize,
+    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
+        if batch.num_rows() == 0 {
+            return Ok(vec![MaterializedBlobBatch::unreserved(
+                RecordBatch::new_empty(self.output_schema.clone()),
+            )]);
+        }
+        let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
+        let read = self.planned_read(internal_plan, options, batch_index)?;
+        let output_schema = read.output_schema.clone();
+        let read_batches = read.collect_all(decode_parallelism).await?;
+        drop(read);
+        let read_data = MaterializedBlobBatch::concat(&output_schema, read_batches)?;
+        let attached = self.attach_columns(batch, read_data)?;
+        let batch_size_bytes = self
+            .source
+            .read_options
+            .file_reader_options
+            .as_ref()
+            .and_then(|o| o.batch_size_bytes);
+        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
+            let (batch, reservations) = attached.into_parts();
+            reservations.into_iter().fold(
+                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
+                    &self.dataset,
+                    output_schema,
+                    batch,
+                    &self.materialization_context,
+                    admission,
+                )
+                .await?,
+                MaterializedBlobBatch::with_reservation,
+            )
+        } else {
+            drop(admission);
+            attached
+        };
+        if let Some(budget) = batch_size_bytes {
+            Ok(result.split_by_bytes((budget * 2) as usize)?)
+        } else {
+            Ok(vec![result])
+        }
+    }
+
     /// Reads a prepared batch under `unit_admission` (and optional parent
     /// `probe`), drops the raw-page reservation immediately once decoded, and
     /// streams gathered output batches lazily (bounded to `unit_bytes` per
@@ -374,8 +431,8 @@ impl RowStreamRead {
             scan_budget,
             read_data: Some(read_data),
             unique_fetched_bytes,
-            new_fields_data,
-            carried_data,
+            new_fields_data: Some(new_fields_data),
+            carried_data: Some(carried_data),
             all_indices,
             chunks,
             total_chunks,
@@ -393,8 +450,13 @@ impl RowStreamRead {
                 let is_last = st.chunks.is_empty();
                 let chunk_indices =
                     UInt32Array::from_iter_values(st.all_indices[range.clone()].iter().copied());
-                let taken =
-                    arrow_select::take::take_record_batch(&st.new_fields_data, &chunk_indices)?;
+                let taken = {
+                    let new_fields_data = st
+                        .new_fields_data
+                        .as_ref()
+                        .expect("chunk gather holds new_fields_data until final chunk");
+                    arrow_select::take::take_record_batch(new_fields_data, &chunk_indices)?
+                };
                 let taken_bytes = taken.get_array_memory_size() as u64;
                 #[cfg(test)]
                 if let Some(probe) = &st.row_stream.source.read_options.gather_probe {
@@ -402,11 +464,22 @@ impl RowStreamRead {
                 }
                 #[cfg(not(test))]
                 let _ = est_alloc_bytes;
-                let carried_slice = st.carried_data.slice(range.start, range.len());
+                let carried_slice = st
+                    .carried_data
+                    .as_ref()
+                    .expect("chunk gather holds carried_data until final chunk")
+                    .slice(range.start, range.len());
                 let merged = carried_slice.merge_with_schema(
                     &taken,
                     st.row_stream.source.intermediate_output_schema.as_ref(),
                 )?;
+                if is_last {
+                    // Release decoded source buffers as soon as the final chunk
+                    // has been gathered so physical buffer release matches the
+                    // budget release below.
+                    st.new_fields_data = None;
+                    st.carried_data = None;
+                }
                 let attached = if st.total_chunks == 1 {
                     let read_data = st.read_data.take().expect("single chunk holds read_data");
                     let growth = taken_bytes.saturating_sub(st.unique_fetched_bytes);

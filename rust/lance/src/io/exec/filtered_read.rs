@@ -2193,12 +2193,6 @@ impl FilteredReadOptions {
         self
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_gather_probe(mut self, probe: Arc<row_stream::GatherProbe>) -> Self {
-        self.gather_probe = Some(probe);
-        self
-    }
-
     /// Include deleted rows in the scan
     ///
     /// This is currently only supported if there is no scan_range specified
@@ -3936,55 +3930,6 @@ impl RowStreamRead {
             Some(copies) => attached.with_reservation(Arc::new(copies)),
             None => attached,
         })
-    }
-
-    async fn execute_batch(
-        self: Arc<Self>,
-        batch: RecordBatch,
-        batch_index: u32,
-        admission: crate::dataset::blob::BlobMaterializationAdmission,
-        decode_parallelism: usize,
-    ) -> DataFusionResult<Vec<MaterializedBlobBatch>> {
-        if batch.num_rows() == 0 {
-            return Ok(vec![MaterializedBlobBatch::unreserved(
-                RecordBatch::new_empty(self.output_schema.clone()),
-            )]);
-        }
-        let (internal_plan, options) = self.plan_batch(self.key_array(&batch, "input")?).await?;
-        let read = self.planned_read(internal_plan, options, batch_index)?;
-        let output_schema = read.output_schema.clone();
-        let read_batches = read.collect_all(decode_parallelism).await?;
-        drop(read);
-        let read_data = MaterializedBlobBatch::concat(&output_schema, read_batches)?;
-        let attached = self.attach_columns(batch, read_data)?;
-        let batch_size_bytes = self
-            .source
-            .read_options
-            .file_reader_options
-            .as_ref()
-            .and_then(|o| o.batch_size_bytes);
-        let result = if let Some(output_schema) = &self.source.materialization_output_schema {
-            let (batch, reservations) = attached.into_parts();
-            reservations.into_iter().fold(
-                crate::dataset::blob::materialize_blob_v2_binary_batch_with_admission(
-                    &self.dataset,
-                    output_schema,
-                    batch,
-                    &self.materialization_context,
-                    admission,
-                )
-                .await?,
-                MaterializedBlobBatch::with_reservation,
-            )
-        } else {
-            drop(admission);
-            attached
-        };
-        if let Some(budget) = batch_size_bytes {
-            Ok(result.split_by_bytes((budget * 2) as usize)?)
-        } else {
-            Ok(vec![result])
-        }
     }
 }
 
