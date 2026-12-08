@@ -2508,15 +2508,17 @@ mod tests {
         assert!(metrics.fragments_removed > 0 && metrics.fragments_added > 0);
         assert!(dataset.version().version > source_version);
 
-        let direct_commit_err = dataset
-            .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            direct_commit_err
-                .to_string()
-                .contains("NGram segments built before compaction")
-        );
+        if !json {
+            let direct_commit_err = dataset
+                .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                direct_commit_err
+                    .to_string()
+                    .contains("must be rebuilt or merged")
+            );
+        }
 
         let old_postings: Vec<_> = segments
             .iter()
@@ -2579,7 +2581,28 @@ mod tests {
             SearchResult::AtMost(row_addrs) => row_addrs,
             other => panic!("expected AtMost result from ngram, got {other:?}"),
         };
-        assert_eq!(row_addrs.true_rows().row_addrs().unwrap().count(), 2);
+
+        let predicate = if json {
+            "contains(json_get_string(text, 'x'), 'needle')"
+        } else {
+            "contains(text, 'needle')"
+        };
+        let expected = dataset
+            .scan()
+            .use_scalar_index(false)
+            .with_row_address()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_addrs: RowAddrTreeMap = expected[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(row_addrs.true_rows(), expected_addrs);
     }
 
     #[tokio::test]

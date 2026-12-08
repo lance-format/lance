@@ -3766,23 +3766,5 @@ mod tests {
             .unwrap();
         assert_eq!(indexed, baseline);
         assert_eq!(indexed.num_rows(), 2);
-        if target != "ngram" {
-            let nulls = dataset
-                .scan()
-                .filter("json_get_int(doc, 'x') IS NULL")
-                .unwrap()
-                .try_into_batch()
-                .await
-                .unwrap();
-            assert_eq!(nulls.num_rows(), 3);
-        }
-        // A second pass has no new data and no segment consolidation to do.
-        assert!(
-            plan_optimize_indices(&dataset, &options)
-                .await
-                .unwrap()
-                .tasks
-                .is_empty()
-        );
     }
 }

@@ -43,6 +43,7 @@ fn validate_merge_segments(segments: &[&prost_types::Any]) -> Result<()> {
     let target = first.target_details.as_ref().expect_ok()?;
     let mut targets = Vec::with_capacity(details.len());
     let mut recorded_type = None;
+    let mut has_unspecified = false;
     for details in &details {
         let other = details.target_details.as_ref().expect_ok()?;
         if details.path != first.path
@@ -55,7 +56,9 @@ fn validate_merge_segments(segments: &[&prost_types::Any]) -> Result<()> {
         }
         // Older wrappers did not record the type. The native mergers still
         // validate the actual key schemas when they open the sources.
-        if details.target_data_type != JsonTargetDataType::Unspecified as i32 {
+        if details.target_data_type == JsonTargetDataType::Unspecified as i32 {
+            has_unspecified = true;
+        } else {
             let expected = *recorded_type.get_or_insert(details.target_data_type);
             if details.target_data_type != expected {
                 return Err(Error::invalid_input(format!(
@@ -65,6 +68,17 @@ fn validate_merge_segments(segments: &[&prost_types::Any]) -> Result<()> {
             }
         }
         targets.push(other);
+    }
+    // The result uses the first source's metadata, so an unspecified first
+    // source could discard an unknown type recorded by another source.
+    if has_unspecified
+        && let Some(recorded_type) = recorded_type
+        && JsonTargetDataType::try_from(recorded_type).is_err()
+    {
+        return Err(Error::invalid_input(format!(
+            "JSON segments for path '{}' mix an unspecified target data type with unknown target data type {}",
+            first.path, recorded_type,
+        )));
     }
     super::SCALAR_INDEX_PLUGIN_REGISTRY
         .get_plugin_by_details(target)?
@@ -220,34 +234,50 @@ pub(in crate::index) async fn merge_segments(
 mod tests {
     use super::*;
 
+    const INT64: i32 = JsonTargetDataType::Int64 as i32;
+    const UNSPECIFIED: i32 = JsonTargetDataType::Unspecified as i32;
+    const UNKNOWN: i32 = 99;
+
     #[rstest::rstest]
     #[case::path(
         "other",
-        lance_index::pb::JsonTargetDataType::Int64,
+        [INT64; 2],
         false,
         "path and target index type"
     )]
     #[case::value_type(
         "x",
-        lance_index::pb::JsonTargetDataType::Utf8,
+        [INT64, JsonTargetDataType::Utf8 as i32],
         false,
         "different target data types"
     )]
     #[case::target_type(
         "x",
-        lance_index::pb::JsonTargetDataType::Int64,
+        [INT64; 2],
         true,
         "path and target index type"
     )]
+    #[case::unspecified_then_unknown(
+        "x",
+        [UNSPECIFIED, UNKNOWN],
+        false,
+        "mix an unspecified target data type with unknown target data type 99"
+    )]
+    #[case::unknown_then_unspecified(
+        "x",
+        [UNKNOWN, UNSPECIFIED],
+        false,
+        "mix an unspecified target data type with unknown target data type 99"
+    )]
     fn test_json_rejects_incompatible_segments(
         #[case] path: &str,
-        #[case] data_type: lance_index::pb::JsonTargetDataType,
+        #[case] data_types: [i32; 2],
         #[case] bitmap: bool,
         #[case] message: &str,
     ) {
         let first = lance_index::pb::JsonIndexDetails {
             path: "x".into(),
-            target_data_type: lance_index::pb::JsonTargetDataType::Int64 as i32,
+            target_data_type: data_types[0],
             target_details: Some(
                 prost_types::Any::from_msg(&lance_index::pbold::BTreeIndexDetails::default())
                     .unwrap(),
@@ -256,7 +286,7 @@ mod tests {
         };
         let mut other = first.clone();
         other.path = path.into();
-        other.target_data_type = data_type as i32;
+        other.target_data_type = data_types[1];
         if bitmap {
             other.target_details = Some(
                 prost_types::Any::from_msg(&lance_index::pbold::BitmapIndexDetails::default())
