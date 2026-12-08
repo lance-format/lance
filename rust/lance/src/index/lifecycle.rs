@@ -1207,31 +1207,36 @@ pub(in crate::index) async fn decide_segment_commit(
     };
 
     let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
-    if segments.first().is_some_and(|segment| {
-        segment
-            .index_details()
-            .type_url
-            .ends_with("NGramIndexDetails")
-    }) {
-        let has_retired_coverage = segments
-            .iter()
-            .any(|segment| !(segment.fragment_bitmap() - &dataset_fragments).is_empty());
+    let ngram_segments: Vec<_> = segments
+        .iter()
+        .filter(|segment| {
+            IndexDetailsType::backing_type(segment.index_details()) == Some(IndexDetailsType::NGram)
+        })
+        .collect();
+    if !ngram_segments.is_empty() {
         let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-        let requires_rebuild = frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
-            segments.iter().any(|segment| {
-                append::fragment_reuse_affects_segment(
-                    frag_reuse_index,
-                    segment.fragment_bitmap(),
-                    segment.dataset_version(),
-                )
-            })
-        });
-        if has_retired_coverage || requires_rebuild {
-            return Err(Error::invalid_input(
-                "CreateIndex: NGram segments built before compaction must be rebuilt or merged \
-                 with merge_existing_index_segments before commit"
-                    .to_string(),
-            ));
+        if let Some(segment) = ngram_segments.into_iter().find(|segment| {
+            !segment.fragment_bitmap().is_subset(&dataset_fragments)
+                || frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
+                    append::fragment_reuse_affects_segment(
+                        frag_reuse_index,
+                        segment.fragment_bitmap(),
+                        segment.dataset_version(),
+                    )
+                })
+        }) {
+            let recovery = if IndexDetailsType::from_url(&segment.index_details().type_url)
+                == Some(IndexDetailsType::Json)
+            {
+                "must be rebuilt from the current dataset before commit"
+            } else {
+                "must be rebuilt or merged with merge_existing_index_segments before commit"
+            };
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: NGram segments built before compaction {recovery} (segment {} built at dataset version {})",
+                segment.uuid(),
+                segment.dataset_version(),
+            )));
         }
     }
     // On a tagged table the segments are first validated against this
