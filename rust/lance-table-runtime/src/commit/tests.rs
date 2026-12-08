@@ -27,7 +27,7 @@ use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
-use lance_table::transaction::{Operation, Transaction};
+use lance_table::transaction::{Operation, Transaction, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -67,6 +67,114 @@ async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transa
         },
         None,
     )
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
+    #[values(false, true)] reuse_uuid: bool,
+) {
+    let first = test_commit_table(4, 2).await;
+    let second = test_commit_table(4, 2).await;
+    assert_eq!(first.state.uri, second.state.uri);
+    assert!(!Arc::ptr_eq(
+        &first.state.object_store.inner,
+        &second.state.object_store.inner,
+    ));
+    let create_index = async |table: Table, index: IndexMetadata| {
+        CommitBuilder::new(Arc::new(table))
+            .execute(Transaction::new(
+                1,
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+    let first_index = opaque_segment("idx", Some(RoaringBitmap::from_iter([0])));
+    let second_index = opaque_segment("idx", Some(RoaringBitmap::from_iter([0])));
+    let first = create_index(first, first_index.clone()).await;
+    let mut second = create_index(second, second_index.clone()).await;
+    let update_config = |key: &str| {
+        Transaction::new(
+            first.version_id(),
+            Operation::UpdateConfig {
+                config_updates: Some(translate_config_updates(
+                    &HashMap::from([(key.to_owned(), "value".to_owned())]),
+                    &[],
+                )),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+            None,
+        )
+    };
+    let first_transaction = update_config("other");
+    let first_update = CommitBuilder::new(Arc::new(first.clone()))
+        .execute(first_transaction.clone())
+        .await
+        .unwrap();
+    let mut second_transaction = update_config("touch");
+    if reuse_uuid {
+        second_transaction.uuid.clone_from(&first_transaction.uuid);
+    }
+    let second_update = CommitBuilder::new(Arc::new(second.clone()))
+        .execute(second_transaction.clone())
+        .await
+        .unwrap();
+    let first_location = first_update.manifest_location();
+    let second_location = second_update.manifest_location();
+    assert_eq!(first_location.path, second_location.path);
+    assert_eq!(first_location.size, second_location.size);
+    assert_eq!(first_location.e_tag, second_location.e_tag);
+    assert!(first_location.e_tag.is_some());
+
+    // Share the caches after publication so B's catch-up starts cold against
+    // the entries for A, while each handle stays bound to its own store.
+    second.state.set_session(first.state.session.clone());
+    let (latest, transactions) =
+        super::load_and_sort_new_transactions(&second, super::TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].1.as_ref(), &second_transaction);
+    assert_eq!(
+        latest.read_transaction().await.unwrap().unwrap(),
+        second_transaction
+    );
+    assert_eq!(
+        latest.load_index_metadata().await.unwrap()[0].uuid,
+        second_index.uuid
+    );
+    assert_eq!(
+        first_update.read_transaction().await.unwrap().unwrap(),
+        first_transaction
+    );
+    let (first_manifest, _) = first.latest_manifest().await.unwrap();
+    assert_eq!(
+        first_manifest.config.get("other").map(String::as_str),
+        Some("value")
+    );
+    assert!(!first_manifest.config.contains_key("touch"));
+    let first_latest = first
+        .checkout_version(first_location.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_latest.load_index_metadata().await.unwrap()[0].uuid,
+        first_index.uuid
+    );
+    let result = super::check_versions_since_read(
+        &second,
+        &update_config("touch"),
+        &ManifestBuildConfig::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::IncompatibleTransaction { .. })));
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -94,6 +94,16 @@ struct DecodedFileNames {
     encode_for_read: bool,
 }
 
+/// Keep body retries at the reader boundary, where response metadata is checked.
+#[derive(Clone)]
+pub(crate) struct SnapshotGet;
+
+/// Whether an ETag can identify one generation in a conditional read.
+#[doc(hidden)]
+pub fn strong_etag(etag: &str) -> bool {
+    !etag.is_empty() && etag != "*" && !etag.starts_with("W/")
+}
+
 /// Rewrite the listed files of `dir` to locations that reopen them.
 ///
 /// PrefixStore may have removed only part of the displayed parent, and file reads use the
@@ -1733,6 +1743,7 @@ impl ObjectStore {
                     known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
+                    None,
                 )
                 .await
             }
@@ -1838,6 +1849,40 @@ impl ObjectStore {
         }
 
         self.open_range_reader(path, Some(known_size)).await
+    }
+
+    /// Read an immutable published object with the generation from its listing.
+    #[doc(hidden)]
+    pub async fn open_with_expected_generation(
+        &self,
+        path: &Path,
+        size: u64,
+        etag: &str,
+    ) -> Result<Box<dyn Reader>> {
+        let io_parallelism = self.io_parallelism();
+        if self.has_direct_local_paths() {
+            return LocalObjectReader::open_with_tracker(
+                path,
+                self.block_size,
+                Some(size),
+                Arc::new(self.io_tracker.clone()),
+                io_parallelism,
+                Some(etag),
+            )
+            .await;
+        }
+        Ok(Box::new(
+            CloudObjectReader::new_with_size_u64(
+                self.inner.clone(),
+                path.clone(),
+                self.block_size,
+                Some(size),
+                self.download_retry_count,
+            )?
+            .with_transport_stats(self.is_cloud())
+            .with_io_parallelism(io_parallelism)
+            .with_expected_generation(etag, size),
+        ))
     }
 
     /// Open a file after verifying its complete length against a checkpoint.
@@ -1984,6 +2029,17 @@ impl ObjectStore {
             self.download_retry_count,
         )
         .await
+    }
+
+    /// Read a snapshot whose body retries must verify the resumed generation.
+    #[doc(hidden)]
+    pub async fn read_snapshot_stream(
+        &self,
+        path: &Path,
+        mut options: object_store::GetOptions,
+    ) -> object_store::Result<(ObjectMeta, Range<u64>, crate::traits::ByteStream)> {
+        options.extensions.insert(SnapshotGet);
+        self.read_object_stream(path, options).await
     }
 
     /// Publish a payload without buffering it through a Lance writer.
@@ -5067,6 +5123,49 @@ mod tests {
         let reader = ObjectStore::open_local(&file_path).await.unwrap();
         let buf = reader.get_range_u64(0..5).await.unwrap();
         assert_eq!(buf.as_ref(), b"LOCAL");
+    }
+
+    #[tokio::test]
+    async fn test_local_expected_generation() {
+        let directory = TempStdDir::default();
+        let file = directory.join("manifest");
+        let replacement = directory.join("replacement");
+        let data = b"published";
+        write(&file, data).unwrap();
+        let path = Path::from_filesystem_path(&file).unwrap();
+        let store = ObjectStore::local();
+        let meta = store.inner.head(&path).await.unwrap();
+        let etag = meta.e_tag.unwrap();
+        let bare_etag = etag.strip_prefix('"').unwrap().strip_suffix('"').unwrap();
+        let reader = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await
+            .unwrap();
+        let legacy_reader = store
+            .open_with_expected_generation(&path, meta.size, bare_etag)
+            .await
+            .unwrap();
+
+        write(&replacement, b"different").unwrap();
+        // Some filesystems cannot distinguish two writes made in quick succession.
+        std::fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(60))
+            .unwrap();
+        std::fs::rename(replacement, file).unwrap();
+        assert_eq!(reader.get_all().await.unwrap().as_ref(), data);
+        assert_eq!(legacy_reader.get_all().await.unwrap().as_ref(), data);
+        let result = store
+            .open_with_expected_generation(&path, meta.size, &etag)
+            .await;
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("generation changed")
+        );
     }
 
     #[cfg(unix)]
