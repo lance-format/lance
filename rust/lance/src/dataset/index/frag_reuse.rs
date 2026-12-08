@@ -2190,6 +2190,14 @@ pub(crate) mod tests {
             );
             let error = crate::dataset::write::CommitBuilder::new(Arc::new(dataset.clone()))
                 .with_detached(detached)
+                .execute(transaction.clone())
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("unverified coverage"), "{error}");
+            let table = dataset.table_view().to_table();
+            let error = lance_table_runtime::CommitBuilder::new(table)
+                .with_detached(detached)
                 .execute(transaction)
                 .await
                 .unwrap_err();
@@ -2210,6 +2218,42 @@ pub(crate) mod tests {
         let found = indexed.try_into_batch().await.unwrap();
         assert_eq!(found.num_rows(), 1);
         assert_eq!(found, flat.try_into_batch().await.unwrap());
+
+        let mut dataset = dataset;
+        let params = ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::ZoneMap);
+        let direct = crate::index::CreateIndexBuilder::new(
+            &mut dataset,
+            &["i"],
+            IndexType::ZoneMap,
+            &params,
+        )
+        .name("direct".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+        dataset
+            .update_config([("standalone_test", "true")])
+            .await
+            .unwrap();
+        assert!(direct.dataset_version < dataset.version_id());
+        for detached in [true, false] {
+            let transaction = Transaction::new(
+                dataset.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![direct.clone()],
+                    removed_indices: Vec::new(),
+                },
+                None,
+            );
+            let table = lance_table_runtime::CommitBuilder::new(dataset.table_view().to_table())
+                .with_detached(detached)
+                .execute(transaction)
+                .await
+                .unwrap();
+            let indices = table.load_index_metadata().await.unwrap();
+            let index = indices.iter().find(|index| index.name == "direct").unwrap();
+            assert_eq!(index.fragment_bitmap, direct.fragment_bitmap);
+        }
     }
 
     #[tokio::test]

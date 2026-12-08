@@ -530,6 +530,9 @@ pub(super) async fn validate_new_segments(
             .validate_new_segments(table, operation, candidate, indices)
             .await;
     }
+    if let Operation::CreateIndex { new_indices, .. } = operation {
+        validate_unhooked_index_coverage(table, new_indices, indices).await?;
+    }
     let added_names: BTreeSet<_> = match operation {
         Operation::CreateIndex { new_indices, .. } => new_indices
             .iter()
@@ -564,6 +567,72 @@ pub(super) async fn validate_new_segments(
         {
             return Err(Error::not_supported(format!(
                 "Cannot validate the files of multiple segments of index '{name}' without a commit index hook"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_unhooked_index_coverage(
+    table: &Table,
+    new_indices: &[IndexMetadata],
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    let older = indices
+        .iter()
+        .filter(|index| {
+            !is_system_index(index)
+                && index.dataset_version != table.manifest.version
+                && new_indices.iter().any(|new| new.uuid == index.uuid)
+        })
+        .collect::<Vec<_>>();
+    if older.is_empty() {
+        return Ok(());
+    }
+    let registered = table.load_index_metadata().await?;
+    let mut builds = HashMap::new();
+    for index in older {
+        let Some(bitmap) = &index.fragment_bitmap else {
+            continue;
+        };
+        let mut unverified = bitmap & table.fragment_bitmap().as_ref();
+        if let Some(stored) = registered.iter().find(|stored| {
+            stored.uuid == index.uuid
+                && stored.base_id == index.base_id
+                && stored.dataset_version == index.dataset_version
+                && stored.declares_same_fields(index)
+                && stored.index_version == index.index_version
+                && stored.index_details == index.index_details
+                && stored.files == index.files
+        }) && let Some(proven) = &stored.fragment_bitmap
+        {
+            unverified -= proven;
+        }
+        if unverified.is_empty() {
+            continue;
+        }
+        // The build snapshot establishes which IDs could be named directly
+        // by the files. A later compacted ID needs index-specific evidence.
+        let build = if let Some(bitmap) = builds.get(&index.dataset_version) {
+            Arc::clone(bitmap)
+        } else {
+            let bitmap = match table.checkout_version(index.dataset_version).await {
+                Ok(build) => build.fragment_bitmap().clone(),
+                Err(
+                    Error::DatasetNotFound { .. }
+                    | Error::NotFound { .. }
+                    | Error::VersionNotFound { .. },
+                ) => Arc::default(),
+                Err(error) => return Err(error),
+            };
+            builds.insert(index.dataset_version, Arc::clone(&bitmap));
+            bitmap
+        };
+        unverified -= build.as_ref();
+        if !unverified.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: cannot publish unverified coverage {:?} for segment {} without a commit index hook",
+                unverified, index.uuid
             )));
         }
     }

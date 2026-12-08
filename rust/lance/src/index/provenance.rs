@@ -729,8 +729,65 @@ struct StagedCoverageRecord {
     snapshot_version: u64,
     snapshot_path: String,
     snapshot_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_digest: Option<String>,
     files: Vec<StagedIndexFile>,
     fragments: Vec<u32>,
+}
+
+/// Bind the evidence to the snapshot the worker actually read. Explicit V1
+/// checkouts may lack an ETag even when the underlying object has one.
+fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
+    let manifest = &dataset.manifest;
+    let fragments = ids
+        .iter()
+        .map(|id| {
+            let i = manifest
+                .fragments
+                .binary_search_by_key(&u64::from(*id), |fragment| fragment.id)
+                .ok()?;
+            manifest.fragments.get(i)
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(fragments) = fragments else {
+        return Ok(None);
+    };
+    let fields = manifest
+        .schema
+        .fields_pre_order()
+        .map(|field| {
+            (
+                field.id,
+                field.parent_id,
+                &field.name,
+                field.logical_type.as_str(),
+                field.nullable,
+                &field.metadata,
+            )
+        })
+        .collect::<Vec<_>>();
+    let bases = manifest
+        .base_paths
+        .iter()
+        .map(|(&id, base)| (id, (&base.path, base.is_dataset_root)))
+        .collect::<BTreeMap<_, _>>();
+    let identity = (
+        manifest.version,
+        manifest.timestamp_nanos.to_le_bytes(),
+        &manifest.branch,
+        manifest.reader_feature_flags,
+        &manifest.schema.metadata,
+        fields,
+        bases,
+        fragments,
+    );
+    let bytes = serde_json::to_value(identity)
+        .and_then(|mut identity| {
+            identity.sort_all_objects();
+            serde_json::to_vec(&identity)
+        })
+        .map_err(|error| Error::internal(format!("Could not encode staged snapshot: {error}")))?;
+    Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
 }
 
 async fn staged_index_file_identities(
@@ -772,9 +829,6 @@ pub(crate) async fn record_written_coverage(
 ) -> Result<()> {
     let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
-    if !is_local && snapshot_etag.is_none() {
-        return Ok(());
-    }
     if segment.base_id.is_some() {
         return Ok(());
     }
@@ -790,6 +844,12 @@ pub(crate) async fn record_written_coverage(
     if files.is_empty() {
         return Ok(());
     }
+    let fragments = unverified.into_iter().collect::<Vec<_>>();
+    let snapshot_digest = if is_local {
+        None
+    } else {
+        staged_snapshot_digest(dataset, &fragments)?
+    };
     let record = StagedCoverageRecord {
         uuid: segment.uuid,
         fields: segment.fields.clone(),
@@ -799,8 +859,9 @@ pub(crate) async fn record_written_coverage(
         snapshot_version: dataset.manifest.version,
         snapshot_path: dataset.manifest_location().path.to_string(),
         snapshot_etag,
+        snapshot_digest,
         files,
-        fragments: unverified.into_iter().collect(),
+        fragments,
     };
     if is_local {
         LOCAL_OPTIMIZE_COVERAGE.with(|records| {
@@ -851,7 +912,7 @@ async fn check_staged_coverage_record(
             let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
                 return Ok(empty);
             };
-            if record.snapshot_etag.is_none() {
+            if record.snapshot_etag.is_none() && record.snapshot_digest.is_none() {
                 return Ok(empty);
             }
             (record, None)
@@ -876,7 +937,15 @@ async fn check_staged_coverage_record(
                 Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => return Ok(empty),
                 Err(error) => return Err(error),
             };
-            if built.manifest_location().e_tag != record.snapshot_etag {
+            let same_snapshot = match (&built.manifest_location().e_tag, &record.snapshot_etag) {
+                (Some(actual), Some(expected)) => actual == expected,
+                _ => {
+                    record.snapshot_digest.is_some()
+                        && staged_snapshot_digest(&built, &record.fragments)?
+                            == record.snapshot_digest
+                }
+            };
+            if !same_snapshot {
                 return Ok(empty);
             }
             built
