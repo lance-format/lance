@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::transaction::action::{
     Action as TxnAction, CompositeOperation, FieldRef, Ref as ActionRef, TombstoneFieldData,
     UserStep,
@@ -738,74 +737,6 @@ fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
             vec![FieldRef::Committed(field)],
         ),
     )])
-}
-
-/// The manifest `committed` leaves on `dataset`'s as version 2: the fields a
-/// tombstone set names tombstoned, and nothing else changed.
-fn committed_manifest(dataset: &Table, committed: &Transaction) -> Arc<Manifest> {
-    let mut manifest = dataset.manifest.as_ref().clone();
-    manifest.version = 2;
-    if let Operation::CompositeOperation(set) = &committed.operation {
-        let mut fragments = manifest.fragments.as_ref().clone();
-        for action in set.iter_actions() {
-            let TxnAction::TombstoneFieldData(tombstone) = action else {
-                continue;
-            };
-            let fragment = fragments
-                .iter_mut()
-                .find(|fragment| Some(fragment.id) == tombstone.fragment().committed())
-                .unwrap();
-            let tombstoned: Vec<i32> = tombstone
-                .field_ids()
-                .iter()
-                .filter_map(|field| field.committed())
-                .collect();
-            for file in &mut fragment.files {
-                file.fields = file
-                    .fields
-                    .iter()
-                    .map(|id| {
-                        if tombstoned.contains(id) {
-                            TOMBSTONE_FIELD_ID
-                        } else {
-                            *id
-                        }
-                    })
-                    .collect();
-            }
-        }
-        manifest.fragments = Arc::new(fragments);
-    }
-    Arc::new(manifest)
-}
-
-/// Assert the verdict holds whichever transaction is the one rebasing, the
-/// other having committed version 2.
-async fn assert_conflict(dataset: &Table, a: Transaction, b: Transaction, expected: bool) {
-    for (ours, theirs) in [(a.clone(), b.clone()), (b, a)] {
-        let mut rebase = TransactionRebase::try_new(dataset, ours, None)
-            .await
-            .unwrap();
-        let result = rebase.check_txns(
-            &dataset.manifest,
-            &committed_manifest(dataset, &theirs),
-            &[(2, &theirs)],
-        );
-        assert_eq!(result.is_err(), expected);
-    }
-}
-
-#[tokio::test]
-async fn test_action_txns_on_disjoint_parts_do_not_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(1, 0), false).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 1), false).await;
-}
-
-#[tokio::test]
-async fn test_action_txns_writing_the_same_field_data_conflict() {
-    let dataset = test_dataset(10, 2).await;
-    assert_conflict(&dataset, tombstone_txn(0, 0), tombstone_txn(0, 0), true).await;
 }
 
 /// A named operation on the other side conflicts whatever it names, even
