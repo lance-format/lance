@@ -4,18 +4,26 @@
 //! Delivery of selected rows through the terminal projection read.
 
 use std::collections::VecDeque;
+#[cfg(test)]
+use std::sync::atomic::AtomicU64;
 
 use arrow_schema::DataType;
 
 use super::budgeted::PreparedRowBatch;
 use super::*;
 
-/// Base per-chunk allocation overhead for trailing offset slots in variable-
-/// width and list arrays.
+/// Round a byte size up to Arrow's 64-byte `MutableBuffer` alignment boundary.
+fn round_up_64(bytes: u64) -> u64 {
+    bytes.saturating_add(63) & !63
+}
+
+/// Base per-chunk allocation overhead for trailing offset slots in non-list
+/// variable-width arrays (List/LargeList/Map are tracked per-column in
+/// `ListTakeColumn` to model Arrow `take_list` preallocation and doubling).
 fn field_base_overhead(data_type: &DataType) -> u64 {
     match data_type {
-        DataType::Binary | DataType::Utf8 | DataType::List(_) => 4,
-        DataType::LargeBinary | DataType::LargeUtf8 | DataType::LargeList(_) => 8,
+        DataType::Binary | DataType::Utf8 => 4,
+        DataType::LargeBinary | DataType::LargeUtf8 => 8,
         DataType::Struct(fields) => fields
             .iter()
             .map(|f| field_base_overhead(f.data_type()))
@@ -33,59 +41,292 @@ fn chunk_base_overhead(schema: &ArrowSchema) -> u64 {
         .sum()
 }
 
-fn child_bytes_per_elem(child: &dyn Array) -> u64 {
+/// Summarizes `MutableArrayData::new` preallocation parameters for a list/map
+/// child array: `(fixed_bytes_per_elem, base_fixed_bytes, null_bitmap_count, var_buffer_count)`.
+fn mutable_child_layout(child: &dyn Array, parent_use_nulls: bool) -> (u64, u64, u64, u64) {
+    let use_nulls = parent_use_nulls || child.null_count() > 0;
+    let self_null = u64::from(use_nulls);
     if let Some(bw) = child.data_type().byte_width_opt() {
-        return bw as u64;
+        return (bw as u64, 0, self_null, 0);
     }
-    if matches!(child.data_type(), DataType::Boolean) {
-        return 1;
+    match child.data_type() {
+        DataType::Boolean => (1, 0, self_null, 0),
+        DataType::Binary | DataType::Utf8 => (4, 4, self_null, 1),
+        DataType::LargeBinary | DataType::LargeUtf8 => (8, 8, self_null, 1),
+        DataType::BinaryView | DataType::Utf8View => (16, 0, self_null, 1),
+        DataType::FixedSizeList(_, len) => {
+            let fsl = child.as_fixed_size_list();
+            let (cf, cb, cn, cv) = mutable_child_layout(fsl.values().as_ref(), use_nulls);
+            (
+                cf.saturating_mul(*len as u64),
+                cb,
+                self_null.saturating_add(cn),
+                cv,
+            )
+        }
+        DataType::Struct(_) => {
+            let mut fixed = 0u64;
+            let mut base = 0u64;
+            let mut nulls = self_null;
+            let mut vars = 0u64;
+            for col in child.as_struct().columns() {
+                let (cf, cb, cn, cv) = mutable_child_layout(col.as_ref(), use_nulls);
+                fixed = fixed.saturating_add(cf);
+                base = base.saturating_add(cb);
+                nulls = nulls.saturating_add(cn);
+                vars = vars.saturating_add(cv);
+            }
+            (fixed, base, nulls, vars)
+        }
+        DataType::List(_) | DataType::Map(_, _) => (4, 4, self_null, 1),
+        DataType::LargeList(_) => (8, 8, self_null, 1),
+        _ => (
+            (child.get_array_memory_size() as u64)
+                .div_ceil(child.len().max(1) as u64)
+                .max(1),
+            0,
+            self_null,
+            1,
+        ),
     }
-    (child.get_array_memory_size() as u64)
-        .div_ceil(child.len().max(1) as u64)
-        .max(1)
 }
 
-fn child_slice_bytes(child: &dyn Array, start: usize, end: usize) -> u64 {
+/// Computes `(fixed_or_offset_bytes, var_or_nested_bytes)` copied from
+/// `child[start..end]` by `MutableArrayData::try_extend`.
+fn mutable_child_slice_bytes(child: &dyn Array, start: usize, end: usize) -> (u64, u64) {
     if start >= end {
-        return 0;
+        return (0, 0);
     }
     let count = (end - start) as u64;
     if let Some(bw) = child.data_type().byte_width_opt() {
-        return count.saturating_mul(bw as u64);
+        return (count.saturating_mul(bw as u64), 0);
     }
     match child.data_type() {
-        DataType::Boolean => count,
+        DataType::Boolean => (count, 0),
         DataType::Binary => {
             let offsets = child.as_binary::<i32>().value_offsets();
             let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            payload.saturating_add(count.saturating_mul(4))
+            (count.saturating_mul(4), payload)
         }
         DataType::Utf8 => {
             let offsets = child.as_string::<i32>().value_offsets();
             let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            payload.saturating_add(count.saturating_mul(4))
+            (count.saturating_mul(4), payload)
         }
         DataType::LargeBinary => {
             let offsets = child.as_binary::<i64>().value_offsets();
             let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            payload.saturating_add(count.saturating_mul(8))
+            (count.saturating_mul(8), payload)
         }
         DataType::LargeUtf8 => {
             let offsets = child.as_string::<i64>().value_offsets();
             let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            payload.saturating_add(count.saturating_mul(8))
+            (count.saturating_mul(8), payload)
         }
-        _ => (start..end)
-            .map(|i| array_row_take_bytes(child, i))
-            .fold(0u64, u64::saturating_add),
+        DataType::BinaryView | DataType::Utf8View => (count.saturating_mul(16), 0),
+        DataType::FixedSizeList(_, len) => {
+            let fsl = child.as_fixed_size_list();
+            let len = *len as usize;
+            mutable_child_slice_bytes(fsl.values().as_ref(), start * len, end * len)
+        }
+        DataType::Struct(_) => {
+            let mut fixed = 0u64;
+            let mut var = 0u64;
+            for col in child.as_struct().columns() {
+                let (cf, cv) = mutable_child_slice_bytes(col.as_ref(), start, end);
+                fixed = fixed.saturating_add(cf);
+                var = var.saturating_add(cv);
+            }
+            (fixed, var)
+        }
+        DataType::List(_) => {
+            let list = child.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let inner_start = offsets[start] as usize;
+            let inner_end = offsets[end] as usize;
+            let (ifixed, ivar) =
+                mutable_child_slice_bytes(list.values().as_ref(), inner_start, inner_end);
+            (count.saturating_mul(4), ifixed.saturating_add(ivar))
+        }
+        DataType::LargeList(_) => {
+            let list = child.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let inner_start = offsets[start] as usize;
+            let inner_end = offsets[end] as usize;
+            let (ifixed, ivar) =
+                mutable_child_slice_bytes(list.values().as_ref(), inner_start, inner_end);
+            (count.saturating_mul(8), ifixed.saturating_add(ivar))
+        }
+        DataType::Map(_, _) => {
+            let map = child.as_map();
+            let offsets = map.value_offsets();
+            let inner_start = offsets[start] as usize;
+            let inner_end = offsets[end] as usize;
+            let (ifixed, ivar) = mutable_child_slice_bytes(map.entries(), inner_start, inner_end);
+            (count.saturating_mul(4), ifixed.saturating_add(ivar))
+        }
+        _ => {
+            let per_row = (child.get_array_memory_size() as u64)
+                .div_ceil(child.len().max(1) as u64)
+                .max(1);
+            (0, count.saturating_mul(per_row))
+        }
     }
 }
 
-/// Conservative upper bound on the bytes Arrow `take` allocates for one output
-/// row drawn from `array` at `row`, including `take_list`'s `MutableArrayData`
-/// preallocation (`(child.len() / array.len()) * chunk_rows`).
-fn array_row_take_bytes(array: &dyn Array, row: usize) -> u64 {
+/// Exact chunk-level estimator for one `List`, `LargeList`, or `Map` column
+/// (including nested inside a `Struct`) taken via Arrow's `take_list`.
+///
+/// Models both `MutableArrayData::new`'s initial preallocation
+/// (`(child.len() / source_rows) * chunk_rows`) and `MutableBuffer::reserve`'s
+/// `2×` capacity doubling when appended child bytes exceed the initial capacity
+/// (or when variable-width child buffers start at 0).
+struct ListTakeColumn {
+    offset_width: u64,
+    init_elems_per_row: u64,
+    fixed_per_elem: u64,
+    base_fixed_bytes: u64,
+    null_bitmap_count: u64,
+    var_buffer_count: u64,
+    row_elems: Vec<u64>,
+    row_fixed_bytes: Vec<u64>,
+    row_var_bytes: Vec<u64>,
+}
+
+impl ListTakeColumn {
+    fn from_list_like(
+        source_rows: usize,
+        offset_width: u64,
+        child: &dyn Array,
+        mut row_range: impl FnMut(usize) -> Option<(usize, usize)>,
+    ) -> Self {
+        let init_elems_per_row = child.len().checked_div(source_rows).unwrap_or(0) as u64;
+        let (fixed_per_elem, base_fixed_bytes, null_bitmap_count, var_buffer_count) =
+            mutable_child_layout(child, child.null_count() > 0);
+        let mut row_elems = Vec::with_capacity(source_rows);
+        let mut row_fixed_bytes = Vec::with_capacity(source_rows);
+        let mut row_var_bytes = Vec::with_capacity(source_rows);
+        for row in 0..source_rows {
+            if let Some((start, end)) = row_range(row) {
+                let elems = end.saturating_sub(start) as u64;
+                let (fixed, var) = mutable_child_slice_bytes(child, start, end);
+                row_elems.push(elems);
+                row_fixed_bytes.push(fixed);
+                row_var_bytes.push(var);
+            } else {
+                row_elems.push(0);
+                row_fixed_bytes.push(0);
+                row_var_bytes.push(0);
+            }
+        }
+        Self {
+            offset_width,
+            init_elems_per_row,
+            fixed_per_elem,
+            base_fixed_bytes,
+            null_bitmap_count,
+            var_buffer_count,
+            row_elems,
+            row_fixed_bytes,
+            row_var_bytes,
+        }
+    }
+
+    fn chunk_capacity_bytes(
+        &self,
+        chunk_rows: u64,
+        chunk_elems: u64,
+        chunk_fixed_bytes: u64,
+        chunk_var_bytes: u64,
+    ) -> u64 {
+        let offsets_bytes = chunk_rows
+            .saturating_add(1)
+            .saturating_mul(self.offset_width);
+        let init_elems = self.init_elems_per_row.saturating_mul(chunk_rows);
+        let init_nulls = self
+            .null_bitmap_count
+            .saturating_mul(round_up_64(init_elems.div_ceil(8)));
+        let init_fixed = round_up_64(
+            init_elems
+                .saturating_mul(self.fixed_per_elem)
+                .saturating_add(self.base_fixed_bytes),
+        )
+        .saturating_add(init_nulls);
+        let fixed_cap = if chunk_elems <= init_elems {
+            init_fixed
+        } else {
+            let actual_nulls = self
+                .null_bitmap_count
+                .saturating_mul(round_up_64(chunk_elems.div_ceil(8)));
+            let actual_fixed = round_up_64(chunk_fixed_bytes.saturating_add(self.base_fixed_bytes))
+                .saturating_add(actual_nulls);
+            init_fixed.max(actual_fixed.saturating_mul(2))
+        };
+        let var_cap = if chunk_var_bytes == 0 {
+            0
+        } else {
+            round_up_64(chunk_var_bytes)
+                .saturating_add(self.var_buffer_count.saturating_mul(64))
+                .saturating_mul(2)
+        };
+        offsets_bytes
+            .saturating_add(fixed_cap)
+            .saturating_add(var_cap)
+    }
+}
+
+fn collect_list_take_columns(array: &dyn Array, out: &mut Vec<ListTakeColumn>) {
     match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            out.push(ListTakeColumn::from_list_like(
+                list.len(),
+                4,
+                list.values().as_ref(),
+                |row| {
+                    (!list.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
+                },
+            ));
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            out.push(ListTakeColumn::from_list_like(
+                list.len(),
+                8,
+                list.values().as_ref(),
+                |row| {
+                    (!list.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
+                },
+            ));
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            out.push(ListTakeColumn::from_list_like(
+                map.len(),
+                4,
+                map.entries(),
+                |row| {
+                    (!map.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
+                },
+            ));
+        }
+        DataType::Struct(_) => {
+            for col in array.as_struct().columns() {
+                collect_list_take_columns(col.as_ref(), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Exact additive bytes Arrow `take` allocates for one output row of non-list
+/// columns (List/LargeList/Map are handled by [`ListTakeColumn`]).
+fn flat_array_row_take_bytes(array: &dyn Array, row: usize) -> u64 {
+    match array.data_type() {
+        DataType::List(_) | DataType::LargeList(_) | DataType::Map(_, _) => 0,
         DataType::Binary => (array.as_binary::<i32>().value_length(row) as u64).saturating_add(4),
         DataType::LargeBinary => {
             (array.as_binary::<i64>().value_length(row) as u64).saturating_add(8)
@@ -97,53 +338,18 @@ fn array_row_take_bytes(array: &dyn Array, row: usize) -> u64 {
         DataType::BinaryView | DataType::Utf8View => 16,
         DataType::Boolean => 1,
         DataType::FixedSizeBinary(w) => *w as u64,
-        DataType::List(_) => {
-            let list = array.as_list::<i32>();
-            let offsets = list.value_offsets();
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            let child = list.values();
-            let exact_child = child_slice_bytes(child.as_ref(), start, end);
-            let prealloc_elems = child.len().checked_div(list.len()).unwrap_or(0) as u64;
-            let prealloc_nulls = if child.null_count() > 0 {
-                prealloc_elems.div_ceil(8)
-            } else {
-                0
-            };
-            let prealloc_child = prealloc_elems
-                .saturating_mul(child_bytes_per_elem(child.as_ref()))
-                .saturating_add(prealloc_nulls);
-            4u64.saturating_add(exact_child.max(prealloc_child))
-        }
-        DataType::LargeList(_) => {
-            let list = array.as_list::<i64>();
-            let offsets = list.value_offsets();
-            let start = offsets[row] as usize;
-            let end = offsets[row + 1] as usize;
-            let child = list.values();
-            let exact_child = child_slice_bytes(child.as_ref(), start, end);
-            let prealloc_elems = child.len().checked_div(list.len()).unwrap_or(0) as u64;
-            let prealloc_nulls = if child.null_count() > 0 {
-                prealloc_elems.div_ceil(8)
-            } else {
-                0
-            };
-            let prealloc_child = prealloc_elems
-                .saturating_mul(child_bytes_per_elem(child.as_ref()))
-                .saturating_add(prealloc_nulls);
-            8u64.saturating_add(exact_child.max(prealloc_child))
-        }
         DataType::FixedSizeList(_, len) => {
             let fsl = array.as_fixed_size_list();
             let len = *len as usize;
             let start = row * len;
-            child_slice_bytes(fsl.values().as_ref(), start, start + len)
+            let (fixed, var) = mutable_child_slice_bytes(fsl.values().as_ref(), start, start + len);
+            fixed.saturating_add(var)
         }
         DataType::Struct(_) => array
             .as_struct()
             .columns()
             .iter()
-            .map(|c| array_row_take_bytes(c.as_ref(), row))
+            .map(|c| flat_array_row_take_bytes(c.as_ref(), row))
             .fold(0u64, u64::saturating_add),
         DataType::Dictionary(key_type, _) => key_type.byte_width_opt().unwrap_or(4) as u64,
         dt => dt.byte_width_opt().map_or_else(
@@ -153,11 +359,11 @@ fn array_row_take_bytes(array: &dyn Array, row: usize) -> u64 {
     }
 }
 
-fn record_batch_row_bytes(batch: &RecordBatch, row: usize) -> u64 {
+fn flat_record_batch_row_bytes(batch: &RecordBatch, row: usize) -> u64 {
     batch
         .columns()
         .iter()
-        .map(|col| array_row_take_bytes(col.as_ref(), row))
+        .map(|col| flat_array_row_take_bytes(col.as_ref(), row))
         .fold(0u64, u64::saturating_add)
 }
 
@@ -171,6 +377,10 @@ struct ChunkGatherState {
     all_indices: Vec<u32>,
     chunks: VecDeque<(Range<usize>, u64)>,
     total_chunks: usize,
+    #[cfg(test)]
+    gather_id: u64,
+    #[cfg(test)]
+    next_chunk_index: usize,
     batch_size_bytes: Option<u64>,
     pending_splits: VecDeque<MaterializedBlobBatch>,
 }
@@ -394,29 +604,52 @@ impl RowStreamRead {
             .iter()
             .filter(|f| f.is_nullable())
             .count() as u64;
-        let unique_row_bytes: Vec<u64> = (0..new_fields_data.num_rows())
-            .map(|row| record_batch_row_bytes(&new_fields_data, row))
+        let unique_flat_row_bytes: Vec<u64> = (0..new_fields_data.num_rows())
+            .map(|row| flat_record_batch_row_bytes(&new_fields_data, row))
             .collect();
+        let mut list_cols = Vec::new();
+        for col in new_fields_data.columns() {
+            collect_list_take_columns(col.as_ref(), &mut list_cols);
+        }
 
         let mut chunks = VecDeque::new();
+        let mut list_acc = vec![(0u64, 0u64, 0u64); list_cols.len()];
         let mut start = 0usize;
         while start < all_indices.len() {
             let mut end = start;
-            let mut sum_bytes = 0u64;
+            let mut sum_flat_bytes = 0u64;
+            for acc in &mut list_acc {
+                *acc = (0, 0, 0);
+            }
             let mut chunk_est = base_bytes;
             while end < all_indices.len() {
                 let u = all_indices[end] as usize;
-                let row_bytes = unique_row_bytes[u];
+                let row_flat_bytes = unique_flat_row_bytes[u];
                 let next_len = (end - start + 1) as u64;
                 let null_bytes = nullable_cols.saturating_mul(next_len.div_ceil(8));
+                let mut list_bytes = 0u64;
+                for (col, &(elems, fixed, var)) in list_cols.iter().zip(list_acc.iter()) {
+                    let next_elems = elems.saturating_add(col.row_elems[u]);
+                    let next_fixed = fixed.saturating_add(col.row_fixed_bytes[u]);
+                    let next_var = var.saturating_add(col.row_var_bytes[u]);
+                    list_bytes = list_bytes.saturating_add(
+                        col.chunk_capacity_bytes(next_len, next_elems, next_fixed, next_var),
+                    );
+                }
                 let next_total = base_bytes
-                    .saturating_add(sum_bytes)
-                    .saturating_add(row_bytes)
-                    .saturating_add(null_bytes);
+                    .saturating_add(sum_flat_bytes)
+                    .saturating_add(row_flat_bytes)
+                    .saturating_add(null_bytes)
+                    .saturating_add(list_bytes);
                 if end > start && next_total > unit_bytes {
                     break;
                 }
-                sum_bytes = sum_bytes.saturating_add(row_bytes);
+                sum_flat_bytes = sum_flat_bytes.saturating_add(row_flat_bytes);
+                for (col, acc) in list_cols.iter().zip(list_acc.iter_mut()) {
+                    acc.0 = acc.0.saturating_add(col.row_elems[u]);
+                    acc.1 = acc.1.saturating_add(col.row_fixed_bytes[u]);
+                    acc.2 = acc.2.saturating_add(col.row_var_bytes[u]);
+                }
                 chunk_est = next_total;
                 end += 1;
             }
@@ -424,6 +657,13 @@ impl RowStreamRead {
             start = end;
         }
         let total_chunks = chunks.len();
+        #[cfg(test)]
+        let gather_id = self
+            .source
+            .read_options
+            .gather_probe
+            .as_ref()
+            .map_or(0, |probe| probe.next_gather_id());
         drop(_compute_timer);
 
         let state = ChunkGatherState {
@@ -436,6 +676,10 @@ impl RowStreamRead {
             all_indices,
             chunks,
             total_chunks,
+            #[cfg(test)]
+            gather_id,
+            #[cfg(test)]
+            next_chunk_index: 0,
             batch_size_bytes,
             pending_splits: VecDeque::new(),
         };
@@ -459,8 +703,18 @@ impl RowStreamRead {
                 };
                 let taken_bytes = taken.get_array_memory_size() as u64;
                 #[cfg(test)]
-                if let Some(probe) = &st.row_stream.source.read_options.gather_probe {
-                    probe.record(chunk_indices.len(), est_alloc_bytes, taken_bytes);
+                {
+                    let chunk_idx = st.next_chunk_index;
+                    st.next_chunk_index += 1;
+                    if let Some(probe) = &st.row_stream.source.read_options.gather_probe {
+                        probe.record(
+                            st.gather_id,
+                            chunk_idx,
+                            chunk_indices.len(),
+                            est_alloc_bytes,
+                            taken_bytes,
+                        );
+                    }
                 }
                 #[cfg(not(test))]
                 let _ = est_alloc_bytes;
@@ -949,23 +1203,49 @@ impl DecodeProbe {
 }
 
 /// Records each `take_record_batch` invocation in budgeted chunked gather so
-/// tests can verify per-gather row/byte bounds and lazy polling directly.
+/// tests can verify per-gather row/byte bounds, same-gather chunk identity,
+/// and lazy polling directly.
 #[cfg(test)]
 #[derive(Debug, Default)]
 pub struct GatherProbe {
-    calls: Mutex<Vec<(usize, u64, u64)>>,
+    next_id: AtomicU64,
+    calls: Mutex<Vec<GatherRecord>>,
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatherRecord {
+    pub gather_id: u64,
+    pub chunk_index: usize,
+    pub rows: usize,
+    pub estimated_alloc_bytes: u64,
+    pub actual_bytes: u64,
 }
 
 #[cfg(test)]
 impl GatherProbe {
-    pub(super) fn record(&self, rows: usize, estimated_alloc_bytes: u64, actual_bytes: u64) {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((rows, estimated_alloc_bytes, actual_bytes));
+    pub(super) fn next_gather_id(&self) -> u64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn snapshot(&self) -> Vec<(usize, u64, u64)> {
+    pub(super) fn record(
+        &self,
+        gather_id: u64,
+        chunk_index: usize,
+        rows: usize,
+        estimated_alloc_bytes: u64,
+        actual_bytes: u64,
+    ) {
+        self.calls.lock().unwrap().push(GatherRecord {
+            gather_id,
+            chunk_index,
+            rows,
+            estimated_alloc_bytes,
+            actual_bytes,
+        });
+    }
+
+    pub fn snapshot(&self) -> Vec<GatherRecord> {
         self.calls.lock().unwrap().clone()
     }
 }

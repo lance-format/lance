@@ -370,7 +370,7 @@ impl BudgetedRowBatchState {
             let mem_per_row =
                 (self.scan_budget.memory(whole_est, phys_rows) / phys_rows.max(1) as f64).max(1.0);
             let conservative = (unit_bytes / mem_per_row).clamp(1.0, max_rows as f64) as usize;
-            if is_probe && self.scan_budget.cuts_probe(whole_est, phys_rows) {
+            if is_probe && self.scan_budget.should_cut_probe(whole_est, phys_rows) {
                 (read_budget::PROBE_UNIT_ROWS as usize)
                     .min(conservative)
                     .max(1)
@@ -545,7 +545,7 @@ impl RowStreamRead {
             };
             let needs_probe = initial_estimate.is_some_and(|(_, est)| est.unknown_bytes > 0)
                 && !state.scan_budget.is_measured();
-            let probe = if needs_probe {
+            let mut probe = if needs_probe {
                 state.scan_budget.probe_or_wait().await
             } else {
                 None
@@ -556,6 +556,7 @@ impl RowStreamRead {
                 drop(probe);
                 return Ok::<_, DataFusionError>(None);
             };
+            let mut cut_live_probe = false;
             loop {
                 let batch_index = state.next_batch_index;
                 let prepared = state
@@ -582,6 +583,32 @@ impl RowStreamRead {
                         state,
                     )));
                 }
+                if prepared.estimate.unknown_bytes == 0 {
+                    // Uncompressed batch cannot measure compressed ratios; release
+                    // any speculative probe held from fragment 0's hint.
+                    drop(probe.take());
+                } else if !state.scan_budget.is_measured() {
+                    if probe.is_none() {
+                        probe = state.scan_budget.probe_or_wait().await;
+                    }
+                    if probe.is_some()
+                        && slice.num_rows() > 1
+                        && prepared.rows > read_budget::PROBE_UNIT_ROWS
+                        && state
+                            .scan_budget
+                            .should_cut_probe(prepared.estimate, prepared.rows)
+                    {
+                        let head_rows = (read_budget::PROBE_UNIT_ROWS as usize)
+                            .min(slice.num_rows() - 1)
+                            .max(1);
+                        let tail = slice.slice(head_rows, slice.num_rows() - head_rows);
+                        state.pending_rows += tail.num_rows();
+                        state.pending_input.push_front(tail);
+                        slice = slice.slice(0, head_rows);
+                        cut_live_probe = true;
+                        continue;
+                    }
+                }
                 let decoded_unique = state
                     .scan_budget
                     .decoded_expected(prepared.estimate, prepared.rows);
@@ -604,6 +631,14 @@ impl RowStreamRead {
                     state.pending_input.push_front(tail);
                     slice = slice.slice(0, head_rows);
                     continue;
+                }
+                if probe.is_some()
+                    && (cut_live_probe
+                        || state
+                            .scan_budget
+                            .should_cut_probe(prepared.estimate, prepared.rows))
+                {
+                    state.scan_budget.mark_probe_cut();
                 }
                 state.next_batch_index = batch_index.wrapping_add(1);
                 return Ok(Some((

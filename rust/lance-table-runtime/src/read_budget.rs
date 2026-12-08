@@ -532,10 +532,16 @@ impl ScanBudget {
     }
 
     /// Whether a reader's first unmeasured probe of `rows` loading `estimate`
-    /// should be cut down to [`PROBE_UNIT_ROWS`].
-    pub fn cuts_probe(&self, estimate: ReadEstimate, rows: u64) -> bool {
+    /// should be cut down to [`PROBE_UNIT_ROWS`], without consuming the
+    /// one-shot probe-cut flag.
+    pub fn should_cut_probe(&self, estimate: ReadEstimate, rows: u64) -> bool {
         let small = self.memory(estimate, rows) * WHOLE_PROBE_HEADROOM <= self.unit_bytes() as f64;
-        !small && !self.gate.probe_cut.swap(true, Ordering::Relaxed)
+        !small && !self.gate.probe_cut.load(Ordering::Relaxed)
+    }
+
+    /// Records that the reader has cut a live unmeasured probe unit.
+    pub fn mark_probe_cut(&self) {
+        self.gate.probe_cut.store(true, Ordering::Relaxed);
     }
 
     /// Lets the caller's unit through to be measured, or waits until the scan
