@@ -552,7 +552,16 @@ impl GcpCredentialVendor {
             })?
             .to_string();
 
-        let prefix = url.path().trim_start_matches('/').to_string();
+        // The URL path is percent-encoded, while the access boundary matches
+        // raw object names. Decode it the same way lance-io maps a URI to an
+        // object path.
+        let prefix = object_store::path::Path::from_url_path(url.path())
+            .map_err(|err| {
+                lance_core::Error::from(NamespaceError::InvalidInput {
+                    message: format!("GCS URI '{}' has an invalid path: {}", uri, err),
+                })
+            })?
+            .to_string();
 
         Ok((bucket, prefix))
     }
@@ -1184,6 +1193,21 @@ OdQGUgjzRG0WEXA7DLt8T3TyhC8ZQD/uMpSPjVKVjA5cOwYM82X7tqCMC3Yy7CxP
             GcpCredentialVendor::parse_gcs_uri("gs://my-bucket").expect("should parse");
         assert_eq!(bucket, "my-bucket");
         assert_eq!(prefix, "");
+    }
+
+    /// The access boundary must match the object names lance reads, which are
+    /// the decoded URL path.
+    #[test]
+    fn test_parse_gcs_uri_decodes_the_path() {
+        let (bucket, prefix) =
+            GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/my data/表/t.lance")
+                .expect("should parse");
+        assert_eq!(bucket, "my-bucket");
+        assert_eq!(prefix, "my data/表/t.lance");
+
+        let (_, prefix) = GcpCredentialVendor::parse_gcs_uri("gs://my-bucket/my%20data/t.lance")
+            .expect("should parse");
+        assert_eq!(prefix, "my data/t.lance");
     }
 
     #[test]

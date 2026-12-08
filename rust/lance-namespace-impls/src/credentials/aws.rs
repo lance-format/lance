@@ -216,7 +216,15 @@ impl AwsCredentialVendor {
             })?
             .to_string();
 
-        let prefix = url.path().trim_start_matches('/').to_string();
+        // The URL path is percent-encoded, while the policy names raw object
+        // keys. Decode it the same way lance-io maps a URI to an object path.
+        let prefix = object_store::path::Path::from_url_path(url.path())
+            .map_err(|err| {
+                lance_core::Error::from(NamespaceError::InvalidInput {
+                    message: format!("S3 URI '{}' has an invalid path: {}", uri, err),
+                })
+            })?
+            .to_string();
 
         Ok((bucket, prefix))
     }
@@ -675,6 +683,27 @@ mod tests {
             AwsCredentialVendor::parse_s3_uri("s3://my-bucket").expect("should parse");
         assert_eq!(bucket, "my-bucket");
         assert_eq!(prefix, "");
+    }
+
+    /// The policy must name the object keys lance reads, which are the decoded
+    /// URL path: `s3://bucket/my data/t.lance` stores keys under `my data/`.
+    #[test]
+    fn test_parse_s3_uri_decodes_the_path() {
+        let (bucket, prefix) =
+            AwsCredentialVendor::parse_s3_uri("s3://my-bucket/my data/表/t.lance")
+                .expect("should parse");
+        assert_eq!(bucket, "my-bucket");
+        assert_eq!(prefix, "my data/表/t.lance");
+
+        let (_, prefix) = AwsCredentialVendor::parse_s3_uri("s3://my-bucket/my%20data/t.lance")
+            .expect("should parse");
+        assert_eq!(prefix, "my data/t.lance");
+
+        let policy = AwsCredentialVendor::build_policy(&bucket, &prefix, VendedPermission::Read);
+        assert!(
+            policy.contains("arn:aws:s3:::my-bucket/my data/t.lance/*"),
+            "unexpected policy: {policy}"
+        );
     }
 
     #[test]
