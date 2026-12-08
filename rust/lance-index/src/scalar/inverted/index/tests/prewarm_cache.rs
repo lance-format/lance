@@ -2285,14 +2285,13 @@ async fn test_prewarm_same_df_high_tf_skew_preserves_positions_and_boundaries(
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 enum DirectPrepareMode {
     PassThrough,
     ReturnNone,
     ReturnErr,
 }
 
-#[derive(Debug)]
 struct DirectPrepareTestReader {
     inner: Arc<dyn IndexReader>,
     mode: DirectPrepareMode,
