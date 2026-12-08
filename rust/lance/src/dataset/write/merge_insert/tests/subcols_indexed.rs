@@ -1259,6 +1259,113 @@ async fn test_partial_update_if_on_omitted_columns_matches_with_and_without_inde
     assert_eq!(rows, expected);
 }
 
+/// Rows `id` 0..6 with `x` (`Int64`), a struct `s` of `q` (`Int8`) and `b =
+/// "b{id}"`, two rows per fragment and a BTree index on `id`, written to
+/// `uri`. `q` holds -56, which `100 + 100` wraps to as `Int8`, and 1, which
+/// `x + 128` equals on that row.
+async fn int8_struct_dataset(uri: &str) -> Dataset {
+    let q = arrow_array::Int8Array::from(vec![0, -56, 44, 1, 4, 5]);
+    let s = StructArray::new(
+        vec![Field::new("q", DataType::Int8, true)].into(),
+        vec![Arc::new(q)],
+        None,
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("x", DataType::Int64, true),
+            Field::new("s", s.data_type().clone(), true),
+            Field::new("b", DataType::Utf8, true),
+        ])),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..6)),
+            Arc::new(Int64Array::from(vec![0, 0, 0, -127, 0, 0])),
+            Arc::new(s),
+            Arc::new(StringArray::from_iter_values(
+                (0..6).map(|id| format!("b{id}")),
+            )),
+        ],
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    ds
+}
+
+/// `(id, b)` for every row of the dataset at `uri`, opened afresh, sorted by `id`.
+async fn reopened_id_b_rows(uri: &str) -> Vec<(i64, String)> {
+    let batch = Dataset::open(uri)
+        .await
+        .unwrap()
+        .scan()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let b = batch["b"].as_string::<i32>();
+    let mut rows = (0..batch.num_rows())
+        .map(|i| (ids.value(i), b.value(i).to_string()))
+        .collect::<Vec<_>>();
+    rows.sort();
+    rows
+}
+
+/// A compound item of a membership list on an `Int8` struct field keeps
+/// numeric promotion, as in a plain filter: `100 + 100` is 200 rather than
+/// `Int8`'s wrapped -56, and `x + 128` adds as `Int64` instead of failing to
+/// narrow 128. The merge reads `s` through the `target` struct with and without
+/// the index, and only the matching row is committed.
+#[rstest::rstest]
+#[case::constant_sum("target.s.q IN (100 + 100, 44)", 2)]
+#[case::column_sum("target.s.q IN (target.x + 128)", 3)]
+#[case::unqualified_column("target.s.q IN (x + 128)", 3)]
+#[case::not_in("target.s.q NOT IN (target.x + 128, -56, 4)", 2)]
+#[tokio::test]
+async fn test_partial_update_if_in_list_compound_items_on_int8_field(
+    #[case] condition: &str,
+    #[case] updated: i64,
+    #[values(false, true)] use_index: bool,
+) {
+    let dir = TempStrDir::default();
+    let ds = int8_struct_dataset(dir.as_str()).await;
+    let (_, stats) = merge_on_id(
+        &ds,
+        partial_source(vec![1, 2, 3, 4, 9]),
+        condition,
+        false,
+        MergeInsertWriteMode::Auto,
+        use_index,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stats.num_updated_rows, 1, "{condition}");
+    let expected = (0..6)
+        .map(|id| {
+            let prefix = if id == updated { "B" } else { "b" };
+            (id, format!("{prefix}{id}"))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(reopened_id_b_rows(dir.as_str()).await, expected);
+}
+
 /// An unqualified column that both the source and the target carry is
 /// ambiguous inside a function argument as it is outside one, and the error
 /// says how to qualify it.
