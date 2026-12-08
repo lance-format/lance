@@ -1520,7 +1520,7 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 #[case::changed_by_the_named_commit(
     "k",
     Some(
-        "Commit conflict with concurrent commits (versions 2–3) in this operation: config key 'k' changed. Retry the operation."
+        "Commit conflict with concurrent commits (versions 2–3) in this UpdateConfig: config key 'k' changed. Retry the operation."
     )
 )]
 #[case::changed_by_nobody("j", None)]
