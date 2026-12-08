@@ -12,14 +12,13 @@ use goosefs_sdk as _;
 use opendal_service_goosefs as _;
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 /// Default GooseFS Master gRPC port.
 const DEFAULT_GOOSEFS_PORT: u16 = 9200;
@@ -481,16 +480,13 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
         let operator = Operator::from_iter::<GooseFs>(config_map).map_err(|e| {
             Error::invalid_input(format!("Failed to create GooseFS operator: {:?}", e))
         })?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        // Wrap as object_store::ObjectStore via OpendalStore bridge
-        let opendal_store = Arc::new(OpendalStore::new(operator));
+        let opendal_store = finish_opendal_store(operator, storage_options.client_max_retries());
 
         Ok(ObjectStore {
             scheme: "goosefs".to_string(),
-            inner: opendal_store,
+            inner: Arc::new(opendal_store),
             external_blob_inner: None,
-            direct_local_io: false,
+            mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
             local_fsync: false,
@@ -498,7 +494,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(false),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count: storage_options.download_retry_count(),
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
@@ -506,6 +502,7 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            commit_handler_type: None,
         })
     }
 

@@ -6,6 +6,7 @@ use std::sync::Arc;
 use datafusion::physical_plan::SendableRecordBatchStream;
 use lance_index::frag_reuse::CompactFragReuseIndexHandle;
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::pb::{JsonIndexDetails, JsonTargetDataType};
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::ngram::NGramIndex;
@@ -13,7 +14,8 @@ use lance_index::scalar::{
     BuiltinIndexType, CreatedIndex, IndexStore, OldIndexDataFilter, RowIdRemapper,
     ScalarIndexParams,
 };
-use lance_table::format::IndexMetadata;
+use lance_table::format::{IndexDetailsType, IndexMetadata};
+use prost::Message;
 use uuid::Uuid;
 
 use super::segment_merge::SegmentMerge;
@@ -42,6 +44,9 @@ pub(in crate::index) async fn merge_segments(
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "NGram", &segments)?;
     let field_path = merge.field_path();
+    let json_details = segments[0].index_details.as_deref().filter(|details| {
+        IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
+    });
 
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
     let has_retired_coverage = merge.segments().iter().any(|segment| {
@@ -71,13 +76,34 @@ pub(in crate::index) async fn merge_segments(
             .remap_fragment_bitmap(&mut fragment_bitmap)?;
         fragment_bitmap &= dataset.table_state.fragment_bitmap.as_ref();
         let new_uuid = Uuid::new_v4();
+        let params = if let Some(details) = json_details {
+            let details = JsonIndexDetails::decode(details.value.as_slice())?;
+            // NGram has no persisted training parameters. JSON strings
+            // train it as Utf8, including wrappers that predate the type field.
+            if !matches!(
+                JsonTargetDataType::try_from(details.target_data_type),
+                Ok(JsonTargetDataType::Unspecified | JsonTargetDataType::Utf8)
+            ) {
+                return Err(Error::invalid_input(format!(
+                    "Cannot rebuild JSON NGram segment {} for path '{}': unexpected target type {}",
+                    segments[0].uuid, details.path, details.target_data_type,
+                )));
+            }
+            ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+                "path": details.path,
+                "target_index_type": "ngram",
+                "target_data_type": "Utf8",
+            }))
+        } else {
+            ScalarIndexParams::for_builtin(BuiltinIndexType::NGram)
+        };
         (
             new_uuid,
             super::build_scalar_index(
                 dataset,
                 field_path,
                 new_uuid,
-                &ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+                &params,
                 true,
                 Some(fragment_bitmap.iter().collect()),
                 None,
@@ -94,8 +120,18 @@ pub(in crate::index) async fn merge_segments(
         let (fragment_bitmap, old_data_filters) =
             merge.per_segment_filters(dataset, staged, true).await?;
         let (new_uuid, new_store) = merge.new_store(dataset)?;
-        (
-            new_uuid,
+        let created = if json_details.is_some() {
+            super::json::open_and_merge_segments(
+                dataset,
+                field_path,
+                merge.segments(),
+                None,
+                &new_store,
+                &old_data_filters,
+                staged,
+            )
+            .await?
+        } else {
             open_and_merge_segments(
                 dataset,
                 merge.segments(),
@@ -104,10 +140,9 @@ pub(in crate::index) async fn merge_segments(
                 &old_data_filters,
                 staged,
             )
-            .await?,
-            merge.dataset_version(),
-            fragment_bitmap,
-        )
+            .await?
+        };
+        (new_uuid, created, merge.dataset_version(), fragment_bitmap)
     };
 
     Ok(merge.build_metadata(new_uuid, dataset_version, fragment_bitmap, created_index))

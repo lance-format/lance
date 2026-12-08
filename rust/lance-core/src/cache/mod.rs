@@ -53,6 +53,7 @@ mod diagnostics;
 mod entry_io;
 mod key;
 mod moka;
+mod prewarm;
 mod priority;
 mod quick;
 pub use priority::PriorityEntries;
@@ -74,6 +75,8 @@ pub use diagnostics::{
 pub use entry_io::{CacheEntryReader, CacheEntryWriter};
 pub use key::{CACHE_KEY_FORMAT, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder};
 pub use moka::{MokaCacheBackend, MokaCacheBackendBuilder};
+pub use prewarm::{CacheEntryOwner, CachePrewarmPolicy, IndexFileRegistration};
+use prewarm::{PREWARM, ScopedPrewarm};
 pub use quick::{QuickCacheBackend, QuickCacheShardPolicy, recommended_cache_shards};
 pub use registry::{BackendBuildFn, BackendConfig, build_from_config, register_backend};
 #[cfg(feature = "metrics")]
@@ -310,6 +313,7 @@ struct CacheState {
     misses: AtomicU64,
     hits_at_clear: AtomicU64,
     misses_at_clear: AtomicU64,
+    clear_epoch: AtomicU64,
     native_hits: std::sync::atomic::AtomicU64,
     native_misses: std::sync::atomic::AtomicU64,
     activity: diagnostics::ActivityCounters,
@@ -331,6 +335,7 @@ impl CacheState {
             misses: AtomicU64::new(0),
             hits_at_clear: AtomicU64::new(0),
             misses_at_clear: AtomicU64::new(0),
+            clear_epoch: AtomicU64::new(0),
             native_hits: std::sync::atomic::AtomicU64::new(0),
             native_misses: std::sync::atomic::AtomicU64::new(0),
             activity: Default::default(),
@@ -504,6 +509,8 @@ pub struct LanceCache {
     state: Arc<CacheState>,
     namespace: key::CacheNamespace,
     origin: CacheLoadOrigin,
+    owner: Option<CacheEntryOwner>,
+    index_file: Option<Arc<IndexFileRegistration>>,
 }
 
 impl std::fmt::Debug for LanceCache {
@@ -538,7 +545,39 @@ impl DeepSizeOf for LanceCache {
     }
 }
 
+tokio::task_local! {
+    static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
+}
+
 impl LanceCache {
+    /// Reuse existing hits and load misses without admitting new entries to this backend.
+    /// The operation must await its cache work in the current task.
+    pub async fn without_admission<T>(&self, operation: impl Future<Output = T>) -> T {
+        NON_ADMITTING_CACHE
+            .scope(self.state.backend.clone(), operation)
+            .await
+    }
+
+    /// During scoped prewarm, read dependencies without admitting them to the
+    /// index cache. Ordinary readers retain their normal admission behavior.
+    #[doc(hidden)]
+    pub async fn without_admission_during_prewarm<T>(
+        &self,
+        operation: impl Future<Output = T>,
+    ) -> T {
+        if ScopedPrewarm::current(&self.state.backend).is_some() {
+            self.without_admission(operation).await
+        } else {
+            operation.await
+        }
+    }
+
+    fn admission_disabled(&self) -> bool {
+        NON_ADMITTING_CACHE
+            .try_with(|backend| Arc::ptr_eq(backend, &self.state.backend))
+            .unwrap_or(false)
+    }
+
     /// Prepare a typed key for repeated operations in this cache namespace.
     ///
     /// This avoids recomputing its digest on each read without retaining the
@@ -586,6 +625,8 @@ impl LanceCache {
             state: Arc::new(CacheState::new(backend, cache_kind)),
             namespace: key::CacheNamespace::root(),
             origin: CacheLoadOrigin::Demand,
+            owner: None,
+            index_file: None,
         }
     }
 
@@ -603,6 +644,8 @@ impl LanceCache {
             state: self.state.clone(),
             namespace: self.namespace.child(prefix),
             origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         }
     }
 
@@ -623,6 +666,162 @@ impl LanceCache {
             state: self.state.clone(),
             namespace: self.namespace,
             origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
+        }
+    }
+
+    /// Tag future admissions in this namespace with the index segment owner.
+    pub fn with_index_owner(&self, owner: CacheEntryOwner) -> Self {
+        Self {
+            owner: Some(owner),
+            ..self.clone()
+        }
+    }
+
+    /// Tag admissions for one physical index file without changing the cache
+    /// namespace. A shallow-clone reference passes no owner, protecting its
+    /// file's resident entries when the clone opens it in the same cache.
+    #[doc(hidden)]
+    pub fn with_index_file_owner(
+        mut self,
+        store_prefix: &str,
+        file_path: &str,
+        owner: Option<CacheEntryOwner>,
+    ) -> Self {
+        let key = self
+            .with_key_prefix(store_prefix)
+            .with_key_prefix(file_path)
+            .index_collection("physical-index-file");
+        self.index_file = self
+            .state
+            .backend
+            .register_index_file(key, owner.map(|owner| owner.collection));
+        self.owner = owner.filter(|_| self.index_file.is_some());
+        self
+    }
+
+    /// Derive an opaque identity for a logical index in this namespace.
+    pub fn index_collection(&self, index_name: &str) -> InternalCacheKey {
+        KeyBuilder::new(
+            self.namespace.child(index_name),
+            "IndexCacheCollection",
+            CacheKeySchema::new("lance.index.cache-collection", 1),
+        )
+        .finish()
+    }
+
+    /// Whether this cache supports limiting eviction during explicit prewarm.
+    pub fn supports_scoped_prewarm(&self) -> bool {
+        self.state.backend.supports_scoped_prewarm()
+    }
+
+    /// Apply a scoped admission policy to a prewarm future and verify its
+    /// observed entries before returning. The prewarm must await its loaders
+    /// within this future so they run under the same admission policy.
+    pub async fn with_scoped_prewarm<T>(
+        &self,
+        policy: CachePrewarmPolicy,
+        warm: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let scope = Arc::new(ScopedPrewarm::new(self.state.backend.clone(), policy));
+        let result = PREWARM.scope(scope.clone(), warm).await;
+        scope.check_error()?;
+        let result = result?;
+        scope.verify().await?;
+        Ok(result)
+    }
+
+    fn operation_context(&self, type_name: &'static str) -> CacheOperationContext {
+        let mut context = CacheOperationContext::new(type_name, self.origin);
+        context.owner = self.owner;
+        context.index_file = self.index_file.as_ref().map(|file| file.key);
+        context
+    }
+
+    async fn insert_entry(
+        &self,
+        key: &InternalCacheKey,
+        value: CacheEntry,
+        size: usize,
+        codec: Option<CacheCodec>,
+        type_name: &'static str,
+    ) -> bool {
+        if self.admission_disabled() {
+            return false;
+        }
+        let context = self.operation_context(type_name);
+        if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
+            if scope.check_error().is_err() {
+                return false;
+            }
+            match self
+                .state
+                .backend
+                .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                .await
+            {
+                Ok(_) => scope.record_resident(*key),
+                Err(error) => {
+                    scope.record_error(error);
+                    return false;
+                }
+            }
+        } else {
+            self.state
+                .backend
+                .insert_with_context(key, value, size, codec, context)
+                .await;
+        }
+        true
+    }
+
+    async fn load_entry(
+        &self,
+        key: &InternalCacheKey,
+        typed_loader: CacheLoader<'_>,
+        codec: Option<CacheCodec>,
+        type_name: &'static str,
+    ) -> Result<(CacheEntry, CacheLoadOutcome)> {
+        if self.admission_disabled() {
+            return match self.state.backend.get_resident(key).await {
+                Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
+                None => typed_loader
+                    .await
+                    .map(|(value, _)| (value, CacheLoadOutcome::Loaded)),
+            };
+        }
+        let context = self.operation_context(type_name);
+        if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
+            scope.check_error()?;
+            let result = if let Some(value) = self.state.backend.get_resident(key).await {
+                Ok((value, CacheLoadOutcome::ResidentHit))
+            } else {
+                let (value, size) = typed_loader.await?;
+                self.state
+                    .backend
+                    .admit_prewarm(key, value, size, codec, context, &scope.policy)
+                    .await
+                    .map(|value| (value, CacheLoadOutcome::Loaded))
+            };
+            if result.is_ok() {
+                scope.record_resident(*key);
+            }
+            result
+        } else {
+            self.state
+                .backend
+                .get_or_insert_with_context_outcome(key, typed_loader, codec, context)
+                .await
+        }
+    }
+
+    fn record_prewarm_hit(&self, key: InternalCacheKey, resident: bool) {
+        if resident
+            && let Some(scope) = ScopedPrewarm::current(&self.state.backend)
+            && !self.admission_disabled()
+        {
+            scope.record_resident(key);
         }
     }
 
@@ -683,12 +882,30 @@ impl LanceCache {
 
     pub async fn clear(&self) {
         self.state.backend.clear().await;
+        self.state.clear_epoch.fetch_add(1, Ordering::AcqRel);
         // Reset the legacy view using watermarks so hot lookups still need
         // only one atomic increment for both lifetime and resettable stats.
         self.state.record_clear(
             self.state.hits.load(Ordering::Relaxed),
             self.state.misses.load(Ordering::Relaxed),
         );
+    }
+
+    /// Monotonic epoch incremented each time [`clear`](Self::clear) is called
+    /// on this wrapper (or any of its clones / child namespaces).
+    pub fn wrapper_clear_epoch(&self) -> u64 {
+        self.state.clear_epoch.load(Ordering::Acquire)
+    }
+
+    /// Underlying backend clear epoch, if the backend tracks clears across
+    /// distinct wrappers sharing the same backend.
+    pub fn backend_clear_epoch(&self) -> Option<u64> {
+        self.state.backend.clear_epoch()
+    }
+
+    /// Combined `(wrapper_clear_epoch, backend_clear_epoch)` snapshot.
+    pub fn clear_epoch(&self) -> (u64, Option<u64>) {
+        (self.wrapper_clear_epoch(), self.backend_clear_epoch())
     }
 
     /// Cheap lifetime diagnostics, shared with clones and child namespaces.
@@ -768,16 +985,18 @@ impl LanceCache {
         };
         let size = self.state.entry_size(metadata.as_ref());
         let key = self.sized_key(cache_key);
-        self.state
-            .backend
-            .insert_with_context(
+        if !self
+            .insert_entry(
                 &key,
                 metadata,
                 size,
                 cache_key.codec_for_key(),
-                CacheOperationContext::new(K::stable_type_id(), self.origin),
+                K::stable_type_id(),
             )
-            .await;
+            .await
+        {
+            return;
+        }
         if let Some(by_type) = by_type {
             self.state.record_warm_insert(by_type, self.origin, size);
         }
@@ -793,13 +1012,16 @@ impl LanceCache {
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(cache_key);
         let entry = self.state.backend.get_resident(&key).await;
+        self.record_prewarm_hit(key, entry.is_some());
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
 
     /// Report whether an entry is resident without counting as an access.
     pub async fn peek_resident_with_key<K: CacheKey>(&self, cache_key: &K) -> bool {
         let key = self.sized_key(cache_key);
-        self.state.backend.peek_resident(&key).await
+        let resident = self.state.backend.peek_resident(&key).await;
+        self.record_prewarm_hit(key, resident);
+        resident
     }
 
     /// Predict which tier would serve a read of the entry, without reading it
@@ -865,6 +1087,29 @@ impl LanceCache {
         self.lookup_result(entry, by_type, K::stable_type_id(), false)
     }
 
+    /// Synchronous fast-path lookup for an in-memory cache hit.
+    ///
+    /// Returns `Some(value)` only when the backend resolves the entry immediately
+    /// without async I/O. Returns `None` on a miss or when the backend requires an
+    /// async lookup, without recording miss metrics so callers can fall through to
+    /// the async load path.
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        let key = self.sized_key(cache_key);
+        let codec = cache_key.codec_for_key();
+        let ImmediateCacheRead::Ready(Some(entry)) = self.state.backend.get_immediate(&key, codec)
+        else {
+            return None;
+        };
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        self.record_prewarm_hit(key, true);
+        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+    }
+
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
     where
         K: CacheKey,
@@ -884,6 +1129,7 @@ impl LanceCache {
                     .await
             }
         };
+        self.record_prewarm_hit(key, entry.is_some());
         self.lookup_result(entry, by_type, K::stable_type_id(), true)
     }
 
@@ -994,19 +1240,17 @@ impl LanceCache {
             Ok((value as CacheEntry, size))
         });
 
-        let (entry, outcome) = self
-            .state
-            .backend
-            .get_or_insert_with_context_outcome(
+        let loaded = self
+            .load_entry(
                 &key,
                 typed_loader,
                 cache_key.codec_for_key(),
-                CacheOperationContext::new(K::stable_type_id(), self.origin),
+                K::stable_type_id(),
             )
-            .await
-            .inspect_err(|_| {
-                self.state.record_lookup_error(by_type, "load", self.origin);
-            })?;
+            .await;
+        let (entry, outcome) = loaded.inspect_err(|_| {
+            self.state.record_lookup_error(by_type, "load", self.origin);
+        })?;
         let entry = entry.downcast::<K::ValueType>().map_err(|_| {
             self.state.record_miss(by_type);
             self.state.record_type_mismatch(by_type, self.origin);
@@ -1069,16 +1313,12 @@ impl LanceCache {
         let metadata = Arc::new(metadata);
         let size = self.state.entry_size(metadata.as_ref());
         let key = self.unsized_key(cache_key);
-        self.state
-            .backend
-            .insert_with_context(
-                &key,
-                metadata,
-                size,
-                None,
-                CacheOperationContext::new(K::stable_type_id(), self.origin),
-            )
-            .await;
+        if !self
+            .insert_entry(&key, metadata, size, None, K::stable_type_id())
+            .await
+        {
+            return;
+        }
         if let Some(by_type) = by_type {
             self.state.record_warm_insert(by_type, self.origin, size);
         }
@@ -1142,14 +1382,7 @@ impl LanceCache {
         });
 
         let (entry, outcome) = self
-            .state
-            .backend
-            .get_or_insert_with_context_outcome(
-                &key,
-                typed_loader,
-                None,
-                CacheOperationContext::new(K::stable_type_id(), self.origin),
-            )
+            .load_entry(&key, typed_loader, None, K::stable_type_id())
             .await
             .inspect_err(|_| {
                 self.state.record_lookup_error(by_type, "load", self.origin);
@@ -1192,6 +1425,7 @@ impl LanceCache {
             self.state.record_miss(by_type);
             return None;
         };
+        self.record_prewarm_hit(key, true);
         match entry.downcast::<Arc<K::ValueType>>() {
             Ok(value) => {
                 self.state.record_hit(by_type);
@@ -1240,6 +1474,8 @@ pub struct WeakLanceCache {
     state: Weak<CacheState>,
     namespace: key::CacheNamespace,
     origin: CacheLoadOrigin,
+    owner: Option<CacheEntryOwner>,
+    index_file: Option<Arc<IndexFileRegistration>>,
 }
 
 impl WeakLanceCache {
@@ -1256,6 +1492,8 @@ impl WeakLanceCache {
             state: Arc::downgrade(&cache.state),
             namespace: cache.namespace,
             origin: cache.origin,
+            owner: cache.owner,
+            index_file: cache.index_file.clone(),
         }
     }
 
@@ -1264,6 +1502,8 @@ impl WeakLanceCache {
             state: self.state.clone(),
             namespace: self.namespace.child(prefix),
             origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         }
     }
 
@@ -1280,6 +1520,8 @@ impl WeakLanceCache {
             state: self.state.clone(),
             namespace: self.namespace,
             origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         }
     }
 
@@ -1362,6 +1604,28 @@ impl WeakLanceCache {
     /// reports one.
     pub fn capacity_bytes(&self) -> Option<usize> {
         self.upgrade()?.capacity_bytes()
+    }
+
+    /// Whether the cache is live and can retain entries. A backend with
+    /// unreported capacity is treated as enabled.
+    ///
+    /// ```
+    /// use lance_core::cache::{LanceCache, WeakLanceCache};
+    /// let cache = LanceCache::with_capacity(4096);
+    /// assert!(WeakLanceCache::from(&cache).is_enabled());
+    /// assert!(!WeakLanceCache::from(&LanceCache::no_cache()).is_enabled());
+    /// ```
+    pub fn is_enabled(&self) -> bool {
+        self.upgrade()
+            .is_some_and(|cache| cache.capacity_bytes() != Some(0))
+    }
+
+    pub fn try_get_immediate_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.upgrade()?.try_get_immediate_with_key(cache_key)
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -1472,6 +1736,8 @@ impl WeakLanceCache {
             state: self.state.upgrade()?,
             namespace: self.namespace,
             origin: self.origin,
+            owner: self.owner,
+            index_file: self.index_file.clone(),
         })
     }
 }
@@ -3248,5 +3514,36 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(value.as_slice(), &[7]);
+    }
+
+    #[tokio::test]
+    async fn clear_epoch_tracks_builtin_shared_and_custom_backends() {
+        for backend in [
+            Arc::new(MokaCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(MokaCacheBackend::no_cache()) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(4096)) as Arc<dyn CacheBackend>,
+            Arc::new(QuickCacheBackend::with_capacity(0)) as Arc<dyn CacheBackend>,
+        ] {
+            let wrapper_a = LanceCache::with_backend(backend.clone());
+            let wrapper_b = LanceCache::with_backend(backend.clone());
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(0));
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(0));
+
+            wrapper_b.clear().await;
+            assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+            assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+            assert_eq!(wrapper_b.backend_clear_epoch(), Some(1));
+            assert_eq!(wrapper_a.backend_clear_epoch(), Some(1));
+        }
+
+        let custom: Arc<dyn CacheBackend> = Arc::new(HashMapBackend::default());
+        let wrapper_a = LanceCache::with_backend(custom.clone());
+        let wrapper_b = LanceCache::with_backend(custom);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
+        wrapper_b.clear().await;
+        assert_eq!(wrapper_b.wrapper_clear_epoch(), 1);
+        assert_eq!(wrapper_a.wrapper_clear_epoch(), 0);
+        assert_eq!(wrapper_a.backend_clear_epoch(), None);
     }
 }

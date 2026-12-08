@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::job::fragment_update_session_context;
-use super::{MAX_FRAGMENT_UPDATE_BATCH_BYTES, analysis};
+use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, PatchedFragments};
 use crate::dataset::rowids::load_spilled_row_lineage;
 use crate::dataset::utils::SchemaAdapter;
@@ -210,7 +210,7 @@ impl MergeInsertJob {
                         .map(|c| {
                             Arc::new(HardCapBatchSizeExec::new(
                                 c.clone(),
-                                MAX_FRAGMENT_UPDATE_BATCH_BYTES,
+                                MergeInsertBudget::MAX_BATCH_BYTES,
                             )) as Arc<dyn ExecutionPlan>
                         })
                         .collect();
@@ -573,11 +573,30 @@ impl MergeInsertJob {
                 let reader = RecordBatchIterator::new(batches, write_schema.clone());
                 let stream = reader_to_stream(Box::new(reader));
 
-                let write_schema = dataset.schema().project_by_schema(
-                    write_schema.as_ref(),
-                    OnMissing::Error,
-                    OnTypeMismatch::Error,
-                )?;
+                let write_schema = dataset
+                    .schema()
+                    .project_by_schema(
+                        write_schema.as_ref(),
+                        OnMissing::Error,
+                        OnTypeMismatch::Error,
+                    )
+                    .or_else(|error| {
+                        if !versions::writes_blob_v2(write_version) {
+                            return Err(error);
+                        }
+                        // Promote Blob items for projection while retaining the
+                        // target's list tags and field IDs. The Blob v2 writer
+                        // converts the original byte arrays.
+                        let source =
+                            lance_core::datatypes::Schema::try_from(write_schema.as_ref())?;
+                        let (source, target) =
+                            lance_table_runtime::write::blob_write_comparison_schemas(
+                                &source,
+                                dataset.schema(),
+                                write_version,
+                            )?;
+                        target.project_by_schema(&source, OnMissing::Error, OnTypeMismatch::Error)
+                    })?;
 
                 let (fragments, _) = if let Some(scope) = diagnostics {
                     write_fragments_internal_impl(

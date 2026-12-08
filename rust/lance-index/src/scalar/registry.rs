@@ -38,6 +38,19 @@ pub const VALUE_COLUMN_NAME: &str = "value";
 pub trait TrainingRequest: std::any::Any + Send + Sync {
     fn as_any(&self) -> &dyn std::any::Any;
     fn criteria(&self) -> &TrainingCriteria;
+
+    /// Tell the request whether the dataset it will train over uses stable
+    /// row ids.
+    ///
+    /// Every builtin type now trains on physical row addresses regardless, so
+    /// most plugins ignore this. It matters only where the *stored layout*
+    /// differs between the two cases -- an FTS segment names its document
+    /// identity column `_rowaddr` when it keeps its row-address-domain
+    /// version, and `_rowid` when it will be relabelled to a legacy version
+    /// for older readers, which only happens without stable row ids.
+    ///
+    /// Called before training; the default does nothing.
+    fn set_stable_row_ids(&mut self, _stable_row_ids: bool) {}
 }
 
 /// A default training request impl for indexes that don't need any parameters
@@ -228,6 +241,11 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         IndexOrderingCapability::Unordered
     }
 
+    /// Whether this plugin can return fragment candidates without scanning data.
+    fn supports_fragment_pruning(&self) -> bool {
+        false
+    }
+
     /// The version of the index plugin
     ///
     /// We assume that indexes are not forwards compatible.  If an index was written with a
@@ -296,6 +314,14 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _index_details: &prost_types::Any,
         _index_version: u32,
     ) -> Option<QueryDomain> {
+        None
+    }
+
+    /// Whether the persisted format can supply a missing query domain.
+    /// `None` means the plugin does not declare a recovery capability, so
+    /// callers may attempt recovery but cannot infer coverage from metadata.
+    /// A positive declaration does not guarantee that the files are readable.
+    fn query_domain_recovery_support(&self, _index_details: &prost_types::Any) -> Option<bool> {
         None
     }
 
@@ -472,6 +498,22 @@ pub trait ScalarIndexPlugin: Send + Sync + std::fmt::Debug {
         _remapping: Option<Arc<dyn BatchRowIdRemapper>>,
     ) -> Result<Option<Arc<dyn ScalarIndex>>> {
         Ok(None)
+    }
+
+    /// Reconstruct cached state with the current store, batch row-ID remapper,
+    /// and live request cache handle.
+    ///
+    /// Defaults to [`Self::rebind_with_remapping`]. Plugins whose cached state
+    /// retains weak cache handles (such as FTS posting and document readers)
+    /// override this to rebind those handles to `cache` across session turnover.
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        _cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        self.rebind_with_remapping(index, index_store, remapping)
     }
 
     /// Open an index through the cache, awaiting `load` only on a miss.

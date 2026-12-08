@@ -302,6 +302,30 @@ impl std::ops::BitAnd<Self> for NullableIndexExprResult {
     }
 }
 
+impl std::ops::BitAnd<&Self> for NullableIndexExprResult {
+    type Output = Self;
+
+    /// # Panics (debug only)
+    /// If `self` and `rhs` are in different domains. Callers must reconcile
+    /// domains (see the module doc) before combining.
+    fn bitand(self, rhs: &Self) -> Self {
+        debug_assert_eq!(
+            self.domain, rhs.domain,
+            "combined NullableIndexExprResult masks with mismatched domains — \
+             caller must reconcile domains first"
+        );
+        if self.exact && rhs.exact {
+            return Self::exact(self.lower & &rhs.lower).with_domain(self.domain);
+        }
+        Self {
+            lower: self.lower & &rhs.lower,
+            upper: self.upper & &rhs.upper,
+            domain: self.domain,
+            exact: false,
+        }
+    }
+}
+
 impl std::ops::BitOr<Self> for NullableIndexExprResult {
     type Output = Self;
 
@@ -322,6 +346,30 @@ impl std::ops::BitOr<Self> for NullableIndexExprResult {
             upper: self.upper | rhs.upper,
             domain: self.domain,
             exact: self.exact && rhs.exact,
+        }
+    }
+}
+
+impl std::ops::BitOr<&Self> for NullableIndexExprResult {
+    type Output = Self;
+
+    /// # Panics (debug only)
+    /// If `self` and `rhs` are in different domains. Callers must reconcile
+    /// domains (see the module doc) before combining.
+    fn bitor(self, rhs: &Self) -> Self {
+        debug_assert_eq!(
+            self.domain, rhs.domain,
+            "combined NullableIndexExprResult masks with mismatched domains — \
+             caller must reconcile domains first"
+        );
+        if self.exact && rhs.exact {
+            return Self::exact(self.lower | &rhs.lower).with_domain(self.domain);
+        }
+        Self {
+            lower: self.lower | &rhs.lower,
+            upper: self.upper | &rhs.upper,
+            domain: self.domain,
+            exact: false,
         }
     }
 }
@@ -654,8 +702,25 @@ impl IndexExprResult {
 
         let first_col_name = batch.schema().field(0).name().clone();
         let index_result = if first_col_name == "lower" {
-            let lower = RowAddrMask::from_arrow(batch.column(0).as_binary())?;
-            let upper_col = batch.column(1).as_binary::<i32>();
+            let lower = batch.column(0).as_binary_opt::<i32>().ok_or_else(|| {
+                Error::invalid_input_source(
+                    format!(
+                        "Expected a Binary 'lower' column but found {}",
+                        batch.column(0).data_type()
+                    )
+                    .into(),
+                )
+            })?;
+            let lower = RowAddrMask::from_arrow(lower)?;
+            let upper_col = batch.column(1).as_binary_opt::<i32>().ok_or_else(|| {
+                Error::invalid_input_source(
+                    format!(
+                        "Expected a Binary 'upper' column but found {}",
+                        batch.column(1).data_type()
+                    )
+                    .into(),
+                )
+            })?;
             if upper_col.is_null(0) && upper_col.is_null(1) {
                 // Null upper column is the serialized form of an exact result.
                 Self::exact(lower)
@@ -669,11 +734,34 @@ impl IndexExprResult {
                 }
             }
         } else if first_col_name == "result" {
-            let row_addr_mask = RowAddrMask::from_arrow(batch.column(0).as_binary())?;
-            let match_type = batch
+            let result_col = batch.column(0).as_binary_opt::<i32>().ok_or_else(|| {
+                Error::invalid_input_source(
+                    format!(
+                        "Expected a Binary 'result' column but found {}",
+                        batch.column(0).data_type()
+                    )
+                    .into(),
+                )
+            })?;
+            let row_addr_mask = RowAddrMask::from_arrow(result_col)?;
+            let match_type_col = batch
                 .column(1)
-                .as_primitive::<arrow_array::types::UInt32Type>()
-                .values()[0];
+                .as_primitive_opt::<arrow_array::types::UInt32Type>()
+                .ok_or_else(|| {
+                    Error::invalid_input_source(
+                        format!(
+                            "Expected a UInt32 'discriminant' column but found {}",
+                            batch.column(1).data_type()
+                        )
+                        .into(),
+                    )
+                })?;
+            if match_type_col.is_null(0) {
+                return Err(Error::invalid_input_source(
+                    "the discriminant of a serialized index result must not be null".into(),
+                ));
+            }
+            let match_type = match_type_col.value(0);
             if match_type == 0 {
                 Self::exact(row_addr_mask)
             } else if match_type == 1 {
@@ -691,7 +779,20 @@ impl IndexExprResult {
             )));
         };
 
-        let frags_col = batch.column(2).as_binary::<i32>();
+        let frags_col = batch.column(2).as_binary_opt::<i32>().ok_or_else(|| {
+            Error::invalid_input_source(
+                format!(
+                    "Expected a Binary 'fragments_covered' column but found {}",
+                    batch.column(2).data_type()
+                )
+                .into(),
+            )
+        })?;
+        if frags_col.is_null(0) {
+            return Err(Error::invalid_input_source(
+                "the fragments_covered column of a serialized index result must not be null".into(),
+            ));
+        }
         let fragments = RoaringBitmap::deserialize_from(frags_col.value(0))?;
 
         Ok((index_result, fragments))
@@ -821,5 +922,157 @@ mod tests {
             panic!("ready transform must complete");
         };
         assert!(mapped.is_exact());
+    }
+
+    fn allow_with_nulls(rows: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
+        NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter(rows.iter().copied()),
+            RowAddrTreeMap::from_iter(nulls.iter().copied()),
+        ))
+    }
+
+    fn block_with_nulls(rows: &[u64], nulls: &[u64]) -> NullableRowAddrMask {
+        NullableRowAddrMask::BlockList(NullableRowAddrSet::new(
+            RowAddrTreeMap::from_iter(rows.iter().copied()),
+            RowAddrTreeMap::from_iter(nulls.iter().copied()),
+        ))
+    }
+
+    fn all_result_variants(with_nulls: bool) -> Vec<NullableIndexExprResult> {
+        // Include a NULL row present only in `nulls` (6) as well as one in both `selected` and `nulls` (5).
+        let nulls: &[u64] = if with_nulls { &[5, 6] } else { &[] };
+        let allow_lo = allow_with_nulls(&[1, 5], nulls);
+        let allow_hi = allow_with_nulls(&[1, 2, 5], nulls);
+        let block_lo = block_with_nulls(&[2, 3, 5], nulls);
+        let block_hi = block_with_nulls(&[3, 5], nulls);
+
+        vec![
+            NullableIndexExprResult::exact(allow_lo.clone()),
+            NullableIndexExprResult::at_most(allow_hi.clone()),
+            NullableIndexExprResult::at_least(allow_lo.clone()),
+            NullableIndexExprResult::new(allow_lo, allow_hi),
+            NullableIndexExprResult::exact(block_hi.clone()),
+            NullableIndexExprResult::at_most(block_hi.clone()),
+            NullableIndexExprResult::at_least(block_lo.clone()),
+            NullableIndexExprResult::new(block_lo, block_hi),
+        ]
+    }
+
+    #[test]
+    fn nullable_index_expr_result_borrowed_ops_match_owned_across_all_shapes() {
+        let base_variants = [all_result_variants(false), all_result_variants(true)].concat();
+
+        for domain in [MaskDomain::RowAddress, MaskDomain::RowId] {
+            let variants: Vec<_> = base_variants
+                .iter()
+                .cloned()
+                .map(|v| v.with_domain(domain))
+                .collect();
+            for lhs in &variants {
+                for rhs in &variants {
+                    let owned_and = lhs.clone() & rhs.clone();
+                    let borrowed_and = lhs.clone() & rhs;
+                    assert_eq!(borrowed_and.domain, owned_and.domain);
+                    assert_eq!(borrowed_and.domain, domain);
+                    assert_eq!(borrowed_and.lower, owned_and.lower);
+                    assert_eq!(borrowed_and.upper, owned_and.upper);
+                    assert_eq!(borrowed_and.is_exact(), owned_and.is_exact());
+                    assert_eq!(borrowed_and.is_exact(), lhs.is_exact() && rhs.is_exact());
+                    if borrowed_and.is_exact() {
+                        assert_eq!(borrowed_and.lower, borrowed_and.upper);
+                    }
+
+                    let owned_or = lhs.clone() | rhs.clone();
+                    let borrowed_or = lhs.clone() | rhs;
+                    assert_eq!(borrowed_or.domain, owned_or.domain);
+                    assert_eq!(borrowed_or.domain, domain);
+                    assert_eq!(borrowed_or.lower, owned_or.lower);
+                    assert_eq!(borrowed_or.upper, owned_or.upper);
+                    assert_eq!(borrowed_or.is_exact(), owned_or.is_exact());
+                    assert_eq!(borrowed_or.is_exact(), lhs.is_exact() && rhs.is_exact());
+                    if borrowed_or.is_exact() {
+                        assert_eq!(borrowed_or.lower, borrowed_or.upper);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_round_trip_rejects_wrong_column_types() {
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1, 2]));
+        let result = IndexExprResult::exact(mask);
+        let fragments = RoaringBitmap::from_iter([0_u32]);
+
+        let batch = result
+            .serialize(&fragments, IndexExprResultWireFormat::TwoMask)
+            .unwrap();
+        let (decoded, covered) = IndexExprResult::deserialize(&batch).unwrap();
+        assert!(decoded.is_exact());
+        assert_eq!(covered, fragments);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("lower", DataType::Utf8, true),
+            Field::new("upper", DataType::Utf8, true),
+            Field::new("fragments_covered", DataType::Utf8, true),
+        ]));
+        let wrong_types = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::StringArray::from(vec!["a", "b"])),
+                Arc::new(arrow_array::StringArray::from(vec!["c", "d"])),
+                Arc::new(arrow_array::StringArray::from(vec!["e", "f"])),
+            ],
+        )
+        .unwrap();
+
+        let error = IndexExprResult::deserialize(&wrong_types).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("Binary 'lower' column"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn wire_round_trip_rejects_null_discriminant_and_fragments() {
+        let mask = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([1]));
+        let result = IndexExprResult::exact(mask);
+        let fragments = RoaringBitmap::from_iter([0_u32]);
+        let standard = result
+            .serialize(&fragments, IndexExprResultWireFormat::TwoMask)
+            .unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("result", DataType::Binary, true),
+            Field::new("discriminant", DataType::UInt32, true),
+            Field::new("fragments_covered", DataType::Binary, true),
+        ]));
+        let null_discriminant = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                standard.column(0).clone(),
+                Arc::new(UInt32Array::from(vec![None::<u32>, None])),
+                standard.column(2).clone(),
+            ],
+        )
+        .unwrap();
+        let error = IndexExprResult::deserialize(&null_discriminant).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("must not be null"), "{error}");
+
+        let null_fragments = RecordBatch::try_new(
+            schema,
+            vec![
+                standard.column(0).clone(),
+                Arc::new(UInt32Array::from(vec![0_u32, 0])),
+                Arc::new(arrow_array::BinaryArray::from(vec![None::<&[u8]>, None]))
+                    as Arc<dyn Array>,
+            ],
+        )
+        .unwrap();
+        let error = IndexExprResult::deserialize(&null_fragments).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("must not be null"), "{error}");
     }
 }

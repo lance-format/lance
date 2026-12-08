@@ -3,8 +3,8 @@
 
 //! Restamp the row-version metadata of rows rewritten in place.
 
-use super::apply::ApplyState;
-use super::row_selection::row_selections_from_proto;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{Coordinate, Footprint, Ref, RowSelection, SelectedRows};
 use crate::format::pb_actions;
 use crate::rowids::version::{
@@ -44,15 +44,39 @@ use lance_core::{Error, Result};
 /// nothing to restamp.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct RefreshRowVersionMetadata {
-    /// The rows to restamp, one selection per committed fragment. An offsets
-    /// selection must be non-empty and below the fragment's physical row count.
-    pub rows: Vec<RowSelection>,
+    rows: Vec<RowSelection>,
 }
 
 impl RefreshRowVersionMetadata {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    /// Restamp `rows`, one selection per committed fragment.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a fragment selected twice, and an offsets selection with no
+    /// offsets. Apply also checks each offset is below the fragment's physical
+    /// row count.
+    pub fn try_new(rows: Vec<RowSelection>) -> Result<Self> {
+        reject_repeated_fragments(&rows, "RefreshRowVersionMetadata")?;
+        if let Some(empty) = rows.iter().find(|selection| {
+            matches!(&selection.rows, SelectedRows::Offsets(offsets) if offsets.is_empty())
+        }) {
+            return Err(Error::invalid_input(format!(
+                "RefreshRowVersionMetadata selects no rows of fragment {}; select the full \
+                 fragment or at least one row offset",
+                empty.fragment_id
+            )));
+        }
+        Ok(Self { rows })
+    }
+
+    /// The rows restamped, one selection per committed fragment.
+    pub fn rows(&self) -> &[RowSelection] {
+        &self.rows
+    }
+
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if !self.rows.is_empty() && !state.uses_stable_row_ids() {
-            return Err(Error::invalid_input(
+            return Err(ApplyError::rejected(
                 "RefreshRowVersionMetadata restamps the per-row version sequences, which only \
                  exist on a dataset using stable row ids",
             ));
@@ -68,24 +92,25 @@ impl RefreshRowVersionMetadata {
                     refresh_row_latest_update_meta_for_full_frag_rewrite_cols(
                         fragment,
                         new_version,
-                    )?;
+                    )
+                    // A full refresh reads no existing lineage; it fails only
+                    // encoding the uniform sequence it built.
+                    .map_err(ApplyError::Internal)?;
                 }
                 SelectedRows::Offsets(offsets) => {
                     let Some(max_offset) = offsets.max() else {
-                        return Err(Error::invalid_input(format!(
-                            "RefreshRowVersionMetadata selects no rows of fragment \
-                             {fragment_id}; select the full fragment or at least one row offset"
-                        )));
+                        // try_new rejects an empty selection.
+                        continue;
                     };
                     let physical_rows = fragment.physical_rows.ok_or_else(|| {
-                        Error::invalid_input(format!(
+                        ApplyError::rejected(format!(
                             "RefreshRowVersionMetadata selects row offsets of fragment \
                              {fragment_id}, which does not record its physical row count, so \
                              the offsets cannot be checked; select the full fragment instead"
                         ))
                     })?;
                     if max_offset as usize >= physical_rows {
-                        return Err(Error::invalid_input(format!(
+                        return Err(ApplyError::rejected(format!(
                             "RefreshRowVersionMetadata selects row offset {max_offset} of \
                              fragment {fragment_id}, which has {physical_rows} physical rows"
                         )));
@@ -101,7 +126,10 @@ impl RefreshRowVersionMetadata {
                         // The version scans read for a row with no sequence.
                         1,
                         spilled,
-                    )?;
+                    )
+                    // Fails only when the kept lineage is stored outside the
+                    // manifest and not loaded; apply does no IO.
+                    .map_err(ApplyError::Unsupported)?;
                 }
             }
             state.note_restamp(fragment_id);
@@ -152,9 +180,10 @@ impl TryFrom<pb_actions::RefreshRowVersionMetadata> for RefreshRowVersionMetadat
     type Error = Error;
 
     fn try_from(message: pb_actions::RefreshRowVersionMetadata) -> Result<Self> {
-        Ok(Self {
-            rows: row_selections_from_proto(message.rows, "RefreshRowVersionMetadata")?,
-        })
+        Self::try_new(row_selections_from_proto(
+            message.rows,
+            "RefreshRowVersionMetadata",
+        )?)
     }
 }
 
@@ -272,12 +301,13 @@ mod tests {
         #[case] expected: &[u64],
     ) {
         let manifest = manifest_with_versions(has_sequence);
-        let action = Action::RefreshRowVersionMetadata(RefreshRowVersionMetadata {
-            rows: vec![RowSelection {
+        let action = Action::RefreshRowVersionMetadata(
+            RefreshRowVersionMetadata::try_new(vec![RowSelection {
                 fragment_id: 0,
                 rows,
-            }],
-        });
+            }])
+            .unwrap(),
+        );
 
         let out = apply(&manifest, vec![action]).unwrap();
 
@@ -356,7 +386,6 @@ mod tests {
         refresh_rows(0, &[1, 3]),
         "selects row offset 3 of fragment 0, which has 3 physical rows"
     )]
-    #[case::no_rows(Some(3), refresh_rows(0, &[]), "selects no rows of fragment 0")]
     #[case::unknown_row_count(
         None,
         refresh_rows(0, &[1]),
@@ -378,6 +407,21 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains(expected), "{message}");
         assert!(message.contains("RefreshRowVersionMetadata"), "{message}");
+    }
+
+    #[test]
+    fn test_refreshing_no_rows_is_rejected() {
+        let error = RefreshRowVersionMetadata::try_new(vec![RowSelection {
+            fragment_id: 0,
+            rows: SelectedRows::Offsets(RoaringBitmap::new()),
+        }])
+        .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("selects no rows of fragment 0"),
+            "unexpected error: {error}"
+        );
     }
 
     #[test]
@@ -462,10 +506,9 @@ mod tests {
     fn test_refreshing_a_fragment_a_concurrent_writer_removes_conflicts() {
         let ours = footprint(vec![refresh_rows(0, &[1])]);
         let removal = |fragment: u64| {
-            footprint(vec![Action::RemoveFragment(RemoveFragment {
-                fragment: Ref::Committed(fragment),
-                data_change: true,
-            })])
+            footprint(vec![Action::RemoveFragment(RemoveFragment::new(
+                Ref::Committed(fragment),
+            ))])
         };
 
         assert!(ours.conflicts_with(&removal(0)));

@@ -18,7 +18,7 @@ use lance_core::{Error, Result};
 use crate::scalar::inverted::builder::BLOCK_SIZE;
 use crate::scalar::inverted::encoding::{
     MAX_POSTING_BLOCK_SIZE, decode_position_stream_block, decompress_positions,
-    decompress_posting_block_doc_ids, decompress_posting_block_frequencies,
+    decompress_posting_block_doc_ids_direct, decompress_posting_block_frequencies_direct,
     decompress_posting_remainder_doc_ids, decompress_posting_remainder_frequencies,
     seek_packed_doc_positions,
 };
@@ -263,10 +263,6 @@ pub(super) struct CompressedState {
     frequency_blocks_decoded: usize,
     #[cfg(test)]
     impact_bound_computations: usize,
-    // Scratch for full bitpacked blocks and packed position groups. Most
-    // cursors of short posting lists only ever decode a varint tail block or
-    // never read positions, so both are allocated on first use.
-    buffer: Option<Box<[u32; MAX_POSTING_BLOCK_SIZE]>>,
     position_block_idx: Option<usize>,
     position_values: Vec<u32>,
     position_offsets: Vec<usize>,
@@ -300,7 +296,6 @@ impl CompressedState {
             frequency_blocks_decoded: 0,
             #[cfg(test)]
             impact_bound_computations: 0,
-            buffer: None,
             position_block_idx: None,
             position_values: Vec::new(),
             position_offsets: Vec::new(),
@@ -339,14 +334,7 @@ impl CompressedState {
                 &mut self.doc_ids,
             )
         } else {
-            decompress_posting_block_doc_ids(
-                block,
-                &mut self
-                    .buffer
-                    .get_or_insert_with(|| Box::new([0; MAX_POSTING_BLOCK_SIZE]))[..],
-                &mut self.doc_ids,
-                block_size,
-            )
+            decompress_posting_block_doc_ids_direct(block, &mut self.doc_ids, block_size)
         };
         self.block_idx = block_idx;
         self.position_block_idx = None;
@@ -379,12 +367,9 @@ impl CompressedState {
                 &mut self.freqs,
             );
         } else {
-            decompress_posting_block_frequencies(
+            decompress_posting_block_frequencies_direct(
                 block,
                 self.frequency_offset,
-                &mut self
-                    .buffer
-                    .get_or_insert_with(|| Box::new([0; MAX_POSTING_BLOCK_SIZE]))[..],
                 &mut self.freqs,
                 block_size,
             );
@@ -466,7 +451,7 @@ impl BlockMaxWindow {
         // 256-document-block postings score quantized document lengths, which can be shorter than
         // the exact lengths used to bake a legacy max score. Without impacts,
         // use the score-independent BM25 ceiling instead of that stale bound.
-        if list.block_size == MAX_POSTING_BLOCK_SIZE {
+        if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_none() {
             self.reset(start_block_idx);
             return BlockMaxScore {
                 score: scorer_upper_bound(query_weight, scorer),
@@ -898,8 +883,13 @@ impl PostingIterator {
     }
 
     #[inline]
-    pub(super) fn has_grouped_terms(&self) -> bool {
+    pub(in crate::scalar::inverted) fn has_grouped_terms(&self) -> bool {
         self.grouped_terms.is_some()
+    }
+
+    #[inline]
+    pub(super) fn has_impacts(&self) -> bool {
+        matches!(&self.list, PostingList::Compressed(list) if list.impacts.is_some())
     }
 
     #[inline]
@@ -1151,17 +1141,25 @@ impl PostingIterator {
                 while self.index < length {
                     let block_idx = self.index >> shift;
                     let block_offset = self.index & list.block_mask();
+                    // Decode only doc IDs during block search and use SIMD
+                    // `find_next_geq_in_block`; frequency decoding stays lazy
+                    // until `doc()` is called, avoiding wasted PFOR work on
+                    // MustNot / miss advances.
                     let compressed =
-                        unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
-                    let in_block = &compressed.doc_ids[block_offset..];
-                    let offset_in_block = in_block.partition_point(|&doc_id| doc_id < least_id);
-                    let new_offset = block_offset + offset_in_block;
+                        unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
+                    let new_offset =
+                        find_next_geq_in_block(&compressed.doc_ids, block_offset, least_id);
                     if new_offset < compressed.doc_ids.len() {
                         self.index = (block_idx << shift) + new_offset;
                         self.block_idx = block_idx;
+                        let frequency = if compressed.frequency_block_idx == Some(block_idx) {
+                            compressed.freqs[new_offset]
+                        } else {
+                            0
+                        };
                         self.current_doc = Some(DocInfo::Raw(RawDocInfo {
                             doc_id: compressed.doc_ids[new_offset],
-                            frequency: compressed.freqs[new_offset],
+                            frequency,
                         }));
                         return;
                     }
@@ -1455,6 +1453,66 @@ impl PostingIterator {
     }
 }
 
+/// Reusable validator for modern dense-DocId boundaries across many posting
+/// lists (e.g., packed prewarm groups), avoiding per-token buffer allocation
+/// and avoiding constructing full `PostingList` views or `ImpactSkipData`.
+pub(in crate::scalar::inverted) struct ModernPostingValidator {
+    state: CompressedState,
+}
+
+impl ModernPostingValidator {
+    pub(in crate::scalar::inverted) fn new(block_size: usize) -> Self {
+        Self {
+            state: CompressedState::new(block_size),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::scalar::inverted) fn validate_compressed(
+        &mut self,
+        last_block: Option<&[u8]>,
+        block_count: usize,
+        length: u32,
+        posting_tail_codec: crate::scalar::inverted::PostingTailCodec,
+        block_size: usize,
+        token: &str,
+        num_docs: usize,
+    ) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        let last_block_idx = block_count.checked_sub(1).ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has length {length} but no blocks"
+            ))
+        })?;
+        let last_block = last_block.ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has length {length} but no blocks"
+            ))
+        })?;
+        self.state.decompress_doc_ids(
+            last_block,
+            last_block_idx,
+            block_count,
+            length,
+            posting_tail_codec,
+            block_size,
+        );
+        let max_doc_id = self.state.doc_ids.last().copied().ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has an empty final block"
+            ))
+        })?;
+        if max_doc_id as usize >= num_docs {
+            return Err(Error::index(format!(
+                "modern FTS posting for token {token:?} contains DocId {max_doc_id}, outside [0, {num_docs})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Validate the dense-DocId boundary before any document-length lookup.
 /// Modern postings are sorted, so decoding only the final physical block is
 /// sufficient to validate their maximum DocId.
@@ -1471,32 +1529,21 @@ pub(in crate::scalar::inverted) fn validate_modern_posting_doc_ids(
     if list.length == 0 {
         return Ok(());
     }
-    let last_block_idx = list.blocks.len().checked_sub(1).ok_or_else(|| {
-        Error::index(format!(
-            "modern FTS posting for token {token:?} has length {} but no blocks",
-            list.length
-        ))
-    })?;
-    let mut state = CompressedState::new(list.block_size);
-    state.decompress_doc_ids(
-        list.blocks.value(last_block_idx),
-        last_block_idx,
+    let last_block = list
+        .blocks
+        .len()
+        .checked_sub(1)
+        .map(|idx| list.blocks.value(idx));
+    let mut validator = ModernPostingValidator::new(list.block_size);
+    validator.validate_compressed(
+        last_block,
         list.blocks.len(),
         list.length,
         list.posting_tail_codec,
         list.block_size,
-    );
-    let max_doc_id = state.doc_ids.last().copied().ok_or_else(|| {
-        Error::index(format!(
-            "modern FTS posting for token {token:?} has an empty final block"
-        ))
-    })?;
-    if max_doc_id as usize >= num_docs {
-        return Err(Error::index(format!(
-            "modern FTS posting for token {token:?} contains DocId {max_doc_id}, outside [0, {num_docs})"
-        )));
-    }
-    Ok(())
+        token,
+        num_docs,
+    )
 }
 
 #[cfg(test)]

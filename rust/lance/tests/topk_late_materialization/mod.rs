@@ -319,22 +319,29 @@ async fn sql_topk_takes_a_blob_column(
 /// A sort key can read a field's metadata, so the sort over the narrowed read
 /// must see the metadata the planner gave `blob`.
 #[rstest]
-#[case::extension("ARROW:extension:name", "lance.blob.v2")]
-#[case::user_annotation("test:sort-order", "descending")]
+#[case::extension("ARROW:extension:name", "lance.blob.v2", false)]
+#[case::user_annotation("test:sort-order", "descending", false)]
+#[case::filtered("test:sort-order", "descending", true)]
 #[tokio::test]
 async fn sql_topk_sorting_on_field_metadata_keeps_its_order(
     #[case] key: &str,
     #[case] value: &str,
+    #[case] with_metadata_filter: bool,
 ) {
     let provider = Arc::new(LanceTableProvider::new(
         make_blob_dataset().await,
         false,
         false,
     ));
+    let predicate = format!("arrow_metadata(blob, '{key}') = '{value}'");
+    let filter = if with_metadata_filter {
+        format!("WHERE {predicate}")
+    } else {
+        String::new()
+    };
     let sql = format!(
-        "SELECT blob, text FROM t \
-               ORDER BY CASE WHEN arrow_metadata(blob, '{key}') = '{value}' \
-               THEN -id ELSE id END LIMIT 2"
+        "SELECT blob, text FROM t {filter} \
+         ORDER BY CASE WHEN {predicate} THEN -id ELSE id END LIMIT 2"
     );
     let (_, expected) = run(&context(provider.clone(), false), &sql).await;
     let (rewritten, actual) = run(&context(provider, true), &sql).await;
@@ -353,7 +360,11 @@ async fn sql_topk_sorting_on_field_metadata_keeps_its_order(
         lance_arrow::BLOB_V2_EXT_NAME
     );
     assert_eq!(metadata[lance_arrow::BLOB_META_KEY], "true");
-    assert_eq!(take_output_rows(&rewritten), [2], "{shown}");
+    // DataFusion may embed the projection in FilterExec, which the Top-K
+    // rewrite can leave in place while still returning the same rows.
+    if !with_metadata_filter {
+        assert_eq!(take_output_rows(&rewritten), [2], "{shown}");
+    }
     assert_eq!(actual, expected, "{shown}");
 }
 
@@ -373,7 +384,9 @@ async fn sql_limit_covering_the_table_is_left_alone() {
 }
 
 fn erase_metadata(schema: &Schema) -> Schema {
-    schema.clone().with_metadata(Default::default())
+    schema
+        .clone()
+        .with_metadata(std::collections::HashMap::new())
 }
 
 /// A node a `TableProvider` wraps around the Lance scan, which drops the

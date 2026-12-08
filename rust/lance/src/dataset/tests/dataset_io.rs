@@ -36,10 +36,12 @@ use arrow::array::as_struct_array;
 use arrow::compute::concat_batches;
 use arrow_array::RecordBatch;
 use arrow_array::RecordBatchReader;
+use arrow_array::cast::AsArray;
 use arrow_array::{Array, FixedSizeListArray, Int16Array, Int16DictionaryArray, StructArray};
 use arrow_array::{
-    ArrayRef, BooleanArray, Decimal128Array, Int8Array, Int8DictionaryArray, Int32Array,
-    Int64Array, RecordBatchIterator, StringArray, UInt8Array, UInt8DictionaryArray,
+    ArrayRef, BooleanArray, Decimal32Array, Decimal64Array, Decimal128Array, Int8Array,
+    Int8DictionaryArray, Int32Array, Int64Array, RecordBatchIterator, StringArray, UInt8Array,
+    UInt8DictionaryArray, UInt32Array,
     cast::as_string_array,
     types::{Float32Type, Int32Type},
 };
@@ -1455,7 +1457,7 @@ async fn test_create_and_fill_empty_dataset(
         schema
             .as_ref()
             .clone()
-            .with_metadata([("key".to_string(), "value".to_string())].into()),
+            .with_metadata(HashMap::from([("key".to_string(), "value".to_string())])),
     );
     let batches = vec![
         RecordBatch::try_new(
@@ -4685,6 +4687,259 @@ async fn write_rejects_dictionary_value_type_that_has_no_logical_type() {
     assert!(error.to_string().contains("does not parse back"));
 }
 
+/// Unscaled values covering nulls, both signs and the largest magnitude each
+/// precision allows.
+fn decimal32_and_decimal64_batch(rows: Range<i64>) -> RecordBatch {
+    let value = |i: i64, max: i64| match i % 5 {
+        0 => None,
+        1 => Some(max),
+        2 => Some(-max),
+        _ => Some(i * 37 - 500),
+    };
+    let d32 = Decimal32Array::from_iter(
+        rows.clone()
+            .map(|i| value(i, 999_999_999).map(|v| v as i32)),
+    )
+    .with_precision_and_scale(9, 2)
+    .unwrap();
+    let d64 = Decimal64Array::from_iter(rows.map(|i| value(i, 999_999_999_999_999_999)))
+        .with_precision_and_scale(18, 3)
+        .unwrap();
+    RecordBatch::try_from_iter([
+        ("d32", Arc::new(d32) as ArrayRef),
+        ("d64", Arc::new(d64) as ArrayRef),
+    ])
+    .unwrap()
+}
+
+#[tokio::test]
+async fn decimal32_and_decimal64_round_trip_on_2_3() {
+    let test_uri = TempStrDir::default();
+    let batch = decimal32_and_decimal64_batch(0..1000);
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_3),
+        max_rows_per_file: 300,
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &test_uri,
+        Some(params),
+    )
+    .await
+    .unwrap();
+
+    // Reopening parses the stored `decimal:32` and `decimal:64` logical types.
+    let dataset = Dataset::open(&test_uri).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 4);
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), batch);
+
+    let indices = [0, 1, 2, 299, 300, 999];
+    let taken = dataset
+        .take(&indices, Arc::new(dataset.schema().clone()))
+        .await
+        .unwrap();
+    let expected = arrow_select::take::take_record_batch(
+        &batch,
+        &UInt32Array::from_iter_values(indices.iter().map(|&i| i as u32)),
+    )
+    .unwrap();
+    assert_eq!(taken, expected);
+
+    // Every non-null `d64` exceeds the integer, which is outside its precision.
+    let mut scan = dataset.scan();
+    scan.filter("d32 < 0 AND d64 > -999999999999999999")
+        .unwrap();
+    let filtered = scan.try_into_batch().await.unwrap();
+    let expected_rows = (0..1000_i64)
+        .filter(|i| match i % 5 {
+            0 | 1 => false,
+            2 => true,
+            _ => i * 37 - 500 < 0,
+        })
+        .count();
+    assert_eq!(filtered.num_rows(), expected_rows);
+}
+
+/// Committing 2.3 files over a legacy dataset publishes the files' version, so
+/// the commit-time check must accept their Decimal32 and Decimal64 columns.
+#[tokio::test]
+async fn overwrite_legacy_dataset_with_decimal32_and_decimal64_files() {
+    let test_uri = TempStrDir::default();
+    let ids =
+        RecordBatch::try_from_iter([("id", Arc::new(Int32Array::from(vec![1, 2])) as ArrayRef)])
+            .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(ids.clone())], ids.schema()),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::Legacy),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        dataset.manifest.data_storage_format.lance_file_format(),
+        ConcreteFileVersion::V1
+    );
+
+    let batch = decimal32_and_decimal64_batch(1..5);
+    let params = WriteParams {
+        mode: WriteMode::Overwrite,
+        data_storage_version: Some(LanceFileVersion::V2_3),
+        ..Default::default()
+    };
+    let dataset = Arc::new(dataset);
+    let transaction = InsertBuilder::new(dataset.clone())
+        .with_params(&params)
+        .execute_uncommitted(vec![batch.clone()])
+        .await
+        .unwrap();
+    CommitBuilder::new(dataset)
+        .execute(transaction)
+        .await
+        .unwrap();
+
+    let dataset = Dataset::open(&test_uri).await.unwrap();
+    assert_eq!(
+        dataset.manifest.data_storage_format.lance_file_format(),
+        ConcreteFileVersion::V2_3
+    );
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), batch);
+}
+
+/// The schema spec makes every commit whose schema holds a Decimal32 or Decimal64
+/// field set both bits, so a commit that opts out of recomputing flags still
+/// publishes them.
+#[tokio::test]
+async fn commit_without_auto_set_flags_keeps_decimal32_and_decimal64_bits() {
+    let test_uri = TempStrDir::default();
+    let batch = decimal32_and_decimal64_batch(0..10);
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &test_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut manifest = dataset.manifest.as_ref().clone();
+    manifest.reader_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    manifest.writer_feature_flags &= !feature_flags::FLAG_DECIMAL32_AND_DECIMAL64;
+    manifest.version += 1;
+    write_manifest_file(
+        dataset.table_state.object_store.as_ref(),
+        dataset.table_state.commit_handler.as_ref(),
+        &dataset.table_state.base,
+        &mut manifest,
+        None,
+        &ManifestBuildConfig::default().with_auto_set_feature_flags(false),
+        dataset.table_state.manifest_location.naming_scheme,
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let published = read_manifest(
+        dataset.table_state.object_store.as_ref(),
+        &dataset
+            .table_state
+            .commit_handler
+            .resolve_latest_location(
+                &dataset.table_state.base,
+                dataset.table_state.object_store.as_ref(),
+            )
+            .await
+            .unwrap()
+            .path,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(published.version, manifest.version);
+    for flags in [
+        published.reader_feature_flags,
+        published.writer_feature_flags,
+    ] {
+        assert_ne!(flags & feature_flags::FLAG_DECIMAL32_AND_DECIMAL64, 0);
+    }
+    Dataset::open(&test_uri).await.unwrap();
+}
+
+/// `with_data_type` does not check the precision, and Arrow allows a negative
+/// scale, so the write must reject both rather than store a type later filters
+/// cannot plan.
+#[rstest]
+#[case::precision_beyond_width(DataType::Decimal32(10, 2), "precision 10 is greater than max 9")]
+#[case::negative_scale(DataType::Decimal32(5, -2), "scale -2 is negative")]
+#[tokio::test]
+async fn write_rejects_invalid_decimal32_type(#[case] data_type: DataType, #[case] expected: &str) {
+    let values = Decimal32Array::from(vec![Some(1), None]).with_data_type(data_type);
+    let batch = RecordBatch::try_from_iter([("d", Arc::new(values) as ArrayRef)]).unwrap();
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::Schema { .. }), "{error}");
+    assert!(error.to_string().contains(expected), "{error}");
+}
+
+/// Released readers of these versions reject the `decimal:32` and `decimal:64`
+/// logical types, so the write must fail before it records them.
+#[rstest]
+#[tokio::test]
+async fn write_rejects_decimal32_and_decimal64_before_2_3(
+    #[values(
+        LanceFileVersion::Legacy,
+        LanceFileVersion::V2_0,
+        LanceFileVersion::V2_1,
+        LanceFileVersion::V2_2
+    )]
+    version: LanceFileVersion,
+    #[values("d32", "d64")] column: &str,
+) {
+    // No nulls: the legacy format rejects null decimals on its own.
+    let batch = decimal32_and_decimal64_batch(1..5);
+    let batch = batch
+        .project(&[batch.schema().index_of(column).unwrap()])
+        .unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(version),
+        ..Default::default()
+    };
+    let error = Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(params),
+    )
+    .await
+    .unwrap_err();
+
+    assert!(
+        matches!(error, Error::InvalidInput { .. }),
+        "{version:?}: {error}"
+    );
+    let message = error.to_string();
+    let data_type = batch.schema().field(0).data_type().to_string();
+    assert!(
+        message.contains(&format!("'{column}'"))
+            && message.contains(&data_type)
+            && message.contains("require data storage version 2.3"),
+        "{version:?}: {message}"
+    );
+}
+
 #[rstest]
 #[tokio::test]
 async fn overwrite_dataset(
@@ -5097,13 +5352,13 @@ async fn test_bfloat16_roundtrip(
     data_storage_version: LanceFileVersion,
 ) -> Result<()> {
     let inner_field = Arc::new(
-        ArrowField::new("item", DataType::FixedSizeBinary(2), true).with_metadata(
-            [
-                (ARROW_EXT_NAME_KEY.into(), BFLOAT16_EXT_NAME.into()),
-                (ARROW_EXT_META_KEY.into(), "".into()),
-            ]
-            .into(),
-        ),
+        ArrowField::new("item", DataType::FixedSizeBinary(2), true).with_metadata(HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                BFLOAT16_EXT_NAME.to_string(),
+            ),
+            (ARROW_EXT_META_KEY.to_string(), "".to_string()),
+        ])),
     );
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "fsl",
@@ -5980,4 +6235,980 @@ async fn a_legacy_nullable_primary_key_can_be_repaired_under_mem_wal() {
         .await
         .expect("removing the offending rows must not be blocked under MemWAL");
     assert_eq!(dataset.count_rows(None).await.unwrap(), 1);
+}
+
+fn dictionary_type(key_type: DataType, value_type: DataType) -> DataType {
+    DataType::Dictionary(Box::new(key_type), Box::new(value_type))
+}
+
+/// `values` with nulls, in `data_type`, a string or binary representation.
+fn representation_array(data_type: &DataType, values: &[Option<&str>]) -> ArrayRef {
+    let is_binary = matches!(
+        data_type,
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView
+    ) || matches!(
+        data_type,
+        DataType::Dictionary(_, value_type)
+            if matches!(value_type.as_ref(), DataType::Binary | DataType::LargeBinary | DataType::BinaryView)
+    );
+    let strings: ArrayRef = Arc::new(StringArray::from(values.to_vec()));
+    let source = if is_binary {
+        arrow::compute::cast(&strings, &DataType::Binary).unwrap()
+    } else {
+        strings
+    };
+    arrow::compute::cast(&source, data_type).unwrap()
+}
+
+/// The values of a string or binary array, whatever its representation.
+fn representation_values(array: &dyn Array) -> ArrayRef {
+    let flat = match array.data_type() {
+        DataType::Dictionary(_, value_type) => value_type.as_ref().clone(),
+        other => other.clone(),
+    };
+    let canonical = match flat {
+        DataType::Binary | DataType::LargeBinary | DataType::BinaryView => DataType::LargeBinary,
+        _ => DataType::LargeUtf8,
+    };
+    arrow::compute::cast(array, &canonical).unwrap()
+}
+
+async fn table_with_representation(table_type: &DataType) -> Dataset {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("value", table_type.clone(), true)
+            .with_metadata(HashMap::from([("note".to_string(), "kept".to_string())])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1])),
+            representation_array(table_type, &[Some("first"), None]),
+        ],
+    )
+    .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+async fn append_representation(
+    dataset: Dataset,
+    value: ArrowField,
+    values: ArrayRef,
+) -> Result<Dataset> {
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        value,
+    ]));
+    let ids = Arc::new(Int32Array::from_iter_values(2..2 + values.len() as i32));
+    let batch = RecordBatch::try_new(schema.clone(), vec![ids, values]).unwrap();
+    Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        Arc::new(dataset),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            ..Default::default()
+        }),
+    )
+    .await
+}
+
+/// An append converts string and binary columns to the representation of the
+/// table's column; the table, its existing files and what reads return stay
+/// as they were.
+#[rstest::rstest]
+#[case::large_utf8_into_utf8(DataType::Utf8, DataType::LargeUtf8)]
+#[case::utf8_view_into_utf8(DataType::Utf8, DataType::Utf8View)]
+#[case::dictionary_into_utf8(DataType::Utf8, dictionary_type(DataType::Int8, DataType::LargeUtf8))]
+#[case::utf8_into_large_utf8(DataType::LargeUtf8, DataType::Utf8)]
+#[case::view_dictionary_into_large_utf8(
+    DataType::LargeUtf8,
+    dictionary_type(DataType::UInt16, DataType::Utf8View)
+)]
+#[case::utf8_into_dictionary(dictionary_type(DataType::Int32, DataType::Utf8), DataType::Utf8View)]
+#[case::dictionary_keys_into_dictionary(
+    dictionary_type(DataType::Int32, DataType::Utf8),
+    dictionary_type(DataType::Int8, DataType::LargeUtf8)
+)]
+#[case::large_binary_into_binary(DataType::Binary, DataType::LargeBinary)]
+#[case::binary_view_into_large_binary(DataType::LargeBinary, DataType::BinaryView)]
+#[case::binary_into_dictionary(
+    dictionary_type(DataType::Int16, DataType::Binary),
+    DataType::LargeBinary
+)]
+#[tokio::test]
+async fn test_append_converts_string_and_binary_representations(
+    #[case] table_type: DataType,
+    #[case] input_type: DataType,
+) {
+    let dataset = table_with_representation(&table_type).await;
+    let schema_before = dataset.schema().clone();
+    let files_before = dataset.get_fragments()[0].metadata().files.clone();
+
+    let values = [
+        Some("alpha"),
+        None,
+        Some("a value longer than twelve bytes"),
+        Some("alpha"),
+    ];
+    let input = representation_array(&input_type, &values);
+    let dataset = append_representation(
+        dataset,
+        ArrowField::new("value", input_type, true),
+        input.clone(),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(dataset.schema(), &schema_before);
+    assert_eq!(dataset.get_fragments().len(), 2);
+    assert_eq!(dataset.get_fragments()[0].metadata().files, files_before);
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(result["value"].data_type(), &table_type);
+    assert_eq!(
+        result.schema().field_with_name("value").unwrap().metadata(),
+        &HashMap::from([("note".to_string(), "kept".to_string())])
+    );
+    assert_eq!(
+        representation_values(result["value"].slice(2, 4).as_ref()).as_ref(),
+        representation_values(input.as_ref()).as_ref()
+    );
+    assert_eq!(result["value"].slice(2, 4).null_count(), 1);
+}
+
+/// Struct members and list items convert like top-level columns.
+#[tokio::test]
+async fn test_append_converts_nested_string_and_binary_representations() {
+    let table_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new(
+            "value",
+            DataType::Struct(
+                vec![
+                    ArrowField::new("name", DataType::Utf8, true),
+                    ArrowField::new(
+                        "payloads",
+                        DataType::List(Arc::new(ArrowField::new("item", DataType::Binary, true))),
+                        true,
+                    ),
+                ]
+                .into(),
+            ),
+            true,
+        ),
+    ]));
+    let empty = RecordBatch::new_empty(table_schema.clone());
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(empty)], table_schema.clone()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let names = representation_array(&DataType::LargeUtf8, &[Some("a"), None, Some("c")]);
+    let payload_type = DataType::BinaryView;
+    let payloads = Arc::new(arrow_array::ListArray::new(
+        Arc::new(ArrowField::new("item", payload_type.clone(), true)),
+        arrow_buffer::OffsetBuffer::from_lengths([2, 0, 1]),
+        representation_array(
+            &payload_type,
+            &[Some("x"), None, Some("a payload past the inline size")],
+        ),
+        Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
+    )) as ArrayRef;
+    let value_fields: arrow_schema::Fields = vec![
+        ArrowField::new("name", DataType::LargeUtf8, true),
+        ArrowField::new("payloads", payloads.data_type().clone(), true),
+    ]
+    .into();
+    let value = Arc::new(StructArray::new(
+        value_fields.clone(),
+        vec![names, payloads],
+        Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
+    )) as ArrayRef;
+    let dataset = append_representation(
+        dataset,
+        ArrowField::new("value", DataType::Struct(value_fields), true),
+        value,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(
+        result
+            .schema()
+            .field_with_name("value")
+            .unwrap()
+            .data_type(),
+        table_schema.field(1).data_type()
+    );
+    let value = result["value"].as_struct();
+    assert_eq!(
+        value.nulls().unwrap().iter().collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(
+        value
+            .column(0)
+            .as_string::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [Some("a"), None, Some("c")]
+    );
+    let payloads = value.column(1).as_list::<i32>();
+    assert_eq!(payloads.value_offsets(), &[0, 2, 2, 3]);
+    assert_eq!(
+        payloads.nulls().unwrap().iter().collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(
+        payloads
+            .values()
+            .as_binary::<i32>()
+            .iter()
+            .collect::<Vec<_>>(),
+        [
+            Some(&b"x"[..]),
+            None,
+            Some(&b"a payload past the inline size"[..])
+        ]
+    );
+}
+
+/// Conversions across families or to another extension type fail naming the
+/// field, and commit nothing.
+#[rstest::rstest]
+#[case::string_into_binary(DataType::Binary, ArrowField::new("value", DataType::LargeUtf8, true))]
+#[case::binary_into_string(DataType::Utf8, ArrowField::new("value", DataType::LargeBinary, true))]
+#[case::other_extension(
+    DataType::Utf8,
+    ArrowField::new("value", DataType::LargeUtf8, true).with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        "example.label".to_string(),
+    )]))
+)]
+#[tokio::test]
+async fn test_append_rejects_unsupported_representation_conversions(
+    #[case] table_type: DataType,
+    #[case] input_field: ArrowField,
+) {
+    let dataset = table_with_representation(&table_type).await;
+    let values = representation_array(input_field.data_type(), &[Some("a"), None]);
+    let error = append_representation(dataset.clone(), input_field, values)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::SchemaMismatch { .. }), "{error:?}");
+    assert!(error.to_string().contains("`value`"), "{error}");
+    assert_eq!(dataset.latest_version_id().await.unwrap(), 1);
+}
+
+/// A batch with more distinct values than the table's dictionary keys address
+/// fails naming the field instead of losing values.
+#[tokio::test]
+async fn test_append_rejects_dictionary_key_overflow() {
+    let dataset = table_with_representation(&dictionary_type(DataType::Int8, DataType::Utf8)).await;
+    let values = Arc::new(StringArray::from_iter_values(
+        (0..200).map(|i| format!("value {i}")),
+    )) as ArrayRef;
+    let error = append_representation(
+        dataset.clone(),
+        ArrowField::new("value", DataType::Utf8, true),
+        values,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(error.to_string().contains("field `value`"), "{error}");
+    assert_eq!(dataset.latest_version_id().await.unwrap(), 1);
+}
+
+/// Narrowing dictionary keys re-encodes the values the rows reference, so a
+/// slice of a large dictionary fits a small key type when its values do.
+#[rstest::rstest]
+#[case::string(DataType::Utf8)]
+#[case::binary(DataType::Binary)]
+#[tokio::test]
+async fn test_append_reencodes_dictionary_for_narrower_keys(#[case] value_type: DataType) {
+    let table_type = dictionary_type(DataType::Int8, value_type.clone());
+    let dataset = table_with_representation(&table_type).await;
+    let strings: ArrayRef = Arc::new(StringArray::from_iter_values(
+        (0..256).map(|i| format!("value {i}")),
+    ));
+    let dictionary = arrow_array::DictionaryArray::<arrow_array::types::Int16Type>::try_new(
+        arrow_array::Int16Array::from(vec![Some(0), Some(200), None]),
+        arrow::compute::cast(&strings, &value_type).unwrap(),
+    )
+    .unwrap();
+    let values = Arc::new(dictionary.slice(1, 2)) as ArrayRef;
+    let dataset = append_representation(
+        dataset,
+        ArrowField::new("value", values.data_type().clone(), true),
+        values,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(result["value"].data_type(), &table_type);
+    assert_eq!(
+        representation_values(result["value"].as_ref()).as_ref(),
+        representation_values(
+            representation_array(&table_type, &[Some("first"), None, Some("value 200"), None])
+                .as_ref()
+        )
+        .as_ref()
+    );
+}
+
+/// Narrowing dictionary keys counts distinct values, not referenced entries:
+/// entries holding equal values share one key, and an entry holding null
+/// becomes a null key.
+#[rstest::rstest]
+#[case::string(DataType::Utf8, DataType::Utf8)]
+#[case::string_view(DataType::Utf8View, DataType::Utf8)]
+#[case::binary(DataType::Binary, DataType::Binary)]
+#[case::large_binary(DataType::LargeBinary, DataType::Binary)]
+#[tokio::test]
+async fn test_append_reencodes_dictionary_by_value_for_narrower_keys(
+    #[case] input_type: DataType,
+    #[case] value_type: DataType,
+) {
+    let table_type = dictionary_type(DataType::Int8, value_type);
+    // 129 entries holding the same value, all referenced; then 128 distinct
+    // values and an entry holding null, all referenced. Each ends with a null
+    // key.
+    let same = vec![Some("same".to_string()); 129];
+    let distinct = (0..128)
+        .map(|i| Some(format!("value {i}")))
+        .chain([None])
+        .collect::<Vec<_>>();
+    for entries in [same, distinct] {
+        let dataset = table_with_representation(&table_type).await;
+        let strings: ArrayRef = Arc::new(StringArray::from(entries.clone()));
+        let dictionary = arrow_array::DictionaryArray::<arrow_array::types::Int16Type>::try_new(
+            arrow_array::Int16Array::from_iter((0..entries.len() as i16).map(Some).chain([None])),
+            arrow::compute::cast(&strings, &input_type).unwrap(),
+        )
+        .unwrap();
+        let values = Arc::new(dictionary) as ArrayRef;
+        let dataset = append_representation(
+            dataset,
+            ArrowField::new("value", values.data_type().clone(), true),
+            values,
+        )
+        .await
+        .unwrap();
+
+        // Read the appended fragment alone: a scan of the whole table merges
+        // both fragments' dictionaries into one, which 128 entries plus the
+        // first fragment's would overflow on their own.
+        let fragment = dataset.get_fragment(1).unwrap();
+        let result = fragment.scan().try_into_batch().await.unwrap();
+        assert_eq!(result["value"].data_type(), &table_type);
+        let expected = entries
+            .iter()
+            .map(|entry| entry.as_deref())
+            .chain([None])
+            .collect::<Vec<_>>();
+        assert_eq!(
+            representation_values(result["value"].as_ref()).as_ref(),
+            representation_values(representation_array(&table_type, &expected).as_ref()).as_ref()
+        );
+    }
+}
+
+/// A dictionary with more entries than the target key type addresses keeps
+/// only the entries its rows reference, even when those keys fit: the writer
+/// numbers every non-null entry, and unused ones would be stored as well.
+#[rstest::rstest]
+#[case::int8_v2_0(DataType::Int8, 128, LanceFileVersion::V2_0)]
+#[case::int8_v2_2(DataType::Int8, 128, LanceFileVersion::V2_2)]
+#[case::uint8_v2_0(DataType::UInt8, 256, LanceFileVersion::V2_0)]
+#[case::uint8_v2_2(DataType::UInt8, 256, LanceFileVersion::V2_2)]
+#[tokio::test]
+async fn test_append_compacts_oversized_dictionary_with_fitting_keys(
+    #[case] key_type: DataType,
+    #[case] key_space: usize,
+    #[case] version: LanceFileVersion,
+) {
+    let table_type = dictionary_type(key_type, DataType::Utf8);
+    let others = |count: usize| (1..=count).map(|i| Some(format!("value {i}")));
+    // One entry more than the key space either way: an unused null last, or
+    // all non-null.
+    let with_null = std::iter::once(Some("keep".to_string()))
+        .chain(others(key_space - 1))
+        .chain([None])
+        .collect::<Vec<_>>();
+    let non_null = std::iter::once(Some("keep".to_string()))
+        .chain(others(key_space))
+        .collect::<Vec<_>>();
+    for entries in [with_null, non_null] {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            ArrowField::new("id", DataType::Int32, false),
+            ArrowField::new("value", table_type.clone(), true),
+        ]));
+        let seed = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1])),
+                representation_array(&table_type, &[Some("first"), None]),
+            ],
+        )
+        .unwrap();
+        let dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(seed)], schema),
+            "memory://",
+            Some(WriteParams {
+                data_storage_version: Some(version),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let dictionary = arrow_array::DictionaryArray::<arrow_array::types::Int16Type>::try_new(
+            arrow_array::Int16Array::from(vec![Some(0), None]),
+            Arc::new(StringArray::from(entries)),
+        )
+        .unwrap();
+        let values = Arc::new(dictionary) as ArrayRef;
+        let dataset = append_representation(
+            dataset,
+            ArrowField::new("value", values.data_type().clone(), true),
+            values,
+        )
+        .await
+        .unwrap();
+
+        let fragment = dataset.get_fragments().pop().unwrap();
+        let result = fragment.scan().try_into_batch().await.unwrap();
+        assert_eq!(result["value"].data_type(), &table_type);
+        // V2.0 reads null rows back through a null dictionary entry, so count
+        // the non-null entries.
+        let stored = result["value"].as_any_dictionary().values();
+        assert_eq!(stored.len() - stored.null_count(), 1);
+        assert_eq!(
+            representation_values(result["value"].as_ref()).as_ref(),
+            representation_values(
+                representation_array(&table_type, &[Some("keep"), None]).as_ref()
+            )
+            .as_ref()
+        );
+    }
+}
+
+/// Values that need more bytes than 32-bit offsets address fail naming the
+/// field before anything is allocated for them.
+#[tokio::test]
+async fn test_append_rejects_offset_overflow() {
+    let dataset = table_with_representation(&DataType::Binary).await;
+    // 2049 views of the same 1 MiB value reference more than 2 GiB of values
+    // while holding only 1 MiB.
+    let value = vec![b'x'; 1024 * 1024];
+    // A view of a value over 12 bytes: its length, its first 4 bytes, then
+    // buffer 0 at offset 0.
+    let prefix = u32::from_le_bytes(value[..4].try_into().unwrap());
+    let view = value.len() as u128 | (u128::from(prefix) << 32);
+    let values = Arc::new(
+        arrow_array::BinaryViewArray::try_new(
+            arrow_buffer::ScalarBuffer::from(vec![view; 2049]),
+            vec![arrow_buffer::Buffer::from_vec(value)],
+            None,
+        )
+        .unwrap(),
+    ) as ArrayRef;
+    let error = append_representation(
+        dataset.clone(),
+        ArrowField::new("value", DataType::BinaryView, true),
+        values,
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    let message = error.to_string();
+    assert!(message.contains("field `value`"), "{message}");
+    assert!(message.contains("32-bit offsets"), "{message}");
+    assert_eq!(dataset.latest_version_id().await.unwrap(), 1);
+}
+
+fn map_of(key_type: DataType, value_type: DataType) -> DataType {
+    let entries = ArrowField::new(
+        "entries",
+        DataType::Struct(
+            vec![
+                ArrowField::new("keys", key_type, false),
+                ArrowField::new("values", value_type, true),
+            ]
+            .into(),
+        ),
+        false,
+    );
+    DataType::Map(Arc::new(entries), false)
+}
+
+/// Map keys and values convert like top-level columns; null maps stay null.
+#[tokio::test]
+async fn test_append_converts_map_string_representations() {
+    let table_type = map_of(DataType::Utf8, DataType::Utf8);
+    let table_schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("value", table_type.clone(), true),
+    ]));
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(
+            vec![Ok(RecordBatch::new_empty(table_schema.clone()))],
+            table_schema.clone(),
+        ),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let input_type = map_of(DataType::LargeUtf8, DataType::Utf8View);
+    let DataType::Map(entries_field, _) = &input_type else {
+        unreachable!()
+    };
+    let DataType::Struct(entry_fields) = entries_field.data_type() else {
+        unreachable!()
+    };
+    let entries = StructArray::new(
+        entry_fields.clone(),
+        vec![
+            representation_array(&DataType::LargeUtf8, &[Some("k1"), Some("k2"), Some("k3")]),
+            representation_array(
+                &DataType::Utf8View,
+                &[Some("v1"), None, Some("a value past the inline size")],
+            ),
+        ],
+        None,
+    );
+    let maps = Arc::new(
+        arrow_array::MapArray::try_new(
+            entries_field.clone(),
+            arrow_buffer::OffsetBuffer::from_lengths([2, 0, 1]),
+            entries,
+            Some(arrow_buffer::NullBuffer::from(vec![true, false, true])),
+            false,
+        )
+        .unwrap(),
+    ) as ArrayRef;
+    let dataset = append_representation(dataset, ArrowField::new("value", input_type, true), maps)
+        .await
+        .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(result["value"].data_type(), &table_type);
+    let maps = result["value"].as_map();
+    assert_eq!(
+        maps.nulls().unwrap().iter().collect::<Vec<_>>(),
+        [true, false, true]
+    );
+    assert_eq!(maps.value_offsets(), &[0, 2, 2, 3]);
+    assert_eq!(
+        maps.keys().as_string::<i32>().iter().collect::<Vec<_>>(),
+        [Some("k1"), Some("k2"), Some("k3")]
+    );
+    assert_eq!(
+        maps.values().as_string::<i32>().iter().collect::<Vec<_>>(),
+        [Some("v1"), None, Some("a value past the inline size")]
+    );
+}
+
+/// An all-null dictionary has no values; it appends as nulls in every
+/// representation.
+#[rstest::rstest]
+#[case::into_utf8(DataType::Utf8)]
+#[case::into_large_utf8(DataType::LargeUtf8)]
+#[case::into_dictionary(dictionary_type(DataType::Int32, DataType::Utf8))]
+#[case::into_binary(DataType::Binary)]
+#[tokio::test]
+async fn test_append_converts_all_null_dictionary(#[case] table_type: DataType) {
+    let dataset = table_with_representation(&table_type).await;
+    let value_type = match &table_type {
+        DataType::Binary => DataType::LargeBinary,
+        _ => DataType::LargeUtf8,
+    };
+    let values = Arc::new(
+        arrow_array::DictionaryArray::<arrow_array::types::Int8Type>::try_new(
+            Int8Array::from(vec![None, None]),
+            arrow_array::new_empty_array(&value_type),
+        )
+        .unwrap(),
+    ) as ArrayRef;
+    let dataset = append_representation(
+        dataset,
+        ArrowField::new("value", values.data_type().clone(), true),
+        values,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(result["value"].data_type(), &table_type);
+    assert_eq!(result.num_rows(), 4);
+    assert_eq!(result["value"].slice(2, 2).null_count(), 2);
+}
+
+/// Reading a `FixedSizeList<Struct, 3>` whose fixed-width child page exceeds 64 MiB
+/// forces a simple FullZip shard boundary at 32 MiB (`32_768 % 3 == 2`, mid-parent-row).
+/// All parent rows and struct fields must survive intact.
+#[tokio::test]
+async fn test_fullzip_simple_fsl_struct_dim3_mid_row_sharding() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const DIM: i32 = 3;
+    const ITEM_BYTES: i32 = 1024;
+    const PARENT_ROWS: usize = 22_000; // 66,000 child items * 1024 B = 64.45 MiB (> 64 MiB)
+    let child_rows = PARENT_ROWS * DIM as usize;
+
+    let mut raw = vec![0_u8; child_rows * ITEM_BYTES as usize];
+    for child_idx in 0..child_rows {
+        let base = child_idx * ITEM_BYTES as usize;
+        let tag = (child_idx as u32).to_le_bytes();
+        raw[base..base + 4].copy_from_slice(&tag);
+        raw[base + ITEM_BYTES as usize - 4..base + ITEM_BYTES as usize].copy_from_slice(&tag);
+    }
+
+    let bytes_field = Arc::new(ArrowField::new(
+        "v",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            ITEM_BYTES,
+        ),
+        false,
+    ));
+    let fsl_bytes = FixedSizeListArray::try_new(
+        Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+        ITEM_BYTES,
+        Arc::new(UInt8Array::from(raw)),
+        None,
+    )
+    .unwrap();
+    let struct_array = StructArray::try_new(
+        vec![bytes_field.clone()].into(),
+        vec![Arc::new(fsl_bytes)],
+        None,
+    )
+    .unwrap();
+    let struct_field = Arc::new(ArrowField::new(
+        "item",
+        struct_array.data_type().clone(),
+        false,
+    ));
+    let triples =
+        FixedSizeListArray::try_new(struct_field.clone(), DIM, Arc::new(struct_array), None)
+            .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "triples",
+        triples.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(triples)]).unwrap();
+
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let batches: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["triples"])
+            .unwrap()
+            .batch_size(1024)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("FixedSizeList<Struct, 3> sharded scan timed out")
+    .unwrap();
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, PARENT_ROWS);
+
+    let mut parent_idx = 0usize;
+    for batch in &batches {
+        let triples = batch["triples"].as_fixed_size_list();
+        let structs = triples.values().as_struct();
+        let vectors = structs.column(0).as_fixed_size_list();
+        let flat = vectors
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        for row in 0..batch.num_rows() {
+            for slot in 0..DIM as usize {
+                let expected = (parent_idx * DIM as usize + slot) as u32;
+                let offset = (row * DIM as usize + slot) * ITEM_BYTES as usize;
+                let head = u32::from_le_bytes(flat[offset..offset + 4].try_into().unwrap());
+                let tail = u32::from_le_bytes(
+                    flat[offset + ITEM_BYTES as usize - 4..offset + ITEM_BYTES as usize]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    head, expected,
+                    "mismatch at parent={parent_idx} slot={slot}"
+                );
+                assert_eq!(
+                    tail, expected,
+                    "tail mismatch at parent={parent_idx} slot={slot}"
+                );
+            }
+            parent_idx += 1;
+        }
+    }
+    assert_eq!(parent_idx, PARENT_ROWS);
+}
+
+/// Multi-file (`add_columns`) and shared-pool (`[A]` then `[A, B]`) scan mixing a
+/// simple FullZip page starting at row `r > 0` with a cached-repetition-index FullZip
+/// page starting at row `0` under a 4 MiB `io_buffer_size` window must complete without
+/// deadlock and return exact values for both columns.
+#[tokio::test]
+async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const ITEM_BYTES: usize = 1024;
+    const PAGE0_ROWS: usize = 9_000; // > 8 MiB cache_bytes_per_column so Page 0 flushes separately
+    const PAGE1_ROWS: usize = 66_000; // 64.45 MiB (> 64 MiB) starting at row r = 9_000 > 0
+    const TOTAL_ROWS: usize = PAGE0_ROWS + PAGE1_ROWS;
+
+    let make_fsl_batch = |start_row: usize, count: usize| -> RecordBatch {
+        let mut raw = vec![0_u8; count * ITEM_BYTES];
+        for i in 0..count {
+            let tag = ((start_row + i) as u32).to_le_bytes();
+            let base = i * ITEM_BYTES;
+            raw[base..base + 4].copy_from_slice(&tag);
+        }
+        let item_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let arr = FixedSizeListArray::try_new(
+            item_field,
+            ITEM_BYTES as i32,
+            Arc::new(UInt8Array::from(raw)),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            arr.data_type().clone(),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap()
+    };
+
+    let b0 = make_fsl_batch(0, PAGE0_ROWS);
+    let b1 = make_fsl_batch(PAGE0_ROWS, PAGE1_ROWS);
+    let schema_a = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema_a),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: TOTAL_ROWS + 1024,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Add variable-width column `b` in a separate data file with a single >64 MiB
+    // repetition-indexed page starting at row 0.
+    let mut offsets = Vec::with_capacity(TOTAL_ROWS + 1);
+    offsets.push(0_i64);
+    let mut payload = vec![0_u8; TOTAL_ROWS * ITEM_BYTES];
+    for row in 0..TOTAL_ROWS {
+        let tag = ((row as u32).wrapping_mul(3).wrapping_add(7)).to_le_bytes();
+        let base = row * ITEM_BYTES;
+        payload[base..base + 4].copy_from_slice(&tag);
+        offsets.push(((row + 1) * ITEM_BYTES) as i64);
+    }
+    let col_b = arrow_array::LargeBinaryArray::new(
+        arrow_buffer::OffsetBuffer::new(offsets.into()),
+        arrow_buffer::Buffer::from_vec(payload),
+        None,
+    );
+    let schema_b = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "b",
+        DataType::LargeBinary,
+        false,
+    )]));
+    use crate::dataset::NewColumnTransform;
+    let batch_b = RecordBatch::try_new(schema_b.clone(), vec![Arc::new(col_b)]).unwrap();
+    ds.add_columns(
+        NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(batch_b)],
+            schema_b,
+        ))),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments()[0].metadata().files.len(), 2);
+
+    // First scan `[a]` alone, then `[a, b]` together under a 4 MiB io_buffer_size
+    // (covers both shared PageSchedulerPool reuse and multi-file MergeStream liveness).
+    let a_only: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("single-column simple FullZip scan timed out")
+    .unwrap();
+    assert_eq!(
+        a_only.iter().map(|b| b.num_rows()).sum::<usize>(),
+        TOTAL_ROWS
+    );
+
+    let both: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a", "b"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("multi-file [a, b] scan under 4 MiB io_buffer_size timed out")
+    .unwrap();
+
+    let mut row_idx = 0usize;
+    for batch in &both {
+        let a_col = batch["a"].as_fixed_size_list();
+        let a_flat = a_col
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        let b_col = batch["b"].as_binary::<i64>();
+        for i in 0..batch.num_rows() {
+            let a_off = i * ITEM_BYTES;
+            let a_tag = u32::from_le_bytes(a_flat[a_off..a_off + 4].try_into().unwrap());
+            assert_eq!(a_tag, row_idx as u32, "column a mismatch at row {row_idx}");
+
+            let b_val = b_col.value(i);
+            assert_eq!(b_val.len(), ITEM_BYTES);
+            let b_tag = u32::from_le_bytes(b_val[0..4].try_into().unwrap());
+            assert_eq!(
+                b_tag,
+                (row_idx as u32).wrapping_mul(3).wrapping_add(7),
+                "column b mismatch at row {row_idx}"
+            );
+            row_idx += 1;
+        }
+    }
+    assert_eq!(row_idx, TOTAL_ROWS);
+}
+
+/// Deterministic negative + positive control for the multi-file (`add_columns`)
+/// waiting cycle where sibling file B holds an unconsumed priority-0 response
+/// filling the 4 MiB `ScanScheduler` window while file A (page start row `r > 0`)
+/// has already consumed shard 0 and triggers lazy shard 1.
+#[tokio::test]
+async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::utils::CachedFileSize;
+    use object_store::path::Path as ObjectPath;
+
+    let tmpdir = TempStdDir::default();
+    let store = Arc::new(ObjectStore::local());
+    let base = ObjectPath::from_filesystem_path(std::path::Path::new(&*tmpdir)).unwrap();
+    let path_a = base.clone().join("col_a.lance");
+    let path_b = base.join("col_b.lance");
+
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    let data_a: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 7 + 1) & 0xff) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 13 + 3) & 0xff) as u8)
+        .collect();
+    store.put(&path_a, &data_a).await.unwrap();
+    store.put(&path_b, &data_b).await.unwrap();
+
+    let scan_scheduler = ScanScheduler::new(store, SchedulerConfig::new(WINDOW));
+    let file_a = scan_scheduler
+        .open_file_with_priority(&path_a, 0, &CachedFileSize::new(data_a.len() as u64))
+        .await
+        .unwrap();
+    let file_b = scan_scheduler
+        .open_file_with_priority(&path_b, 0, &CachedFileSize::new(data_b.len() as u64))
+        .await
+        .unwrap();
+
+    // 1. File A consumes shard 0 at page start row r = 9_000 > 0.
+    let a_shard0 = file_a
+        .submit_request(vec![0..1024 * 1024], 9_000)
+        .await
+        .unwrap();
+    assert_eq!(a_shard0[0].as_ref(), &data_a[0..1024 * 1024]);
+
+    // 2. File B holds an unconsumed priority-0 response occupying the full 4 MiB window.
+    let b_held = file_b.submit_request(vec![0..WINDOW], 0);
+    // Allow the scheduler task to dispatch B's priority-0 read into the window.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 3. Negative control: without bypass, file A's lazy shard 1 (priority 9_000 > 0)
+    // blocks indefinitely on bytes_avail and times out.
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        file_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "without bypass_backpressure, priority-r shard 1 must block behind B's priority-0 window"
+    );
+
+    // 4. Positive control: with `with_bypass_backpressure()` (used by lazy shards 1..N
+    // via LanceEncodingsIo::with_bypass_backpressure), file A's shard 1 completes
+    // immediately and returns exact bytes.
+    let bypass_a = file_a.with_bypass_backpressure();
+    let a_shard1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bypass_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await
+    .expect("bypass_backpressure shard 1 should not time out")
+    .unwrap();
+    assert_eq!(a_shard1[0].as_ref(), &data_a[1024 * 1024..2 * 1024 * 1024]);
+
+    // 5. File B's held response also completes with exact bytes.
+    let b_bytes = b_held.await.unwrap();
+    assert_eq!(b_bytes[0].as_ref(), &data_b[0..WINDOW as usize]);
 }

@@ -437,7 +437,7 @@ impl ShuffleReader for IvfShufflerReader {
             .read_stream(
                 lance_io::ReadBatchParams::RangeFull,
                 u32::MAX,
-                16,
+                default_shuffle_read_batch_readahead(),
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -597,6 +597,7 @@ static OFFSETS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 });
 
 const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
+const MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES: usize = 1024 * 1024;
 
 /// Maximum resident size of the preloaded offsets table.
 ///
@@ -605,9 +606,48 @@ const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 /// a stream and then read on demand.
 const DEFAULT_MAX_PRELOADED_OFFSETS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRELOADED_OFFSETS_BYTES_ENV: &str = "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES";
+const DEFAULT_SHUFFLE_READ_BATCH_READAHEAD: u32 = 16;
+
+fn default_shuffle_read_batch_readahead_for_limit(memory_limit: Option<u64>) -> u32 {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(_) => 1,
+        None => DEFAULT_SHUFFLE_READ_BATCH_READAHEAD,
+    }
+}
+
+fn default_shuffle_read_batch_readahead() -> u32 {
+    default_shuffle_read_batch_readahead_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+fn default_shuffle_batch_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 16).clamp(
+            MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES as u64,
+            DEFAULT_SHUFFLE_BATCH_BYTES as u64,
+        ) as usize,
+        None => DEFAULT_SHUFFLE_BATCH_BYTES,
+    }
+}
+
+fn default_max_preloaded_offsets_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize,
+        None => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
+    }
+}
 
 fn parse_max_preloaded_offsets_bytes(
     value: std::result::Result<String, VarError>,
+) -> Result<usize> {
+    parse_max_preloaded_offsets_bytes_for_limit(
+        value,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+}
+
+fn parse_max_preloaded_offsets_bytes_for_limit(
+    value: std::result::Result<String, VarError>,
+    memory_limit: Option<u64>,
 ) -> Result<usize> {
     match value {
         Ok(value) => value.trim().parse::<usize>().map_err(|error| {
@@ -616,7 +656,9 @@ fn parse_max_preloaded_offsets_bytes(
                  (0 disables preloading), got {value:?}: {error}"
             ))
         }),
-        Err(VarError::NotPresent) => Ok(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES),
+        Err(VarError::NotPresent) => {
+            Ok(default_max_preloaded_offsets_bytes_for_limit(memory_limit))
+        }
         Err(VarError::NotUnicode(value)) => Err(Error::invalid_input(format!(
             "{MAX_PRELOADED_OFFSETS_BYTES_ENV} must contain a UTF-8 integer number of bytes, got {value:?}"
         ))),
@@ -635,16 +677,18 @@ const SHUFFLE_WRITE_CHUNK_ROWS: usize = 8 * 1024;
 ///
 /// This default is likely to be fine for most use cases.
 fn shuffle_batch_bytes() -> usize {
+    let default_bytes =
+        default_shuffle_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes());
     let batch_size = std::env::var("LANCE_SHUFFLE_BATCH_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SHUFFLE_BATCH_BYTES);
+        .unwrap_or(default_bytes);
     if batch_size == 0 {
         log::warn!(
             "LANCE_SHUFFLE_BATCH_BYTES is 0, using default of {}",
-            DEFAULT_SHUFFLE_BATCH_BYTES
+            default_bytes
         );
-        DEFAULT_SHUFFLE_BATCH_BYTES
+        default_bytes
     } else {
         batch_size
     }
@@ -1999,7 +2043,7 @@ impl ShuffleReader for TwoFileShuffleReader {
             .read_stream(
                 ReadBatchParams::Ranges(ranges.into()),
                 u32::MAX,
-                16,
+                default_shuffle_read_batch_readahead(),
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -2097,7 +2141,7 @@ impl ShuffleReader for TwoFileShuffleReader {
                 .read_stream(
                     ReadBatchParams::Ranges(ranges.into()),
                     u32::MAX,
-                    16,
+                    default_shuffle_read_batch_readahead(),
                     FilterExpression::no_filter(),
                 )
                 .await?;
@@ -2703,6 +2747,46 @@ mod tests {
             .unwrap();
         let values: &Int32Array = partition["val"].as_primitive();
         assert_eq!(values.values(), &[20, 30]);
+    }
+
+    #[test]
+    fn test_shuffle_cgroup_defaults_and_env_precedence() {
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(256 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(2 * 1024 * 1024 * 1024)),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(None),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(2 * 1024 * 1024 * 1024)
+            )
+            .unwrap(),
+            DEFAULT_MAX_PRELOADED_OFFSETS_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Ok("12345".to_string()),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            12345
+        );
     }
 
     #[rstest::rstest]
@@ -3311,6 +3395,29 @@ mod tests {
         assert!(
             err.to_string().contains("null partition ID"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_default_shuffle_read_batch_readahead_for_limit() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(None), 16);
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(Some(0)), 1);
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(384 * 1024 * 1024)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB - 1)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB)),
+            16
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(8 * 1024 * 1024 * 1024)),
+            16
         );
     }
 }

@@ -6,6 +6,7 @@
 mod columns;
 mod deletions;
 mod file_reader;
+mod open_cache;
 mod read_config;
 #[doc(hidden)]
 pub mod read_defaults;
@@ -23,7 +24,6 @@ use futures::future::try_join_all;
 use futures::{future, join};
 use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::{DataFile, DeletionFile, Fragment};
@@ -38,6 +38,7 @@ pub use columns::{duplicate_field_path, relax_nullability, validate_write_versio
 pub use file_reader::GenericFileReader;
 #[doc(hidden)]
 pub use file_reader::V1FragmentReader;
+pub use open_cache::FragmentOpenCache;
 pub use read_config::{BaseSchedulers, FragReadConfig};
 pub use reader::FragmentReader;
 pub use session::FragmentSession;
@@ -105,10 +106,19 @@ impl FileFragment {
     }
 
     /// Get the number of rows after applying the fragment's deletions.
+    /// Returns a corruption error if deletions exceed the physical row count.
     pub async fn live_rows(&self) -> Result<usize> {
         let (physical_rows, deleted_rows) =
             future::try_join(self.physical_rows(), self.count_deletions()).await?;
-        Ok(physical_rows - deleted_rows)
+        physical_rows.checked_sub(deleted_rows).ok_or_else(|| {
+            Error::corrupt_file(
+                self.table.manifest_location().path.clone(),
+                format!(
+                    "Fragment {} has {deleted_rows} deleted rows but only {physical_rows} physical rows",
+                    self.id()
+                ),
+            )
+        })
     }
 
     /// Get the number of rows that have been deleted in this fragment.
@@ -605,22 +615,10 @@ impl FileFragment {
         projection: &Schema,
         read_config: FragReadConfig,
     ) -> Result<RecordBatch> {
-        self.take_rows_with_io_stats(row_offsets, projection, read_config, None)
+        self.open(projection, read_config)
+            .await?
+            .take_rows(row_offsets)
             .await
-    }
-
-    pub(crate) async fn take_rows_with_io_stats(
-        &self,
-        row_offsets: &[u32],
-        projection: &Schema,
-        read_config: FragReadConfig,
-        io_stats: Option<Arc<dyn IoStatsRecorder>>,
-    ) -> Result<RecordBatch> {
-        let reader = self
-            .open_with_io_stats(projection, read_config, io_stats)
-            .await?;
-
-        reader.take_rows(row_offsets).await
     }
 }
 

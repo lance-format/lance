@@ -4,11 +4,12 @@
 use crate::Dataset;
 use crate::datafusion::LanceTableProvider;
 use crate::dataset::scanner::validate_batch_size;
+use crate::dataset::udtf::{HybridQueryUDTF, hybrid::HybridTableProvider};
 use crate::dataset::utils::to_logical_stream;
 use arrow_array::RecordBatch;
-use datafusion::common::{DataFusionError, ParamValues, ResolvedTableReference, TableReference};
+use datafusion::common::{DataFusionError, ParamValues, TableReference};
 use datafusion::dataframe::DataFrame;
-use datafusion::datasource::{MemTable, TableProvider};
+use datafusion::datasource::{MemTable, TableProvider, source_as_provider};
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::logical_expr::{Expr as LogicalExpr, LogicalPlan};
 use datafusion::physical_plan::execute_stream;
@@ -293,7 +294,8 @@ impl SqlQueryBuilder {
         if let Some(batch_size_bytes) = self.batch_size_bytes {
             provider = provider.with_batch_size_bytes(batch_size_bytes);
         }
-        ctx.register_table(self.table_name.as_str(), Arc::new(provider))?;
+        let provider = Arc::new(provider);
+        ctx.register_table(self.table_name.as_str(), provider.clone())?;
         // Register the extra tables, keeping the LAST provider for a name registered more than once (registering
         // the same name into the context twice would otherwise error). Iterate in reverse and skip names already
         // registered, so a later duplicate wins.
@@ -319,6 +321,13 @@ impl SqlQueryBuilder {
             }
         }
         register_functions(&ctx);
+        ctx.register_udtf(
+            "hybrid",
+            Arc::new(HybridQueryUDTF::for_dataset_sql(
+                dataset_table,
+                provider.clone(),
+            )),
+        );
         let state = ctx.state();
         let dialect = state.config_options().sql_parser.dialect;
         let statement = state
@@ -330,13 +339,9 @@ impl SqlQueryBuilder {
             .statement_to_plan(statement)
             .await
             .map_err(planning_error)?;
-        let plan = if safe_to_inject_system_columns(
-            &plan,
-            &columns,
-            &dataset_table,
-            &catalog_options.default_catalog,
-            &catalog_options.default_schema,
-        ) && project_system_columns(&mut projected, &columns)
+        let plan = if (row_id || row_addr)
+            && safe_to_inject_system_columns(&plan, &columns, &provider)
+            && project_system_columns(&mut projected, &columns)
         {
             // Fall back to the original plan when the rewritten statement
             // fails to plan (e.g. another expression aliased to a system
@@ -369,22 +374,22 @@ impl SqlQueryBuilder {
 /// 2. Name lineage: no intermediate projection redefines an enabled system
 ///    column name (e.g. `SELECT (_rowid + 1) AS _rowid` in a subquery), so
 ///    the injected identifiers can only bind to the real scan columns.
-/// 3. Table identity: the scan targets the query's resolved dataset table, not
-///    an additional table whose ordinary columns may use system-like names.
+/// 3. Table identity: the scan reads the selected dataset directly or through
+///    its hybrid function. Other registered tables may use system-like names.
 fn safe_to_inject_system_columns(
     plan: &LogicalPlan,
     columns: &[(bool, &str)],
-    dataset_table: &ResolvedTableReference,
-    default_catalog: &str,
-    default_schema: &str,
+    dataset_table: &Arc<LanceTableProvider>,
 ) -> bool {
     match plan {
-        LogicalPlan::TableScan(scan) => {
-            scan.table_name
-                .clone()
-                .resolve(default_catalog, default_schema)
-                == *dataset_table
-        }
+        LogicalPlan::TableScan(scan) => source_as_provider(&scan.source).is_ok_and(|source| {
+            source
+                .downcast_ref::<LanceTableProvider>()
+                .is_some_and(|table| std::ptr::eq(table, dataset_table.as_ref()))
+                || source
+                    .downcast_ref::<HybridTableProvider>()
+                    .is_some_and(|hybrid| hybrid.reads_from(dataset_table))
+        }),
         LogicalPlan::Projection(projection) => {
             let shadows_system_column = projection
                 .schema
@@ -404,26 +409,15 @@ fn safe_to_inject_system_columns(
                     !matches!(expr, LogicalExpr::Column(column) if &column.name == field.name())
                 });
             !shadows_system_column
-                && safe_to_inject_system_columns(
-                    &projection.input,
-                    columns,
-                    dataset_table,
-                    default_catalog,
-                    default_schema,
-                )
+                && safe_to_inject_system_columns(&projection.input, columns, dataset_table)
         }
         LogicalPlan::Filter(_)
         | LogicalPlan::Sort(_)
         | LogicalPlan::Limit(_)
-        | LogicalPlan::SubqueryAlias(_) => plan.inputs().iter().all(|input| {
-            safe_to_inject_system_columns(
-                input,
-                columns,
-                dataset_table,
-                default_catalog,
-                default_schema,
-            )
-        }),
+        | LogicalPlan::SubqueryAlias(_) => plan
+            .inputs()
+            .iter()
+            .all(|input| safe_to_inject_system_columns(input, columns, dataset_table)),
         _ => false,
     }
 }
@@ -1047,38 +1041,69 @@ mod tests {
         assert_eq!(row_addrs.value(1), 1);
     }
 
-    #[tokio::test]
-    async fn test_sql_count_nullable_blob_v2() {
-        let schema = Arc::new(ArrowSchema::new(vec![blob_field("blob", true)]));
-        let mut blobs = BlobArrayBuilder::new(3);
-        blobs.push_bytes(b"payload").unwrap();
-        blobs.push_null().unwrap();
-        blobs.push_bytes(b"").unwrap();
+    async fn make_nullable_blob_v2_dataset() -> Dataset {
+        let mut field = blob_field("blob", true);
+        field
+            .metadata_mut()
+            .insert("fixture".into(), "blob-sql".into());
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut blobs = BlobArrayBuilder::new(12);
+        for _ in 0..4 {
+            blobs.push_bytes(b"payload").unwrap();
+            blobs.push_null().unwrap();
+            blobs.push_bytes(b"").unwrap();
+        }
         let batch = RecordBatch::try_new(schema.clone(), vec![blobs.finish().unwrap()]).unwrap();
         let dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
-            "memory://test_sql_count_nullable_blob_v2",
+            "memory://test_sql_nullable_blob_v2",
             Some(WriteParams {
                 data_storage_version: Some(LanceFileVersion::V2_2),
-                max_rows_per_file: 2,
+                max_rows_per_file: 4,
+                max_rows_per_group: 4,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
+        assert_eq!(dataset.count_fragments(), 3);
+        dataset
+    }
+
+    #[rstest]
+    #[case::unfiltered("", (12, 8))]
+    #[case::extension("WHERE arrow_metadata(blob, 'ARROW:extension:name') = 'lance.blob.v2'", (12, 8))]
+    #[case::annotation("WHERE arrow_metadata(blob, 'fixture') = 'blob-sql'", (12, 8))]
+    #[case::non_matching_annotation("WHERE arrow_metadata(blob, 'fixture') = 'other'", (0, 0))]
+    #[tokio::test]
+    async fn test_sql_count_nullable_blob_v2(
+        #[case] predicate: &str,
+        #[case] expected: (i64, i64),
+    ) {
+        let dataset = make_nullable_blob_v2_dataset().await;
+        let sql =
+            format!("SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset {predicate}");
         let batches = dataset
-            .sql("SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset")
+            .sql(&sql)
             .build()
             .await
             .unwrap()
             .into_batch_records()
             .await
             .unwrap();
-        assert_eq!(batches[0]["total"].as_primitive::<Int64Type>().value(0), 3);
+        assert_eq!(
+            batches[0]["total"].as_primitive::<Int64Type>().value(0),
+            expected.0
+        );
         assert_eq!(
             batches[0]["present"].as_primitive::<Int64Type>().value(0),
-            2
+            expected.1
         );
+    }
+
+    #[tokio::test]
+    async fn test_sql_exports_blob_v2_descriptors() {
+        let dataset = make_nullable_blob_v2_dataset().await;
         // Expressions see the logical metadata. Arrow consumers receive the
         // physical descriptor, including when a query nests it in a struct.
         let batches = dataset

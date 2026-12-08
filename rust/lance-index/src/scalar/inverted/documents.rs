@@ -20,7 +20,7 @@ use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tokio::spawn_cpu;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap};
 use object_store::path::Path;
 use roaring::RoaringBitmap;
@@ -33,6 +33,48 @@ use super::index::{
     DocSet, NUM_TOKEN_COL, count_row_id_runs, dequantize_doc_length, doc_index_storage_column,
     document_coordinate_rank, quantize_doc_length,
 };
+
+/// [`docs_identity_column`] for an opened docs file, whose schema is a Lance
+/// schema rather than an Arrow one.
+pub fn docs_identity_column_of(
+    reader: &dyn lance_index_core::scalar::IndexReader,
+) -> Result<&'static str> {
+    if reader.schema().field(ROW_ADDR).is_some() {
+        Ok(ROW_ADDR)
+    } else if reader.schema().field(ROW_ID).is_some() {
+        Ok(ROW_ID)
+    } else {
+        Err(Error::invalid_input(format!(
+            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
+             documents"
+        )))
+    }
+}
+
+/// The column holding each document's identity in a `docs.lance` file.
+///
+/// From [`INVERTED_ROW_ADDR_DOMAIN_VERSION`](super::INVERTED_ROW_ADDR_DOMAIN_VERSION)
+/// a segment stores physical row addresses and names the column [`ROW_ADDR`];
+/// a segment persisted before it stores row ids in [`ROW_ID`].
+///
+/// Resolved from the file's own schema rather than from the index version, so
+/// one reader serves both without threading the version to every read site.
+/// The names are what makes the two distinguishable at all: the values are
+/// `u64` either way, so a file whose column disagrees with its declared
+/// version fails here on a missing column instead of silently reinterpreting
+/// addresses as ids.
+pub fn docs_identity_column(schema: &arrow_schema::Schema) -> Result<&'static str> {
+    if schema.column_with_name(ROW_ADDR).is_some() {
+        Ok(ROW_ADDR)
+    } else if schema.column_with_name(ROW_ID).is_some() {
+        Ok(ROW_ID)
+    } else {
+        Err(Error::invalid_input(format!(
+            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
+             documents"
+        )))
+    }
+}
 
 /// Schema metadata key persisted in every modern `docs.lance` partition.
 pub(super) const TOTAL_TOKENS_KEY: &str = "total_tokens";
@@ -310,7 +352,18 @@ impl AddressDocIdLookup {
         start: u64,
         end: u64,
     ) -> Range<usize> {
+        let len = self.len(projection);
         let first = self.partition_point(projection, |address| address < start);
+        if start == end {
+            if first >= len || self.address_at(projection, first) != start {
+                return first..first;
+            }
+            let mut last = first + 1;
+            while last < len && self.address_at(projection, last) == start {
+                last += 1;
+            }
+            return first..last;
+        }
         let after_last = self.partition_point(projection, |address| address <= end);
         first..after_last
     }
@@ -1213,6 +1266,11 @@ pub(super) struct PartitionDocuments {
     coordinate_rank: usize,
     persisted_total_tokens: Option<u64>,
     quantized_scoring: bool,
+    /// The column this file names its document identities with, resolved once
+    /// at load ([`docs_identity_column_of`]) so every read of the file agrees
+    /// and `InvertedIndex::load` can check it against the domain the manifest
+    /// declares.
+    identity_column: &'static str,
     /// Legacy synchronous remapper (index_version 0). Mutually exclusive with
     /// `batch_remapper`; both `None` means no translation is needed.
     remapper: Option<Arc<dyn RowIdRemapper>>,
@@ -1254,6 +1312,16 @@ impl PartitionDocumentStore {
         match self {
             Self::Legacy(docs) => docs.coordinate_rank(),
             Self::Modern(docs) => docs.coordinate_rank(),
+        }
+    }
+
+    /// The column the partition's file names its document identities with,
+    /// which `InvertedIndex::load` checks against the domain the manifest
+    /// declared for the segment.
+    pub(crate) fn identity_column(&self) -> &'static str {
+        match self {
+            Self::Legacy(docs) => docs.identity_column(),
+            Self::Modern(docs) => docs.identity_column(),
         }
     }
 
@@ -1396,6 +1464,31 @@ impl AddressKeyedDocuments {
         }
     }
 
+    /// Closed `(min_address, max_address)` bounds of live documents in this
+    /// partition when known in O(1), or `None` for legacy DocSets.
+    /// Returns `Some((1, 0))` (an empty range) for an empty modern partition.
+    #[inline]
+    pub(crate) fn address_bounds(&self) -> Option<(u64, u64)> {
+        match &self.0 {
+            AddressKeyedSource::Legacy(_) => None,
+            AddressKeyedSource::Modern {
+                projection,
+                doc_ids_by_address,
+                ..
+            } => {
+                let len = doc_ids_by_address.len(projection);
+                if len == 0 {
+                    Some((1, 0))
+                } else {
+                    Some((
+                        doc_ids_by_address.address_at(projection, 0),
+                        doc_ids_by_address.address_at(projection, len - 1),
+                    ))
+                }
+            }
+        }
+    }
+
     /// Total length of the row at `address`: the sum over every document the row
     /// owns in this partition, or 0 when the partition holds none (an empty or
     /// null field, a row outside the partition, or a dead slot).
@@ -1528,6 +1621,7 @@ impl PartitionDocuments {
             .transpose()?;
         let coordinate_rank =
             document_coordinate_rank(&arrow_schema::Schema::from(reader.schema()));
+        let identity_column = docs_identity_column_of(reader)?;
         Ok(Self {
             store,
             path,
@@ -1537,6 +1631,7 @@ impl PartitionDocuments {
             coordinate_rank,
             persisted_total_tokens,
             quantized_scoring,
+            identity_column,
             remapper,
             batch_remapper: None,
             lengths: Arc::new(OnceCell::new()),
@@ -1580,6 +1675,18 @@ impl PartitionDocuments {
         store: Arc<dyn IndexStore>,
         remapping: Option<DocumentRemapping>,
     ) -> Self {
+        self.with_store_and_cache(store, remapping, None)
+    }
+
+    /// Like [`Self::with_store`], optionally rebinding the weak partition cache
+    /// handle to a live `LanceCache` across session turnover while preserving
+    /// decoded document lengths and projections.
+    pub(crate) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        remapping: Option<DocumentRemapping>,
+        index_cache: Option<&lance_core::cache::LanceCache>,
+    ) -> Self {
         let (remapper, batch_remapper) = match remapping {
             Some(DocumentRemapping::Sync(remapper)) => (Some(remapper), None),
             Some(DocumentRemapping::Batch(remapper)) => (None, Some(remapper)),
@@ -1589,11 +1696,14 @@ impl PartitionDocuments {
             store,
             path: self.path.clone(),
             partition_id: self.partition_id,
-            index_cache: self.index_cache.clone(),
+            index_cache: index_cache
+                .map(WeakLanceCache::from)
+                .unwrap_or_else(|| self.index_cache.clone()),
             num_docs: self.num_docs,
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,
             quantized_scoring: self.quantized_scoring,
+            identity_column: self.identity_column,
             remapper,
             batch_remapper,
             lengths: self.lengths.clone(),
@@ -1605,6 +1715,10 @@ impl PartitionDocuments {
 
     pub(crate) fn len(&self) -> usize {
         self.num_docs
+    }
+
+    pub(crate) fn identity_column(&self) -> &'static str {
+        self.identity_column
     }
 
     /// Raw partition files are reusable only if maintenance needs neither
@@ -1686,6 +1800,7 @@ impl PartitionDocuments {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
+        let identity = self.identity_column;
         let cached = index_cache
             .get_or_insert_with_key(
                 DocRowIdsKey {
@@ -1693,8 +1808,8 @@ impl PartitionDocuments {
                 },
                 || async move {
                     let reader = store.open_index_file(&path).await?;
-                    let batch = reader.read_range(0..num_docs, Some(&[ROW_ID])).await?;
-                    let row_ids = required_u64_column(&batch, ROW_ID, &path)?;
+                    let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
+                    let row_ids = required_u64_column(&batch, identity, &path)?;
                     if row_ids.null_count() != 0 {
                         return Err(corrupt_docs(
                             &path,
@@ -1887,6 +2002,49 @@ impl PartitionDocuments {
             let projection = self.address_projection().await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
+        // Only use sparse uncached `read_ranges` for genuinely large cold
+        // partitions (>2 MiB `_rowaddr` column) that are not already in cache.
+        // Smaller partitions load in a single read and populate `DocRowIdsKey`
+        // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
+        const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
+        if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
+            && self.shared_addresses.load().upgrade().is_none()
+            && self.prefer_sparse_document_read(doc_ids.len())
+            && self
+                .index_cache
+                .get_with_key(&DocRowIdsKey {
+                    partition_id: self.partition_id,
+                })
+                .await
+                .is_none()
+        {
+            let ranges = doc_ids
+                .iter()
+                .map(|doc_id| {
+                    let index = doc_id.as_usize();
+                    index..index + 1
+                })
+                .collect::<Vec<_>>();
+            let identity = self.identity_column;
+            let batch = self
+                .reader()
+                .await?
+                .read_ranges(&ranges, Some(&[identity]))
+                .await?;
+            let row_ids = required_u64_column(&batch, identity, &self.path)?;
+            if row_ids.null_count() != 0 || row_ids.len() != doc_ids.len() {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "sparse {identity} projection returned {} rows with {} nulls for {} candidates",
+                        row_ids.len(),
+                        row_ids.null_count(),
+                        doc_ids.len()
+                    ),
+                ));
+            }
+            return Ok(row_ids.values().to_vec());
+        }
 
         let row_ids = self.row_ids_column().await?;
         Ok(doc_ids
@@ -1988,12 +2146,12 @@ impl PartitionDocuments {
                     index..index + 1
                 })
                 .collect::<Vec<_>>();
-            let batch = self
-                .reader()
-                .await?
-                .read_ranges(&ranges, Some(&[ROW_ID, NUM_TOKEN_COL]))
+            let reader = self.reader().await?;
+            let identity = self.identity_column;
+            let batch = reader
+                .read_ranges(&ranges, Some(&[identity, NUM_TOKEN_COL]))
                 .await?;
-            let row_ids = required_u64_column(&batch, ROW_ID, &self.path)?;
+            let row_ids = required_u64_column(&batch, identity, &self.path)?;
             let lengths = required_u32_column(&batch, NUM_TOKEN_COL, &self.path)?;
             if row_ids.null_count() != 0
                 || lengths.null_count() != 0
@@ -2231,12 +2389,13 @@ impl PartitionDocuments {
             .get_or_try_init(|| async {
                 if self.lengths.get().is_none() && self.projection.get().is_none() {
                     let reader = self.reader().await?;
+                    let identity = self.identity_column;
                     let batch = reader
-                        .read_range(0..self.num_docs, Some(&[ROW_ID, NUM_TOKEN_COL]))
+                        .read_range(0..self.num_docs, Some(&[identity, NUM_TOKEN_COL]))
                         .await?;
                     let lengths = self.lengths_from_batch(&batch)?;
                     let row_ids =
-                        Arc::new(required_u64_column(&batch, ROW_ID, &self.path)?.clone());
+                        Arc::new(required_u64_column(&batch, identity, &self.path)?.clone());
                     if row_ids.null_count() != 0 {
                         return Err(corrupt_docs(
                             &self.path,

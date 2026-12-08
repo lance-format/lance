@@ -407,7 +407,10 @@ mod tests {
                     true,
                 ),
             ])
-            .with_metadata([("key".into(), "value".into())].into()),
+            .with_metadata(std::collections::HashMap::from([(
+                "key".to_string(),
+                "value".to_string(),
+            )])),
         );
 
         // Only needs to be one row

@@ -16,6 +16,7 @@ pub mod hash;
 pub mod io_stats;
 pub mod parse;
 pub mod path;
+pub mod request_planner;
 pub mod row_addr_remap;
 pub mod stable_partition;
 pub mod tempfile;

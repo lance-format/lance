@@ -966,9 +966,8 @@ async fn test_defer_index_remap_records_and_trims_unindexed_data() {
     );
 }
 /// Recording unindexed groups must not pin the history behind an index that
-/// lags it (#7774): uncovered versions trim without a remap, and in a mixed
-/// history they trim with the covered versions once the lagging index is
-/// remapped.
+/// lags it (#7774): uncovered versions trim without a remap, even alongside a
+/// covered version still pinned by the lagging index.
 #[tokio::test]
 async fn test_unindexed_records_trim_behind_a_lagging_index() {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
@@ -1044,7 +1043,8 @@ async fn test_unindexed_records_trim_behind_a_lagging_index() {
     assert_eq!(versions(&dataset).await, 0);
 
     // A covered version (the indexed base folds pairwise), then an uncovered
-    // one: both stay while the index lags, and both go once it is remapped.
+    // one: the uncovered version trims while the lagging index keeps the
+    // covered one, and the covered one goes once it is remapped.
     compact_files(&mut dataset, deferred(200), None)
         .await
         .unwrap();
@@ -1060,8 +1060,25 @@ async fn test_unindexed_records_trim_behind_a_lagging_index() {
         .await
         .unwrap();
     assert_eq!(versions(&dataset).await, 2);
+    let covered_version = dataset
+        .frag_reuse_index()
+        .await
+        .unwrap()
+        .unwrap()
+        .details
+        .versions[0]
+        .dataset_version;
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
-    assert_eq!(versions(&dataset).await, 2);
+    let kept_versions = dataset
+        .frag_reuse_index()
+        .await
+        .unwrap()
+        .unwrap()
+        .details
+        .versions
+        .clone();
+    assert_eq!(kept_versions.len(), 1);
+    assert_eq!(kept_versions[0].dataset_version, covered_version);
     remapping::remap_column_index(&mut dataset, &["i"], Some("i_idx".into()))
         .await
         .unwrap();
@@ -2870,14 +2887,15 @@ async fn test_compact_ngram_with_stable_row_ids(#[values(false, true)] defer_ind
 #[tokio::test]
 async fn test_defer_index_remap_rejected_while_row_id_index_present() {
     let mut dataset = zonemap_stable_row_id_dataset("memory://").await;
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted);
+    let segment = CreateIndexBuilder::new(&mut dataset, &["cat"], IndexType::Inverted, &params)
+        .name("id_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
     dataset
-        .create_index(
-            &["cat"],
-            IndexType::Inverted,
-            Some("id_idx".into()),
-            &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
-            false,
-        )
+        .commit_existing_index_segments("id_idx", "cat", vec![legacy_segment])
         .await
         .unwrap();
 
@@ -2956,7 +2974,9 @@ async fn test_defer_index_remap_allows_a_repack_only_plan() {
     );
 }
 /// The mirror image: once an FRI is live, a row-id-domain index cannot be
-/// added, because the FRI would be applied to it on load.
+/// added, because the FRI would be applied to it on load. Vector indices are
+/// the only kind that still is: every scalar index type, Inverted included,
+/// now trains in row-address domain.
 #[tokio::test]
 async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
     let mut dataset = zonemap_stable_row_id_dataset("memory://").await;
@@ -2979,7 +2999,9 @@ async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
             .is_some()
     );
 
-    let err = dataset
+    // Address-domain indices are allowed: the FRI repairs them. Inverted
+    // included now -- it no longer trains in row-id domain.
+    dataset
         .create_index(
             &["cat"],
             IndexType::Inverted,
@@ -2988,12 +3010,7 @@ async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
             false,
         )
         .await
-        .unwrap_err();
-    assert!(matches!(err, Error::InvalidInput { .. }));
-    let msg = err.to_string();
-    assert!(msg.contains("fragment reuse index"), "{msg}");
-
-    // Address-domain indices are still allowed: the FRI repairs them.
+        .unwrap();
     dataset
         .create_index(
             &["id"],
@@ -3016,6 +3033,72 @@ async fn test_create_row_id_domain_index_rejected_under_frag_reuse() {
         .unwrap();
     assert_zonemap_answers_match_scan(&dataset).await;
     assert_id_idx_answers_every_row(&dataset, "id_btree").await;
+}
+
+/// Vector indices still train in row-id domain, so they are still refused
+/// while an FRI is live -- the scalar-only half of the story above.
+#[tokio::test]
+async fn test_create_vector_index_rejected_under_frag_reuse() {
+    const DIM: u32 = 16;
+    let mut dataset = lance_datagen::gen_batch()
+        .col("id", lance_datagen::array::step::<Int32Type>())
+        .col(
+            "vec",
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(DIM)),
+        )
+        .into_dataset_with_params(
+            "memory://",
+            FragmentCount::from(3),
+            FragmentRowCount::from(4),
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 4,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 512,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        dataset
+            .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    let centroids = FixedSizeListArray::try_new_from_values(
+        Float32Array::from_iter_values(std::iter::repeat_n(0.0, DIM as usize)),
+        DIM as i32,
+    )
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_flat_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap(),
+    );
+    let err = dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("vec_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InvalidInput { .. }));
+    let msg = err.to_string();
+    assert!(msg.contains("fragment reuse index"), "{msg}");
 }
 /// Index creation and a deferred compaction race, and each one's guard looks
 /// at a snapshot taken before the other committed.
@@ -3050,16 +3133,20 @@ async fn test_defer_index_remap_racing_row_id_index_creation() {
     let completed = execute_compaction_plan(&dataset, &options).await;
 
     // A concurrent writer adds one and commits first. No FRI exists yet, so
-    // nothing refuses it.
+    // nothing refuses it. A fresh Inverted index always trains in
+    // row-address domain, so a row-id-domain one is simulated the same way
+    // `test_defer_index_remap_rejected_while_row_id_index_present` does: relabel a
+    // freshly built segment's `index_version` down.
     let mut concurrent = Dataset::open(test_uri).await.unwrap();
+    let params = ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted);
+    let segment = CreateIndexBuilder::new(&mut concurrent, &["cat"], IndexType::Inverted, &params)
+        .name("id_idx".into())
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
     concurrent
-        .create_index(
-            &["cat"],
-            IndexType::Inverted,
-            Some("id_idx".into()),
-            &ScalarIndexParams::for_builtin(BuiltinIndexType::Inverted),
-            false,
-        )
+        .commit_existing_index_segments("id_idx", "cat", vec![legacy_segment])
         .await
         .unwrap();
     assert!(concurrent.manifest.version > dataset.manifest.version);
@@ -3228,16 +3315,16 @@ async fn test_row_id_index_creation_racing_defer_index_remap_disjoint_coverage()
 #[rstest]
 #[tokio::test]
 async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
-    // Inverted: every other scalar index type now always creates an
+    // Inverted: every scalar index type now always creates an
     // address-domain segment on a stable-row-id dataset (safe alongside an
-    // FRI by construction), so only Inverted still illustrates this race.
+    // FRI by construction) -- `create_index` below relabels a freshly built
+    // Inverted segment back to row-id domain to keep illustrating this race.
     #[values(IndexType::Inverted, IndexType::ZoneMap)] index_type: IndexType,
     #[values(false, true)] index_commits_first: bool,
     #[values(false, true)] is_disjoint: bool,
     #[values(FirstCommitSeenAs::InMemory, FirstCommitSeenAs::SeparateSession)]
     first_commit_seen_as: FirstCommitSeenAs,
 ) {
-    let is_in_memory = first_commit_seen_as == FirstCommitSeenAs::InMemory;
     let is_separate_session = first_commit_seen_as == FirstCommitSeenAs::SeparateSession;
     // How the rebase sees the compaction does not matter: an index rebasing
     // past it finds the moves recorded in the latest manifest's reuse index.
@@ -3278,11 +3365,22 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
     };
     let create_index = async |dataset: &mut Dataset| {
         let columns = [index_column];
-        let builder = dataset
+        let mut builder = dataset
             .create_index_builder(&columns, index_type, &params)
             .name("i_idx".into());
         if is_disjoint {
-            builder.fragments(vec![2]).await.map(|_| ())
+            builder = builder.fragments(vec![2]);
+        }
+        if index_type == IndexType::Inverted {
+            // A fresh Inverted index always trains in row-address domain;
+            // relabel it to simulate the pre-migration (row-id-domain)
+            // segment this race specifically exercises (same trick as
+            // `test_defer_index_remap_racing_row_id_index_creation`).
+            let segment = builder.execute_uncommitted().await?;
+            let legacy_segment = crate::utils::test::as_legacy_row_id_segment(segment);
+            dataset
+                .commit_existing_index_segments("i_idx", index_column, vec![legacy_segment])
+                .await
         } else {
             builder.await.map(|_| ())
         }
@@ -3295,9 +3393,9 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             results.push(task.execute(&dataset).await.unwrap());
         }
         create_index(&mut other).await.unwrap();
-        let index_key = TransactionKey {
-            version: other.version().version,
-        };
+        let index_location = other.manifest_location();
+        let index_key =
+            ManifestTransactionKey::new(&other.table_state.object_store, index_location).unwrap();
         let committed_index = dataset
             .table_state
             .metadata_cache
@@ -3307,7 +3405,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             assert!(committed_index.is_none());
         } else {
             assert!(committed_index.is_some());
-            let listed = listed_manifest(&dataset, index_key.version).await;
+            let listed = listed_manifest(&dataset, index_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),
@@ -3330,15 +3428,15 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         )
         .await
         .map(|_| ());
-        let seen = dataset
-            .table_state
-            .metadata_cache
-            .get_with_key(&index_key)
-            .await
-            .expect("the rebase caches the index commit it read");
-        if let Some(committed_index) = committed_index {
-            assert_eq!(Arc::ptr_eq(&seen, &committed_index), is_in_memory);
-        }
+        assert_eq!(
+            dataset
+                .table_state
+                .metadata_cache
+                .get_with_key(&index_key)
+                .await,
+            committed_index,
+            "catch-up must leave the ordinary transaction cache alone"
+        );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(
                 matches!(result, Err(Error::RetryableCommitConflict { .. })),
@@ -3358,9 +3456,10 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
         }
     } else {
         compact_files(&mut dataset, options, None).await.unwrap();
-        let rewrite_key = TransactionKey {
-            version: dataset.version().version,
-        };
+        let rewrite_location = dataset.manifest_location();
+        let rewrite_key =
+            ManifestTransactionKey::new(&dataset.table_state.object_store, rewrite_location)
+                .unwrap();
         let cached_rewrite = other
             .table_state
             .metadata_cache
@@ -3371,7 +3470,7 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             let from_storage = Dataset::open(dir.as_str())
                 .await
                 .unwrap()
-                .read_transaction_by_version(rewrite_key.version)
+                .read_transaction_by_version(rewrite_location.version)
                 .await
                 .unwrap()
                 .unwrap();
@@ -3384,13 +3483,13 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             ));
         } else {
             assert!(matches!(
-                cached_rewrite.unwrap().operation,
+                cached_rewrite.as_ref().unwrap().operation,
                 Operation::Rewrite {
                     frag_reuse_index: Some(_),
                     ..
                 }
             ));
-            let listed = listed_manifest(&other, rewrite_key.version).await;
+            let listed = listed_manifest(&other, rewrite_location.version).await;
             let listed_key = ManifestKey {
                 version: listed.version,
                 e_tag: listed.e_tag.as_deref(),
@@ -3406,21 +3505,14 @@ async fn test_index_creation_racing_deferred_compaction_with_stable_row_ids(
             );
         }
         let result = create_index(&mut other).await;
-        let seen = other
-            .table_state
-            .metadata_cache
-            .get_with_key(&rewrite_key)
-            .await
-            .expect("the rebase caches the rewrite it read");
         assert_eq!(
-            matches!(
-                seen.operation,
-                Operation::Rewrite {
-                    frag_reuse_index: Some(_),
-                    ..
-                }
-            ),
-            is_in_memory
+            other
+                .table_state
+                .metadata_cache
+                .get_with_key(&rewrite_key)
+                .await,
+            cached_rewrite,
+            "catch-up must leave the ordinary transaction cache alone"
         );
         if matches!(expected, RaceOutcome::ConflictThenRejected) {
             assert!(

@@ -7,6 +7,7 @@ use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::{
     catalog::{Session, streaming::StreamingTable},
+    common::tree_node::TreeNode,
     dataframe::DataFrame,
     datasource::TableProvider,
     execution::{TaskContext, context::SessionContext},
@@ -14,10 +15,11 @@ use datafusion::{
     physical_plan::{ExecutionPlan, SendableRecordBatchStream, streaming::PartitionStream},
 };
 use lance_arrow::SchemaExt;
-use lance_core::datatypes::Field;
+use lance_core::datatypes::{Field, Projection};
 use lance_core::{ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD};
 
 use crate::Dataset;
+use crate::dataset::scanner::Scanner;
 use crate::io::exec::{arrow_descriptor_fields, with_field_metadata};
 
 /// A [TableProvider] for Lance datasets.
@@ -63,7 +65,7 @@ impl LanceTableProvider {
         fn prepare_sql_field(field: &mut Field) -> bool {
             if field.is_blob_v2() {
                 let annotations = field.metadata.clone();
-                field.unloaded_mut();
+                field.unload();
                 field.metadata.extend(annotations);
                 return true;
             }
@@ -128,28 +130,8 @@ impl LanceTableProvider {
     /// When unset, the underlying dataset scan uses its default
     /// [`BlobHandling`](lance_core::datatypes::BlobHandling) policy.
     pub fn with_blob_handling(mut self, handling: lance_core::datatypes::BlobHandling) -> Self {
-        let converted = self
-            .dataset
-            .full_projection()
-            .with_blob_handling(handling.clone())
-            .to_bare_schema();
-        let mut full_schema = Schema::from(&converted);
-        if self.row_id_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ID_FIELD.clone()).unwrap();
-        }
-        if self.row_addr_idx.is_some() {
-            full_schema = full_schema.try_with_column(ROW_ADDR_FIELD.clone()).unwrap();
-        }
-        if let Some(idx) = self.row_created_at_idx {
-            full_schema.fields = full_schema
-                .fields
-                .iter()
-                .cloned()
-                .chain([self.full_schema.fields[idx].clone()])
-                .collect();
-        }
-        self.full_schema = Arc::new(full_schema);
         self.blob_handling = Some(handling);
+        self.full_schema = Arc::new(Schema::from(&self.dataset_projection().to_schema()));
         self
     }
 
@@ -184,6 +166,28 @@ impl LanceTableProvider {
     pub fn dataset(&self) -> Arc<Dataset> {
         self.dataset.clone()
     }
+
+    pub(crate) fn dataset_projection(&self) -> Projection {
+        let mut projection = self
+            .dataset
+            .full_projection()
+            .with_blob_handling(self.blob_handling.clone().unwrap_or_default());
+        projection.with_row_id = self.row_id_idx.is_some();
+        projection.with_row_addr = self.row_addr_idx.is_some();
+        projection.with_row_created_at_version = self.row_created_at_idx.is_some();
+        projection
+    }
+
+    pub(crate) fn dataset_scanner(&self) -> Scanner {
+        let mut scan = self.dataset.scan();
+        if let Some(batch_size) = self.batch_size {
+            scan.batch_size(batch_size);
+        }
+        if let Some(batch_size_bytes) = self.batch_size_bytes {
+            scan.batch_size_bytes(batch_size_bytes);
+        }
+        scan
+    }
 }
 
 #[async_trait]
@@ -203,17 +207,10 @@ impl TableProvider for LanceTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> datafusion::common::Result<Arc<dyn ExecutionPlan>> {
-        let mut scan = self.dataset.scan();
+        let mut scan = self.dataset_scanner();
         if let Some(handling) = self.blob_handling.clone() {
             scan.blob_handling(handling);
         }
-        if let Some(batch_size) = self.batch_size {
-            scan.batch_size(batch_size);
-        }
-        if let Some(batch_size_bytes) = self.batch_size_bytes {
-            scan.batch_size_bytes(batch_size_bytes);
-        }
-
         if self.row_created_at_idx.is_some() {
             // Project all system columns by name to preserve DataFusion's
             // requested order. The legacy row-id/address setters move those
@@ -270,17 +267,25 @@ impl TableProvider for LanceTableProvider {
         }
     }
 
-    // Since we are using datafusion itself to apply the filters it should
-    // be safe to assume that we can exactly apply any of the given pushdown
-    // filters.
     fn supports_filters_pushdown(
         &self,
         filters: &[&Expr],
     ) -> datafusion::common::Result<Vec<TableProviderFilterPushDown>> {
-        Ok(filters
+        filters
             .iter()
-            .map(|_| TableProviderFilterPushDown::Exact)
-            .collect())
+            .map(|filter| {
+                // A pushed predicate sees the scanner's field metadata before the
+                // provider restores the annotations exposed to SQL.
+                let uses_field_metadata = filter.exists(|expr| {
+                    Ok(matches!(expr, Expr::ScalarFunction(func) if func.name() == "arrow_metadata"))
+                })?;
+                Ok(if uses_field_metadata {
+                    TableProviderFilterPushDown::Unsupported
+                } else {
+                    TableProviderFilterPushDown::Exact
+                })
+            })
+            .collect()
     }
 }
 

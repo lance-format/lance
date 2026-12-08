@@ -65,7 +65,9 @@ use super::documents::{
     PartitionDocuments,
 };
 use super::encoding::{MAX_POSTING_BLOCK_SIZE, PositionBlockBuilder};
-use super::impact::{IMPACT_LEVEL1_BLOCKS, ImpactSkipData, ImpactSkipDataBuilder};
+use super::impact::{
+    IMPACT_LEVEL1_BLOCKS, ImpactSkipData, ImpactSkipDataBuilder, SingleBlockImpactCache,
+};
 use super::iter::PostingListIterator;
 use super::tokenizer::{LEGACY_BLOCK_SIZE, validate_block_size};
 use super::{
@@ -85,7 +87,6 @@ use super::{
     query::*,
     scorer::{B, IndexBM25Scorer, K1, Scorer, idf},
 };
-use crate::pbold;
 use crate::progress::IndexBuildProgress;
 use crate::scalar::inverted::scorer::MemBM25Scorer;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
@@ -114,6 +115,7 @@ mod posting_list;
 mod posting_prewarm;
 mod posting_reader;
 mod prewarm;
+mod scan_statistics;
 mod scheduling;
 mod search;
 mod search_candidates;
@@ -133,6 +135,8 @@ pub use posting_builder::*;
 pub use posting_list::*;
 pub use posting_reader::*;
 use prewarm::*;
+pub use scan_statistics::*;
+pub(super) use search::expand_fuzzy_vocabulary;
 pub(super) use search_candidates::*;
 pub use token_set::*;
 
@@ -165,3 +169,5 @@ pub(in crate::scalar::inverted) fn live_posting_rows<'a>(
 
 #[cfg(test)]
 mod tests;
+
+mod total_hits;

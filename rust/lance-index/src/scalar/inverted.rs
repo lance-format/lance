@@ -8,6 +8,7 @@ mod compound;
 mod cross_column;
 mod documents;
 mod encoding;
+mod fuzzy;
 mod impact;
 mod index;
 mod iter;
@@ -18,13 +19,17 @@ pub mod json;
 pub mod oracle;
 pub mod parser;
 pub mod query;
+#[doc(hidden)]
+pub use fuzzy::select_fuzzy_terms;
 mod scorer;
 pub mod tokenizer;
 mod wand;
 
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_index_core::remapping::BatchRowIdRemapper;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use lance_table::format::IndexDetailsType;
+use prost::Message;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock};
 
 use arrow_schema::{DataType, Field};
@@ -48,12 +53,12 @@ pub use cross_column::cross_column_compound_search;
 use datafusion_execution::SendableRecordBatchStream;
 use documents::DocumentRemapping;
 pub use index::*;
-use lance_core::{Result, cache::LanceCache};
+use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
 
-use crate::scalar::inverted::query::{FtsSearchParams, Tokens, uses_fuzzy_expansion};
+use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};
 
 /// Canonical token vocabulary and BM25 statistics for one indexed query leaf.
 ///
@@ -159,64 +164,18 @@ pub(crate) fn final_query_tokens(
     indices: &[Arc<InvertedIndex>],
     query_tokens: &Tokens,
     params: &FtsSearchParams,
+    operator: Operator,
 ) -> Result<Tokens> {
     if !uses_fuzzy_expansion(params.fuzziness) {
         return Ok(query_tokens.clone());
     }
-
-    let initial_capacity = query_tokens.len().min(params.max_expansions);
-    let mut expanded_tokens = Vec::with_capacity(initial_capacity);
-    let mut expanded_positions = Vec::with_capacity(initial_capacity);
-    let mut expanded_groups = Vec::with_capacity(initial_capacity);
-    let mut seen = HashSet::new();
-    let mut source_terms_by_group = BTreeMap::<u32, (u32, Vec<&str>)>::new();
-    for token_idx in 0..query_tokens.len() {
-        source_terms_by_group
-            .entry(query_tokens.position_for_query(token_idx, params.phrase_slop.is_some()))
-            .or_insert_with(|| (query_tokens.position(token_idx), Vec::new()))
-            .1
-            .push(query_tokens.get_token(token_idx));
-    }
-    for (group, (position, source_terms)) in source_terms_by_group {
-        let remaining = params.max_expansions.saturating_sub(expanded_tokens.len());
-        if remaining == 0 {
-            break;
-        }
-        let mut candidates = BTreeSet::new();
-        let mut seen_source_terms = HashSet::new();
-        for source_term in source_terms {
-            if !seen_source_terms.insert(source_term) {
-                continue;
-            }
-            // One source token has one canonical automaton across every
-            // selected segment. Drop it after this source term so peak DFA
-            // memory is independent of the number of query terms.
-            let automaton = FuzzyAutomaton::new(source_term, query_tokens.token_type(), params)?;
-            for index in indices {
-                index.collect_fuzzy_candidates_with_automaton(
-                    &automaton,
-                    remaining,
-                    &mut candidates,
-                )?;
-            }
-        }
-        for candidate in candidates {
-            if expanded_tokens.len() >= params.max_expansions {
-                break;
-            }
-            if seen.insert((candidate.clone(), group)) {
-                expanded_tokens.push(candidate);
-                expanded_positions.push(position);
-                expanded_groups.push(group);
-            }
-        }
-    }
-    Ok(Tokens::with_positions(
-        expanded_tokens,
-        expanded_positions,
-        query_tokens.token_type().clone(),
+    expand_fuzzy_vocabulary(
+        indices.iter().map(Arc::as_ref),
+        query_tokens,
+        params,
+        operator,
+        None,
     )
-    .with_term_groups(expanded_groups))
 }
 
 /// Deduplicated terms in first-occurrence order, plus each token's term
@@ -353,7 +312,8 @@ fn merge_loaded_bm25_stats(
     ))))
 }
 
-/// Expand and score one indexed query leaf exactly once across all segments.
+/// Expand and score one indexed query leaf with the default OR operator.
+/// Use [`prepare_bm25_query_with_operator`] for a fuzzy AND leaf.
 ///
 /// Expansion consumes one deterministic `max_expansions` budget in query
 /// group order, with terms ordered lexicographically across every physical
@@ -372,13 +332,55 @@ pub async fn prepare_bm25_query(
     metrics: Option<&dyn crate::scalar::MetricsCollector>,
     base_scorer: Option<Arc<MemBM25Scorer>>,
 ) -> Result<PreparedBm25Query> {
+    prepare_bm25_query_with_operator(
+        indices,
+        query_tokens,
+        params,
+        Operator::Or,
+        metrics,
+        base_scorer,
+    )
+    .await
+}
+
+/// Prepare a Match operator's bounded vocabulary and its corpus statistics. Replay
+/// this vocabulary on workers that search a subset of the corpus.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance_core::Result;
+/// # use lance_index::scalar::inverted::{InvertedIndex, prepare_bm25_query_with_operator};
+/// # use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
+/// # async fn example(segments: &[Arc<InvertedIndex>], tokens: Tokens) -> Result<()> {
+/// let params = FtsSearchParams::new().with_fuzziness(Some(1)).with_max_expansions(3);
+/// let leaf = prepare_bm25_query_with_operator(
+///     segments, tokens, &params, Operator::And, None, None,
+/// ).await?;
+/// assert!(leaf.tokens().len() <= 3);
+/// # Ok(())
+/// # }
+/// ```
+#[doc(hidden)]
+pub async fn prepare_bm25_query_with_operator(
+    indices: &[Arc<InvertedIndex>],
+    query_tokens: Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+    metrics: Option<&dyn crate::scalar::MetricsCollector>,
+    base_scorer: Option<Arc<MemBM25Scorer>>,
+) -> Result<PreparedBm25Query> {
     if indices.is_empty() {
         return Err(lance_core::Error::invalid_input(
             "FTS index requires at least one segment",
         ));
     }
     let (tokens, has_all_query_positions) = if uses_fuzzy_expansion(params.fuzziness) {
-        let tokens = Arc::new(final_query_tokens(indices, &query_tokens, params)?);
+        let tokens = Arc::new(final_query_tokens(
+            indices,
+            &query_tokens,
+            params,
+            operator,
+        )?);
         let has_all_query_positions =
             has_all_query_positions(&query_tokens, tokens.as_ref(), params.phrase_slop.is_some());
         (tokens, has_all_query_positions)
@@ -447,7 +449,7 @@ pub async fn prepare_bm25_query(
 ///
 /// Compatibility wrapper for callers that only need statistics. Indexed
 /// execution should retain the [`PreparedBm25Query`] returned by
-/// [`prepare_bm25_query`] so the same final vocabulary reaches search.
+/// [`prepare_bm25_query_with_operator`] so the same final vocabulary reaches search.
 ///
 /// Aggregates each segment's `(total_tokens, num_docs, per_term_doc_freq)`
 /// statistics into a single corpus-wide scorer.
@@ -459,7 +461,7 @@ pub async fn prepare_bm25_query(
 ///
 /// For exact queries this remains the compatibility producer paired with the
 /// `with_base_scorer` consumer on FTS exec types. Fuzzy distributed execution
-/// must retain the full [`PreparedBm25Query`] from [`prepare_bm25_query`]; a
+/// must retain the full [`PreparedBm25Query`] from [`prepare_bm25_query_with_operator`]; a
 /// scorer alone cannot preserve the canonical expansion vocabulary.
 pub async fn build_global_bm25_scorer(
     indices: &[Arc<InvertedIndex>],
@@ -491,12 +493,50 @@ use super::IndexStore;
 pub struct InvertedIndexPlugin;
 
 impl InvertedIndexPlugin {
+    /// Train a segment in the row-address domain, at
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`].
+    ///
+    /// The training data must carry [`ROW_ADDR`], which is also the column the
+    /// segment stores its document identities under. A caller on a dataset
+    /// without stable row ids -- where a row id and a row address are the same
+    /// value, so an older reader can still be served -- passes
+    /// [`Self::legacy_index_version`] to
+    /// [`Self::train_inverted_index_at_version`] instead.
     pub async fn train_inverted_index(
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
         params: InvertedIndexParams,
         fragment_ids: Option<Vec<u32>>,
         progress: Arc<dyn IndexBuildProgress>,
+    ) -> Result<CreatedIndex> {
+        Self::train_inverted_index_at_version(
+            data,
+            index_store,
+            params,
+            fragment_ids,
+            progress,
+            INVERTED_ROW_ADDR_DOMAIN_VERSION,
+        )
+        .await
+    }
+
+    /// Like [`Self::train_inverted_index`], committing the finished segment at
+    /// `index_version`.
+    ///
+    /// The version is the single input that decides the stored layout: the
+    /// document identity column follows from it through
+    /// [`Self::identity_column_for_version`], so a segment can never be
+    /// labelled one way and written the other. `index_version` must be one
+    /// this build writes for `params` -- either
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] or the pre-migration
+    /// [`Self::legacy_index_version`] for them.
+    pub async fn train_inverted_index_at_version(
+        data: SendableRecordBatchStream,
+        index_store: &dyn IndexStore,
+        params: InvertedIndexParams,
+        fragment_ids: Option<Vec<u32>>,
+        progress: Arc<dyn IndexBuildProgress>,
+        index_version: u32,
     ) -> Result<CreatedIndex> {
         let fragment_mask = fragment_ids.as_ref().and_then(|frag_ids| {
             if !frag_ids.is_empty() {
@@ -510,22 +550,59 @@ impl InvertedIndexPlugin {
         });
 
         params.validate_format_version()?;
-        let format_version = params.resolved_format_version();
-        let is_element_document = params.get_document_granularity().is_list_element();
+        let legacy_version = Self::legacy_index_version(&params);
+        if index_version != INVERTED_ROW_ADDR_DOMAIN_VERSION && index_version != legacy_version {
+            return Err(Error::invalid_input(format!(
+                "cannot train an FTS segment at index_version {index_version}: this build \
+                 writes {INVERTED_ROW_ADDR_DOMAIN_VERSION} (the row-address domain) or \
+                 {legacy_version} (the pre-migration version for these parameters)"
+            )));
+        }
         let details = pbold::InvertedIndexDetails::try_from(&params)?;
         let mut inverted_index =
             InvertedIndexBuilder::new_with_fragment_mask(params, fragment_mask)
-                .with_progress(progress);
+                .with_progress(progress)
+                .at_index_version(index_version);
         let files = inverted_index.update(data, index_store, None).await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&details).unwrap(),
-            index_version: if is_element_document {
-                INVERTED_INDEX_VERSION_V3
-            } else {
-                format_version.index_version()
-            },
+            index_version,
             files,
         })
+    }
+
+    /// The column a segment committed at `index_version` stores its document
+    /// identities under.
+    ///
+    /// The two are one decision, never two: from
+    /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] a segment holds physical row
+    /// addresses and names the column [`ROW_ADDR`]; below it the column holds
+    /// row ids under [`ROW_ID`], the name an older reader looks for. Deriving
+    /// the name here is what keeps a v4 segment from being written with a
+    /// `_rowid` column, which the format does not allow.
+    pub fn identity_column_for_version(index_version: u32) -> &'static str {
+        if index_version >= INVERTED_ROW_ADDR_DOMAIN_VERSION {
+            ROW_ADDR
+        } else {
+            ROW_ID
+        }
+    }
+
+    /// The version a freshly trained segment takes on a dataset without stable
+    /// row ids, where a row id and a row address are the same value so the
+    /// trained data is identical in either domain.
+    ///
+    /// Writing that version instead of [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]
+    /// keeps the segment readable by builds predating the migration. It is the
+    /// version implied by the posting format, except that
+    /// list-element-granularity documents require the V3 reader capability
+    /// (element-document coordinates) whatever the posting format.
+    pub fn legacy_index_version(params: &InvertedIndexParams) -> u32 {
+        if params.get_document_granularity().is_list_element() {
+            INVERTED_INDEX_VERSION_V3
+        } else {
+            params.resolved_format_version().index_version()
+        }
     }
 
     /// Return true if the query can be used to speed up contains_tokens queries
@@ -540,18 +617,39 @@ impl InvertedIndexPlugin {
 struct InvertedIndexTrainingRequest {
     parameters: InvertedIndexParams,
     criteria: TrainingCriteria,
+    /// The `index_version` the trained segment will be committed with, which
+    /// also decides the column it writes document identities under (see
+    /// [`InvertedIndexPlugin::identity_column_for_version`]). Defaults to the
+    /// row-address domain the training data is always scanned in;
+    /// [`TrainingRequest::set_stable_row_ids`] lowers it where an older reader
+    /// can still be served.
+    index_version: u32,
 }
 
 impl InvertedIndexTrainingRequest {
     pub fn new(parameters: InvertedIndexParams) -> Self {
         Self {
             parameters,
-            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_id(),
+            index_version: INVERTED_ROW_ADDR_DOMAIN_VERSION,
+            criteria: TrainingCriteria::new(TrainingOrdering::None).with_row_addr(),
         }
     }
 }
 
 impl TrainingRequest for InvertedIndexTrainingRequest {
+    fn set_stable_row_ids(&mut self, stable_row_ids: bool) {
+        // Training always scans row addresses. Without stable row ids a row id
+        // is that same value, so the segment can be committed in the
+        // pre-migration format an older reader still understands -- and
+        // naming the version here, before training, is what makes it write
+        // that format's `ROW_ID` column too.
+        self.index_version = if stable_row_ids {
+            INVERTED_ROW_ADDR_DOMAIN_VERSION
+        } else {
+            InvertedIndexPlugin::legacy_index_version(&self.parameters)
+        };
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -569,12 +667,15 @@ impl BasicTrainer for InvertedIndexPlugin {
         field: &Field,
     ) -> Result<Box<dyn TrainingRequest>> {
         match field.data_type() {
-            DataType::Utf8 | DataType::LargeUtf8 | DataType::LargeBinary => (),
-            DataType::List(f) if matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8) => (),
-            DataType::LargeList(f) if matches!(f.data_type(), DataType::Utf8 | DataType::LargeUtf8) => (),
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View | DataType::LargeBinary => (),
+            DataType::List(field) | DataType::LargeList(field)
+                if matches!(
+                    field.data_type(),
+                    DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                ) => (),
 
             _ => return Err(Error::invalid_input_source(format!(
-                "A inverted index can only be created on a Utf8 or LargeUtf8 field/list or LargeBinary field. Column has type {:?}",
+                "An inverted index can only be created on a Utf8, LargeUtf8, or Utf8View field/list or LargeBinary field. Column has type {:?}",
                 field.data_type()
             )
                 .into()))
@@ -609,14 +710,83 @@ impl BasicTrainer for InvertedIndexPlugin {
                     "must provide training request created by new_training_request".into(),
                 )
             })?;
-        Self::train_inverted_index(
+        Self::train_inverted_index_at_version(
             data,
             index_store,
             request.parameters.clone(),
             fragment_ids,
             progress,
+            request.index_version,
         )
         .await
+    }
+}
+
+impl InvertedIndexPlugin {
+    /// Load an inverted index restricted to an explicit non-empty subset of
+    /// physical postings-partition IDs, validating declared document granularity
+    /// and sharing `segment_cache / part-{id}` entries with whole-segment loads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_index_partitions(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        partition_ids: Arc<[u64]>,
+        segment_cache: &LanceCache,
+    ) -> Result<Arc<InvertedIndex>> {
+        let index = match batch_remapping {
+            Some(remapping) => {
+                InvertedIndex::load_with_remapping(index_store, Some(remapping), segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+            None => {
+                InvertedIndex::load(index_store, frag_reuse_index, segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+        };
+        let details = decode_inverted_details(index_details)?;
+        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
+        let physical_granularity = index.params().get_document_granularity();
+        if physical_granularity != expected_granularity {
+            return Err(Error::index(format!(
+                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Rebind a cached [`InvertedIndex`] snapshot to a new store, optional
+    /// remapper, and live segment-scoped `segment_cache` (so partition posting
+    /// and document readers stay attached to a live cache across session turnover).
+    pub fn rebind_cached_index(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        segment_cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let remapping = match (batch_remapping, frag_reuse_index) {
+            (Some(batch), _) => {
+                lance_index_core::remapping::check_batch_remapping_entry()?;
+                Some(DocumentRemapping::Batch(batch))
+            }
+            (None, Some(sync)) => Some(DocumentRemapping::Sync(sync)),
+            (None, None) => None,
+        };
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(index_store, remapping, Some(segment_cache))
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 }
 
@@ -639,15 +809,15 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
     }
 
     fn version(&self) -> u32 {
-        INVERTED_INDEX_VERSION_V3
+        INVERTED_ROW_ADDR_DOMAIN_VERSION
     }
 
     fn new_query_parser(
         &self,
         index_name: String,
-        _index_details: &prost_types::Any,
+        index_details: &prost_types::Any,
     ) -> Option<Box<dyn ScalarQueryParser>> {
-        let Ok(index_details) = _index_details.to_msg::<pbold::InvertedIndexDetails>() else {
+        let Ok(index_details) = decode_inverted_details(index_details) else {
             return None;
         };
 
@@ -670,12 +840,14 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = InvertedIndex::load(index_store, frag_reuse_index, cache).await?;
-        let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let index = InvertedIndex::load(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
+        let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -694,13 +866,14 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         &self,
         index_store: Arc<dyn IndexStore>,
         index_details: &prost_types::Any,
-        _index_version: u32,
+        index_version: u32,
         frag_reuse_index: Option<Arc<dyn BatchRowIdRemapper>>,
         cache: &LanceCache,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index =
-            InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache).await?;
-        let details = index_details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let index = InvertedIndex::load_with_remapping(index_store, frag_reuse_index, cache)
+            .in_domain_of_version(index_version)
+            .await?;
+        let details = decode_inverted_details(index_details)?;
         let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
         let physical_granularity = index.params().get_document_granularity();
         if physical_granularity != expected_granularity {
@@ -719,6 +892,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let rebind_store = index_store.clone();
+        let rebind_cache = cache.clone();
         single_flight_store_bound_open_with_snapshot(
             index_store,
             cache,
@@ -729,7 +903,11 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
                     .downcast_ref::<InvertedIndex>()
                     .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?;
                 index
-                    .with_store(rebind_store, frag_reuse_index.map(DocumentRemapping::Sync))
+                    .with_store_and_cache(
+                        rebind_store,
+                        frag_reuse_index.map(DocumentRemapping::Sync),
+                        Some(&rebind_cache),
+                    )
                     .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
             },
             |index| self.cache_snapshot(index),
@@ -781,6 +959,26 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(
+                index_store,
+                remapping.map(DocumentRemapping::Batch),
+                Some(cache),
+            )
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
+    }
+
     async fn get_from_cache(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -798,21 +996,57 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .as_any()
             .downcast_ref::<InvertedIndex>()
             .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
-            .with_store(index_store, frag_reuse_index.map(DocumentRemapping::Sync))
+            .with_store_and_cache(
+                index_store,
+                frag_reuse_index.map(DocumentRemapping::Sync),
+                Some(cache),
+            )
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 
     fn details_as_json(&self, details: &prost_types::Any) -> Result<serde_json::Value> {
-        let index_details = details.to_msg::<pbold::InvertedIndexDetails>()?;
+        let index_details = decode_inverted_details(details)?;
         let index_params = InvertedIndexParams::try_from(&index_details)?;
         Ok(index_params.to_details_json()?)
     }
 }
 
+/// Whether the URL identifies a registered inverted index details message.
+pub fn is_inverted_details_type(type_url: &str) -> bool {
+    IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::Inverted)
+}
+
+fn decode_inverted_details(details: &prost_types::Any) -> Result<pbold::InvertedIndexDetails> {
+    if !is_inverted_details_type(&details.type_url) {
+        return Err(Error::invalid_input(format!(
+            "Unrecognized inverted index details type {}",
+            details.type_url
+        )));
+    }
+    Ok(pbold::InvertedIndexDetails::decode(
+        details.value.as_slice(),
+    )?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::NoOpMetricsCollector;
+    use crate::prefilter::NoFilter;
+    use crate::progress::noop_progress;
+    use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::query::Operator;
+    use crate::scalar::lance_format::LanceIndexStore;
     use crate::scalar::{BuiltinIndexType, ScalarIndexParams};
+    use arrow::buffer::{NullBuffer, OffsetBuffer};
+    use arrow_array::{
+        ArrayRef, GenericListArray, OffsetSizeTrait, RecordBatch, StringArray, StringViewArray,
+        UInt64Array,
+    };
+    use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
+    use lance_core::{ROW_ID, utils::tempfile::TempDir};
+    use lance_io::object_store::ObjectStore;
+    use rstest::rstest;
 
     #[test]
     fn test_sync_df_kill_switch_parser() {
@@ -879,9 +1113,101 @@ mod tests {
     }
 
     #[test]
-    fn test_plugin_version_tracks_v3_capability_gate() {
+    fn test_plugin_version_tracks_row_addr_domain_gate() {
         let plugin = InvertedIndexPlugin;
-        assert_eq!(plugin.version(), INVERTED_INDEX_VERSION_V3);
+        assert_eq!(plugin.version(), INVERTED_ROW_ADDR_DOMAIN_VERSION);
+    }
+
+    fn list_documents<Offset: OffsetSizeTrait>(values: ArrayRef) -> ArrayRef {
+        Arc::new(GenericListArray::<Offset>::new(
+            Arc::new(Field::new_list_field(values.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([2, 1, 0, 2, 1]),
+            values,
+            Some(NullBuffer::from(vec![true, false, true, true, true])),
+        ))
+    }
+
+    #[rstest]
+    #[case::scalar(std::convert::identity, &[0, 2, 3])]
+    #[case::list(list_documents::<i32>, &[0, 3])]
+    #[case::large_list(list_documents::<i64>, &[0, 3])]
+    #[tokio::test]
+    async fn train_and_search_utf8_view(
+        #[case] documents: fn(ArrayRef) -> ArrayRef,
+        #[case] expected_rows: &[u64],
+    ) {
+        // In the list cases, row 1 is null but its child contains a matching term.
+        let values = vec![
+            Some("alpha"),
+            None,
+            Some("alpha hidden"),
+            Some("a longer alpha document"),
+            None,
+            Some("beta"),
+        ];
+        let plugin = InvertedIndexPlugin;
+        let mut scored_results = Vec::with_capacity(2);
+        for values in [
+            Arc::new(StringArray::from(values.clone())) as ArrayRef,
+            Arc::new(StringViewArray::from(values)) as ArrayRef,
+        ] {
+            let docs = documents(values);
+            let rows = Arc::new(UInt64Array::from_iter_values(0..docs.len() as u64)) as ArrayRef;
+            let batch =
+                RecordBatch::try_from_iter([("text", docs.clone()), (ROW_ID, rows.clone())])
+                    .unwrap();
+            assert_eq!(
+                flat_full_text_search(&[&batch], "text", "alpha", None).unwrap(),
+                expected_rows,
+            );
+
+            // The flat path reads `ROW_ID`; training scans row addresses
+            // (`InvertedIndexTrainingRequest`). This fixture has no stable row
+            // ids, so the two are the same values under either name.
+            let training = RecordBatch::try_from_iter([("text", docs), (ROW_ADDR, rows)]).unwrap();
+            let schema = training.schema();
+            let request = plugin.new_training_request("{}", schema.field(0)).unwrap();
+            let input =
+                RecordBatchStreamAdapter::new(schema, futures::stream::iter([Ok(training)]));
+            let cache = Arc::new(LanceCache::no_cache());
+            let directory = TempDir::default();
+            let store = Arc::new(LanceIndexStore::new(
+                ObjectStore::local().into(),
+                directory.obj_path(),
+                cache.clone(),
+            ));
+            plugin
+                .train_index(
+                    Box::pin(input),
+                    store.as_ref(),
+                    request,
+                    None,
+                    noop_progress(),
+                )
+                .await
+                .unwrap();
+            let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+            let tokens = Arc::new(Tokens::new(vec!["alpha".into()], DocType::Text));
+            let (row_ids, scores) = index
+                .bm25_search(
+                    tokens,
+                    Arc::new(FtsSearchParams::default()),
+                    Operator::Or,
+                    Arc::new(NoFilter),
+                    Arc::new(NoOpMetricsCollector),
+                    None,
+                )
+                .await
+                .unwrap();
+            let mut scored = row_ids.into_iter().zip(scores).collect::<Vec<_>>();
+            scored.sort_by_key(|(row_id, _)| *row_id);
+            assert_eq!(
+                scored.iter().map(|(row_id, _)| *row_id).collect::<Vec<_>>(),
+                expected_rows,
+            );
+            scored_results.push(scored);
+        }
+        assert_eq!(scored_results[0], scored_results[1]);
     }
 
     #[test]

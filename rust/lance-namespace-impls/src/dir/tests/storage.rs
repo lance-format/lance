@@ -2,6 +2,173 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_table::io::commit::ManifestNamingScheme::{V1, V2};
+
+#[cfg(feature = "dir-aws")]
+#[rstest]
+#[case::success(None, 2, 0)]
+#[case::key_failure(Some(200), 1, 2)]
+#[case::request_failure(Some(404), 1, 1_001)]
+#[tokio::test]
+async fn test_batch_delete_table_versions_s3(
+    #[case] failure_status: Option<u16>,
+    #[case] expected_requests: usize,
+    #[case] expected_retry_count: i64,
+) {
+    use std::collections::BTreeSet;
+    use std::sync::Mutex;
+
+    use lance_namespace::models::VersionRange;
+    use wiremock::matchers::{method, query_param};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+    let table = Path::from("test/events.lance");
+    let version_keys: BTreeSet<_> = (1..=1_001)
+        .map(|version| {
+            let scheme = if version % 2 == 0 { V1 } else { V2 };
+            scheme.manifest_path(&table, version).to_string()
+        })
+        .collect();
+    let version_dir = table.clone().join(VERSIONS_DIR);
+    let retained_keys = BTreeSet::from([
+        V2.manifest_path(&table, 1_002).to_string(),
+        version_dir
+            .clone()
+            .join("staging")
+            .join("1.manifest")
+            .to_string(),
+        version_dir.join("1.manifest-staging").to_string(),
+    ]);
+    let keys = Arc::new(Mutex::new(
+        version_keys
+            .union(&retained_keys)
+            .cloned()
+            .collect::<BTreeSet<_>>(),
+    ));
+    let server = MockServer::start().await;
+    let listed_keys = Arc::clone(&keys);
+    Mock::given(method("GET"))
+        .and(query_param("list-type", "2"))
+        .respond_with(move |request: &Request| {
+            let query: std::collections::HashMap<_, _> = request.url.query_pairs().collect();
+            if query.contains_key("delimiter") {
+                return ResponseTemplate::new(200).set_body_raw(
+                    "<ListBucketResult><IsTruncated>false</IsTruncated><CommonPrefixes><Prefix>test/events.lance/_versions/</Prefix></CommonPrefixes></ListBucketResult>",
+                    "application/xml",
+                );
+            }
+            let offset = usize::from(query.contains_key("continuation-token")) * 1_000;
+            let keys = listed_keys.lock().unwrap();
+            let truncated = keys.len() > offset + 1_000;
+            let next_token = if truncated {
+                "<NextContinuationToken>next-page</NextContinuationToken>"
+            } else {
+                ""
+            };
+            let mut body = format!(
+                "<ListBucketResult><IsTruncated>{truncated}</IsTruncated>{next_token}"
+            );
+            for key in keys.iter().skip(offset).take(1_000) {
+                body.push_str(&format!(
+                    "<Contents><Key>{key}</Key><LastModified>2026-01-01T00:00:00Z</LastModified><ETag>\"test\"</ETag><Size>1</Size></Contents>"
+                ));
+            }
+            body.push_str("</ListBucketResult>");
+            ResponseTemplate::new(200).set_body_raw(body, "application/xml")
+        })
+        .mount(&server)
+        .await;
+
+    let request_keys = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let received = Arc::clone(&request_keys);
+    let stored_keys = Arc::clone(&keys);
+    Mock::given(method("POST"))
+        .respond_with(move |request: &Request| {
+            assert_eq!(request.url.query(), Some("delete"));
+            let body = std::str::from_utf8(&request.body).unwrap();
+            let batch: Vec<_> = body
+                .split("<Key>")
+                .skip(1)
+                .map(|part| part.split_once("</Key>").unwrap().0.to_string())
+                .collect();
+            let mut requests = received.lock().unwrap();
+            let fail = if requests.is_empty() { failure_status } else { None };
+            requests.push(batch.clone());
+            if fail == Some(404) {
+                return ResponseTemplate::new(404).set_body_raw(
+                    "<Error><Code>NoSuchBucket</Code><Message>Missing bucket</Message></Error>",
+                    "application/xml",
+                );
+            }
+
+            let mut keys = stored_keys.lock().unwrap();
+            let mut response = String::from("<DeleteResult>");
+            for (index, key) in batch.iter().enumerate() {
+                if index == 0 && fail == Some(200) {
+                    response.push_str(&format!(
+                        "<Error><Key>{key}</Key><Code>AccessDenied</Code><Message>Denied</Message></Error>"
+                    ));
+                } else {
+                    keys.remove(key);
+                    response.push_str(&format!("<Deleted><Key>{key}</Key></Deleted>"));
+                }
+            }
+            response.push_str("</DeleteResult>");
+            ResponseTemplate::new(200).set_body_raw(response, "application/xml")
+        })
+        .mount(&server)
+        .await;
+
+    let namespace = DirectoryNamespaceBuilder::new("s3://version-delete-tests/test")
+        .manifest_enabled(false)
+        .storage_option("aws_endpoint", server.uri())
+        .storage_option("aws_region", "us-east-1")
+        .storage_option("aws_allow_http", "true")
+        .storage_option("aws_access_key_id", "test")
+        .storage_option("aws_secret_access_key", "test")
+        .storage_option("aws_virtual_hosted_style_request", "false")
+        .storage_option("aws_disable_bulk_delete", "false")
+        .storage_option("client_max_retries", "0")
+        .build()
+        .await
+        .unwrap();
+    let request = BatchDeleteTableVersionsRequest {
+        id: Some(vec!["events".into()]),
+        ranges: vec![VersionRange::new(1, 1_002), VersionRange::new(400, 600)],
+        ..Default::default()
+    };
+    let result = namespace.batch_delete_table_versions(request.clone()).await;
+    if let Some(status) = failure_status {
+        let error = result.unwrap_err();
+        let detail = error.to_string();
+        assert!(detail.contains("events.lance"), "{detail}");
+        assert!(
+            detail.contains(if status == 200 { "AccessDenied" } else { "404" }),
+            "{detail}"
+        );
+        assert!(matches!(mutation_error_code(error), ErrorCode::Internal));
+    } else {
+        assert_eq!(result.unwrap().deleted_count, Some(1_001));
+    }
+    {
+        let requests = request_keys.lock().unwrap();
+        assert_eq!(requests.len(), expected_requests);
+        assert_eq!(requests[0].len(), 1_000);
+        let sent: BTreeSet<_> = requests.iter().flatten().cloned().collect();
+        assert!(sent.is_subset(&version_keys));
+        if failure_status.is_none() {
+            assert_eq!(requests[1].len(), 1);
+            assert_eq!(sent, version_keys);
+        }
+    }
+
+    let retry = namespace
+        .batch_delete_table_versions(request)
+        .await
+        .unwrap();
+    assert_eq!(retry.deleted_count, Some(expected_retry_count));
+    assert_eq!(*keys.lock().unwrap(), retained_keys);
+}
 
 /// The early-stop path (ordered stores) and the collect-then-sort path
 /// must return the same results for every descending/limit combination.
@@ -82,6 +249,24 @@ async fn test_list_versions_under_ordering_and_limit() {
             .await
             .unwrap();
         assert_eq!(versions(&got), vec![7, 6, 5, 4, 3, 2, 1]);
+
+        // A descending page bound keeps the early stop and skips the
+        // versions at or above it.
+        let got = ns
+            .list_versions_below(&table_path, true, Some(2), Some(5))
+            .await
+            .unwrap();
+        assert_eq!(versions(&got), vec![4, 3]);
+        let got = ns
+            .list_versions_below(&table_path, true, Some(3), Some(100))
+            .await
+            .unwrap();
+        assert_eq!(versions(&got), vec![7, 6, 5]);
+        let got = ns
+            .list_versions_below(&table_path, true, None, Some(1))
+            .await
+            .unwrap();
+        assert!(got.is_empty());
     }
 
     /// V1 manifest names are unpadded (`10.manifest` sorts lexically before
@@ -125,6 +310,70 @@ async fn test_list_versions_under_ordering_and_limit() {
     let (ns_fs, _tmp) = create_test_namespace().await;
     assert!(!ns_fs.object_store.list_is_lexically_ordered);
     seed_and_check(&ns_fs).await;
+}
+
+/// A partly migrated table mixes V1 and V2 manifest names. On an ordered
+/// store, a V1 name can sort before the V2 names (`10.manifest`), between
+/// them (a 19-digit version), or after them (`2.manifest`). Whenever the
+/// early stop can meet that V1 name, every bounded descending walk must
+/// match the unbounded listing.
+#[rstest::rstest]
+#[case::v2_prefix_v1_tail(&[2, 3], &[4, 5])]
+#[case::v1_sorts_before_v2(&[3, 10], &[11, 12])]
+// `1844674407370955161.manifest` sorts between the V2 names of 6 and 1.
+#[case::v1_between_v2_names(&[1_844_674_407_370_955_161], &[1, 6])]
+#[case::v2_only(&[], &[1, 2, 3, 4, 5])]
+#[tokio::test]
+async fn test_descending_pages_across_manifest_layouts(
+    #[case] v1_versions: &[u64],
+    #[case] v2_versions: &[u64],
+) {
+    let ns = DirectoryNamespaceBuilder::new("memory://mixed-layout-pages")
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    assert!(ns.object_store.list_is_lexically_ordered);
+    let table = ns.table_path("events");
+    let manifests = v1_versions
+        .iter()
+        .map(|v| (V1, *v))
+        .chain(v2_versions.iter().map(|v| (V2, *v)));
+    for (scheme, version) in manifests {
+        ns.object_store
+            .put(&scheme.manifest_path(&table, version), b"m")
+            .await
+            .unwrap();
+    }
+    let request = ListTableVersionsRequest {
+        id: Some(vec!["events".into()]),
+        descending: Some(true),
+        ..Default::default()
+    };
+    let numbers = |rows: &[TableVersion]| rows.iter().map(|row| row.version).collect::<Vec<_>>();
+    let unbounded = ns.list_table_versions(request.clone()).await.unwrap();
+    let expected = numbers(&unbounded.versions);
+    let total = v1_versions.len() + v2_versions.len();
+    assert_eq!(expected.len(), total);
+    assert!(expected.windows(2).all(|pair| pair[0] > pair[1]));
+
+    for limit in 1..=total as i32 {
+        let mut page_request = ListTableVersionsRequest {
+            limit: Some(limit),
+            ..request.clone()
+        };
+        let mut walked = Vec::new();
+        loop {
+            let page = ns.list_table_versions(page_request.clone()).await.unwrap();
+            walked.extend(numbers(&page.versions));
+            match page.page_token {
+                Some(token) => page_request.page_token = Some(token),
+                None => break,
+            }
+            assert!(walked.len() <= total, "walk did not terminate");
+        }
+        assert_eq!(walked, expected, "limit = {limit}");
+    }
 }
 
 #[tokio::test]
@@ -185,6 +434,24 @@ async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     assert_eq!(numbers(&history.versions), [20, 12, 11, 10, 7, 5, 2]);
     let latest = ns.list_table_versions(descending(Some(1))).await.unwrap();
     assert_eq!(numbers(&latest.versions), [20]);
+    assert_eq!(latest.page_token.as_deref(), Some("20"));
+    // Descending pages continue below the last version returned.
+    let mut pages = Vec::new();
+    let mut page_request = descending(Some(3));
+    loop {
+        let page = ns.list_table_versions(page_request.clone()).await.unwrap();
+        pages.push(numbers(&page.versions));
+        match page.page_token {
+            Some(token) => page_request.page_token = Some(token),
+            None => break,
+        }
+    }
+    assert_eq!(pages, [vec![20, 12, 11], vec![10, 7, 5], vec![2]]);
+    let invalid = ListTableVersionsRequest {
+        page_token: Some("01".into()),
+        ..descending(Some(3))
+    };
+    ns.list_table_versions(invalid).await.unwrap_err();
     let first = ns.list_table_versions(request.clone()).await.unwrap();
     assert_eq!(numbers(&first.versions), [2, 5]);
     let deleted = ns

@@ -97,8 +97,30 @@ impl OrderedScalarIndex for BTreeIndex {
         options: SortOptions,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream> {
+        self.search_ordered_impl(query, options, None, metrics)
+    }
+
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        self.search_ordered_impl(query, options, resume_after, metrics)
+    }
+}
+
+impl BTreeIndex {
+    fn search_ordered_impl(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
         let lookup = check_page_order(&self.page_lookup, metrics.as_ref())?;
-        let mut walk = self.plan_walk(lookup, query, options)?;
+        let mut walk = self.plan_walk(lookup, query, options, resume_after)?;
         let id_column = if self.results_are_row_addresses {
             ROW_ADDR
         } else {
@@ -132,14 +154,13 @@ impl OrderedScalarIndex for BTreeIndex {
             .map_err(DataFusionError::from);
         Ok(Box::pin(RecordBatchStreamAdapter::new(schema, batches)))
     }
-}
 
-impl BTreeIndex {
     fn plan_walk(
         &self,
         lookup: CheckedLookup<'_>,
         query: Option<&dyn AnyQuery>,
         options: SortOptions,
+        resume_after: Option<&ScalarValue>,
     ) -> Result<Visits> {
         let query = query
             .map(|query| {
@@ -154,7 +175,7 @@ impl BTreeIndex {
                 strings_in_key_type(query, &self.data_type)
             })
             .transpose()?;
-        let (mut null_run, value_pages, predicate) = match &query {
+        let (mut null_run, mut value_pages, predicate) = match &query {
             // An unbounded range is the literal `true`, so it selects null keys too.
             None | Some(SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)) => (
                 null_pages(lookup),
@@ -176,6 +197,28 @@ impl BTreeIndex {
                 (null_run, value_pages, predicate)
             }
         };
+
+        if let Some(resume_key) = resume_after {
+            if resume_key.is_null() {
+                if !options.nulls_first {
+                    // Already in the trailing NULLS LAST run; skip all non-null pages.
+                    value_pages = ValuePages::Matched(Vec::new());
+                }
+            } else {
+                let resume_key = cast_string_to_key_type(resume_key, &self.data_type)?;
+                if options.nulls_first {
+                    // Already past the leading NULLS FIRST run.
+                    null_run = Box::new(iter::empty());
+                }
+                let (lower, upper) = if options.descending {
+                    (Bound::Unbounded, Bound::Included(&resume_key))
+                } else {
+                    (Bound::Included(&resume_key), Bound::Unbounded)
+                };
+                let resume_pages = ValuePages::between(lookup, lower, upper)?;
+                value_pages = value_pages.intersect_resume(lookup, resume_pages)?;
+            }
+        }
 
         // Indices written before Lance 0.25.2 record a page's min without its
         // nulls, so even a fully covered page can hold null keys.
@@ -218,14 +261,8 @@ impl BTreeIndex {
             }
             SargableQuery::IsIn(values) => lookup
                 .0
-                .pages_in(
-                    values
-                        .iter()
-                        .filter(|value| !value.is_null())
-                        .cloned()
-                        .map(OrderableScalarValue),
-                )
-                .map(ValuePages::Matched),
+                .candidate_pages_for_values(values.as_ref())
+                .map(|pages| ValuePages::Matched(pages.into_iter().map(Matches::Some).collect())),
             SargableQuery::LikePrefix(
                 prefix @ (ScalarValue::Utf8(Some(text))
                 | ScalarValue::LargeUtf8(Some(text))
@@ -336,6 +373,20 @@ fn is_null_bound(bound: &Bound<ScalarValue>) -> bool {
     matches!(bound, Bound::Included(value) | Bound::Excluded(value) if value.is_null())
 }
 
+fn cast_string_to_key_type(value: &ScalarValue, key_type: &DataType) -> Result<ScalarValue> {
+    let is_string = |data_type: &DataType| {
+        matches!(
+            data_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        )
+    };
+    if is_string(key_type) && is_string(&value.data_type()) {
+        Ok(value.cast_to(key_type)?)
+    } else {
+        Ok(value.clone())
+    }
+}
+
 /// Page bounds and the page predicate compare only arrays of one type, so a
 /// string literal of another string type is cast to the type of a string key.
 fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<SargableQuery> {
@@ -345,13 +396,7 @@ fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<Sar
             DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
         )
     };
-    let cast = |value: &ScalarValue| -> Result<ScalarValue> {
-        if is_string(key_type) && is_string(&value.data_type()) {
-            Ok(value.cast_to(key_type)?)
-        } else {
-            Ok(value.clone())
-        }
-    };
+    let cast = |value: &ScalarValue| cast_string_to_key_type(value, key_type);
     let cast_bound = |bound: &Bound<ScalarValue>| match bound {
         Bound::Included(value) => cast(value).map(Bound::Included),
         Bound::Excluded(value) => cast(value).map(Bound::Excluded),
@@ -362,9 +407,14 @@ fn strings_in_key_type(query: &SargableQuery, key_type: &DataType) -> Result<Sar
         SargableQuery::Range(start, end) => {
             SargableQuery::Range(cast_bound(start)?, cast_bound(end)?)
         }
-        SargableQuery::IsIn(values) => {
-            SargableQuery::IsIn(values.iter().map(cast).collect::<Result<_>>()?)
+        SargableQuery::IsIn(values)
+            if values.data_type() != key_type
+                && is_string(key_type)
+                && is_string(values.data_type()) =>
+        {
+            SargableQuery::IsIn(arrow::compute::cast(values, key_type)?)
         }
+        SargableQuery::IsIn(_) => query.clone(),
         SargableQuery::LikePrefix(prefix) => SargableQuery::LikePrefix(cast(prefix)?),
         SargableQuery::IsNull() | SargableQuery::FullTextSearch(_) => query.clone(),
     })
@@ -435,6 +485,36 @@ impl ValuePages {
             Self::Rows { rows, .. } => rows.is_empty(),
             Self::Matched(pages) => pages.is_empty(),
         }
+    }
+
+    fn intersect_resume(self, lookup: CheckedLookup<'_>, resume: Self) -> Result<Self> {
+        let r_rows = match resume {
+            Self::Rows { rows, .. } if !rows.is_empty() => rows,
+            _ => return Ok(Self::Matched(Vec::new())),
+        };
+        Ok(match self {
+            Self::Rows { rows, covered } => {
+                let start = rows.start.max(r_rows.start);
+                let end = rows.end.min(r_rows.end);
+                if start >= end {
+                    Self::Matched(Vec::new())
+                } else {
+                    let cov_start = covered.start.max(start);
+                    let cov_end = covered.end.min(end).max(cov_start);
+                    Self::Rows {
+                        rows: start..end,
+                        covered: cov_start..cov_end,
+                    }
+                }
+            }
+            Self::Matched(mut pages) => {
+                let page_ids = lookup.0.page_numbers()?;
+                let min_pid = page_ids.value(r_rows.start);
+                let max_pid = page_ids.value(r_rows.end - 1);
+                pages.retain(|m| (min_pid..=max_pid).contains(&m.page_id()));
+                Self::Matched(pages)
+            }
+        })
     }
 
     /// Page id order is lookup order once [`check_page_order`] passes.
@@ -653,6 +733,7 @@ mod tests {
             index.ranges_to_files.clone(),
             None,
             index.results_are_row_addresses,
+            Arc::default(),
         )
         .unwrap()
     }
@@ -811,14 +892,17 @@ mod tests {
                     Bound::Excluded(key(3 * max_key / 4)),
                 )),
                 Self::Unbounded => Some(SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)),
-                Self::In => Some(SargableQuery::IsIn(vec![
-                    key(1),
-                    key(max_key / 2),
-                    key(max_key / 2),
-                    key(max_key + 5),
-                    ScalarValue::Int32(None),
-                    key(max_key),
-                ])),
+                Self::In => Some(SargableQuery::IsIn(
+                    ScalarValue::iter_to_array([
+                        key(1),
+                        key(max_key / 2),
+                        key(max_key / 2),
+                        key(max_key + 5),
+                        ScalarValue::Int32(None),
+                        key(max_key),
+                    ])
+                    .unwrap(),
+                )),
                 Self::IsNull => Some(SargableQuery::IsNull()),
             }
         }
@@ -1184,13 +1268,16 @@ mod tests {
             .collect();
         let (index, _tmpdir) = build_index(&rows, PAGE_SIZE).await;
         let key = |key: Option<i32>| ScalarValue::Int32(key);
-        let query = SargableQuery::IsIn(vec![
-            key(Some(39)),
-            key(Some(0)),
-            key(Some(20)),
-            key(Some(20)),
-            key(None),
-        ]);
+        let query = SargableQuery::IsIn(
+            ScalarValue::iter_to_array([
+                key(Some(39)),
+                key(Some(0)),
+                key(Some(20)),
+                key(Some(20)),
+                key(None),
+            ])
+            .unwrap(),
+        );
         let metrics = Arc::new(LocalMetricsCollector::default());
 
         let actual = ordered_rows_with_metrics(
@@ -1219,7 +1306,7 @@ mod tests {
         Bound::Unbounded,
         Bound::Excluded(ScalarValue::Int32(None))
     ))]
-    #[case::in_only_null(SargableQuery::IsIn(vec![ScalarValue::Int32(None)]))]
+    #[case::in_only_null(SargableQuery::IsIn(Arc::new(arrow_array::Int32Array::from(vec![None]))))]
     #[case::null_string_prefix(SargableQuery::LikePrefix(ScalarValue::Utf8(None)))]
     #[tokio::test]
     async fn test_ordered_null_operands_read_nothing(#[case] query: SargableQuery) {
@@ -1255,9 +1342,10 @@ mod tests {
                     Bound::Included(literal("ap")),
                     Bound::Excluded(literal("aq")),
                 ),
-                Self::In => {
-                    SargableQuery::IsIn(vec![literal("apple"), literal("zebra"), literal("ap")])
-                }
+                Self::In => SargableQuery::IsIn(
+                    ScalarValue::iter_to_array([literal("apple"), literal("zebra"), literal("ap")])
+                        .unwrap(),
+                ),
             }
         }
     }

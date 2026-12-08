@@ -143,6 +143,21 @@ def test_ffi_exports_blob_descriptors(annotated_blob_dataset):
     df = pytest.importorskip("datafusion")
     ctx = df.SessionContext()
     ctx.register_table("dataset", FFILanceTableProvider(annotated_blob_dataset))
+    field = ctx.table("dataset").schema().field("blob")
+    assert pa.types.is_struct(field.type)
+    assert [child.name for child in field.type] == [
+        "kind",
+        "position",
+        "size",
+        "blob_id",
+        "blob_uri",
+    ]
+    counts = normalize(
+        ctx.sql(
+            "SELECT COUNT(*) AS total, COUNT(blob) AS present FROM dataset"
+        ).collect()
+    )
+    assert counts.to_pylist() == [{"total": 3, "present": 2}]
     result = pa.Table.from_batches(
         ctx.sql("SELECT id, blob, nested FROM dataset ORDER BY id").collect()
     )
@@ -173,6 +188,7 @@ def test_sql_preserves_nested_blob_annotations(annotated_blob_dataset):
                       arrow_metadata(nested['payload'], 'fixture') AS annotation,
                       nested
                FROM dataset
+               WHERE arrow_metadata(nested['payload'], 'fixture') = 'nested-blob'
                ORDER BY CASE arrow_metadata(nested['payload'], 'fixture')
                              WHEN 'nested-blob'
                              THEN -id ELSE id END LIMIT 1"""

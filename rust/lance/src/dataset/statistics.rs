@@ -3,6 +3,8 @@
 
 //! Module for statistics related to the dataset.
 
+mod blob_objects;
+
 use std::{collections::HashMap, future::Future, sync::Arc};
 
 use arrow_array::RecordBatch;
@@ -86,7 +88,11 @@ pub(super) async fn collect_current_data_stats(
             let file_fragment = FileFragment::new(dataset.clone(), fragment);
             let schema = schema.clone();
             let scan_scheduler = scan_scheduler.clone();
-            async move { file_fragment.storage_stats(&schema, scan_scheduler).await }
+            async move {
+                file_fragment
+                    .storage_stats_with(&schema, scan_scheduler)
+                    .await
+            }
         })
         .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_for_each(|fragment_stats| {
@@ -325,6 +331,22 @@ mod tests {
     use crate::dataset::{WriteDestination, WriteParams};
 
     use super::*;
+
+    #[tokio::test]
+    async fn referenced_blob_object_bytes_follow_live_rows() {
+        // Lance 11 wrote a 16-byte packed object and a 32-byte dedicated object
+        // in separate fragments, alongside inline values and a null.
+        let dir = crate::utils::test::copy_test_data_to_tmp("v11.0.0/blob_sidecars").unwrap();
+        let snapshot = Dataset::open(dir.path_str().as_str()).await.unwrap();
+        assert_eq!(snapshot.referenced_blob_object_bytes().await.unwrap(), 48);
+        let mut latest = snapshot.clone();
+        latest.delete("blob.kind = 1").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 32);
+        latest.delete("blob.kind = 2").await.unwrap();
+        assert_eq!(latest.referenced_blob_object_bytes().await.unwrap(), 0);
+        let report = tokio::spawn(async move { snapshot.referenced_blob_object_bytes().await });
+        assert_eq!(report.await.unwrap().unwrap(), 48);
+    }
 
     /// Read one physical Lance file directly and return the page-buffer bytes of
     /// each field it stores. This deliberately bypasses the dataset statistics

@@ -57,6 +57,9 @@ pub struct MiniBlockLayout {
     pub num_buffers: u64,
     /// Number of list layers represented by the repetition index.
     pub repetition_index_depth: u32,
+    /// Unsigned u32 block encoding for a packed repetition index in 2.3.
+    /// Absent for a flat u64 index or when the depth is zero.
+    pub repetition_index: Option<Box<CompressiveEncoding>>,
     /// Number of structural events, including invisible entries.
     pub num_items: u64,
     /// Selects u32 chunk metadata; false selects the stable u16 representation.
@@ -134,6 +137,9 @@ impl PageLayout {
                         + compression(&v.def_compression)
                         + compression(&v.value_compression)
                         + compression(&v.dictionary)
+                        + v.repetition_index.as_ref().map_or(0, |encoding| {
+                            std::mem::size_of::<CompressiveEncoding>() + encoding.encoded_len() * 4
+                        })
                 }
                 Some(page_layout::Layout::FullZipLayout(v)) => {
                     v.layers.capacity() * 4 + compression(&v.value_compression)

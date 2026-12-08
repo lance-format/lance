@@ -42,11 +42,12 @@ pub mod tests {
     use crate::index::frag_reuse_with_stable_row_ids::apply_frag_reuse_with_stable_row_ids_flag;
     use crate::index::loading::load_all_indices;
     use crate::session::Session;
-    use crate::session::caches::TransactionKey;
+    use crate::session::caches::ManifestTransactionKey;
     use crate::utils::test::{
         DatagenExt, FragmentCount, FragmentRowCount, inline_padding_capacity,
         padding_reuse_versions,
     };
+    use lance_table::io::commit::ManifestLocation;
     use lance_table::system_index::frag_reuse::{
         FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
     };
@@ -1456,19 +1457,22 @@ pub mod tests {
         assert_eq!(answers[1], answers[0], "{filter} through {index_name}");
     }
 
-    /// Whether `dataset`'s session caches the transaction of `version` with
-    /// the history a rewrite carries in memory; `None` if it caches none.
-    async fn cached_rewrite_history(dataset: &Dataset, version: u64) -> Option<bool> {
+    /// Whether the cached transaction includes the history carried in memory.
+    async fn cached_rewrite_history(
+        dataset: &Dataset,
+        location: &ManifestLocation,
+    ) -> Option<bool> {
+        let key = ManifestTransactionKey::new(&dataset.table_state.object_store, location)?;
         let transaction = dataset
             .table_state
             .metadata_cache
-            .get_with_key(&TransactionKey { version })
+            .get_with_key(&key)
             .await?;
         let Operation::Rewrite {
             frag_reuse_index, ..
         } = &transaction.operation
         else {
-            panic!("version {version} is not a rewrite");
+            panic!("version {} is not a rewrite", location.version);
         };
         Some(frag_reuse_index.is_some())
     }
@@ -1517,12 +1521,13 @@ pub mod tests {
             ..Default::default()
         };
         compact_files(&mut dataset, options, None).await.unwrap();
-        let rewrite = dataset.manifest.version;
+        let rewrite_location = dataset.manifest_location().clone();
+        let rewrite = rewrite_location.version;
         catch_up_i_idx(&mut dataset).await;
         let recorded = history(&dataset).await;
         let mut cleaner = handle(&dataset).await;
         assert_eq!(
-            cached_rewrite_history(&pre, rewrite).await,
+            cached_rewrite_history(&pre, &rewrite_location).await,
             (!separate_sessions).then_some(true),
             "the rewrite cached in the late index's session"
         );
@@ -1536,7 +1541,10 @@ pub mod tests {
                 )
                 .name("late".into())
                 .await;
-            (created, cached_rewrite_history(pre, rewrite).await)
+            (
+                created,
+                cached_rewrite_history(pre, &rewrite_location).await,
+            )
         };
         let (created, read) = if index_first {
             let late = create_late(&mut pre).await;
@@ -1552,8 +1560,8 @@ pub mod tests {
         };
         assert_eq!(
             read,
-            Some(!separate_sessions),
-            "the rewrite as the late index's commit read it"
+            (!separate_sessions).then_some(true),
+            "catch-up must leave the ordinary transaction cache alone"
         );
 
         if index_first {
@@ -2073,7 +2081,9 @@ pub mod tests {
 
         catch_up_i_idx(&mut dataset).await;
         let before = rows_by_addr(&dataset).await;
-        let options = compaction_of(&dataset, &[6, 7]);
+        // Compact the fragments `i_idx` actually covers ([4, 5]) so `i_idx`
+        // needs this second version while having caught up with the first.
+        let options = compaction_of(&dataset, &[4, 5]);
         compact_files(&mut dataset, options, None).await.unwrap();
         let both = history(&dataset).await;
         assert_eq!(both.len(), 2);
