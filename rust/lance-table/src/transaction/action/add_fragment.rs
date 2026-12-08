@@ -108,8 +108,7 @@ impl AddFragment {
         if !self.parts.data_change && state.uses_stable_row_ids() {
             self.check_carries_lineage()?;
         }
-        // Checked here, on every table, so a later decode of the fragment
-        // list can only fail on committed row ids.
+        // Checked here so a later decode failure is always committed state's.
         if let Some(RowIdMeta::Inline(data)) = &self.parts.row_id_meta {
             read_row_ids(data).map_err(ApplyError::Rejected)?;
         }

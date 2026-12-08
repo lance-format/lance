@@ -99,9 +99,8 @@ impl Transaction {
             )));
         }
 
-        // A committed manifest with half-set flags is broken at every version.
-        // Checked up front because assembly carries these flags into the new
-        // manifest, where a failure would read as the set's fault.
+        // Checked before assembly carries these committed flags over, where a
+        // failure would be blamed on the set.
         validate_paired_feature_flags(current_manifest).map_err(ApplyError::Internal)?;
         validate_non_reusable_field_id_flags(current_manifest).map_err(ApplyError::Internal)?;
 
@@ -408,9 +407,8 @@ impl<'a> ApplyState<'a> {
 
         Transaction::normalize_fragments(&mut fragments).map_err(ApplyError::Rejected)?;
         Transaction::check_row_lineage_carriers(&fragments).map_err(|(fragment_id, error)| {
-            // The check covers every fragment, so it also fails on a committed
-            // fragment that lost its carrier before this set ran. That table is
-            // broken at every version; replaying the set cannot help.
+            // The check also fails on a committed fragment that lost its carrier
+            // before this set ran, which no replay can fix.
             let committed_lost_it = current_manifest
                 .fragments
                 .iter()
@@ -467,15 +465,13 @@ impl<'a> ApplyState<'a> {
         } else {
             Ok(())
         };
-        // A data file version this Lance does not know is a capability gap, as
-        // it is for DropField, not a set that misfits the table.
+        // An unknown data file version is a capability gap, as in DropField.
         let blob_v2_fields = Transaction::legacy_blobs_written_as_v2(&schema, &fragments)
             .map_err(ApplyError::Unsupported)?;
         Transaction::promote_blobs_to_v2(&mut schema, blob_v2_fields, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
-        // With the committed flags checked above and blobs promoted, what is
-        // left to fail is the schema and fragment list the set produced and
-        // the feature flags it implies.
+        // With the committed flags checked above, only what the set produced
+        // can fail here.
         let mut manifest = transaction
             .assemble_manifest(
                 Some(current_manifest),
@@ -502,8 +498,8 @@ impl<'a> ApplyState<'a> {
                 .verify_primary_key()
                 .map_err(ApplyError::Rejected)?;
         }
-        // It fails only on the committed manifest's flags, which entry already
-        // validated, so a failure here is a bug.
+        // Fails only on the committed flags, validated above, so a failure is
+        // a bug.
         inherit_sticky_feature_flags(&mut manifest, current_manifest)
             .map_err(ApplyError::Internal)?;
         apply_index_object_metadata_flag(&mut manifest, &indices);
@@ -532,9 +528,8 @@ impl<'a> ApplyState<'a> {
         validate_written_auto_cleanup_interval(&manifest, auto_cleanup_interval_written)
             .map_err(ApplyError::Rejected)?;
         // Both read the final schema and config, so they come after those land.
-        // Range segments decode every inline row id sequence. The ones the set
-        // supplied were decoded when their AddFragment applied, so a failure
-        // here is a committed sequence that cannot be read.
+        // The set's inline row ids were decoded when their AddFragment applied,
+        // so a decode failure here is a committed sequence's.
         apply_range_segments(&mut manifest, Some(current_manifest))
             .map_err(ApplyError::Internal)?;
         // A value the set wrote was checked when its ConfigUpdate applied.
@@ -654,7 +649,6 @@ impl<'a> ApplyState<'a> {
             load_mem_wal_details(&self.indices[position], &self.added_index_segments)?;
         advance_compacted_sstables(&mut details, compacted_sstables)
             .map_err(ApplyError::Rejected)?;
-        // Encoding details that just decoded cannot fail on valid input.
         self.indices[position] =
             new_mem_wal_index_meta(self.new_version(), details).map_err(ApplyError::Internal)?;
         Ok(())
@@ -3141,9 +3135,8 @@ mod tests {
         }
     }
 
-    /// The commit path replays only a `Rejected` set at its read version, so
-    /// a failure the pending actions did not cause must not be classified as
-    /// one.
+    /// Only a `Rejected` set is replayed at its read version, so a failure the
+    /// actions did not cause must not be one.
     #[rstest]
     #[case::drop_of_a_missing_index(
         || try_apply_onto(

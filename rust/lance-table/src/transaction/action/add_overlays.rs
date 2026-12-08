@@ -126,8 +126,8 @@ impl AddOverlays {
             1,
             spilled,
         )
-        // Fails only when the lineage it keeps is stored outside the manifest
-        // and was not loaded, which would take IO apply does not do.
+        // Fails only when the kept lineage is stored outside the manifest and
+        // not loaded; apply does no IO.
         .map_err(ApplyError::Unsupported)
     }
 

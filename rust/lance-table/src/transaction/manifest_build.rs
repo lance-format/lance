@@ -492,10 +492,9 @@ impl Transaction {
         )
     }
 
-    /// [`Self::apply_mem_wal_index_coverage`] once the MemWAL details at `pos`,
-    /// and at the read version if there is one, are decoded and
-    /// [`tracking coverage`](MemWalIndexDetails::tracks_coverage). Fails only
-    /// encoding the rewritten details.
+    /// The rest of [`Self::apply_mem_wal_index_coverage`], given decoded MemWAL
+    /// details that [track coverage](MemWalIndexDetails::tracks_coverage).
+    /// Fails only encoding the rewritten details.
     pub(super) fn rederive_mem_wal_coverage(
         final_indices: &mut [IndexMetadata],
         pos: usize,
@@ -508,11 +507,10 @@ impl Transaction {
         let segments_after = Self::logical_index_segments(final_indices);
         let catchup_before = std::mem::take(&mut details.index_catchup);
 
-        // Per shard: what this commit records as compacted, and the most the
-        // read version may credit. Generations compacted after that read landed
-        // in fragments no index under consideration has seen; the committed
-        // value caps it in turn, so a read version since rolled back cannot
-        // retire SSTables no live commit copied in.
+        // Per shard: the committed generation, and the most the read version may
+        // credit. Later generations landed in fragments no index here has seen;
+        // capping at the committed value keeps a rolled-back read version from
+        // retiring SSTables no live commit copied in.
         // A re-initialized MemWAL can reuse shard ids and generations.
         let read_details = read_details.filter(|read| read.dir_id == details.dir_id);
         let shards: Vec<(Uuid, u64, u64)> = details

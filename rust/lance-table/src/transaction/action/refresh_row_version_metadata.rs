@@ -127,9 +127,8 @@ impl RefreshRowVersionMetadata {
                         1,
                         spilled,
                     )
-                    // A partial refresh fails when the lineage it keeps is
-                    // stored outside the manifest and was not loaded, which
-                    // would take IO apply does not do.
+                    // Fails only when the kept lineage is stored outside the
+                    // manifest and not loaded; apply does no IO.
                     .map_err(ApplyError::Unsupported)?;
                 }
             }

@@ -470,8 +470,7 @@ pub struct MemWalIndexDetails {
 }
 
 impl MemWalIndexDetails {
-    /// Whether anything has been compacted. Until then no index can be behind,
-    /// so there is no coverage to derive or invalidate.
+    /// Whether anything has been compacted; until then no index can be behind.
     pub fn tracks_coverage(&self) -> bool {
         !self.compacted_sstables.is_empty() || !self.index_catchup.is_empty()
     }

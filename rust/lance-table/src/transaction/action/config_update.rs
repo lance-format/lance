@@ -148,8 +148,7 @@ impl ConfigUpdate {
         }
         if let Some(updates) = &self.schema_metadata {
             apply_update_map(&mut state.schema_mut().metadata, updates);
-            // Checked here, where the value is the set's, so a later read of
-            // it can only fail on a committed value.
+            // Checked here so a later read failure is always committed state's.
             if updates.replace
                 || updates
                     .update_entries

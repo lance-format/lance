@@ -213,8 +213,8 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
         };
-        // The constructor refused a repeated covering field and covering fields
-        // with no keys, and distinct references resolve to distinct fields.
+        // Cannot fail: the constructor refused repeated or keyless covering
+        // fields, and distinct references resolve to distinct fields.
         metadata
             .validate_covering_fields()
             .map_err(ApplyError::Internal)?;

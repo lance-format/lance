@@ -3,39 +3,24 @@
 
 use lance_core::Error;
 
-/// Why an action set failed to apply.
+/// Why an action set failed to apply. [`From`] unwraps the inner error.
 ///
-/// Apply runs on state the commit path loaded ahead of it and does no IO, so
-/// nearly every failure is a [`Self::Rejected`]: the actions do not fit the
-/// version they were applied to. Each variant holds the inner error,
-/// which is unwrapped by [`From`].
-///
-/// Only a [`Self::Rejected`] failure is eligible for replay against the
-/// version the writer read: if the set applies there, the failure is a
-/// conflict with a concurrent commit rather than a mistake in the set. The
-/// other variants say nothing about fit, so a replay could not turn them
-/// into a conflict.
+/// Only a [`Self::Rejected`] failure is replayed at the version the writer
+/// read: if the set applies there, the failure is a conflict with a
+/// concurrent commit. The other variants would recur on any version.
 #[derive(Debug)]
 pub enum ApplyError {
-    /// The actions do not fit the table state they were applied to. Applied
-    /// to another version, they might.
+    /// The actions do not fit the table state they were applied to, though
+    /// they might fit another version.
     ///
-    /// Also covers a set that is inconsistent in itself, whatever it is
-    /// applied to: a duplicate or unbound local token, an exhausted id
-    /// counter, a wrong child count. Replaying such a set at the read version
-    /// is harmless, since it fails there too.
+    /// Also covers a set inconsistent in itself, such as one with a duplicate
+    /// local token; a replay of it fails too, so is harmless.
     Rejected(Error),
-    /// A capability apply lacks: the table uses a format or feature this
-    /// version of Lance cannot maintain (an unknown data file or fragment
-    /// reuse history version), the set hits an overlay or covering-index
-    /// limit, a lineage refresh would need IO, or the build asks for stable
-    /// row ids on a table created without them.
+    /// A capability apply lacks, such as an unknown data file version, an
+    /// overlay or covering-index limit, or a lineage refresh that needs IO.
     Unsupported(Error),
-    /// The caller did not supply something apply needs (the read version's
-    /// manifest, a preloaded external fragment reuse history), or committed
-    /// state apply has to decode is unreadable (the fragment reuse history,
-    /// MemWAL details, sticky feature flags, row id sequences), or a step that
-    /// cannot fail on valid input fails anyway, a bug in apply.
+    /// The caller omitted state apply needs, committed state is unreadable, or
+    /// a step that cannot fail on valid input failed (a bug in apply).
     Internal(Error),
 }
 
