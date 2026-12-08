@@ -72,7 +72,7 @@ use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -1874,6 +1874,41 @@ impl LateSearchBudget {
     }
 }
 
+/// The `row_ids` whose vector in `column` is not null, in their original order.
+///
+/// A vector index has no entry for a row without a vector, so probing never
+/// reaches one. The fewer-than-k shortcut returns the prefilter rows that
+/// probing has not reached without scoring them, so it must drop these first:
+/// no vector search matches a row that has no vector.
+async fn retain_rows_with_vectors(
+    dataset: &Dataset,
+    column: &str,
+    row_ids: Vec<u64>,
+) -> Result<Vec<u64>> {
+    if row_ids.is_empty() {
+        return Ok(row_ids);
+    }
+    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+    let batch = dataset.take_rows(&row_ids, projection).await?;
+    let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
+    // Join on the returned identity: a take may omit or reorder rows.
+    let returned_ids = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("take of unseen prefilter rows is missing _rowid"))?
+        .as_primitive::<UInt64Type>();
+    let with_vectors = returned_ids
+        .values()
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| vectors.is_valid(*row))
+        .map(|(_, row_id)| *row_id)
+        .collect::<HashSet<_>>();
+    Ok(row_ids
+        .into_iter()
+        .filter(|row_id| with_vectors.contains(row_id))
+        .collect())
+}
+
 /// Whether an index segment can still produce rows. A segment whose fragments all
 /// moved to newer deltas cannot, so late search skips it instead of probing it to
 /// `maximum_nprobes`.
@@ -2966,9 +3001,13 @@ impl ANNIvfSubIndexExec {
             quantized_refine_factor,
             result_cache,
             None,
+            None,
         )
     }
 
+    /// `vector_column` names the dataset and column the indexed vectors come
+    /// from. The fewer-than-k shortcut reads it to drop rows without a vector;
+    /// `None` skips that check, for indices with no backing dataset.
     #[allow(clippy::too_many_arguments)]
     fn late_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
@@ -2984,6 +3023,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
+        vector_column: Option<(Arc<Dataset>, String)>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3038,7 +3078,12 @@ impl ANNIvfSubIndexExec {
 
                 // This next if check should be true, because the mask only reports a
                 // row count when it lists its rows
-                if let Some(iter_addrs) = prefilter_mask.iter_addrs() {
+                // Collect the addresses up front so no non-`Send` iterator is held
+                // across the vector lookup below.
+                let prefilter_addrs = prefilter_mask
+                    .iter_addrs()
+                    .map(|addrs| addrs.map(u64::from).collect::<Vec<_>>());
+                if let Some(prefilter_addrs) = prefilter_addrs {
                     // Emit the prefilter rows that the partition search did not reach.
                     //
                     // The prefilter mask is shared by all deltas. When a per-segment
@@ -3053,15 +3098,32 @@ impl ANNIvfSubIndexExec {
                             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                             .is_ok();
                     if should_emit {
-                        let initial_addrs = state.initial_ids.lock().unwrap();
-                        let found_addrs = HashSet::<_>::from_iter(initial_addrs.iter().copied());
-                        drop(initial_addrs);
-                        let not_found_addrs = UInt64Array::from_iter_values(
-                            iter_addrs.map(u64::from).filter(|addr| {
+                        let found_addrs = {
+                            let initial_addrs = state.initial_ids.lock().unwrap();
+                            HashSet::<_>::from_iter(initial_addrs.iter().copied())
+                        };
+                        let mut not_found_addrs = prefilter_addrs
+                            .into_iter()
+                            .filter(|addr| {
                                 !found_addrs.contains(addr)
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
-                            }),
-                        );
+                            })
+                            .collect::<Vec<_>>();
+                        if let Some((dataset, column)) = &vector_column {
+                            not_found_addrs =
+                                match retain_rows_with_vectors(dataset, column, not_found_addrs)
+                                    .await
+                                {
+                                    Ok(addrs) => addrs,
+                                    Err(err) => {
+                                        return stream::once(async move {
+                                            Err(DataFusionError::from(err))
+                                        })
+                                        .boxed();
+                                    }
+                                };
+                        }
+                        let not_found_addrs = UInt64Array::from(not_found_addrs);
                         let not_found_distance =
                             Float32Array::from_value(f32::INFINITY, not_found_addrs.len());
                         let not_found_batch = RecordBatch::try_new(
@@ -3804,6 +3866,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache,
                             rq_query_context,
+                            Some((ds, column)),
                         );
                         DataFusionResult::Ok(early_search.chain(late_search).boxed())
                     }

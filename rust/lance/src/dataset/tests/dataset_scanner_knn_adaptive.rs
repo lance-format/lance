@@ -657,6 +657,111 @@ async fn test_knn_adaptive_fewer_than_k_match_keeps_distance_range(
     }
 }
 
+/// A row with a null vector has no index entry, so probing never reaches it.
+/// When the prefilter allows `k` rows or fewer, late search returns the allowed
+/// rows it has not reached without scoring them; it must leave out those
+/// without a vector, as a flat search does.
+#[rstest]
+#[tokio::test]
+async fn test_knn_adaptive_fewer_than_k_match_skips_null_vectors(
+    #[values(false, true)] is_batch: bool,
+    #[values(false, true)] enable_stable_row_ids: bool,
+) {
+    let num_rows = 2000;
+    let null_rows = [1, 3];
+    let values = array::rand::<Float32Type>()
+        .generate_default(RowCount::from((num_rows * ADAPTIVE_DIM) as u64))
+        .unwrap();
+    let validity = (0..num_rows)
+        .map(|i| !null_rows.contains(&i))
+        .collect::<Vec<_>>();
+    let vectors = FixedSizeListArray::try_new(
+        Arc::new(arrow_schema::Field::new(
+            "item",
+            arrow_schema::DataType::Float32,
+            true,
+        )),
+        ADAPTIVE_DIM as i32,
+        values,
+        Some(validity.into()),
+    )
+    .unwrap();
+    let rows = RecordBatch::try_from_iter([
+        (
+            "i",
+            Arc::new(arrow_array::Int32Array::from_iter_values(
+                0..num_rows as i32,
+            )) as arrow_array::ArrayRef,
+        ),
+        ("vec", Arc::new(vectors)),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        arrow_array::RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 500,
+            enable_stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &VectorIndexParams::ivf_flat(16, MetricType::L2),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let query_values = (0..ADAPTIVE_QUERIES * ADAPTIVE_DIM)
+        .map(|i| (i % 7) as f32 / 7.0)
+        .collect::<Vec<_>>();
+    let queries = FixedSizeListArray::try_new_from_values(
+        Float32Array::from(query_values.clone()),
+        ADAPTIVE_DIM as i32,
+    )
+    .unwrap();
+    let k = 10;
+    // Rows 0..5 match, fewer than k, and two of them have no vector.
+    let filter = Some("i < 5");
+
+    let batch = if is_batch {
+        let mut scan = dataset.scan();
+        configure_adaptive_scan(&mut scan, &queries, k, filter, None, true);
+        Some(scan.try_into_batch().await.unwrap())
+    } else {
+        None
+    };
+    for query_index in 0..ADAPTIVE_QUERIES {
+        let indexed = match &batch {
+            Some(batch) => rows_for_query(batch, query_index),
+            None => {
+                let query = Float32Array::from(
+                    query_values[query_index * ADAPTIVE_DIM..(query_index + 1) * ADAPTIVE_DIM]
+                        .to_vec(),
+                );
+                let mut scan = dataset.scan();
+                configure_adaptive_scan(&mut scan, &query, k, filter, None, true);
+                scan.try_into_batch().await.unwrap()
+            }
+        };
+        let mut rows = indexed["i"].as_primitive::<Int32Type>().values().to_vec();
+        rows.sort_unstable();
+        assert_eq!(
+            rows,
+            vec![0, 2, 4],
+            "batch={is_batch} query {query_index}: rows without a vector must not be \
+             returned, got distances {:?}",
+            indexed[DIST_COL].as_primitive::<Float32Type>().values()
+        );
+    }
+}
+
 /// `search_effort` scales each query's initial budget inside
 /// `AutoProbePolicy`, so the shared-scan batch node must return what
 /// single-query search returns at every effort level.
