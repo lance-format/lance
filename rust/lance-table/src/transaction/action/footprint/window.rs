@@ -246,10 +246,10 @@ impl Footprint {
 
     /// Why this transaction cannot land at the end of `window`, if it cannot.
     ///
-    /// Every part and forbid is checked, as a compatible transaction needs
-    /// anyway, so every conflicting step is counted. A committed transaction
-    /// that cannot state what it touched is checked last, so a change the
-    /// manifests show explains the conflict instead.
+    /// Checks every part and forbid, which a compatible transaction costs
+    /// anyway, so every conflicting step is reported. An opaque committed
+    /// transaction is blamed only when nothing the manifests show explains
+    /// the conflict.
     fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
         if self.did.opaque {
             return Some(Conflict {
@@ -296,9 +296,8 @@ impl Footprint {
                     .map(|index| Self::whole_conflict(ConflictCause::CommittedUnstated, index));
             }
         };
-        // A changed part could be any commit's doing, and an opaque commit
-        // trips no forbid, so only a lone commit, or a lone offender when no
-        // part changed and no commit is opaque, is named.
+        // Name a commit only when it must be at fault: a changed part could be
+        // any commit's doing, and an opaque commit trips no forbid.
         let culprit = if committed.len() == 1 {
             Some(0)
         } else if changed.is_none()
