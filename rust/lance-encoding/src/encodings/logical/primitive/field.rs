@@ -965,6 +965,7 @@ impl StructuralPrimitiveFieldScheduler {
         cache_repetition_index: bool,
         target_field: &Field,
         list_read_mode: Option<ListReadMode>,
+        allow_simple_sharding: bool,
     ) -> Result<Box<dyn StructuralPageScheduler>> {
         use metadata::page_layout::Layout;
         Ok(match page_layout.layout.as_ref().expect_ok()? {
@@ -995,6 +996,7 @@ impl StructuralPrimitiveFieldScheduler {
                     decompressors,
                 )?;
                 scheduler.enable_cache = cache_repetition_index;
+                scheduler.allow_simple_sharding = allow_simple_sharding;
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),
@@ -1073,6 +1075,7 @@ impl StructuralPrimitiveFieldScheduler {
                     cache_repetition_index,
                     target_field,
                     None,
+                    false,
                 )?;
                 let def_meaning = blob
                     .layers
@@ -1139,6 +1142,7 @@ impl StructuralPrimitiveFieldScheduler {
                     cache_repetition_index,
                     target_field,
                     list_read_mode,
+                    true,
                 )?
             };
             return Ok(PageInfoAndScheduler {
@@ -1155,6 +1159,7 @@ impl StructuralPrimitiveFieldScheduler {
             cache_repetition_index,
             target_field,
             list_read_mode,
+            true,
         )?;
         Ok(PageInfoAndScheduler {
             page_index,

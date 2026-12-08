@@ -18,8 +18,8 @@ use lance_core::{Error, Result};
 
 use crate::{
     decoder::{
-        DecodedArray, DrainLimit, FilterExpression, RepeatedSizeEstimate, ScheduledScanLine,
-        SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
+        DecodedArray, DrainLimit, FilterExpression, MessageType, RepeatedSizeEstimate,
+        ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
         StructuralFieldScheduler, StructuralSchedulingJob,
     },
     encoder::{EncodeTask, FieldEncoder, OutOfLineBuffers},
@@ -291,27 +291,58 @@ impl crate::decoder::ReusableFieldScheduler for ReusableFixedSizeListScheduler {
 struct StructuralFixedSizeListSchedulingJob<'a> {
     child: Box<dyn StructuralSchedulingJob + 'a>,
     dimension: u64,
+    remainder: u64,
+    pending_decoders: Vec<MessageType>,
 }
 
 impl<'a> StructuralFixedSizeListSchedulingJob<'a> {
     fn new(child: Box<dyn StructuralSchedulingJob + 'a>, dimension: u64) -> Self {
-        Self { child, dimension }
+        Self {
+            child,
+            dimension,
+            remainder: 0,
+            pending_decoders: Vec::new(),
+        }
     }
 }
 
 impl StructuralSchedulingJob for StructuralFixedSizeListSchedulingJob<'_> {
     fn schedule_next(&mut self, context: &mut SchedulerContext) -> Result<Vec<ScheduledScanLine>> {
-        // Get the child's scan lines (scheduled in terms of child struct rows)
-        let child_scan_lines = self.child.schedule_next(context)?;
+        let mut out = Vec::new();
+        let mut pending_decoders = std::mem::take(&mut self.pending_decoders);
+        loop {
+            // Get the child's scan lines (scheduled in terms of child struct rows)
+            let child_scan_lines = self.child.schedule_next(context)?;
+            if child_scan_lines.is_empty() {
+                if !pending_decoders.is_empty() {
+                    out.push(ScheduledScanLine {
+                        decoders: pending_decoders,
+                        rows_scheduled: 0,
+                    });
+                }
+                return Ok(out);
+            }
 
-        // Scale down rows_scheduled by dimension to convert from child rows to FSL rows
-        Ok(child_scan_lines
-            .into_iter()
-            .map(|scan_line| ScheduledScanLine {
-                decoders: scan_line.decoders,
-                rows_scheduled: scan_line.rows_scheduled / self.dimension,
-            })
-            .collect())
+            // Carry child-row remainders across scan lines so shards that split
+            // mid-parent-row never drop parent FSL rows, and keep pulling until
+            // at least one parent row is complete (parent struct treats empty as EOF).
+            for scan_line in child_scan_lines {
+                pending_decoders.extend(scan_line.decoders);
+                let total = self.remainder + scan_line.rows_scheduled;
+                let rows_scheduled = total / self.dimension;
+                self.remainder = total % self.dimension;
+                if rows_scheduled > 0 {
+                    out.push(ScheduledScanLine {
+                        decoders: std::mem::take(&mut pending_decoders),
+                        rows_scheduled,
+                    });
+                }
+            }
+            if !out.is_empty() {
+                self.pending_decoders = pending_decoders;
+                return Ok(out);
+            }
+        }
     }
 }
 
@@ -1461,5 +1492,81 @@ mod tests {
             metadata,
         )
         .await;
+    }
+
+    #[test]
+    fn test_fsl_scheduling_job_preserves_remainder_across_shards() {
+        use super::{
+            ScheduledScanLine, StructuralFixedSizeListSchedulingJob, StructuralSchedulingJob,
+        };
+        use crate::decoder::SchedulerContext;
+        use std::collections::VecDeque;
+
+        #[derive(Debug)]
+        struct MockChildJob {
+            batches: VecDeque<Vec<ScheduledScanLine>>,
+        }
+
+        impl StructuralSchedulingJob for MockChildJob {
+            fn schedule_next(
+                &mut self,
+                _context: &mut SchedulerContext,
+            ) -> lance_core::Result<Vec<ScheduledScanLine>> {
+                Ok(self.batches.pop_front().unwrap_or_default())
+            }
+        }
+
+        let io: Arc<dyn crate::EncodingsIo> =
+            Arc::new(crate::BufferScheduler::new(bytes::Bytes::new()));
+        let cache = Arc::new(lance_core::cache::LanceCache::no_cache());
+        let mut ctx = SchedulerContext::new(io, cache);
+
+        // Case 1: dimension 3, one call emits two child shards [4, 2] -> 2 parent rows [1, 1].
+        let mut job = StructuralFixedSizeListSchedulingJob::new(
+            Box::new(MockChildJob {
+                batches: VecDeque::from([vec![
+                    ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 4,
+                    },
+                    ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 2,
+                    },
+                ]]),
+            }),
+            3,
+        );
+        let lines = job.schedule_next(&mut ctx).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.rows_scheduled).collect::<Vec<_>>(),
+            vec![1, 1]
+        );
+        assert!(job.schedule_next(&mut ctx).unwrap().is_empty());
+
+        // Case 2: dimension 3, separate calls return [1] then [2] child elements.
+        // The job must keep pulling until a complete parent row is formed instead
+        // of returning empty (which parent RepDefStructSchedulingJob treats as EOF).
+        let mut job = StructuralFixedSizeListSchedulingJob::new(
+            Box::new(MockChildJob {
+                batches: VecDeque::from([
+                    vec![ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 1,
+                    }],
+                    vec![ScheduledScanLine {
+                        decoders: Vec::new(),
+                        rows_scheduled: 2,
+                    }],
+                ]),
+            }),
+            3,
+        );
+        let lines = job.schedule_next(&mut ctx).unwrap();
+        assert_eq!(
+            lines.iter().map(|l| l.rows_scheduled).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert!(job.schedule_next(&mut ctx).unwrap().is_empty());
     }
 }
