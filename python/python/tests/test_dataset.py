@@ -1219,6 +1219,12 @@ def test_get_row_addresses(tmp_path: Path):
         1 << 32,
     ]
 
+    values = np.array([7, 2**64 - 1, 9, 1 << 32, 1 << 32], dtype=np.uint64)
+    row_ids = pa.array(values, mask=np.array([False, False, True, False, False]))
+    addresses = plain.get_row_addresses(row_ids.slice(1))
+    values[1] = 0
+    assert addresses.to_pylist() == [2**64 - 1, None, 1 << 32, 1 << 32]
+
 
 def _list_manifests(versions_dir):
     # Ignore the version hint file, which is not a manifest.
