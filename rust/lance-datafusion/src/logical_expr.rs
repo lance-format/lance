@@ -381,21 +381,25 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
             }
         }
         Expr::InList(in_list) => {
-            if matches!(in_list.expr.as_ref(), Expr::Column(_)) {
-                if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
-                    let resolved_values = in_list
-                        .list
-                        .iter()
-                        .map(|val| coerce_operand(val, &resolved_type, schema))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(Expr::in_list(
-                        in_list.expr.as_ref().clone(),
-                        resolved_values,
-                        in_list.negated,
-                    ))
-                } else {
-                    resolve_nested(expr, schema)
-                }
+            if let Some(resolved_type) = resolve_column_type(in_list.expr.as_ref(), schema) {
+                // Like a comparison operand, only a literal is narrowed to the
+                // column type. Narrowing the literals of a compound item can
+                // overflow before DataFusion promotes it, such as the 128 in `x + 128`.
+                let resolved_values = in_list
+                    .list
+                    .iter()
+                    .map(|item| match item {
+                        Expr::Literal(..) | Expr::Cast(_) => {
+                            coerce_operand(item, &resolved_type, schema)
+                        }
+                        _ => resolve_operand(item, schema),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Expr::in_list(
+                    in_list.expr.as_ref().clone(),
+                    resolved_values,
+                    in_list.negated,
+                ))
             } else {
                 resolve_nested(expr, schema)
             }
@@ -830,6 +834,85 @@ mod tests {
             true,
         );
         assert_eq!(resolved, expected);
+    }
+
+    /// An `IN` list on a `Float32` field of a struct is coerced to the field
+    /// type, as on a top-level column, so 0.3 matches the stored 0.3f32.
+    #[rstest::rstest]
+    #[case::in_list("s.x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    #[case::not_in_list("s.x NOT IN (0.3, 0.4)", vec![Some(false), Some(true), None])]
+    #[case::with_null("s.x IN (0.3, NULL)", vec![Some(true), None, None])]
+    #[case::top_level("x IN (0.3, 0.4)", vec![Some(true), Some(false), None])]
+    fn test_resolve_in_list_on_nested_float32(
+        #[case] sql: &str,
+        #[case] expected: Vec<Option<bool>>,
+    ) {
+        use arrow_array::{
+            Array, ArrayRef, BooleanArray, Float32Array, RecordBatch, StructArray, cast::AsArray,
+        };
+        let values: ArrayRef = Arc::new(Float32Array::from(vec![Some(0.3), Some(0.5), None]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("x", DataType::Float32, true)),
+            values.clone(),
+        )]);
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef), ("x", values)])
+                .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.parse_filter(sql).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(result.len(), 3);
+        assert_eq!(result.as_boolean(), &BooleanArray::from(expected), "{sql}");
+    }
+
+    /// A compound item of an `IN` list on an `Int8` field keeps numeric
+    /// promotion: `100 + 100` is 200 rather than the -56 it wraps to as `Int8`,
+    /// and `x + 128` adds as `Int64` rather than failing to narrow 128.
+    #[rstest::rstest]
+    #[case::nested_constant_sum("s.q IN (100 + 100, 44)", [Some(false), Some(true), Some(false), None])]
+    #[case::nested_column_sum("s.q IN (x + 128)", [Some(false), Some(false), Some(true), None])]
+    #[case::nested_not_in_column_sum("s.q NOT IN (x + 128)", [Some(true), Some(true), Some(false), None])]
+    #[case::constant_sum("q IN (100 + 100, 44)", [Some(false), Some(true), Some(false), None])]
+    #[case::column_sum("q IN (x + 128)", [Some(false), Some(false), Some(true), None])]
+    fn test_resolve_in_list_compound_items_on_int8(
+        #[case] sql: &str,
+        #[case] expected: [Option<bool>; 4],
+    ) {
+        use arrow_array::{
+            ArrayRef, BooleanArray, Int8Array, Int64Array, RecordBatch, StructArray, cast::AsArray,
+        };
+        let q: ArrayRef = Arc::new(Int8Array::from(vec![Some(-56), Some(44), Some(1), None]));
+        let nested = StructArray::from(vec![(
+            Arc::new(Field::new("q", DataType::Int8, true)),
+            q.clone(),
+        )]);
+        let x: ArrayRef = Arc::new(Int64Array::from(vec![0, 0, -127, 0]));
+        let batch =
+            RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef), ("q", q), ("x", x)])
+                .unwrap();
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner
+            .parse_filter(sql)
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let expr = planner.optimize_expr(expr).unwrap();
+        let result = planner
+            .create_physical_expr(&expr)
+            .unwrap()
+            .evaluate(&batch)
+            .unwrap()
+            .into_array(batch.num_rows())
+            .unwrap();
+        assert_eq!(
+            result.as_boolean(),
+            &BooleanArray::from(expected.to_vec()),
+            "{sql}"
+        );
     }
 
     #[rstest::rstest]
