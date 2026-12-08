@@ -2776,13 +2776,17 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::unchanged(false, false)]
-    #[case::changed_after_merge(false, true)]
-    #[case::built_after_change(true, false)]
+    #[case::unchanged(false, false, None)]
+    #[case::changed_after_merge(false, true, None)]
+    #[case::built_after_change(true, false, None)]
+    #[case::standalone_append(false, false, Some(false))]
+    #[case::detached_append(false, false, Some(true))]
+    #[case::standalone_stale_append(false, true, Some(false))]
     #[tokio::test]
     async fn test_mixed_version_zonemap_verifies_null_positions(
         #[case] change_before_build: bool,
         #[case] change_after_merge: bool,
+        #[case] standalone: Option<bool>,
     ) {
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 50, 50).await;
@@ -2813,6 +2817,42 @@ mod tests {
         }
 
         let mut fresh = Dataset::open(dir.as_str()).await.unwrap();
+        if let Some(detached) = standalone {
+            assert_eq!(
+                merged.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1]))
+            );
+            fresh
+                .update_config([("staged_coverage_test", "true")])
+                .await
+                .unwrap();
+            let uuid = merged.uuid;
+            let transaction = TransactionBuilder::new(
+                fresh.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![merged],
+                    removed_indices: vec![],
+                },
+            )
+            .build();
+            let committed = lance_table_runtime::CommitBuilder::new(fresh.table_view().to_table())
+                .with_detached(detached)
+                .execute(transaction)
+                .await;
+            if change_after_merge {
+                let error = committed.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains("unverified coverage"), "{error}");
+            } else {
+                let indices = committed.unwrap().load_index_metadata().await.unwrap();
+                let segment = indices.iter().find(|segment| segment.uuid == uuid).unwrap();
+                assert_eq!(
+                    segment.fragment_bitmap,
+                    Some(RoaringBitmap::from_iter([0, 1]))
+                );
+            }
+            return;
+        }
         fresh
             .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
             .await

@@ -9,6 +9,7 @@ use arrow_schema::DataType;
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
+use lance_table::format::overlay::staleness::field_affects_index;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
@@ -21,6 +22,7 @@ use uuid::Uuid;
 
 use crate::caches::{DerivedIndexListingKey, FragReuseIndexKey, IndexMetadataKey};
 use crate::frag_reuse::{load_frag_reuse_index_details, v0_cache_identity};
+use crate::io::deletion::{read_table_deletion_file, revives_rows};
 use crate::{Table, TableState};
 
 use super::CommitIndexHook;
@@ -590,7 +592,7 @@ async fn validate_unhooked_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
-    let mut builds = HashMap::new();
+    let mut snapshots = HashMap::new();
     for index in older {
         let Some(bitmap) = &index.fragment_bitmap else {
             continue;
@@ -611,24 +613,16 @@ async fn validate_unhooked_index_coverage(
         if unverified.is_empty() {
             continue;
         }
-        // The build snapshot establishes which IDs could be named directly
-        // by the files. A later compacted ID needs index-specific evidence.
-        let build = if let Some(bitmap) = builds.get(&index.dataset_version) {
-            Arc::clone(bitmap)
-        } else {
-            let bitmap = match table.checkout_version(index.dataset_version).await {
-                Ok(build) => build.fragment_bitmap().clone(),
-                Err(
-                    Error::DatasetNotFound { .. }
-                    | Error::NotFound { .. }
-                    | Error::VersionNotFound { .. },
-                ) => Arc::default(),
-                Err(error) => return Err(error),
-            };
-            builds.insert(index.dataset_version, Arc::clone(&bitmap));
-            bitmap
-        };
-        unverified -= build.as_ref();
+        if index.dataset_version < table.version_id() {
+            if let Some(build) =
+                coverage_snapshot(table, &mut snapshots, index.dataset_version).await?
+            {
+                unverified -= build.fragment_bitmap().as_ref();
+            }
+            if !unverified.is_empty() {
+                verify_appended_coverage(table, &mut snapshots, index, &mut unverified).await?;
+            }
+        }
         if !unverified.is_empty() {
             return Err(Error::invalid_input(format!(
                 "CreateIndex: cannot publish unverified coverage {:?} for segment {} without a commit index hook",
@@ -637,6 +631,118 @@ async fn validate_unhooked_index_coverage(
         }
     }
     Ok(())
+}
+
+async fn coverage_snapshot(
+    table: &Table,
+    snapshots: &mut HashMap<u64, Option<Arc<Table>>>,
+    version: u64,
+) -> Result<Option<Arc<Table>>> {
+    if let Some(snapshot) = snapshots.get(&version) {
+        return Ok(snapshot.clone());
+    }
+    let snapshot = match table.checkout_version(version).await {
+        Ok(snapshot) => Some(Arc::new(snapshot)),
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => None,
+        Err(error) => return Err(error),
+    };
+    snapshots.insert(version, snapshot.clone());
+    Ok(snapshot)
+}
+
+async fn verify_appended_coverage(
+    table: &Table,
+    snapshots: &mut HashMap<u64, Option<Arc<Table>>>,
+    index: &IndexMetadata,
+    unverified: &mut RoaringBitmap,
+) -> Result<()> {
+    let fields = index.dependency_fields();
+    let mut pending = unverified.clone();
+    let mut later = Arc::new(table.clone());
+    for version in (index.dataset_version..table.version_id()).rev() {
+        let Some(earlier) = coverage_snapshot(table, snapshots, version).await? else {
+            break;
+        };
+        let introduced = &pending - earlier.fragment_bitmap().as_ref();
+        if !introduced.is_empty() {
+            // Only an Append can prove that these newly allocated IDs could
+            // never be projected from retired fragments by FRI.
+            if later.read_transaction().await?.is_some_and(|transaction| {
+                matches!(transaction.operation, Operation::Append { .. })
+            }) {
+                *unverified -= &introduced;
+            }
+            pending -= &introduced;
+        }
+        for id in std::mem::take(&mut pending) {
+            if indexed_fragment_unchanged(&earlier, &later, u64::from(id), &fields).await? {
+                pending.insert(id);
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        later = earlier;
+    }
+    Ok(())
+}
+
+async fn indexed_fragment_unchanged(
+    earlier: &Table,
+    later: &Table,
+    id: u64,
+    fields: &[i32],
+) -> Result<bool> {
+    let (Some(before), Some(after)) = (
+        earlier.view().find_fragment(id),
+        later.view().find_fragment(id),
+    ) else {
+        return Ok(false);
+    };
+    let uses_index_fields = |file: &lance_table::format::DataFile| {
+        file.fields
+            .iter()
+            .any(|&field| field_affects_index(field, fields, later.schema()))
+    };
+    let uses_base = |base: Option<u32>| {
+        base.is_none_or(|id| earlier.base_paths().get(&id) == later.base_paths().get(&id))
+    };
+    if before.physical_rows != after.physical_rows
+        || before.row_id_meta != after.row_id_meta
+        || !before
+            .files
+            .iter()
+            .filter(|file| uses_index_fields(file))
+            .eq(after.files.iter().filter(|file| uses_index_fields(file)))
+        || !before
+            .overlays
+            .iter()
+            .filter(|overlay| uses_index_fields(&overlay.data_file))
+            .eq(after
+                .overlays
+                .iter()
+                .filter(|overlay| uses_index_fields(&overlay.data_file)))
+        || !after
+            .files
+            .iter()
+            .chain(after.overlays.iter().map(|overlay| &overlay.data_file))
+            .all(|file| uses_base(file.base_id))
+        || !after
+            .deletion_file
+            .iter()
+            .all(|file| uses_base(file.base_id))
+    {
+        return Ok(false);
+    }
+    Ok(!revives_rows(
+        before,
+        after,
+        |file| read_table_deletion_file(earlier, id, file),
+        |file| read_table_deletion_file(later, id, file),
+    )
+    .await?)
 }
 
 #[cfg(test)]
