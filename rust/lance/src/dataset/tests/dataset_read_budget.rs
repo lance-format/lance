@@ -1882,7 +1882,8 @@ async fn test_row_stream_unordered_oversized_batches_single_overdraft() {
         })
         .collect();
     let input =
-        MemorySourceConfig::try_new_exec(&[inputs.clone()], inputs[0].schema(), None).unwrap();
+        MemorySourceConfig::try_new_exec(std::slice::from_ref(&inputs), inputs[0].schema(), None)
+            .unwrap();
     let mut options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(1);
     options.unordered_row_stream = true;
     let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();

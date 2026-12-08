@@ -952,7 +952,7 @@ impl DecodeProbe {
 /// tests can verify per-gather row/byte bounds and lazy polling directly.
 #[cfg(test)]
 #[derive(Debug, Default)]
-pub(crate) struct GatherProbe {
+pub struct GatherProbe {
     calls: Mutex<Vec<(usize, u64, u64)>>,
 }
 
@@ -965,7 +965,7 @@ impl GatherProbe {
             .push((rows, estimated_alloc_bytes, actual_bytes));
     }
 
-    pub(crate) fn snapshot(&self) -> Vec<(usize, u64, u64)> {
+    pub fn snapshot(&self) -> Vec<(usize, u64, u64)> {
         self.calls.lock().unwrap().clone()
     }
 }
