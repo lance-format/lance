@@ -2896,7 +2896,7 @@ mod tests {
     #[cfg(not(feature = "pcodec"))]
     use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array};
     use arrow_schema::{DataType, Field as ArrowField};
-    use std::collections::HashMap;
+    use std::{collections::HashMap, sync::Mutex};
 
     #[cfg(not(feature = "pcodec"))]
     #[rstest::rstest]
@@ -4611,6 +4611,84 @@ mod tests {
                 .is_err()
         );
         assert!(strategy.create_block_decompressor(&missing).is_err());
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingFixedDecoderStrategy {
+        base: DefaultDecompressionStrategy,
+        fixed_widths: Mutex<Vec<u64>>,
+    }
+
+    impl DecompressionStrategy for RecordingFixedDecoderStrategy {
+        fn create_miniblock_decompressor(
+            &self,
+            description: &CompressiveEncoding,
+            strategy: &dyn DecompressionStrategy,
+        ) -> Result<Box<dyn MiniBlockDecompressor>> {
+            self.base
+                .create_miniblock_decompressor(description, strategy)
+        }
+
+        fn create_fixed_per_value_decompressor(
+            &self,
+            description: &CompressiveEncoding,
+        ) -> Result<Box<dyn FixedPerValueDecompressor>> {
+            let decoder = self.base.create_fixed_per_value_decompressor(description)?;
+            self.fixed_widths
+                .lock()
+                .unwrap()
+                .push(decoder.bits_per_value());
+            Ok(decoder)
+        }
+
+        fn create_variable_per_value_decompressor(
+            &self,
+            description: &CompressiveEncoding,
+        ) -> Result<Box<dyn VariablePerValueDecompressor>> {
+            self.base
+                .create_variable_per_value_decompressor(description)
+        }
+
+        fn create_block_decompressor(
+            &self,
+            description: &CompressiveEncoding,
+        ) -> Result<Box<dyn BlockDecompressor>> {
+            self.base.create_block_decompressor(description)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fixed_zip(true)]
+    #[case::variable_zip(false)]
+    fn planar_packed_struct_constructs_fixed_children_once(
+        #[case] is_fixed_zip: bool,
+    ) -> Result<()> {
+        let nested = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(8, None), 8),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(16, None), 16),
+        ]);
+        let mut fields = vec![
+            EncodingUtils::packed_struct_field_fixed(nested, 24),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(32, None), 32),
+        ];
+        if !is_fixed_zip {
+            fields.push(EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                32,
+            ));
+        }
+        let encoding = EncodingUtils::packed_struct_variable(fields);
+        let base = RecordingFixedDecoderStrategy::default();
+        let strategy = PlanarDecompressionStrategy::new(&base);
+        if is_fixed_zip {
+            strategy.validate_fixed_zip_width(&encoding, 56)?;
+        } else {
+            drop(strategy.create_variable_per_value_decompressor(&encoding)?);
+        }
+        let mut fixed_widths = base.fixed_widths.into_inner().unwrap();
+        fixed_widths.sort_unstable();
+        assert_eq!(fixed_widths, [8, 16, 32]);
+        Ok(())
     }
 
     /// An empty block decodes without reading its payload, so a bad descriptor has to fail

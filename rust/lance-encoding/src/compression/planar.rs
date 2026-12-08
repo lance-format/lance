@@ -64,15 +64,16 @@ impl<'a> PlanarDecompressionStrategy<'a> {
         description: &CompressiveEncoding,
         bits_per_value: u64,
     ) -> Result<()> {
-        self.validate_fixed_zip_width_for_type(description, bits_per_value, self.data_type.as_ref())
+        self.create_fixed_zip_decompressor(description, bits_per_value, self.data_type.as_ref())
+            .map(|_| ())
     }
 
-    fn validate_fixed_zip_width_for_type(
+    fn create_fixed_zip_decompressor(
         &self,
         description: &CompressiveEncoding,
         bits_per_value: u64,
         data_type: Option<&DataType>,
-    ) -> Result<()> {
+    ) -> Result<Box<dyn FixedPerValueDecompressor>> {
         let allows_zero = matches!(
             description.compression.as_ref(),
             Some(Compression::Constant(_) | Compression::VariablePackedStruct(_))
@@ -87,15 +88,14 @@ impl<'a> PlanarDecompressionStrategy<'a> {
                 "Planar fixed zipped width {bits_per_value} must be {requirement}"
             )));
         }
-        let expected = self
-            .create_fixed_per_value_for_type(description, data_type)?
-            .bits_per_value();
+        let decompressor = self.create_fixed_per_value_for_type(description, data_type)?;
+        let expected = decompressor.bits_per_value();
         if expected != bits_per_value {
             return Err(Error::invalid_input(format!(
                 "Planar fixed zipped width is {bits_per_value} bits, but its codec requires {expected} bits"
             )));
         }
-        Ok(())
+        Ok(decompressor)
     }
 
     fn struct_child_types(
@@ -171,13 +171,11 @@ impl<'a> PlanarDecompressionStrategy<'a> {
                             ));
                         }
                     };
-                    self.validate_fixed_zip_width_for_type(
+                    let decompressor = self.create_fixed_zip_decompressor(
                         value_encoding,
                         bits_per_value,
                         child_type,
                     )?;
-                    let decompressor =
-                        self.create_fixed_per_value_for_type(value_encoding, child_type)?;
                     fields.push(FixedVariablePackedFieldDecoder {
                         bits_per_value,
                         decompressor,
@@ -232,13 +230,11 @@ impl<'a> PlanarDecompressionStrategy<'a> {
                     Error::invalid_input("VariablePackedStruct field is missing layout details")
                 })? {
                     PackedFieldLayout::BitsPerValue(bits_per_value) => {
-                        self.validate_fixed_zip_width_for_type(
+                        let decompressor = self.create_fixed_zip_decompressor(
                             value_encoding,
                             *bits_per_value,
                             child_type,
                         )?;
-                        let decompressor =
-                            self.create_fixed_per_value_for_type(value_encoding, child_type)?;
                         VariablePackedStructFieldDecoder {
                             kind: VariablePackedStructFieldKind::Fixed {
                                 bits_per_value: *bits_per_value,
