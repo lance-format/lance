@@ -454,6 +454,113 @@ async fn sample_new_vectors(
         .collect()
 }
 
+const SPLIT_SAMPLE_RESERVOIR_SEED: u64 = 0x4509_5350_4c49_54;
+
+struct BoundedVectorReservoir {
+    max_vectors: Option<usize>,
+    initial: Vec<ArrayRef>,
+    reservoir: Option<FixedSizeListArray>,
+    seen: usize,
+    rng: rand::rngs::StdRng,
+}
+
+impl BoundedVectorReservoir {
+    fn new(max_vectors: Option<usize>) -> Self {
+        use rand::SeedableRng;
+        Self {
+            max_vectors: max_vectors.map(|limit| limit.max(1)),
+            initial: Vec::new(),
+            reservoir: None,
+            seen: 0,
+            rng: rand::rngs::StdRng::seed_from_u64(SPLIT_SAMPLE_RESERVOIR_SEED),
+        }
+    }
+
+    fn push(&mut self, array: ArrayRef) -> Result<()> {
+        use rand::Rng;
+
+        if array.is_empty() {
+            return Ok(());
+        }
+        let Some(limit) = self.max_vectors else {
+            self.seen += array.len();
+            self.initial.push(array);
+            return Ok(());
+        };
+        if self.reservoir.is_none() && self.seen + array.len() <= limit {
+            self.seen += array.len();
+            self.initial.push(array);
+            return Ok(());
+        }
+
+        let tail = if self.reservoir.is_none() {
+            let take_initial = limit - self.seen;
+            if take_initial > 0 {
+                self.initial.push(array.slice(0, take_initial));
+            }
+            let refs = self
+                .initial
+                .iter()
+                .map(|part| part.as_ref())
+                .collect::<Vec<_>>();
+            let combined = arrow::compute::concat(&refs)?;
+            self.reservoir = Some(combined.as_fixed_size_list().clone());
+            self.initial.clear();
+            self.seen = limit;
+            array.slice(take_initial, array.len() - take_initial)
+        } else {
+            array
+        };
+
+        if tail.is_empty() {
+            return Ok(());
+        }
+
+        let mut replacements: HashMap<usize, usize> = HashMap::new();
+        for src_idx in 0..tail.len() {
+            self.seen += 1;
+            let slot = self.rng.random_range(0..self.seen);
+            if slot < limit {
+                replacements.insert(slot, src_idx);
+            }
+        }
+        if !replacements.is_empty() {
+            let current = self
+                .reservoir
+                .as_ref()
+                .ok_or_else(|| Error::internal("IVF split sample reservoir missing"))?;
+            let indices = (0..limit)
+                .map(|slot| match replacements.get(&slot) {
+                    Some(&src_idx) => (1, src_idx),
+                    None => (0, slot),
+                })
+                .collect::<Vec<_>>();
+            let updated = arrow_select::interleave::interleave(
+                &[current as &dyn Array, tail.as_ref()],
+                &indices,
+            )?;
+            self.reservoir = Some(updated.as_fixed_size_list().clone());
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Option<FixedSizeListArray>> {
+        if let Some(reservoir) = self.reservoir {
+            return Ok(Some(reservoir));
+        }
+        if self.initial.is_empty() {
+            return Ok(None);
+        }
+        let arrays = self
+            .initial
+            .iter()
+            .map(|array| array.as_ref())
+            .collect::<Vec<_>>();
+        let vectors = arrow::compute::concat(&arrays)?;
+        Ok(Some(vectors.as_fixed_size_list().clone()))
+    }
+}
+
 async fn sample_vectors(
     dataset: &Dataset,
     column: &str,
@@ -462,28 +569,7 @@ async fn sample_vectors(
     max_sample_vectors: Option<usize>,
 ) -> Result<Option<FixedSizeListArray>> {
     let selected = ids.clone();
-    let mut batches = Vec::new();
-    let mut retained_vectors = 0usize;
-    let mut push_bounded = |array: ArrayRef| -> bool {
-        if array.is_empty() {
-            return false;
-        }
-        if let Some(max_vectors) = max_sample_vectors {
-            let remaining = max_vectors.saturating_sub(retained_vectors);
-            if remaining == 0 {
-                return true;
-            }
-            if array.len() > remaining {
-                batches.push(array.slice(0, remaining));
-                retained_vectors = max_vectors;
-                return true;
-            }
-        }
-        retained_vectors += array.len();
-        batches.push(array);
-        max_sample_vectors.is_some_and(|max| retained_vectors >= max)
-    };
-    let mut budget_reached = false;
+    let mut reservoir = BoundedVectorReservoir::new(max_sample_vectors);
     let mut input = new_sample.open().await?;
     while let Some(batch) = input.try_next().await? {
         let batch_ids = row_ids(&batch)?;
@@ -494,13 +580,10 @@ async fn sample_vectors(
         let batch = arrow::compute::filter_record_batch(&batch, &keep)?;
         if batch.num_rows() > 0 {
             let batch = Flatten::new(column).transform(&batch)?;
-            if push_bounded(utils::get_column_from_batch(&batch, column)?) {
-                budget_reached = true;
-                break;
-            }
+            reservoir.push(utils::get_column_from_batch(&batch, column)?)?;
         }
     }
-    if !budget_reached && !ids.is_empty() {
+    if !ids.is_empty() {
         let field = dataset
             .schema()
             .field(column)
@@ -534,20 +617,10 @@ async fn sample_vectors(
         let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
-            if push_bounded(utils::get_column_from_batch(&batch, column)?) {
-                break;
-            }
+            reservoir.push(utils::get_column_from_batch(&batch, column)?)?;
         }
     }
-    if batches.is_empty() {
-        return Ok(None);
-    }
-    let arrays = batches
-        .iter()
-        .map(|array| array.as_ref())
-        .collect::<Vec<_>>();
-    let vectors = arrow::compute::concat(&arrays)?;
-    Ok(Some(vectors.as_fixed_size_list().clone()))
+    reservoir.finish()
 }
 
 pub(super) fn train_split_centroids<T: ArrowPrimitiveType>(
@@ -930,16 +1003,104 @@ mod tests {
             .finish(dataset.session().spill_store())
             .await?;
 
-        let bounded = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+        let bounded_a = sample_vectors(&dataset, "vec", all_ids.clone(), replay.clone(), Some(4))
             .await?
             .expect("expected bounded sample");
-        assert_eq!(bounded.len(), 4);
-        let values = bounded
-            .values()
-            .as_primitive::<Float32Type>()
-            .values()
-            .to_vec();
-        assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        let bounded_b = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+            .await?
+            .expect("expected bounded sample");
+        assert_eq!(bounded_a.len(), 4);
+        assert_eq!(
+            bounded_a, bounded_b,
+            "reservoir sample must be deterministic"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sample_vectors_reservoir_splits_when_first_row_saturates_budget() -> Result<()> {
+        // Row 0 (new) has 32 identical vectors at [1, 0, 0, 0], alone exceeding
+        // max_sample_vectors = 16. Row 1 (new) and Row 2 (old, fetched from dataset)
+        // belong to a distinct cluster around [10, 0, 0, 0]. Deterministic reservoir
+        // sampling must draw across all selected new and old rows so split training
+        // finds 2 centroids instead of collapsing on Row 0's prefix.
+        let mut flat = Vec::new();
+        for _ in 0..32 {
+            flat.extend_from_slice(&[1.0_f32, 0.0, 0.0, 0.0]);
+        }
+        for i in 0..16 {
+            let jitter = (i as f32) * 0.01;
+            flat.extend_from_slice(&[10.0 + jitter, 0.0, 0.0, 0.0]);
+        }
+        for i in 0..32 {
+            let jitter = (i as f32) * 0.01;
+            flat.extend_from_slice(&[10.0 + jitter, 1.0, 0.0, 0.0]);
+        }
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(flat), 4)?;
+        let list = arrow_array::ListArray::new(
+            Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::new(vec![0_i32, 32, 48, 80].into()),
+            Arc::new(fsl),
+            None,
+        );
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            list.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await?;
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let ids = rows[ROW_ID].as_primitive::<UInt64Type>();
+        let all_ids = RoaringTreemap::from_iter(ids.values().iter().copied());
+        // Replay carries only new rows 0 and 1; row 2 must be read from the dataset as an old row.
+        let new_rows = rows.slice(0, 2);
+        let replay = RecordingInput::new(stream::iter([Ok(new_rows)]).boxed())
+            .finish(dataset.session().spill_store())
+            .await?;
+
+        let sample = sample_vectors(&dataset, "vec", all_ids, replay, Some(16))
+            .await?
+            .expect("expected bounded reservoir sample");
+        assert_eq!(sample.len(), 16);
+
+        let vals = sample.values().as_primitive::<Float32Type>().values();
+        let has_cluster_a = (0..sample.len()).any(|i| vals[i * 4] < 2.0);
+        let has_cluster_b = (0..sample.len()).any(|i| vals[i * 4] > 9.0);
+        let has_old_row = (0..sample.len()).any(|i| vals[i * 4 + 1] > 0.5);
+        assert!(has_cluster_a, "reservoir must include cluster A from row 0");
+        assert!(
+            has_cluster_b,
+            "reservoir must include cluster B from later rows"
+        );
+        assert!(
+            has_old_row,
+            "reservoir must include old rows fetched from dataset"
+        );
+
+        let ivf = IvfModel::new(
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from(vec![5.0_f32, 0.0, 0.0, 0.0]),
+                4,
+            )?,
+            None,
+        );
+        let centroids = train_split_centroids::<Float32Type>(
+            sample,
+            PartitionSplit {
+                partition: 0,
+                ways: 2,
+            },
+            &ivf,
+            DistanceType::L2,
+        )?
+        .expect("reservoir sample across clusters must produce a valid 2-way split");
+        assert_eq!(centroids.len(), 2);
         Ok(())
     }
 }

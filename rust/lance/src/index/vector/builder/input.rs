@@ -3,6 +3,7 @@
 
 //! Replay authoritative input values without retaining the vector stream in memory.
 
+use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -75,24 +76,129 @@ pub(super) fn raw_vector_batch(batch: &RecordBatch, column: &str) -> Result<Reco
     )?)
 }
 
-/// Limit the decoded values passed to serialization and assignment. Slices can
-/// still retain the caller's original buffers until its batch is exhausted.
+/// Limit the decoded values passed to serialization and assignment.
+///
+/// Oversized batches are sliced to stay within `budget`, while consecutive tiny
+/// batches (such as single-row constrained multivector scans) are coalesced up
+/// to `budget` so downstream spill range tables stay bounded by `O(bytes / budget)`
+/// rather than `O(rows)`.
 pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -> BatchStream {
-    let column = column.to_owned();
-    input
-        .map(move |batch| {
-            let batch = raw_vector_batch(&batch?, &column)?;
-            bound_raw_batch(batch, &column, budget)
-                .map(|batches| stream::iter(batches.into_iter().map(Ok)))
-        })
-        .try_flatten()
-        .boxed()
+    struct CoalescingRawInput {
+        input: BatchStream,
+        column: String,
+        budget: usize,
+        ready: VecDeque<RecordBatch>,
+        pending: Vec<RecordBatch>,
+        pending_bytes: usize,
+        pending_retained_bytes: usize,
+        exhausted: bool,
+    }
+
+    impl CoalescingRawInput {
+        fn flush_pending(&mut self) -> Result<Option<RecordBatch>> {
+            if self.pending.is_empty() {
+                return Ok(None);
+            }
+            self.pending_bytes = 0;
+            self.pending_retained_bytes = 0;
+            if self.pending.len() == 1 {
+                return Ok(self.pending.pop());
+            }
+            let schema = self.pending[0].schema();
+            let combined = arrow::compute::concat_batches(&schema, &self.pending)?;
+            self.pending.clear();
+            Ok(Some(combined))
+        }
+
+        fn push_piece(&mut self, piece: RecordBatch) -> Result<()> {
+            if piece.num_rows() == 0 {
+                return Ok(());
+            }
+            let piece_bytes = raw_batch_logical_bytes(&piece, &self.column)?;
+            let passthrough_threshold = (self.budget / 2).max(1);
+            if self.pending.is_empty() && piece_bytes >= passthrough_threshold {
+                self.ready.push_back(piece);
+                return Ok(());
+            }
+            if !self.pending.is_empty()
+                && (self.pending_bytes.saturating_add(piece_bytes) > self.budget
+                    || self.pending[0].schema() != piece.schema())
+                && let Some(flushed) = self.flush_pending()?
+            {
+                self.ready.push_back(flushed);
+            }
+            if self.pending.is_empty() && piece_bytes >= passthrough_threshold {
+                self.ready.push_back(piece);
+                return Ok(());
+            }
+            // Avoid pinning large parent buffers across buffered small slices.
+            let piece =
+                if piece.get_array_memory_size() > piece_bytes.saturating_mul(2).max(16 * 1024) {
+                    arrow::compute::concat_batches(&piece.schema(), &[piece])?
+                } else {
+                    piece
+                };
+            let retained_bytes = piece.get_array_memory_size().max(piece_bytes);
+            if !self.pending.is_empty()
+                && self.pending_retained_bytes.saturating_add(retained_bytes) > self.budget
+                && let Some(flushed) = self.flush_pending()?
+            {
+                self.ready.push_back(flushed);
+            }
+            self.pending_bytes = self.pending_bytes.saturating_add(piece_bytes);
+            self.pending_retained_bytes =
+                self.pending_retained_bytes.saturating_add(retained_bytes);
+            self.pending.push(piece);
+            if (self.pending_bytes >= self.budget || self.pending_retained_bytes >= self.budget)
+                && let Some(flushed) = self.flush_pending()?
+            {
+                self.ready.push_back(flushed);
+            }
+            Ok(())
+        }
+    }
+
+    let state = CoalescingRawInput {
+        input,
+        column: column.to_owned(),
+        budget: budget.max(1),
+        ready: VecDeque::new(),
+        pending: Vec::new(),
+        pending_bytes: 0,
+        pending_retained_bytes: 0,
+        exhausted: false,
+    };
+
+    stream::try_unfold(state, |mut state| async move {
+        loop {
+            if let Some(batch) = state.ready.pop_front() {
+                return Ok(Some((batch, state)));
+            }
+            if state.exhausted {
+                if let Some(flushed) = state.flush_pending()? {
+                    return Ok(Some((flushed, state)));
+                }
+                return Ok(None);
+            }
+            match state.input.try_next().await? {
+                Some(batch) => {
+                    let raw = raw_vector_batch(&batch, &state.column)?;
+                    for piece in bound_raw_batch(raw, &state.column, state.budget)? {
+                        state.push_piece(piece)?;
+                    }
+                }
+                None => {
+                    state.exhausted = true;
+                }
+            }
+        }
+    })
+    .boxed()
 }
 
-fn bound_raw_batch(batch: RecordBatch, column: &str, budget: usize) -> Result<Vec<RecordBatch>> {
-    let vectors = get_column_from_batch(&batch, column)?;
-    let vector_bytes = match vectors.data_type() {
-        DataType::List(_) => multivector_row_bytes(vectors.data_type(), 1)?,
+fn raw_vector_element_bytes(data_type: &DataType) -> Result<usize> {
+    match data_type {
+        DataType::List(_) => multivector_row_bytes(data_type, 1),
         DataType::FixedSizeList(field, dimension) => {
             let width = field.data_type().primitive_width().ok_or_else(|| {
                 Error::invalid_input(format!(
@@ -105,14 +211,37 @@ fn bound_raw_batch(batch: RecordBatch, column: &str, budget: usize) -> Result<Ve
                 .and_then(|dim| dim.checked_mul(width))
                 .ok_or_else(|| {
                     Error::invalid_input(format!("invalid vector dimension {dimension}"))
-                })?
+                })
         }
-        data_type => {
-            return Err(Error::invalid_input(format!(
-                "unsupported vector type {data_type}"
-            )));
-        }
-    };
+        other => Err(Error::invalid_input(format!(
+            "unsupported vector type {other}"
+        ))),
+    }
+}
+
+fn raw_batch_logical_bytes(batch: &RecordBatch, column: &str) -> Result<usize> {
+    let vectors = get_column_from_batch(batch, column)?;
+    let vector_bytes = raw_vector_element_bytes(vectors.data_type())?;
+    let rows = batch.num_rows();
+    if let Some(lists) = vectors.as_list_opt::<i32>() {
+        let offsets = lists.value_offsets();
+        let num_vectors = offsets
+            .last()
+            .zip(offsets.first())
+            .and_then(|(end, start)| usize::try_from(*end - *start).ok())
+            .unwrap_or(0);
+        // Count per-row _rowid (8B) + list offset/validity overhead (8B) even for empty/null rows.
+        Ok(num_vectors
+            .saturating_mul(vector_bytes)
+            .saturating_add(rows.saturating_mul(16)))
+    } else {
+        Ok(rows.saturating_mul(vector_bytes.saturating_add(8)))
+    }
+}
+
+fn bound_raw_batch(batch: RecordBatch, column: &str, budget: usize) -> Result<Vec<RecordBatch>> {
+    let vectors = get_column_from_batch(&batch, column)?;
+    let vector_bytes = raw_vector_element_bytes(vectors.data_type())?;
     let max_vectors = (budget / vector_bytes.saturating_add(8).max(1)).max(1);
     if batch.num_rows() == 0 {
         return Ok(vec![batch]);
@@ -743,6 +872,116 @@ mod tests {
             .finish(&store)
             .await?;
         assert!(replay.open().await?.try_next().await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn bound_raw_input_coalesces_single_row_multivector_batches_for_replay() -> Result<()> {
+        let item_field = Arc::new(arrow_schema::Field::new("item", DataType::Float32, true));
+        let vec_field = Arc::new(arrow_schema::Field::new(
+            "item",
+            DataType::FixedSizeList(item_field, 4),
+            true,
+        ));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new(lance_core::ROW_ID, DataType::UInt64, false),
+            arrow_schema::Field::new("vec", DataType::List(vec_field.clone()), true),
+        ]));
+
+        // Simulate 1,000 single-row multivector scan batches (mix of 1-vector, empty, and null rows).
+        const ROWS: usize = 1_000;
+        let mut single_row_batches = Vec::with_capacity(ROWS);
+        for row in 0..ROWS {
+            let list = match row % 10 {
+                0 => ListArray::new(
+                    vec_field.clone(),
+                    arrow_buffer::OffsetBuffer::new(vec![0_i32, 0].into()),
+                    Arc::new(arrow_array::FixedSizeListArray::try_new_from_values(
+                        arrow_array::Float32Array::from(Vec::<f32>::new()),
+                        4,
+                    )?),
+                    Some(arrow_buffer::NullBuffer::new_null(1)),
+                ),
+                5 => ListArray::new(
+                    vec_field.clone(),
+                    arrow_buffer::OffsetBuffer::new(vec![0_i32, 0].into()),
+                    Arc::new(arrow_array::FixedSizeListArray::try_new_from_values(
+                        arrow_array::Float32Array::from(Vec::<f32>::new()),
+                        4,
+                    )?),
+                    None,
+                ),
+                _ => {
+                    let v = row as f32;
+                    let fsl = arrow_array::FixedSizeListArray::try_new_from_values(
+                        arrow_array::Float32Array::from(vec![v, v + 1.0, v + 2.0, v + 3.0]),
+                        4,
+                    )?;
+                    ListArray::new(
+                        vec_field.clone(),
+                        arrow_buffer::OffsetBuffer::new(vec![0_i32, 1].into()),
+                        Arc::new(fsl),
+                        None,
+                    )
+                }
+            };
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow_array::UInt64Array::from(vec![row as u64])),
+                    Arc::new(list),
+                ],
+            )?;
+            single_row_batches.push(Ok(batch));
+        }
+
+        let store = LocalSpillStore::new()?;
+        let replay = RecordingInput::new(bound_raw_input(
+            stream::iter(single_row_batches).boxed(),
+            "vec",
+            8 * 1024,
+        ))
+        .finish(&store)
+        .await?;
+
+        // 1,000 tiny 1-row batches (~32 KiB total) must coalesce into a handful of
+        // replay ranges instead of 1,000 per-row ranges.
+        assert!(
+            replay.ranges.len() < 32,
+            "expected coalesced replay ranges, got {}",
+            replay.ranges.len()
+        );
+
+        let replayed = replay.open().await?.try_collect::<Vec<_>>().await?;
+        let mut seen_rows = 0usize;
+        for batch in replayed {
+            let ids = batch[lance_core::ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+            let lists = batch["vec"].as_list::<i32>();
+            for i in 0..batch.num_rows() {
+                assert_eq!(ids.value(i), seen_rows as u64);
+                match seen_rows % 10 {
+                    0 => assert!(lists.is_null(i)),
+                    5 => {
+                        assert!(!lists.is_null(i));
+                        assert_eq!(lists.value_length(i), 0);
+                    }
+                    _ => {
+                        assert_eq!(lists.value_length(i), 1);
+                        let vals = lists
+                            .value(i)
+                            .as_fixed_size_list()
+                            .values()
+                            .as_primitive::<arrow_array::types::Float32Type>()
+                            .values()
+                            .to_vec();
+                        let v = seen_rows as f32;
+                        assert_eq!(vals, vec![v, v + 1.0, v + 2.0, v + 3.0]);
+                    }
+                }
+                seen_rows += 1;
+            }
+        }
+        assert_eq!(seen_rows, ROWS);
         Ok(())
     }
 }
