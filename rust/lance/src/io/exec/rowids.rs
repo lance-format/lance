@@ -923,6 +923,8 @@ mod test {
         assert_eq!(dataset.get_fragments().len(), NUM_FRAGMENTS);
         // One deletion per fragment, so every fragment has a deletion file to fetch.
         dataset.delete("i % 2 = 0").await.unwrap();
+        // The delete caches the deletion vectors it wrote; planning must fetch them cold.
+        dataset.table_state.metadata_cache.clear().await;
 
         let max_in_flight = Arc::new(AtomicUsize::new(0));
         let dataset = dataset

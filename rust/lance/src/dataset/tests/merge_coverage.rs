@@ -57,8 +57,8 @@ enum PublishOrder {
 #[rstest]
 #[case::fts_before_patch(Auto, IndexType::Inverted, PublishOrder::IndexFirst, false, "text", vec![0, 1], true)]
 #[case::patch_before_fts(Auto, IndexType::Inverted, PublishOrder::PatchFirst, false, "text", vec![0, 1], true)]
-#[case::distributed_fts(RewriteColumns, IndexType::Inverted, PublishOrder::DistributedSegment, false, "text", vec![0, 1], true)]
-#[case::distributed_minhash(RewriteColumns, IndexType::MinHashLsh, PublishOrder::DistributedSegment, false, "text", vec![0, 1], true)]
+#[case::distributed_fts(RewriteColumns, IndexType::Inverted, PublishOrder::DistributedSegment, false, "text", vec![0, 1], false)]
+#[case::distributed_minhash(RewriteColumns, IndexType::MinHashLsh, PublishOrder::DistributedSegment, false, "text", vec![0, 1], false)]
 #[case::cleaned_build(RewriteColumns, IndexType::Inverted, PublishOrder::CleanedBuild, false, "text", vec![0, 1], true)]
 #[case::minhash_before_patch(RewriteColumns, IndexType::MinHashLsh, PublishOrder::IndexFirst, false, "text", vec![0, 1], true)]
 #[case::other_column(RewriteColumns, IndexType::Inverted, PublishOrder::IndexFirst, false, "other", vec![0, 1], false)]
@@ -207,6 +207,31 @@ async fn test_staged_text_index_and_column_patch(
         assert!(updated_ids.is_empty());
     } else {
         assert_eq!(updated_ids, updated);
+    }
+    if !conflict
+        && matches!(index_type, IndexType::Inverted)
+        && matches!(order, PublishOrder::DistributedSegment)
+    {
+        // The committed segment still holds the pre-patch postings of every
+        // rewritten row; the pruned coverage must keep them out of the results.
+        let expected = (0..128)
+            .filter(|id| ![1, 2].contains(id))
+            .filter(|id| column != "text" || !updated.contains(id))
+            .collect::<Vec<_>>();
+        let batch = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(lance_index::scalar::FullTextSearchQuery::new(
+                "lazy".to_owned(),
+            ))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut hits = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+        hits.sort_unstable();
+        assert_eq!(hits, expected);
     }
 }
 

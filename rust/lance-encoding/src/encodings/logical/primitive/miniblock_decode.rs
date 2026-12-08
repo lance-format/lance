@@ -1574,43 +1574,6 @@ struct MiniBlockDecoder {
 }
 
 impl MiniBlockDecoder {
-    fn expanded_dictionary_bytes(&self, dictionary: &DataBlock, values_count: u64) -> Result<u64> {
-        let bytes = match dictionary {
-            DataBlock::FixedWidth(values) => {
-                // Two u64 factors fit in u128, including when only the rounded
-                // byte count fits in u64.
-                let bits = u128::from(values_count) * u128::from(values.bits_per_value);
-                u64::try_from(bits.div_ceil(8)).ok()
-            }
-            DataBlock::VariableWidth(values) => {
-                let max_value_size = self
-                    .dictionary_max_value_size
-                    .get_or_init(|| values.max_value_length())
-                    .ok_or_else(|| {
-                        Error::not_supported(
-                            "Cannot bound expanded dictionary bytes from its offsets",
-                        )
-                    })?;
-                let offset_bytes = values_count
-                    .checked_add(1)
-                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
-                values_count
-                    .checked_mul(max_value_size)
-                    .and_then(|values| values.checked_add(offset_bytes?))
-            }
-            _ => {
-                return Err(Error::not_supported(
-                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
-                ));
-            }
-        };
-        bytes.ok_or_else(|| {
-            Error::not_supported(format!(
-                "Expanded dictionary byte count overflowed u64 for {values_count} values",
-            ))
-        })
-    }
-
     fn has_materialized_dictionary_buffers(dictionary: &DataBlock) -> bool {
         match dictionary {
             DataBlock::FixedWidth(_) | DataBlock::VariableWidth(_) => true,

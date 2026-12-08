@@ -148,11 +148,10 @@ async fn open_fts_segment_with_partitions(
         }
     };
     let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
-    let result = Arc::new(match allowed_rows {
-        Some(allowed_rows) => inverted.with_search_mask(allowed_rows),
+    Ok(match allowed_rows {
+        Some(allowed_rows) => Arc::new((*inverted).clone().with_search_mask(allowed_rows)),
         None => inverted,
-    });
-    Ok(result)
+    })
 }
 
 /// Open all committed FTS segments for a column.

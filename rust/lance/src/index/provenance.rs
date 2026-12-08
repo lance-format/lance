@@ -866,7 +866,6 @@ pub(crate) async fn prune_stale_segment_coverage(
                 segment.fields(),
                 segment.covering_fields(),
             )?;
-            let verify_text = needs_physical_text(segment);
             let mut stale_fragments = Vec::new();
             for fragment_id in segment.fragment_bitmap().iter() {
                 let historical_fragment = historical_fragments.get(&fragment_id);
@@ -909,17 +908,6 @@ pub(crate) async fn prune_stale_segment_coverage(
                         &indexed_field_ids,
                         dataset.schema(),
                     );
-                if changed_files && verify_text {
-                    let message = format!(
-                        "Index segment {} has stale text postings for fragment {fragment_id} \
-                         since build version {version}. Rebuild it from the latest table version",
-                        segment.uuid()
-                    );
-                    return Err(Error::retryable_commit_conflict_source(
-                        dataset.version_id(),
-                        message.into(),
-                    ));
-                }
                 if changed_files || changed_overlays {
                     stale_fragments.push(fragment_id);
                     continue;
