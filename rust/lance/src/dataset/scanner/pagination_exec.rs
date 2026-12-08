@@ -19,19 +19,20 @@ use arrow_ord::ord::make_comparator;
 use arrow_schema::{DataType, Schema as ArrowSchema, SchemaRef, SortOptions};
 use arrow_select::filter::filter_record_batch;
 use datafusion::common::DataFusionError;
+use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, Partitioning, PhysicalSortExpr,
+    EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
-    expressions,
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, RecordBatchStream,
+    SendableRecordBatchStream, expressions,
 };
 use futures::{Stream, TryStreamExt, stream};
 use lance_core::datatypes::{BlobHandling, OnMissing};
@@ -43,7 +44,9 @@ use lance_datafusion::exec::{
     get_task_context,
 };
 use lance_file::version::ConcreteFileVersion;
+use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
+use roaring::RoaringBitmap;
 
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::io::exec::{AddRowOffsetExec, get_physical_optimizer};
@@ -184,16 +187,19 @@ impl ExecutionPlan for KeysetAfterExec {
         "KeysetAfterExec"
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -291,16 +297,19 @@ impl ExecutionPlan for EqualKeyTieSortExec {
         "EqualKeyTieSortExec"
     }
 
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-
     fn properties(&self) -> &Arc<PlanProperties> {
         &self.properties
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
         vec![&self.input]
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> datafusion::error::Result<TreeNodeRecursion>,
+    ) -> datafusion::error::Result<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
     }
 
     fn with_new_children(
@@ -516,7 +525,7 @@ impl EqualKeyTieState {
 /// Stream wrapper that yields a bounded page of batches and records the
 /// continuation token into `token_slot` ONLY upon clean stream EOF.
 struct PaginatedStream {
-    inner: Pin<Box<dyn Stream<Item = Result<RecordBatch>> + Send>>,
+    inner: Pin<Box<dyn Stream<Item = datafusion::error::Result<RecordBatch>> + Send>>,
     schema: SchemaRef,
     token_slot: Arc<OnceLock<Option<String>>>,
     next_token: Option<String>,
@@ -524,7 +533,7 @@ struct PaginatedStream {
 }
 
 impl Stream for PaginatedStream {
-    type Item = Result<RecordBatch>;
+    type Item = datafusion::error::Result<RecordBatch>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         if self.done {
@@ -538,14 +547,15 @@ impl Stream for PaginatedStream {
             }
             None => {
                 self.done = true;
-                let _ = self.token_slot.set(self.next_token.take());
+                let token = self.next_token.take();
+                let _ = self.token_slot.set(token);
                 Poll::Ready(None)
             }
         }
     }
 }
 
-impl lance_io::stream::RecordBatchStream for PaginatedStream {
+impl RecordBatchStream for PaginatedStream {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
@@ -1040,41 +1050,62 @@ impl Scanner {
             .collect();
 
         // Validate resume coordinates and prune preceding fragments.
-        let (selected_frags, boundary_resume): (Vec<Fragment>, Option<(u64, u32)>) = match resume {
-            None => (manifest_frags.as_ref().clone(), None),
-            Some(pt) => {
-                let Some(frag) = manifest_frags.get(pt.frag_ord as usize) else {
-                    return Err(pagination_err(PaginationError::InvalidPageToken {
-                        message: format!(
-                            "scan_keyset frag_ord {} out of range ({} fragments)",
-                            pt.frag_ord,
-                            manifest_frags.len()
-                        ),
-                    }));
-                };
-                if frag.id != pt.frag_id {
-                    return Err(pagination_err(PaginationError::InvalidPageToken {
-                        message: format!(
-                            "scan_keyset frag_id {} does not match manifest fragment {} at ordinal {}",
-                            pt.frag_id, frag.id, pt.frag_ord
-                        ),
-                    }));
+        let (selected_frags, boundary_prefilter): (Vec<Fragment>, Option<Arc<RowAddrTreeMap>>) =
+            match resume {
+                None => (manifest_frags.as_ref().clone(), None),
+                Some(pt) => {
+                    let Some(frag) = manifest_frags.get(pt.frag_ord as usize) else {
+                        return Err(pagination_err(PaginationError::InvalidPageToken {
+                            message: format!(
+                                "scan_keyset frag_ord {} out of range ({} fragments)",
+                                pt.frag_ord,
+                                manifest_frags.len()
+                            ),
+                        }));
+                    };
+                    if frag.id != pt.frag_id {
+                        return Err(pagination_err(PaginationError::InvalidPageToken {
+                            message: format!(
+                                "scan_keyset frag_id {} does not match manifest fragment {} at ordinal {}",
+                                pt.frag_id, frag.id, pt.frag_ord
+                            ),
+                        }));
+                    }
+                    let tail_after_boundary = manifest_frags
+                        .get((pt.frag_ord as usize) + 1..)
+                        .unwrap_or(&[]);
+                    match pt.row_off.checked_add(1) {
+                        None => (tail_after_boundary.to_vec(), None),
+                        Some(min_off) => {
+                            if let Some(phys_rows) = frag.physical_rows {
+                                let min_off_usize = min_off as usize;
+                                if min_off_usize >= phys_rows {
+                                    (tail_after_boundary.to_vec(), None)
+                                } else {
+                                    let mut map = RowAddrTreeMap::new();
+                                    let mut bm = RoaringBitmap::from_sorted_iter(
+                                        min_off..(phys_rows as u32),
+                                    )
+                                    .expect("sorted range");
+                                    bm.run_optimize();
+                                    map.insert_bitmap(frag.id as u32, bm);
+                                    for f in tail_after_boundary {
+                                        map.insert_fragment(f.id as u32);
+                                    }
+                                    (
+                                        manifest_frags[pt.frag_ord as usize..].to_vec(),
+                                        Some(Arc::new(map)),
+                                    )
+                                }
+                            } else {
+                                // Fallback when fragment physical_rows metadata is absent:
+                                // stream the boundary fragment and skip `row_off <= pt.row_off` below.
+                                (manifest_frags[pt.frag_ord as usize..].to_vec(), None)
+                            }
+                        }
+                    }
                 }
-                match pt.row_off.checked_add(1) {
-                    Some(min_off) => (
-                        manifest_frags[pt.frag_ord as usize..].to_vec(),
-                        Some((pt.frag_id, min_off)),
-                    ),
-                    None => (
-                        manifest_frags
-                            .get((pt.frag_ord as usize) + 1..)
-                            .unwrap_or(&[])
-                            .to_vec(),
-                        None,
-                    ),
-                }
-            }
-        };
+            };
 
         if selected_frags.is_empty() {
             let out_schema = self.paginated_output_schema(base_scanner).await?;
@@ -1100,7 +1131,7 @@ impl Scanner {
         addr_scanner.limit = None;
         addr_scanner.offset = None;
         addr_scanner.fragments = Some(selected_frags.clone());
-        addr_scanner.scan_boundary_resume = boundary_resume;
+        addr_scanner.physical_row_addr_prefilter = boundary_prefilter;
         addr_scanner.ordered = true;
         // If any candidate fragment carries a data overlay, disable scalar index so
         // `new_filtered_read` never appends an out-of-order stale-row UnionExec branch.
@@ -1119,8 +1150,18 @@ impl Scanner {
                 .column_by_name(ROW_ADDR)
                 .ok_or_else(|| Error::internal("missing _rowaddr in scan keyset address probe"))?
                 .as_primitive::<UInt64Type>();
-            let take_n = (probe_limit - matched_addrs.len()).min(col.len());
-            matched_addrs.extend_from_slice(&col.values()[..take_n]);
+            for &raw_addr in col.values() {
+                if let Some(pt) = resume {
+                    let ra = RowAddress::from(raw_addr);
+                    if ra.fragment_id() as u64 == pt.frag_id && ra.row_offset() <= pt.row_off {
+                        continue;
+                    }
+                }
+                matched_addrs.push(raw_addr);
+                if matched_addrs.len() >= probe_limit {
+                    break;
+                }
+            }
             if matched_addrs.len() >= probe_limit {
                 break;
             }
@@ -1476,7 +1517,7 @@ impl Scanner {
 
         let mut sort_exprs = Vec::with_capacity(order_cols.len() + 1);
         for (col, _) in order_cols {
-            let expr = expressions::col(&col.column_name, schema.as_ref())?;
+            let expr = expressions::col(&col.column_name, schema.as_ref()).map_err(Error::from)?;
             sort_exprs.push(PhysicalSortExpr {
                 expr,
                 options: SortOptions {
@@ -1486,7 +1527,7 @@ impl Scanner {
             });
         }
         sort_exprs.push(PhysicalSortExpr {
-            expr: expressions::col(ROW_ADDR, schema.as_ref())?,
+            expr: expressions::col(ROW_ADDR, schema.as_ref()).map_err(Error::from)?,
             options: SortOptions {
                 descending: false,
                 nulls_first: false,
@@ -1502,7 +1543,7 @@ impl Scanner {
             .target_parallelism
             .unwrap_or_else(get_num_compute_intensive_cpus);
         for rule in optimizer.rules {
-            plan = rule.optimize(plan, &cfg)?;
+            plan = rule.optimize(plan, &cfg).map_err(Error::from)?;
         }
 
         let stream = execute_plan_with_context(plan, options, context)?;
@@ -1559,10 +1600,7 @@ impl Scanner {
             addr_schema.clone(),
             vec![Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef],
         )?;
-        let source = Arc::new(RecordBatchExec::new(
-            stream::iter(vec![Ok(addr_batch)]),
-            addr_schema,
-        )) as Arc<dyn ExecutionPlan>;
+        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
         let desc_plan = self.take(source, desc_proj)?;
         let desc_stream = execute_plan_with_context(desc_plan, options, context)?;
         let desc_batches: Vec<RecordBatch> = desc_stream.try_collect().await?;
@@ -1619,10 +1657,7 @@ impl Scanner {
             addr_schema.clone(),
             vec![Arc::new(UInt64Array::from(addrs.to_vec())) as ArrayRef],
         )?;
-        let source = Arc::new(RecordBatchExec::new(
-            stream::iter(vec![Ok(addr_batch)]),
-            addr_schema,
-        )) as Arc<dyn ExecutionPlan>;
+        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
 
         let mut plan = self.take(source, self.projection_plan.physical_projection.clone())?;
         if self.projection_plan.must_add_row_offset {

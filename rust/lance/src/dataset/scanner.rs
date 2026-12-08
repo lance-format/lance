@@ -560,7 +560,6 @@ pub struct Scanner {
     limit: Option<i64>,
     offset: Option<i64>,
     pagination: Option<PageRequest>,
-    scan_boundary_resume: Option<(u64, u32)>,
 
     /// If Some then results will be ordered by the provided ordering
     ///

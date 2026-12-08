@@ -88,7 +88,6 @@ impl Scanner {
             limit: None,
             offset: None,
             pagination: None,
-            scan_boundary_resume: None,
             ordering: None,
             nearest: None,
             nearest_refine: None,

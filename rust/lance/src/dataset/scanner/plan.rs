@@ -817,7 +817,7 @@ impl Scanner {
         (early_expr, Some(late_expr))
     }
 
-    async fn create_filter_plan(
+    pub(super) async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
         query_filter: Option<QueryFilter>,

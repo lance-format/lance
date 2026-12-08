@@ -483,10 +483,6 @@ impl Scanner {
             read_options = read_options.with_physical_row_addr_prefilter(rows.clone());
         }
 
-        if let Some((boundary_frag_id, min_row_offset)) = self.scan_boundary_resume {
-            read_options = read_options.with_boundary_resume(boundary_frag_id, min_row_offset);
-        }
-
         if let Some(fragments) = fragments {
             read_options = read_options.with_fragments(fragments);
         }
@@ -969,10 +965,6 @@ impl Scanner {
         }
         if let Some(rows) = &self.physical_row_addr_prefilter {
             read_options = read_options.with_physical_row_addr_prefilter(rows.clone());
-        }
-
-        if let Some((boundary_frag_id, min_row_offset)) = self.scan_boundary_resume {
-            read_options = read_options.with_boundary_resume(boundary_frag_id, min_row_offset);
         }
         Ok(Arc::new(FilteredReadExec::try_new(
             self.dataset.clone(),
