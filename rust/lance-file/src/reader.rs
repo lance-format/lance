@@ -57,6 +57,7 @@ use crate::{
 };
 
 mod binary_slices;
+pub(crate) mod chunked_read;
 mod observed_tail;
 pub(crate) mod structural;
 
@@ -898,7 +899,7 @@ impl FileReader {
         let range = begin..file_size;
         let tail_bytes = match scheduler.try_submit_single_range_sync(&range) {
             Some(res) => res?,
-            None => scheduler.submit_single(range, 0).await?,
+            None => chunked_read::read_range_chunked_scheduler(scheduler, range, 0).await?,
         };
         scheduler.observe_file_tail(file_size, &tail_bytes);
         Ok((tail_bytes, file_size))
@@ -925,7 +926,7 @@ impl FileReader {
             let rel_end = (range.end - tail_offset) as usize;
             Ok(tail_bytes.slice(rel_start..rel_end))
         } else {
-            scheduler.submit_single(range, 0).await
+            chunked_read::read_range_chunked_scheduler(scheduler, range, 0).await
         }
     }
 
@@ -1166,7 +1167,9 @@ impl FileReader {
             let missing_range = start_pos..file_len - data.len() as u64;
             let missing_bytes = match scheduler.try_submit_single_range_sync(&missing_range) {
                 Some(res) => res?,
-                None => scheduler.submit_single(missing_range, 0).await?,
+                None => {
+                    chunked_read::read_range_chunked_scheduler(scheduler, missing_range, 0).await?
+                }
             };
             let mut combined = BytesMut::with_capacity(num_bytes_needed);
             // `extend` with a `Bytes` iterator copies one byte at a time.
@@ -2612,22 +2615,9 @@ impl DecodeEngine {
             return Ok(bytes.clone());
         }
 
-        let bytes = self
-            .scheduler
-            .submit_request(
-                vec![
-                    buffer_desc
-                        .checked_range(index as usize, self.metadata_provider.file_size())?,
-                ],
-                0,
-            )
-            .await?;
-        bytes.into_iter().next().ok_or_else(|| {
-            Error::internal(format!(
-                "global buffer read for index {} returned no bytes",
-                index
-            ))
-        })
+        let range =
+            buffer_desc.checked_range(index as usize, self.metadata_provider.file_size())?;
+        chunked_read::read_range_chunked_io(&self.scheduler, range, 0).await
     }
 
     async fn read_range(

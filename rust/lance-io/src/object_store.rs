@@ -1524,6 +1524,13 @@ impl ObjectStore {
         self.max_iop_size
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_iop_size = max_iop_size;
+        cloned
+    }
+
     /// Return this store with a different block-size hint.
     ///
     /// The backing object store and I/O tracker are shared. Only the block size
