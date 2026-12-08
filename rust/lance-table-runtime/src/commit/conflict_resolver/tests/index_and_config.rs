@@ -410,7 +410,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
         index_details: Some(Arc::new(prost_types::Any {
-            type_url: "lance.index.NGramIndexDetails".to_string(),
+            type_url: "type.googleapis.com/lance.table.NGramIndexDetails".to_string(),
             value: Vec::new(),
         })),
         index_version: 0,

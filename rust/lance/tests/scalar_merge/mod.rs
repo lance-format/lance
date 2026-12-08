@@ -4,7 +4,15 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator, StringArray};
-use lance::{Dataset, Result, index::DatasetIndexExt};
+use arrow_schema::{DataType, Field, Schema};
+use lance::{
+    Dataset, Error, Result,
+    dataset::{
+        WriteParams,
+        optimize::{CompactionOptions, compact_files},
+    },
+    index::DatasetIndexExt,
+};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::{
     IndexType,
@@ -78,5 +86,103 @@ async fn wide_merge_with_limited_descriptors() -> Result<()> {
     scan.fragment_readahead(1)
         .full_text_search(FullTextSearchQuery::new("value00001023".into()))?;
     assert_eq!(scan.try_into_batch().await?.num_rows(), SEGMENTS + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn commit_json_segments_checks_ngram_compaction_per_segment() -> Result<()> {
+    let field = Field::new("doc", DataType::Utf8, false).with_metadata(
+        [(
+            lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+            lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+        )]
+        .into(),
+    );
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![field])),
+        vec![Arc::new(StringArray::from(vec![r#"{"text":"needle"}"#; 4]))],
+    )?;
+    let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            max_rows_per_group: 1,
+            ..Default::default()
+        }),
+    )
+    .await?;
+    let [first, second, third, fourth]: [u32; 4] = dataset
+        .get_fragments()
+        .iter()
+        .map(|fragment| fragment.id() as u32)
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap();
+    let ngram = ScalarIndexParams::new("json".into())
+        .with_params(&serde_json::json!({"path": "text", "target_index_type": "ngram"}));
+    let btree = ScalarIndexParams::new("json".into())
+        .with_params(&serde_json::json!({"path": "text", "target_index_type": "btree"}));
+    let stale_ngram = dataset
+        .create_index_builder(&["doc"], IndexType::Scalar, &ngram)
+        .fragments(vec![second])
+        .execute_uncommitted()
+        .await?;
+    let stale_btree = dataset
+        .create_index_builder(&["doc"], IndexType::Scalar, &btree)
+        .fragments(vec![first, third])
+        .execute_uncommitted()
+        .await?;
+
+    let mut stale_coordinator = dataset.clone();
+    let metrics = compact_files(
+        &mut dataset,
+        CompactionOptions {
+            target_rows_per_fragment: 4,
+            excluded_fragment_ids: vec![third, fourth],
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await?;
+    assert_eq!(metrics.fragments_removed, 2);
+    let error = dataset
+        .commit_existing_index_segments(
+            "mixed",
+            "doc",
+            vec![stale_btree.clone(), stale_ngram.clone()],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("must be rebuilt"));
+
+    // The coordinator may still be pinned to the snapshot before compaction.
+    let error = stale_coordinator
+        .commit_existing_index_segments("mixed", "doc", vec![stale_btree.clone(), stale_ngram])
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error.find_root(),
+        Error::RetryableCommitConflict { .. }
+    ));
+
+    let fresh_ngram = dataset
+        .create_index_builder(&["doc"], IndexType::Scalar, &ngram)
+        .fragments(vec![fourth])
+        .execute_uncommitted()
+        .await?;
+    let btree_uuid = stale_btree.uuid;
+    dataset
+        .commit_existing_index_segments("mixed", "doc", vec![fresh_ngram, stale_btree])
+        .await?;
+    let segments = dataset.load_indices_by_name("mixed").await?;
+    let btree = segments
+        .iter()
+        .find(|segment| segment.uuid == btree_uuid)
+        .unwrap();
+    assert_eq!(btree.fragment_bitmap, Some([third].into_iter().collect()));
     Ok(())
 }
