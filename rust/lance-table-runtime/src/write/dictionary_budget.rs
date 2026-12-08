@@ -13,6 +13,7 @@
 //! than their keys address, and continues in a new one.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{ArrayRef, RecordBatch};
@@ -44,6 +45,8 @@ enum PathStep {
     Child(String),
     /// The items of a list
     Items,
+    /// The entries struct of a map, whose children hold the tracked values
+    Entries,
 }
 
 /// The distinct values one dictionary column holds in the current file.
@@ -117,6 +120,7 @@ impl DictionaryValueBudget {
                             .fold(dictionary.column.clone(), |path, step| match step {
                                 PathStep::Child(name) => format!("{path}.{name}"),
                                 PathStep::Items => format!("{path}[]"),
+                                PathStep::Entries => format!("{path}.entries"),
                             });
                     return Err(Error::invalid_input(format!(
                         "Dictionary column '{path}' would contain {value_count} distinct encoded \
@@ -275,6 +279,12 @@ fn collect_dictionaries(
             collect_dictionaries(column, field.data_type(), path, dictionaries)?;
             path.pop();
         }
+        // The existing Struct arm then handles the entries' key and value children.
+        DataType::Map(entries, _) => {
+            path.push(PathStep::Entries);
+            collect_dictionaries(column, entries.data_type(), path, dictionaries)?;
+            path.pop();
+        }
         _ => {}
     }
     Ok(())
@@ -317,6 +327,7 @@ impl TrackedDictionary {
                     }
                     _ => return None,
                 },
+                PathStep::Entries => Arc::new(array.as_map_opt()?.entries().clone()),
             };
         }
         Some(array)
@@ -329,8 +340,8 @@ mod tests {
 
     use arrow_array::types::{Int8Type, Int16Type, Int32Type};
     use arrow_array::{
-        DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray, StringArray,
-        StringViewArray, StructArray,
+        Array, DictionaryArray, Int8Array, Int16Array, Int32Array, ListArray, MapArray,
+        StringArray, StringViewArray, StructArray,
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{Field, Fields};
@@ -592,6 +603,63 @@ mod tests {
             true,
         )]);
         assert!(DictionaryValueBudget::try_new(&schema).unwrap().is_none());
+    }
+
+    /// A map column `m` of `count` single-entry rows whose values are the Int8
+    /// dictionary values `{prefix}0..{prefix}{count}`.
+    fn map_batch(prefix: &str, count: usize) -> RecordBatch {
+        let keys = (0..count).map(|key| key as i8).collect::<Int8Array>();
+        let dictionary =
+            Arc::new(DictionaryArray::<Int8Type>::try_new(keys, strings(prefix, count)).unwrap())
+                as ArrayRef;
+        let entries = StructArray::new(
+            Fields::from(vec![
+                Field::new("key", DataType::Utf8, false),
+                Field::new("value", dictionary.data_type().clone(), true),
+            ]),
+            vec![
+                Arc::new(StringArray::from_iter_values(
+                    (0..count).map(|i| format!("k{i}")),
+                )),
+                dictionary,
+            ],
+            None,
+        );
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        let map = MapArray::try_new(
+            entries_field,
+            OffsetBuffer::from_lengths(std::iter::repeat_n(1, count)),
+            entries,
+            None,
+            false,
+        )
+        .unwrap();
+        RecordBatch::try_from_iter([("m", Arc::new(map) as ArrayRef)]).unwrap()
+    }
+
+    /// A dictionary under a Map must be tracked like one under a Struct or a
+    /// List: the encoder merges a page's map entries with the rest of its
+    /// dictionaries, so an overflowing map has to finish the file.
+    #[test]
+    fn tracks_dictionaries_under_a_map() {
+        // 128 distinct values exactly fill Int8 keys; the next batch adds one more.
+        let first = map_batch("v", 128);
+        let Some(mut budget) = DictionaryValueBudget::try_new(&first.schema()).unwrap() else {
+            panic!("a dictionary nested under a Map must be tracked");
+        };
+        let tracked = budget
+            .dictionaries
+            .iter()
+            .map(|dictionary| (dictionary.column.as_str(), dictionary.path.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(tracked, [("m", 2)]);
+
+        let batches = VecDeque::from([first, map_batch("w", 1)]);
+        let full = Admission {
+            rows: 128,
+            is_full: true,
+        };
+        assert_eq!(budget.admit(&batches, usize::MAX).unwrap(), full);
     }
 
     #[test]
