@@ -106,6 +106,21 @@ def test_input_data(tmp_path: Path, schema, data):
     assert dataset.to_table().cast(expected.schema) == expected
 
 
+def test_polars_input_with_schema(tmp_path: Path):
+    # Polars exports large_string and float64 here; the requested schema wins,
+    # as it does for pandas, so the frame can also be appended to a dataset
+    # written with that schema.
+    schema = pa.schema([pa.field("s", pa.string()), pa.field("f", pa.float32())])
+    df = pl.DataFrame({"s": ["x", "y"], "f": [1.0, 2.0]})
+    dataset = lance.write_dataset(df, tmp_path, schema=schema)
+    assert dataset.schema == schema
+
+    dataset = lance.write_dataset(df, tmp_path, schema=schema, mode="append")
+    assert dataset.to_table() == pa.table(
+        {"s": ["x", "y"] * 2, "f": [1.0, 2.0] * 2}, schema=schema
+    )
+
+
 def test_from_pydantic_model(tmp_path: Path):
     class UserRecord(BaseModel):
         name: str
@@ -551,6 +566,25 @@ def test_to_batches_with_partial_last_batch(tmp_path: Path):
     # We should get 8 rows per batch if strict_batch_size is True
     for batch in ds.to_batches(batch_size=8, strict_batch_size=True):
         assert batch.num_rows == 8
+
+
+def test_to_batches_forwards_scanner_options(tmp_path: Path):
+    ds = lance.write_dataset(
+        pa.table({"a": range(10)}), tmp_path / "dataset", max_rows_per_file=4
+    )
+    fragment = ds.get_fragments()[1]
+    table = pa.Table.from_batches(ds.to_batches(fragments=[fragment]))
+    assert table["a"].to_pylist() == [4, 5, 6, 7]
+
+    ds.delete("a < 2")
+    table = pa.Table.from_batches(
+        ds.to_batches(columns=["a"], with_row_id=True, include_deleted_rows=True)
+    )
+    assert table.num_rows == 10
+
+    stats = []
+    list(ds.to_batches(scan_stats_callback=stats.append))
+    assert len(stats) == 1
 
 
 def test_schema_metadata(tmp_path: Path):
@@ -1218,6 +1252,12 @@ def test_get_row_addresses(tmp_path: Path):
         None,
         1 << 32,
     ]
+
+    values = np.array([7, 2**64 - 1, 9, 1 << 32, 1 << 32], dtype=np.uint64)
+    row_ids = pa.array(values, mask=np.array([False, False, True, False, False]))
+    addresses = plain.get_row_addresses(row_ids.slice(1))
+    values[1] = 0
+    assert addresses.to_pylist() == [2**64 - 1, None, 1 << 32, 1 << 32]
 
 
 def _list_manifests(versions_dir):
@@ -2730,6 +2770,13 @@ def test_lance_dataset_size_checks(tmp_path: Path, param):
             lance.LanceDataset(tmp_path, **{param: value})
 
 
+def test_get_fragment_negative_id(tmp_path: Path):
+    dataset = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    assert dataset.get_fragment(100) is None
+    with pytest.raises(ValueError, match="fragment_id must be non-negative, got -1"):
+        dataset.get_fragment(-1)
+
+
 def test_fragment_ids(tmp_path: Path):
     lance.write_dataset(pa.table({"a": range(10)}), tmp_path, max_rows_per_file=2)
     dataset = lance.dataset(tmp_path)
@@ -2895,6 +2942,52 @@ def test_cleanup_old_versions(tmp_path):
     stats = dataset.cleanup_old_versions(older_than=(datetime.now() - moment))
     assert stats.bytes_removed > 0
     assert stats.old_versions == 1
+
+
+@pytest.mark.parametrize(
+    ("method", "kwargs", "param"),
+    [
+        ("cleanup_old_versions", {"retain_versions": -1}, "retain_versions"),
+        ("cleanup_old_versions", {"delete_rate_limit": -1}, "delete_rate_limit"),
+        ("cleanup_old_versions", {"delete_concurrency": -1}, "delete_concurrency"),
+        ("cleanup_old_versions", {"versions": [1, -1]}, "versions"),
+        ("explain_cleanup_old_versions", {"retain_versions": -1}, "retain_versions"),
+        (
+            "explain_cleanup_old_versions",
+            {"delete_rate_limit": -1},
+            "delete_rate_limit",
+        ),
+        ("explain_cleanup_old_versions", {"versions": [1, -1]}, "versions"),
+        ("cleanup_old_versions", {"versions": np.array([1, -1])}, "versions"),
+        ("expire_versions", {"before_version": -1}, "before_version"),
+        (
+            "expire_versions",
+            {"before_version": 1, "delete_rate_limit": -1},
+            "delete_rate_limit",
+        ),
+        ("explain_expire_versions", {"before_version": -1}, "before_version"),
+        (
+            "explain_expire_versions",
+            {"before_version": 1, "delete_rate_limit": -1},
+            "delete_rate_limit",
+        ),
+    ],
+)
+def test_cleanup_rejects_negative_args(tmp_path, method, kwargs, param):
+    ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path)
+    with pytest.raises(ValueError, match=f"{param} must be non-negative"):
+        getattr(ds, method)(**kwargs)
+
+
+@pytest.mark.parametrize(
+    "method", ["explain_cleanup_old_versions", "cleanup_old_versions"]
+)
+def test_cleanup_accepts_numpy_versions(tmp_path, method):
+    for _ in range(3):
+        ds = lance.write_dataset(pa.table({"a": range(10)}), tmp_path, mode="overwrite")
+    assert len(ds.versions()) == 3
+    # A NumPy array with more than one element has no single truth value.
+    getattr(ds, method)(versions=np.array([1, 2], dtype=np.uint64))
 
 
 def test_explain_cleanup_old_versions(tmp_path):

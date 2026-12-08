@@ -104,13 +104,10 @@ impl Scanner {
     pub fn get_expr_filter(&self) -> Result<Option<Expr>> {
         if let Some(filter) = &self.filter.expr_filter {
             let filter_schema = self.filterable_schema()?;
-            let derived_columns = inlinable_derived_columns(
-                &self.projection_plan,
-                &ArrowSchema::from(filter_schema.as_ref()),
-            )?;
-            Ok(Some(filter.to_datafusion_with_derived_columns(
+            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            Ok(Some(filter.to_datafusion_with_arrow(
                 self.dataset.schema(),
-                filter_schema.as_ref(),
+                || Ok(filter_schema),
                 &derived_columns,
             )?))
         } else {
@@ -118,11 +115,10 @@ impl Scanner {
         }
     }
 
-    fn add_extra_columns(
+    fn extra_columns(
         &self,
-        schema: Schema,
         fts_document_granularity: Option<DocumentGranularity>,
-    ) -> Result<Schema> {
+    ) -> Vec<ArrowField> {
         let mut extra_columns = vec![ArrowField::new(ROW_OFFSET, DataType::UInt64, true)];
 
         if self.nearest.is_some() || self.minhash_query.is_some() {
@@ -145,14 +141,14 @@ impl Scanner {
             }
         }
 
-        schema.merge(&ArrowSchema::new(extra_columns))
+        extra_columns
     }
 
     /// The full schema available to filters
     ///
     /// This is the schema of the dataset, any metadata columns like _rowid or _rowaddr
     /// and any extra columns like _distance or _score
-    pub(in crate::dataset) fn filterable_schema(&self) -> Result<Arc<Schema>> {
+    pub(in crate::dataset) fn filterable_schema(&self) -> Result<SchemaRef> {
         let fts_document_granularity = self
             .full_text_query
             .as_ref()
@@ -163,18 +159,9 @@ impl Scanner {
     fn filterable_schema_with_fts_granularity(
         &self,
         fts_document_granularity: Option<DocumentGranularity>,
-    ) -> Result<Arc<Schema>> {
-        let base_schema = Projection::full(self.dataset.clone())
-            .with_row_id()
-            .with_row_addr()
-            .with_row_last_updated_at_version()
-            .with_row_created_at_version()
-            .to_schema();
-
-        Ok(Arc::new(self.add_extra_columns(
-            base_schema,
-            fts_document_granularity,
-        )?))
+    ) -> Result<SchemaRef> {
+        self.dataset
+            .filterable_schema(&self.extra_columns(fts_document_granularity))
     }
 
     /// This takes the current output, and the user's requested projection, and calculates the
@@ -831,19 +818,15 @@ impl Scanner {
         query_filter: Option<QueryFilter>,
         fts_document_granularity: Option<DocumentGranularity>,
     ) -> Result<FilterPlan> {
-        let filter_schema =
-            self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
-        let planner = Planner::new(Arc::new(filter_schema.as_ref().into()));
-
         // Check expr filter
         let filter_plan = if let Some(filter) = self.filter.expr_filter.as_ref() {
-            let derived_columns = inlinable_derived_columns(
-                &self.projection_plan,
-                &ArrowSchema::from(filter_schema.as_ref()),
-            )?;
-            let expr = planner.optimize_expr(filter.to_datafusion_with_derived_columns(
+            let filter_schema =
+                self.filterable_schema_with_fts_granularity(fts_document_granularity)?;
+            let planner = Planner::new(filter_schema.clone());
+            let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
+            let expr = planner.optimize_expr(filter.to_datafusion_with_arrow(
                 self.dataset.schema(),
-                filter_schema.as_ref(),
+                || Ok(filter_schema.clone()),
                 &derived_columns,
             )?)?;
             let (early_expr, late_expr) = self.split_row_offset_predicate(expr);
@@ -1223,7 +1206,27 @@ impl Scanner {
                     if planned_read.filter_pushed_down {
                         filter_plan.disable_refine();
                     }
-                    planned_read.plan
+                    // Exported plans can gain visibility filters after leaving Lance
+                    // (for example, WAL deletes). Only page the final native scan here.
+                    let start = self.offset.unwrap_or(0) as u64;
+                    if native_execution
+                        && planned_read.filter_pushed_down
+                        && use_limit_node
+                        && !has_deferred_filter
+                        && self.ordering.is_none()
+                        && self.aggregate.is_none()
+                        && let Some(end) = self
+                            .limit
+                            .filter(|limit| *limit > 0)
+                            .and_then(|limit| start.checked_add(limit as u64))
+                        && let Some(read) = planned_read.plan.downcast_ref::<FilteredReadExec>()
+                        && let Some(read) = read.with_native_scalar_index_range(start..end)?
+                    {
+                        use_limit_node = false;
+                        Arc::new(read)
+                    } else {
+                        planned_read.plan
+                    }
                 }
             }
             (Some(_), Some(_), None) => {
@@ -1587,6 +1590,8 @@ mod tests {
     use arrow::datatypes::Int32Type;
     use arrow_array::{RecordBatchIterator, cast::AsArray, types::UInt64Type};
     use arrow_schema::Fields;
+    use datafusion::execution::{TaskContext, context::SessionContext};
+    use datafusion::physical_optimizer::{PhysicalOptimizerRule, limit_pushdown::LimitPushdown};
     use datafusion::physical_plan::{StatisticsArgs, StatisticsContext};
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datagen::{BatchCount, RowCount, array, gen_batch};
@@ -1596,16 +1601,22 @@ mod tests {
     use lance_io::object_store::ObjectStoreParams;
     use lance_io::utils::tracking_store::IOTracker;
     use lance_select::result::IndexExprResultWireFormat;
+    use lance_select::{RowAddrMask, RowAddrTreeMap};
     use rstest::rstest;
 
     use crate::dataset::Dataset;
+    use crate::dataset::NewColumnTransform;
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
     use crate::dataset::scanner::test_dataset::{
         TestVectorDataset, assert_scan_slice_matches, batch_knn_two_queries, find_filtered_read,
     };
+
     use crate::index::DatasetIndexExt;
     use crate::io::exec::PreFilterSource;
+    use crate::io::exec::filtered_read::FilteredReadPlan;
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
     async fn test_output_limit_with_offset() -> Result<()> {
@@ -1798,6 +1809,248 @@ mod tests {
         );
         assert_scan_slice_matches(&legacy_dataset, None, 1, 10).await?;
 
+        Ok(())
+    }
+
+    async fn write_scalar_page_fixture(uri: &str) -> Result<Dataset> {
+        Dataset::write(
+            gen_batch()
+                .col("idx", array::step::<Int32Type>())
+                .col("payload", array::cycle_utf8_literals(&["a", "b", "c"]))
+                .into_reader_rows(RowCount::from(10), BatchCount::from(4)),
+            uri,
+            Some(WriteParams {
+                max_rows_per_file: 10,
+                enable_stable_row_ids: true,
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+    }
+
+    #[rstest]
+    #[case::deleted(false, false)]
+    #[case::reversed_scope(true, false)]
+    #[case::compacted_and_reopened(false, true)]
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page(
+        #[case] reverse_fragments: bool,
+        #[case] compact: bool,
+    ) -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        if !compact {
+            dataset
+                .create_index(
+                    &["idx"],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await?;
+        }
+        dataset.delete("idx IN (0, 8, 10, 18, 20, 30, 35)").await?;
+        if compact {
+            let metrics = compact_files(
+                &mut dataset,
+                CompactionOptions {
+                    // Two groups of source fragments each have at least 16 live rows.
+                    target_rows_per_fragment: 16,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await?;
+            assert!(metrics.fragments_removed > 0);
+            dataset
+                .create_index(
+                    &["idx"],
+                    IndexType::BTree,
+                    None,
+                    &ScalarIndexParams::default(),
+                    false,
+                )
+                .await?;
+            dataset = Dataset::open(dir.as_str()).await?;
+        }
+        assert!(dataset.fragments().len() > 1);
+        let mut scan = dataset.scan();
+        scan.filter("idx < 38")?.with_row_id().with_row_address();
+        if reverse_fragments {
+            let reversed = dataset.fragments().iter().rev().cloned().collect();
+            scan.with_fragments(reversed);
+        }
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        let expected = full.slice(13, 7);
+        scan.limit(Some(7), Some(13))?;
+
+        let plan = scan.create_native_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        assert_eq!(read.options().scan_range_after_filter, Some(13..20));
+        let selected = read
+            .get_or_create_plan(Arc::new(TaskContext::default()))
+            .await?;
+        assert_eq!(selected.scan_range_after_filter, None);
+        let expected_rows = RowAddrTreeMap::from_iter(
+            expected[ROW_ADDR]
+                .as_primitive::<UInt64Type>()
+                .values()
+                .iter()
+                .copied(),
+        );
+        assert_eq!(expected_rows.iter().count(), 2);
+        assert_eq!(selected.rows, expected_rows);
+        assert_eq!(scan.try_into_batch().await?, expected);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page_boundaries() -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let mut scan = dataset.scan();
+        scan.filter("idx < 38")?.with_row_id().with_row_address();
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        scan.limit(Some(5), Some(2))?;
+
+        let session = SessionContext::new().state();
+        for plan in [
+            scan.create_plan().await?,
+            scan.create_plan_with_session(&session).await?,
+        ] {
+            let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
+            assert!(read.index_input().is_some());
+            assert_eq!(read.options().scan_range_after_filter, None);
+        }
+
+        for (skip, limit, expected_len) in [(0, 2, 2), (4, 2, 1)] {
+            let native = scan.create_native_plan().await?;
+            let nested = Arc::new(GlobalLimitExec::new(native, skip, Some(limit)));
+            let plan = LimitPushdown::new().optimize(nested, &ConfigOptions::default())?;
+            let schema = plan.schema();
+            let batches =
+                datafusion::physical_plan::collect(plan, Arc::new(TaskContext::default())).await?;
+            assert_eq!(
+                concat_batches(&schema, &batches)?,
+                full.slice(2 + skip, expected_len)
+            );
+        }
+
+        let plan = scan.create_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("exported scalar read");
+        let one_row = full[ROW_ADDR].as_primitive::<UInt64Type>().value(20);
+        let precomputed = FilteredReadExec::try_new(
+            read.dataset().clone(),
+            read.options().clone(),
+            read.index_input().cloned(),
+        )?
+        .with_plan(FilteredReadPlan {
+            rows: RowAddrTreeMap::from_iter([one_row]),
+            filters: Default::default(),
+            scan_range_after_filter: None,
+        })
+        .await?;
+        assert!(precomputed.with_native_scalar_index_range(0..1)?.is_none());
+
+        let mut duplicate = scan.clone();
+        let first = &dataset.fragments()[0];
+        duplicate.with_fragments(vec![first.clone(), first.clone()]);
+        duplicate.limit(Some(3), Some(8))?;
+        let expected = duplicate
+            .clone()
+            .limit(None, None)?
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        let plan = duplicate.create_native_plan().await?;
+        assert_eq!(
+            find_filtered_read(plan.as_ref())
+                .unwrap()
+                .options()
+                .scan_range_after_filter,
+            None
+        );
+        assert_eq!(duplicate.try_into_batch().await?, expected.slice(8, 3));
+
+        let mut logical_mask = scan.clone();
+        logical_mask
+            .with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(17..26)));
+        let mut physical_mask = scan.clone();
+        physical_mask.with_physical_row_addr_prefilter(RowAddrTreeMap::from_iter([one_row]));
+        let mut refine = scan.clone();
+        refine.filter("idx < 38 AND payload = 'b'")?;
+        for fallback in [logical_mask, physical_mask, refine] {
+            let plan = fallback.create_native_plan().await?;
+            assert_eq!(
+                find_filtered_read(plan.as_ref())
+                    .unwrap()
+                    .options()
+                    .scan_range_after_filter,
+                None
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_native_stable_scalar_index_page_with_uncovered_prefix() -> Result<()> {
+        let dir = TempStrDir::default();
+        let mut dataset = write_scalar_page_fixture(dir.as_str()).await?;
+        dataset
+            .create_index(
+                &["idx"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await?;
+        let appended = arrow_array::record_batch!(
+            ("idx", Int32, [-4, -3, -2, -1]),
+            ("payload", Utf8, ["a", "b", "a", "b"])
+        )?;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                None,
+            )
+            .await?;
+
+        let mut scan = dataset.scan();
+        scan.with_fragments(dataset.fragments().iter().rev().cloned().collect());
+        scan.filter("idx < 38")?.with_row_id();
+        let full = scan
+            .clone()
+            .use_scalar_index(false)
+            .try_into_batch()
+            .await?;
+        scan.limit(Some(4), Some(2))?;
+        let plan = scan.create_native_plan().await?;
+        let read = find_filtered_read(plan.as_ref()).expect("native scalar read");
+        let selected = read
+            .get_or_create_plan(Arc::new(TaskContext::default()))
+            .await?;
+        assert_eq!(selected.scan_range_after_filter, Some(2..6));
+        assert_eq!(scan.try_into_batch().await?, full.slice(2, 4));
         Ok(())
     }
 
@@ -2411,5 +2664,200 @@ mod tests {
                 .collect();
             assert_eq!(actual, expected);
         }
+    }
+
+    fn uncached_filterable_schema(scan: &Scanner) -> ArrowSchema {
+        let schema = Projection::full(scan.dataset.clone())
+            .with_row_id()
+            .with_row_addr()
+            .with_row_last_updated_at_version()
+            .with_row_created_at_version()
+            .to_schema()
+            .merge(&ArrowSchema::new(scan.extra_columns(None)))
+            .unwrap();
+        ArrowSchema::from(&schema)
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_shares_the_table_fields() {
+        let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+            .await
+            .unwrap();
+        let dataset = Arc::new(test_ds.dataset);
+
+        let plain = dataset.scan();
+        let schema = plain.filterable_schema_with_fts_granularity(None).unwrap();
+        assert_eq!(*schema, uncached_filterable_schema(&plain));
+
+        let mut knn = dataset.scan();
+        knn.nearest("vec", &batch_knn_two_queries().0.value(0), 2)
+            .unwrap();
+        let knn_schema = knn.filterable_schema_with_fts_granularity(None).unwrap();
+        assert_eq!(*knn_schema, uncached_filterable_schema(&knn));
+        assert!(knn_schema.field_with_name(DIST_COL).is_ok());
+        assert!(schema.field_with_name(DIST_COL).is_err());
+
+        // Every scan of the version shares the table's fields.
+        let again = dataset
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        for other in [&again, &knn_schema] {
+            assert!(Arc::ptr_eq(&schema.fields()[0], &other.fields()[0]));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_follows_new_versions() {
+        let mut dataset = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let before = Arc::new(dataset.clone())
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+
+        dataset
+            .add_columns(
+                NewColumnTransform::SqlExpressions(vec![("b".into(), "a * 2".into())]),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut scan = Arc::new(dataset).scan();
+        assert!(before.field_with_name("b").is_err());
+        let after = scan.filterable_schema_with_fts_granularity(None).unwrap();
+        assert!(after.field_with_name("b").is_ok());
+        scan.filter("b = 4").unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 1);
+    }
+
+    /// A table recreated at the same URI and version in one session gets its
+    /// own filter schema.
+    #[tokio::test]
+    async fn test_filterable_schema_is_not_shared_with_a_recreated_table() {
+        let tmp = TempStrDir::default();
+        let uri = tmp.as_str().to_string();
+        let first = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .into_dataset(&uri, FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let session = first.session();
+        let mut warm = Arc::new(first).scan();
+        warm.filter("a > 0").unwrap();
+        assert_eq!(warm.try_into_batch().await.unwrap().num_rows(), 3);
+
+        std::fs::remove_dir_all(tmp.as_str()).unwrap();
+        let batch = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_batch_rows(RowCount::from(4))
+            .unwrap();
+        let schema = batch.schema();
+        let params = WriteParams {
+            session: Some(session.clone()),
+            ..Default::default()
+        };
+        let recreated = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &uri,
+            Some(params),
+        )
+        .await
+        .unwrap();
+        assert_eq!(recreated.version_id(), 1);
+        let reopened = DatasetBuilder::from_uri(&uri)
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        assert!(reopened.schema().field("b").is_some());
+
+        let mut scan = Arc::new(reopened).scan();
+        scan.filter("b > 0").unwrap();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 3);
+    }
+
+    /// A manifest assigned directly, without `set_manifest`, gets its own schema.
+    #[tokio::test]
+    async fn test_filterable_schema_follows_an_assigned_manifest() {
+        let old = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let new = gen_batch()
+            .col("a", array::step::<Int32Type>())
+            .col("b", array::step::<Int32Type>())
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+            .await
+            .unwrap();
+        let warm = old
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        assert!(warm.field_with_name("b").is_err());
+
+        // The clone shares the slot `old` filled.
+        let mut assigned = (*old).clone();
+        assigned.manifest = new.manifest.clone();
+        let schema = Arc::new(assigned)
+            .scan()
+            .filterable_schema_with_fts_granularity(None)
+            .unwrap();
+        assert!(schema.field_with_name("b").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_filterable_schema_merges_a_colliding_extra_column() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let extra = [ArrowField::new("a", DataType::Int32, true)];
+        let expected = Projection::full(dataset.clone())
+            .with_row_id()
+            .with_row_addr()
+            .with_row_last_updated_at_version()
+            .with_row_created_at_version()
+            .to_schema()
+            .merge(&ArrowSchema::new(extra.to_vec()))
+            .unwrap();
+        assert_eq!(
+            *dataset.filterable_schema(&extra).unwrap(),
+            ArrowSchema::from(&expected)
+        );
+
+        // An incompatible type fails to merge, as before.
+        let incompatible = [ArrowField::new("a", DataType::Utf8, true)];
+        assert!(dataset.filterable_schema(&incompatible).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_unfiltered_scan_does_not_build_filterable_schema() {
+        let dataset = Arc::new(
+            gen_batch()
+                .col("a", array::step::<Int32Type>())
+                .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(4))
+                .await
+                .unwrap(),
+        );
+        let scan = dataset.scan();
+        assert_eq!(scan.try_into_batch().await.unwrap().num_rows(), 4);
+        assert!(!dataset.filter_schema.is_built());
+
+        let mut filtered = dataset.scan();
+        filtered.filter("a > 0").unwrap();
+        filtered.try_into_batch().await.unwrap();
+        assert!(dataset.filter_schema.is_built());
     }
 }

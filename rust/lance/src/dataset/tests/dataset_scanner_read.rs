@@ -33,7 +33,7 @@ use lance_datagen::{
 use lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY;
 use lance_encoding::decoder::{DecoderPlugins, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout as PageLayout;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
@@ -46,12 +46,15 @@ use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
 use object_store::throttle::ThrottleConfig;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::test_dataset::{
@@ -513,7 +516,7 @@ async fn test_list_structure_omits_image_payload(
 
     // Locate the input's actual, incompressible payloads in the written files.
     // This oracle does not use the new reader's offset/header parsing.
-    let mut forbidden = std::collections::HashMap::new();
+    let mut files = std::collections::HashMap::new();
     let mut found = 0;
     let mut actual_layouts = BTreeSet::new();
     let scheduler = ScanScheduler::new(
@@ -532,6 +535,12 @@ async fn test_list_structure_omits_image_payload(
                 .read_one_all(&path)
                 .await
                 .unwrap();
+            let file_size = bytes.len();
+            assert_eq!(
+                file.file_size_bytes.get().map(|size| size.get()),
+                Some(file_size as u64),
+                "manifest file size for {path}"
+            );
             let reader = FileReader::try_open(
                 scheduler
                     .open_file(&path, &file.file_size_bytes)
@@ -573,7 +582,7 @@ async fn test_list_structure_omits_image_payload(
                         })
                 })
                 .collect::<Vec<_>>();
-            forbidden.insert(path, spans);
+            files.insert(path, (file_size, spans));
         }
     }
     assert!(
@@ -586,13 +595,49 @@ async fn test_list_structure_omits_image_payload(
         "fixture must store each image inline and uncompressed"
     );
 
-    for expression in [
-        format!("array_length({column})"),
-        format!("list_length({column})"),
-        format!("array_length({column}, 1)"),
+    let small_file_block_size = files.values().map(|(size, _)| *size).max().unwrap();
+    let large_file_block_size = files.values().map(|(size, _)| *size).min().unwrap() - 1;
+    for (expression, block_size, clear_file_size) in [
+        (
+            format!("array_length({column})"),
+            small_file_block_size,
+            false,
+        ),
+        (
+            format!("list_length({column})"),
+            large_file_block_size,
+            false,
+        ),
+        (
+            format!("array_length({column}, 1)"),
+            small_file_block_size,
+            true,
+        ),
     ] {
-        let dataset = Dataset::open(&dir).await.unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
+        let tracker = Arc::new(IOTracker::default());
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(block_size),
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let missing_size_path = if clear_file_size {
+            let file = &dataset.manifest.fragments[1].files[0];
+            let path = dataset
+                .data_file_dir(file)
+                .unwrap()
+                .join(file.path.as_str());
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            Arc::make_mut(&mut manifest.fragments)[1].files[0].file_size_bytes =
+                CachedFileSize::unknown();
+            Some(path)
+        } else {
+            None
+        };
+        tracker.incremental_stats();
         let lengths = dataset
             .scan()
             .project_with_transform(&[("length", expression.as_str())])
@@ -609,23 +654,42 @@ async fn test_list_structure_omits_image_payload(
                 .collect::<Vec<_>>(),
             vec![None, Some(0), Some(1), Some(1), Some(1), Some(2), Some(2)]
         );
-        let stats = dataset.table_state.object_store.io_stats_incremental();
-        assert!(stats.read_iops > 0);
-        for request in &stats.requests {
-            if let Some(payloads) = forbidden.get(&request.path) {
-                if let Some(range) = &request.range {
-                    assert!(
-                        !payloads
-                            .iter()
-                            .any(|payload| range.start < payload.end && payload.start < range.end),
-                        "{expression} read image payload: {request:?}"
-                    );
-                } else {
-                    assert_eq!(
-                        request.method, "head",
-                        "unexpected whole-file read: {request:?}"
-                    );
-                }
+        let stats = tracker.incremental_stats();
+        for (path, (file_size, payloads)) in &files {
+            let mut requests = stats
+                .requests
+                .iter()
+                .filter(|request| &request.path == path);
+            let expected_heads = usize::from(missing_size_path.as_ref() == Some(path));
+            assert_eq!(
+                requests
+                    .clone()
+                    .filter(|request| request.method == "head")
+                    .count(),
+                expected_heads,
+                "{expression}: HEAD count for {path}"
+            );
+            if expected_heads == 1 {
+                assert_eq!(requests.next().unwrap().method, "head", "{path}");
+            }
+            let mut ranges = requests.map(|request| {
+                assert_eq!(request.method, "get_opts", "{request:?}");
+                request.range.as_ref().unwrap()
+            });
+            let file_size = *file_size as u64;
+            let footer = file_size - FOOTER_LEN as u64..file_size;
+            let first_range = ranges
+                .next()
+                .unwrap_or_else(|| panic!("missing footer read for {path}"));
+            assert_eq!(first_range, &footer, "{expression}: first GET for {path}");
+            for range in std::iter::once(first_range).chain(ranges) {
+                assert_ne!(range, &(0..file_size), "{expression} read all of {path}");
+                assert!(
+                    !payloads
+                        .iter()
+                        .any(|payload| range.start < payload.end && payload.start < range.end),
+                    "{expression} read image payload in {path}: {range:?}"
+                );
             }
         }
         // Reusing this session must not expose placeholders or poison a normal read.
@@ -665,7 +729,7 @@ async fn test_list_structure_omits_image_payload(
         .io_stats_incremental()
         .requests
     {
-        if let (Some(payloads), Some(range)) = (forbidden.get(&request.path), &request.range) {
+        if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
             assert!(
                 !payloads
                     .iter()
@@ -1166,7 +1230,7 @@ async fn test_batch_size_bytes_across_data_files() {
 // Payloads vary per row so they do not collapse under compression.
 // The legacy `lance-encoding:blob` metadata marker is rejected for file
 // version >= 2.2, so fixtures must use the v2 logical array.
-fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
+pub(super) fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
     let mut builder = BlobArrayBuilder::new(rows);
     for r in 0..rows {
         let seed = (base + r).wrapping_mul(2654435761);
@@ -3659,5 +3723,42 @@ async fn test_row_offset_filter_applies_limit_after_filter(
         result["x"].as_primitive::<Int32Type>().values(),
         expected.as_slice(),
         "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_with_registered_udf() {
+    let udf = Arc::new(datafusion::logical_expr::create_udf(
+        "test_scanner_registered_udf",
+        vec![DataType::Utf8],
+        DataType::Utf8,
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+    ));
+    lance_datafusion::udf::register_filter_function(udf).unwrap();
+
+    let batch = arrow_array::record_batch!(("s", Utf8, ["high", "low", "high"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("test_scanner_registered_udf(s) = 'high'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["s"]
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["high".to_string(), "high".to_string()]
     );
 }

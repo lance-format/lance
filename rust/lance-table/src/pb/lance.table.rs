@@ -909,6 +909,8 @@ pub struct Manifest {
     ///    clone and restore. Readers and writers that do not implement these
     ///    logical types must refuse the dataset. Reserved until readers and
     ///    writers implement these logical types.
+    /// * 1 << 24: some index segment retained by this manifest sets
+    ///    IndexMetadata.index_feature_flags to a nonzero value.
     #[prost(uint64, tag = "9")]
     pub reader_feature_flags: u64,
     /// Feature flags for writers.
@@ -927,6 +929,10 @@ pub struct Manifest {
     ///    during data writes, index maintenance, cleanup, clone, and restore.
     /// * 1 << 23: paired with the reader bit for "decimal:32" and "decimal:64"
     ///    fields.
+    /// * 1 << 24: paired with the reader bit for IndexMetadata.index_feature_flags.
+    ///    A writer must preserve the word on every segment it carries forward, and
+    ///    must leave alone every segment whose declared flags it does not
+    ///    recognize.
     #[prost(uint64, tag = "10")]
     pub writer_feature_flags: u64,
     /// Highest fragment id ever allocated or reserved in this lineage.
@@ -1301,6 +1307,17 @@ pub struct IndexMetadata {
     /// maintenance support aliases.
     #[prost(map = "uint32, uint32", tag = "14")]
     pub local_fragment_aliases: ::std::collections::HashMap<u32, u32>,
+    /// Capabilities a client must implement to use this index segment, as a
+    /// bitmap. This is the segment-level counterpart of the manifest's feature
+    /// words, and it is checked in addition to index_version, not instead of it.
+    ///
+    /// A client that does not recognize every set bit must not answer queries
+    /// from the segment, must not rewrite, merge, or remap it, and must not
+    /// extend its fragment_bitmap. It may carry the segment forward unchanged, or
+    /// drop it. A reader that skips a segment falls back to scanning the
+    /// fragments the segment covers, exactly as for an unsupported index_version.
+    #[prost(uint64, tag = "15")]
+    pub index_feature_flags: u64,
 }
 impl ::prost::Name for IndexMetadata {
     const NAME: &'static str = "IndexMetadata";

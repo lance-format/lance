@@ -387,7 +387,10 @@ pub(crate) fn build_scanner_with_options<'a>(
     if let Some(fragment_ids) = fragment_ids_opt.as_ref() {
         let mut fragments = Vec::with_capacity(fragment_ids.len());
         for fragment_id in fragment_ids {
-            let Some(fragment) = dataset.get_fragment(*fragment_id as usize) else {
+            // Java ints carry u32 fragment IDs by bit pattern; IDs at or above
+            // 2^31 arrive as negative values.
+            let fragment_id = *fragment_id as u32;
+            let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
                 return Err(Error::input_error(format!(
                     "Fragment {fragment_id} not found"
                 )));

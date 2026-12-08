@@ -145,20 +145,51 @@ pub(super) async fn try_resolve_with_group(
     .await
 }
 
+/// Resolve `row_ids` via an already-cached [`MergedSourceGroup`] route for this
+/// snapshot without admitting a new group.
+///
+/// Only valid for `with_deletions == true` callers because [`MergedSourceGroup`]
+/// always filters tombstones.
+pub(super) async fn try_resolve_cached_group(
+    dataset: &Dataset,
+    row_ids: &[u64],
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    let (route_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    let route_key = SnapshotRowIdRouteKey {
+        version: dataset.manifest.version,
+        e_tag: e_tag.unwrap_or_default(),
+    };
+    if let Some(route) = route_cache.get_with_key(&route_key).await
+        && let Some(group) = dataset
+            .index_cache
+            .get_with_key(&MergedRowIdGroupKey {
+                group: route.group_key,
+            })
+            .await
+    {
+        return resolve_with_route(dataset, &route, &group, row_ids)
+            .await
+            .map(Some);
+    }
+    Ok(None)
+}
+
 async fn try_resolve_with_threshold(
     dataset: &Dataset,
     row_ids: &[u64],
     min_candidates: usize,
     sample_overlap_trigger: usize,
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let Some(e_tag) = dataset.table_state.manifest_location.e_tag.as_deref() else {
-        return Ok(None);
-    };
+    let (route_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
     let route_key = SnapshotRowIdRouteKey {
         version: dataset.manifest.version,
-        e_tag,
+        e_tag: e_tag.unwrap_or_default(),
     };
-    if let Some(route) = dataset.index_cache.get_with_key(&route_key).await
+    if let Some(route) = route_cache.get_with_key(&route_key).await
         && let Some(group) = dataset
             .index_cache
             .get_with_key(&MergedRowIdGroupKey {
@@ -190,10 +221,7 @@ async fn try_resolve_with_threshold(
             find_reusable_group_from_live(dataset, live, &keys, min_candidates).await?
         {
             let route = Arc::new(build_snapshot_route(dataset, &keys, group_key, &group)?);
-            dataset
-                .index_cache
-                .insert_with_key(&route_key, route.clone())
-                .await;
+            route_cache.insert_with_key(&route_key, route.clone()).await;
             return resolve_with_route(dataset, &route, &group, row_ids)
                 .await
                 .map(Some);
@@ -216,10 +244,7 @@ async fn try_resolve_with_threshold(
         .as_deref()
         .ok_or_else(|| Error::internal("group build completed without source keys"))?;
     let route = Arc::new(build_snapshot_route(dataset, keys, group_key, &group)?);
-    dataset
-        .index_cache
-        .insert_with_key(&route_key, route.clone())
-        .await;
+    route_cache.insert_with_key(&route_key, route.clone()).await;
     resolve_with_route(dataset, &route, &group, row_ids)
         .await
         .map(Some)

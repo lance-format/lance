@@ -4,12 +4,15 @@
 //! Exec plan planner
 
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
+use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
-use crate::logical_expr::{coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr};
+use crate::logical_expr::{
+    ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
+};
 use crate::membership::simplify_membership_regions;
 use crate::numeric_coercion::unwrap_widening_casts;
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
@@ -46,11 +49,11 @@ use datafusion::sql::sqlparser::ast::{
     AccessExpr, Array as SQLArray, BinaryOperator, CaseWhen, CeilFloorKind,
     DataType as SQLDataType, DateTimeField, ExactNumberInfo, Expr as SQLExpr, Function,
     FunctionArg, FunctionArgExpr, FunctionArguments, Ident, ObjectNamePart, Subscript,
-    TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan,
+    TimezoneInfo, TypedString, UnaryOperator, Value, ValueWithSpan, visit_expressions,
 };
 use datafusion::{
-    common::Column,
-    logical_expr::{Between, BinaryExpr, Like, Operator},
+    common::{Column, TableReference},
+    logical_expr::{Between, BinaryExpr, Like, Operator, UNNAMED_TABLE},
     physical_plan::PhysicalExpr,
     prelude::Expr,
     scalar::ScalarValue,
@@ -61,6 +64,9 @@ use lance_core::error::LanceOptionExt;
 
 use chrono::{FixedOffset, Utc};
 use lance_core::{Error, Result};
+
+pub(crate) const IS_VALID_FUNCTION: &str = "is_valid";
+pub(crate) const CAST_LIST_F16_FUNCTION: &str = "_cast_list_f16";
 
 /// Encode a JSON string into a JSONB `LargeBinary` literal expression.
 fn encode_jsonb(json_str: &str) -> Result<Expr> {
@@ -162,7 +168,7 @@ impl CastListF16Udf {
 
 impl ScalarUDFImpl for CastListF16Udf {
     fn name(&self) -> &str {
-        "_cast_list_f16"
+        CAST_LIST_F16_FUNCTION
     }
 
     fn signature(&self) -> &Signature {
@@ -304,7 +310,9 @@ impl ContextProvider for LanceContextProvider {
         match f {
             // TODO: cast should go thru CAST syntax instead of UDF
             // Going thru UDF makes it hard for the optimizer to find no-ops
-            "_cast_list_f16" => Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new()))),
+            CAST_LIST_F16_FUNCTION => {
+                Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new())))
+            }
             _ => self.with_state(|state| state.scalar_functions().get(f).cloned()),
         }
     }
@@ -752,10 +760,40 @@ impl Planner {
         }
     }
 
+    /// The schema DataFusion plans `expr` against when relations are enabled,
+    /// so that it reads columns as [`Self::column`] does: every field once
+    /// under each relation a compound identifier in `expr` starts with, so
+    /// `relation.column` is that relation's column, and once under DataFusion's
+    /// unnamed table, which makes an unqualified name an unqualified column.
+    fn relation_qualified_schema(&self, expr: &SQLExpr) -> Result<DFSchema> {
+        let mut relations = BTreeSet::new();
+        let _ = visit_expressions(expr, |expr| {
+            if let SQLExpr::CompoundIdentifier(idents) = expr
+                && let [relation, _, ..] = idents.as_slice()
+            {
+                relations.insert(relation.value.clone());
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        let qualified_fields = std::iter::once(UNNAMED_TABLE.to_string())
+            .chain(relations)
+            .flat_map(|relation| {
+                self.schema
+                    .fields()
+                    .iter()
+                    .map(move |field| (Some(TableReference::bare(relation.clone())), field.clone()))
+            })
+            .collect();
+        Ok(DFSchema::new_with_metadata(
+            qualified_fields,
+            self.schema.metadata().clone(),
+        )?)
+    }
+
     fn parse_function(&self, function: SQLExpr) -> Result<Expr> {
         if let SQLExpr::Function(function) = &function
             && let Some(ObjectNamePart::Identifier(name)) = &function.name.0.first()
-            && &name.value == "is_valid"
+            && name.value == IS_VALID_FUNCTION
         {
             return self.legacy_parse_function(function);
         }
@@ -773,7 +811,11 @@ impl Planner {
         );
 
         let mut planner_context = PlannerContext::default();
-        let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+        let schema = if self.enable_relations {
+            self.relation_qualified_schema(&function)?
+        } else {
+            DFSchema::try_from(self.schema.as_ref().clone())?
+        };
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
@@ -1288,7 +1330,7 @@ impl Planner {
     /// instead of converting the planner's Arrow schema on every call.
     ///
     /// `schema` must describe the same fields as the planner's Arrow schema.
-    pub fn parse_filter_with_schema(&self, filter: &str, schema: &Schema) -> Result<Expr> {
+    pub fn parse_filter_with_schema(&self, filter: &str, schema: &dyn ColumnTypes) -> Result<Expr> {
         // Allow sqlparser to parse filter as part of ONE SQL statement.
         let mut ast_expr = parse_sql_filter(filter)?;
         self.rewrite_filter_lambdas(&mut ast_expr)?;
@@ -1305,7 +1347,11 @@ impl Planner {
     pub(crate) fn rewrite_filter_lambdas(&self, filter: &mut SQLExpr) -> Result<()> {
         crate::udf::rewrite_element_lambdas(filter, |list| {
             let expr = self.parse_sql_expr(list)?;
-            let schema = DFSchema::try_from(self.schema.as_ref().clone())?;
+            let schema = if self.enable_relations {
+                self.relation_qualified_schema(list)?
+            } else {
+                DFSchema::try_from(self.schema.as_ref().clone())?
+            };
             Ok(expr.get_type(&schema)?)
         })
     }
@@ -3073,6 +3119,34 @@ mod tests {
         // With relations enabled, the first segment is a relation name.
         let expr = planner.parse_expr("`t`.`id`").unwrap();
         assert_eq!(expr, Expr::Column(Column::new(Some("t"), "id")));
+    }
+
+    /// With relations enabled, a function argument reads a column the way the
+    /// same column outside a function is read, qualified or not.
+    #[rstest]
+    #[case::qualified("target.a")]
+    #[case::other_relation("source.a")]
+    #[case::unqualified("a")]
+    #[case::nested("target.s.x")]
+    fn test_parse_function_args_with_relations(#[case] column: &str) {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("a", DataType::Int64, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into()),
+                true,
+            ),
+        ]));
+        let planner = Planner::new(schema).with_enable_relations(true);
+        let expected = planner.parse_filter(&format!("{column} > 1")).unwrap();
+        let Expr::BinaryExpr(BinaryExpr { left: expected, .. }) = expected else {
+            panic!("{column} > 1 did not parse as a comparison");
+        };
+        let Expr::ScalarFunction(function) = planner.parse_expr(&format!("abs({column})")).unwrap()
+        else {
+            panic!("abs({column}) did not parse as a function");
+        };
+        assert_eq!(function.args, vec![*expected], "{column}");
     }
 
     #[test]

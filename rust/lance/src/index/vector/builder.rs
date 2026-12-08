@@ -85,7 +85,7 @@ use log::info;
 use object_store::path::Path;
 use prost::Message;
 use roaring::{RoaringBitmap, RoaringTreemap};
-use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OnceCell, OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use tracing::{Level, instrument, span};
 
 use crate::Dataset;
@@ -132,6 +132,92 @@ const MULTIVECTOR_FETCHES_IN_FLIGHT: usize = 4;
 /// Vectors a join routes and quantizes at a time before handing them to the
 /// shuffler, whatever the fetched rows expanded to.
 const JOIN_VECTORS_PER_BATCH: usize = 1024;
+
+/// Limit concurrent raw split shuffles in a small process cgroup. A cancelled
+/// shuffle can still have a transform running on a Tokio worker.
+static CONSTRAINED_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(1);
+
+pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
+    memory_limit: Option<u64>,
+) -> Option<usize> {
+    let limit = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit)?;
+    // Leave room for decoding, transform copies, cached pages and the
+    // allocator. Keep the normal pipeline on workers with at least 2 GiB.
+    Some((limit / 64).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize)
+}
+
+pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
+    constrained_vector_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+pub(super) fn constrained_split_sample_bytes_for_limit(memory_limit: Option<u64>) -> Option<usize> {
+    let batch_bytes = constrained_vector_batch_bytes_for_limit(memory_limit)?;
+    let limit = memory_limit?;
+    Some(((limit / 16) as usize).max(batch_bytes))
+}
+
+pub(super) fn constrained_split_sample_bytes() -> Option<usize> {
+    constrained_split_sample_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+/// Apply cgroup-aware scan bounds before decoding any vector fragment when the
+/// process runs under a small (< 2 GiB) memory limit.
+pub(in crate::index) fn configure_constrained_vector_scan(
+    scanner: &mut crate::dataset::scanner::Scanner,
+    dataset: &Dataset,
+    column: &str,
+    batch_bytes: usize,
+) -> Result<()> {
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
+    let batch_rows = if is_multivector {
+        // Multivector row widths are unknown until read: decode one row at a
+        // time so we never materialize a 64-row sample or multi-row buffer.
+        1
+    } else {
+        let field = dataset
+            .schema()
+            .field(column)
+            .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+        let arrow_field = Field::from(field);
+        let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+        let row_bytes = dimension
+            .saturating_mul(vector_field_element_width(&arrow_field))
+            .saturating_add(size_of::<u64>());
+        (batch_bytes / row_bytes.max(1)).max(1)
+    };
+    scanner
+        .batch_size(batch_rows)
+        .batch_readahead(1)
+        .fragment_readahead(1)
+        .io_buffer_size(batch_bytes as u64);
+    Ok(())
+}
+
+struct SplitShuffleBudget {
+    batch_bytes: usize,
+    _permit: SemaphorePermit<'static>,
+}
+
+impl SplitShuffleBudget {
+    async fn acquire() -> Result<Option<Arc<Self>>> {
+        Self::acquire_for_limit(lance_core::memory::cgroup_memory_limit_bytes()).await
+    }
+
+    async fn acquire_for_limit(memory_limit: Option<u64>) -> Result<Option<Arc<Self>>> {
+        let Some(batch_bytes) = constrained_vector_batch_bytes_for_limit(memory_limit) else {
+            return Ok(None);
+        };
+        let permit = CONSTRAINED_SPLIT_SHUFFLE
+            .acquire()
+            .await
+            .map_err(|_| Error::internal("IVF split shuffle admission closed"))?;
+        Ok(Some(Arc::new(Self {
+            batch_bytes,
+            _permit: permit,
+        })))
+    }
+}
 
 /// One oversized partition and the number of partitions it is split into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1091,6 +1177,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     quantizer,
                     source.open().await?,
                     shuffler,
+                    None,
                 )
                 .await?;
                 guard.input.vectors = pipeline::VectorInput::Shuffled { source, reader };
@@ -1101,7 +1188,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     return Err(Error::internal("explicit shuffle lost its stream"));
                 };
                 let reader =
-                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler)
+                    pipeline::shuffle_and_quantize(&options, ivf, quantizer, data, shuffler, None)
                         .await?;
                 guard.input.vectors = pipeline::VectorInput::Prepared(reader);
             }
@@ -1457,6 +1544,35 @@ struct MergeTarget<'a> {
     write_pipeline_depth: usize,
 }
 
+/// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
+/// (`num_partitions * num_storage_cols`) for default-on per-partition page
+/// colocation on `IVF_PQ` and `IVF_RQ` indexes.
+const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
+
+fn should_colocate_partition_pages(
+    index_type: &str,
+    num_partitions: usize,
+    num_storage_cols: usize,
+) -> bool {
+    // Strictly scoped to flat-subindex IVF_PQ and IVF_RQ; HNSW variants
+    // (IVF_HNSW_PQ, IVF_HNSW_RQ, etc.) and IVF_FLAT stay excluded even under
+    // env override.
+    if !matches!(index_type, "IVF_PQ" | "IVF_RQ") {
+        return false;
+    }
+    match std::env::var("LANCE_IVF_COLOCATE_PARTITION_PAGES") {
+        Ok(value) => !matches!(
+            value.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        Err(_) => {
+            num_partitions > 0
+                && num_storage_cols > 0
+                && num_partitions.saturating_mul(num_storage_cols) <= MAX_COLOCATED_AUX_PAGES
+        }
+    }
+}
+
 #[instrument(name = "merge_partitions", level = "debug", skip_all)]
 async fn merge_partitions(
     ivf: &IvfModel,
@@ -1492,6 +1608,7 @@ async fn merge_partitions(
     let index_path = index_dir.clone().join(INDEX_FILE_NAME);
 
     let writer_options = FileWriterOptions::default();
+    let num_storage_cols = storage_fields.len();
     let mut storage_writer = if is_flat {
         None
     } else {
@@ -1516,6 +1633,8 @@ async fn merge_partitions(
     let mut partition_index_metadata = Vec::with_capacity(ivf.num_partitions());
 
     let num_partitions = ivf.num_partitions();
+    let colocate_partition_pages =
+        should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
     log::info!("merging {} partitions", num_partitions);
@@ -1601,6 +1720,9 @@ async fn merge_partitions(
                         let writer = storage_writer
                             .as_mut()
                             .expect("storage writer must be initialized before write");
+                        if colocate_partition_pages && batch.num_rows() > 0 {
+                            writer.prepare_for_flush();
+                        }
                         if write_pipeline_depth == 0 {
                             writer.write_batch(&batch).await?;
                         } else {
@@ -1779,6 +1901,7 @@ async fn shuffle_transformed(
     code_column: &'static str,
     ivf_params: Option<&IvfBuildParams>,
     shuffler: &dyn Shuffler,
+    split_budget: Option<Arc<SplitShuffleBudget>>,
 ) -> Result<Option<Box<dyn ShuffleReader>>> {
     let precomputed_partitions = if let Some(params) = ivf_params {
         load_precomputed_partitions_if_available(params)
@@ -1789,11 +1912,30 @@ async fn shuffle_transformed(
     };
 
     let partition_map = Arc::new(precomputed_partitions);
+    let (data, transform_concurrency) = if let Some(budget) = &split_budget {
+        // Keep admission while the reader finishes a take or decodes a replay
+        // batch, including when the caller drops the shuffle during that read.
+        let data = stream::try_unfold((data, budget.clone()), |mut state| async move {
+            lance_core::utils::tokio::spawn(async move {
+                let batch = state.0.try_next().await?;
+                Ok(batch.map(|batch| (batch, state)))
+            })
+            .await
+            .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
+        });
+        (data.boxed(), 1)
+    } else {
+        (data, get_num_compute_intensive_cpus())
+    };
     let mut transformed_stream = Box::pin(
         data.map(move |batch| {
             let partition_map = partition_map.clone();
             let ivf_transformer = transformer.clone();
+            let split_budget = split_budget.clone();
             lance_core::utils::tokio::spawn(async move {
+                // A task can outlive its caller. Retain admission until it
+                // drops the raw data and any transform intermediates.
+                let _split_budget = split_budget;
                 let mut batch = batch?;
                 if !partition_map.is_empty() {
                     let row_ids = &batch[ROW_ID];
@@ -1843,7 +1985,7 @@ async fn shuffle_transformed(
                 }
             })
         })
-        .buffered(get_num_compute_intensive_cpus())
+        .buffered(transform_concurrency)
         .map(|x| x.map_err(|e| Error::internal(format!("shuffle transform task failed: {e}")))?)
         .peekable(),
     );
@@ -2260,6 +2402,48 @@ mod tests {
         ShufflePartition, ShufflePartitionWindow, ShufflePartitionWindowPlan,
     };
     use tokio::sync::Notify;
+
+    #[test]
+    #[serial_test::serial]
+    fn test_should_colocate_partition_pages_scope_and_cap() {
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+        // IVF_PQ and IVF_RQ obey the heuristic page cap (65,536).
+        assert!(should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(should_colocate_partition_pages("IVF_RQ", 8192, 8));
+        assert!(!should_colocate_partition_pages("IVF_RQ", 8193, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 32768, 2));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 32769, 2));
+
+        // HNSW variants and IVF_FLAT stay excluded below threshold by default.
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+        assert!(!should_colocate_partition_pages("IVF_FLAT", 128, 2));
+
+        // Env override = 1 forces IVF_PQ/IVF_RQ above cap, but STILL excludes HNSW variants.
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "1");
+        }
+        assert!(should_colocate_partition_pages("IVF_RQ", 65536, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 65536, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+
+        // Env override = 0 disables colocation even below cap.
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0");
+        }
+        assert!(!should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 4096, 2));
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+    }
 
     lance_testing::define_stage_event_progress!(BuildProgress, IndexBuildProgress, Result<()>);
 

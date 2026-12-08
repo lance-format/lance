@@ -506,7 +506,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // Keyed separately from the score limit: the per-candidate prune can
         // refresh the limit in the middle of a window without touching the
         // table, so an unchanged limit key does not mean the table is current.
-        let mut freq_cannot_beat_key: Option<(u32, u64)> = None;
+        let mut freq_cannot_beat_key: Option<(u32, u64, bool)> = None;
         // Per clause: the block that was sliced last and the end of that
         // slice. Windows are contiguous, so the next slice of the same block
         // starts where the previous one ended instead of at a binary search.
@@ -532,7 +532,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // window: scores at or below it cannot beat the floor. Recomputed only
         // when the floor or the followers' block maxes change.
         let mut first_score_limit: Option<f32> = None;
-        let mut first_score_limit_key: Option<(u32, u64)> = None;
+        let mut first_score_limit_key: Option<(u32, u64, bool)> = None;
 
         // The conjunction can only start at the max of the clauses' first docs.
         let mut target: u64 = 0;
@@ -685,13 +685,29 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     wins[0].freqs = state.freqs.as_ptr();
                     let others_block_max =
                         others_block_max.expect("positive floor should initialize bounds");
-                    let key = (self.threshold.to_bits(), others_block_max.to_bits());
+                    let key = (
+                        self.threshold.to_bits(),
+                        others_block_max.to_bits(),
+                        self.floor_mode.is_inclusive(),
+                    );
                     if first_score_limit_key != Some(key) {
-                        first_score_limit = exclusive_partial_score_limit(
-                            others_block_max,
-                            self.threshold,
-                            score_sum_upper_bound_factor(num_lists),
-                        );
+                        // `exclusive_partial_score_limit` inverts the *exclusive* predicate
+                        // (`score <= limit` rejects), so it cannot express an inclusive
+                        // floor. While a sibling partition holds the floor up, a tie at it
+                        // may still win on partition ordinal in the merge, so disable this
+                        // fast path rather than prune the candidate away. The candidate
+                        // then reaches `TopKCollector::insert`, whose own cutoff is this
+                        // partition's k-th and is rightly exclusive -- a tie there arrived
+                        // later in doc id order and loses to its incumbent.
+                        first_score_limit = if self.floor_mode.is_inclusive() {
+                            None
+                        } else {
+                            exclusive_partial_score_limit(
+                                others_block_max,
+                                self.threshold,
+                                score_sum_upper_bound_factor(num_lists),
+                            )
+                        };
                         first_score_limit_key = Some(key);
                     }
                     if freq_cannot_beat_key != Some(key) {
@@ -841,13 +857,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             None => self.lead[0].score(&self.scorer, first_freq, doc_length),
                         };
-                        let key = (self.threshold.to_bits(), others_block_max.to_bits());
+                        let key = (
+                            self.threshold.to_bits(),
+                            others_block_max.to_bits(),
+                            self.floor_mode.is_inclusive(),
+                        );
                         if first_score_limit_key != Some(key) {
-                            first_score_limit = exclusive_partial_score_limit(
-                                others_block_max,
-                                self.threshold,
-                                score_sum_upper_bound_factor(num_lists),
-                            );
+                            // Exclusive by construction; see the sibling-floor note above.
+                            first_score_limit = if self.floor_mode.is_inclusive() {
+                                None
+                            } else {
+                                exclusive_partial_score_limit(
+                                    others_block_max,
+                                    self.threshold,
+                                    score_sum_upper_bound_factor(num_lists),
+                                )
+                            };
                             first_score_limit_key = Some(key);
                         }
                         if first_score_limit.is_some_and(|limit| first_score <= limit) {

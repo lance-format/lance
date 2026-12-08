@@ -1573,7 +1573,188 @@ struct MiniBlockDecoder {
     has_large_chunk: bool,
 }
 
+#[derive(Clone, Copy)]
+enum RepeatedValueLayout {
+    Plain(Option<u64>),
+    RetainedDictionary,
+}
+
 impl MiniBlockDecoder {
+    fn repeated_bytes(
+        &self,
+        num_rows: u64,
+        value_layout: RepeatedValueLayout,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if num_rows == 0 {
+            return Ok(estimate);
+        }
+        if self.structural_projection.is_some()
+            || !self
+                .def_meaning
+                .iter()
+                .any(DefinitionInterpretation::is_list)
+        {
+            return Err(Error::not_supported(
+                "Repeated MiniBlock planning requires ordinary list values without structural projection",
+            ));
+        }
+        if matches!(value_layout, RepeatedValueLayout::RetainedDictionary)
+            && !self
+                .dictionary
+                .as_ref()
+                .is_some_and(|dictionary| Self::has_materialized_dictionary_buffers(dictionary))
+        {
+            return Err(Error::not_supported(format!(
+                "Cannot bound materialized retained dictionary buffers for {num_rows} parent rows"
+            )));
+        }
+        // Both output forms retain the loaded dictionary while decoding.
+        // Count it once per page, independently of the number of selections.
+        estimate.bytes = self
+            .dictionary
+            .as_ref()
+            .map_or(0, |values| values.data_size());
+        // Field composition counts logical validity bits. Each nullable layer
+        // can also retain Arrow's 64-byte bitmap allocation rounding, including
+        // FSL and ancestors outside a field decoder's own schema subtree.
+        // Retained dictionaries already account for key validity in the field.
+        let skip_leaf = usize::from(matches!(
+            value_layout,
+            RepeatedValueLayout::RetainedDictionary
+        ));
+        for _ in self
+            .def_meaning
+            .iter()
+            .skip(skip_leaf)
+            .filter(|layer| !layer.is_all_valid())
+        {
+            estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
+                Error::not_supported("Repeated validity bitmap padding overflowed u64")
+            })?;
+        }
+        if matches!(value_layout, RepeatedValueLayout::Plain(Some(1))) {
+            estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
+                Error::not_supported("Repeated Boolean bitmap padding overflowed u64")
+            })?;
+        }
+        // Scheduling already used the repetition index to locate these chunks.
+        // Count whole boundary chunks, including continuations with no row starts.
+        self.visit_planned_chunks(num_rows, |_, chunk| {
+            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
+                &chunk.data,
+                self.rep_decompressor.is_some(),
+                self.def_decompressor.is_some(),
+                self.num_buffers,
+                self.has_large_chunk,
+            )?;
+            let num_levels = DecodeMiniBlockTask::resolve_num_levels(
+                self.rep_decompressor.as_deref(),
+                sections.rep.as_ref(),
+                self.def_decompressor.as_deref(),
+                sections.def.as_ref(),
+                sections.num_levels,
+            )?;
+            let bytes = match value_layout {
+                RepeatedValueLayout::RetainedDictionary => {
+                    // Null placeholders can outnumber stored keys. Structural
+                    // levels bound every key slot restored during decode.
+                    num_levels.checked_mul(8)
+                }
+                RepeatedValueLayout::Plain(bits_per_value) => {
+                    if let Some(dictionary) = &self.dictionary {
+                        // Levels also cover output offsets for empty selections.
+                        let expanded = self.expanded_dictionary_bytes(dictionary, num_levels)?;
+                        chunk
+                            .items_in_chunk
+                            .checked_mul(8)
+                            .and_then(|indices| expanded.checked_add(indices))
+                    } else {
+                        match bits_per_value {
+                            Some(bits) => u64::try_from(
+                                (u128::from(chunk.items_in_chunk) * u128::from(bits)).div_ceil(8),
+                            )
+                            .ok(),
+                            None => self.value_decompressor.decoded_bytes_from_range(
+                                &sections.value_buffers,
+                                chunk.items_in_chunk,
+                                0..chunk.items_in_chunk,
+                            ),
+                        }
+                    }
+                }
+            }
+            .ok_or_else(|| {
+                Error::not_supported("Repeated value bytes are unavailable or overflowed u64")
+            })?;
+            // Reserve stored buffers per instruction, including repeated selections
+            // of a chunk. Generic offsets need their separate allocation allowance.
+            estimate.bytes = self
+                .value_decompressor
+                .stored_chunk_allocation_overhead(chunk.items_in_chunk)
+                .and_then(|extra| bytes.checked_add(extra))
+                .and_then(|bytes| bytes.checked_add(chunk.data.len() as u64))
+                .and_then(|bytes| estimate.bytes.checked_add(bytes))
+                .ok_or_else(|| Error::not_supported("Repeated MiniBlock bytes overflowed u64"))?;
+            // Empty/null lists contribute levels even when there are no leaf items.
+            estimate.max_items = estimate.max_items.checked_add(num_levels).ok_or_else(|| {
+                Error::not_supported("Repeated MiniBlock level count overflowed u64")
+            })?;
+            Ok(())
+        })?;
+        Ok(estimate)
+    }
+
+    fn has_materialized_dictionary_buffers(dictionary: &DataBlock) -> bool {
+        match dictionary {
+            DataBlock::FixedWidth(_) | DataBlock::VariableWidth(_) => true,
+            DataBlock::Nullable(nullable) => {
+                Self::has_materialized_dictionary_buffers(&nullable.data)
+            }
+            DataBlock::FixedSizeList(list) => {
+                Self::has_materialized_dictionary_buffers(&list.child)
+            }
+            _ => false,
+        }
+    }
+
+    fn expanded_dictionary_bytes(&self, dictionary: &DataBlock, num_values: u64) -> Result<u64> {
+        let bytes = match dictionary {
+            DataBlock::FixedWidth(values) => {
+                // Two u64 factors fit in u128, including when only the rounded
+                // byte count fits in u64.
+                let bits = u128::from(num_values) * u128::from(values.bits_per_value);
+                u64::try_from(bits.div_ceil(8)).ok()
+            }
+            DataBlock::VariableWidth(values) => {
+                let max_value_size = self
+                    .dictionary_max_value_size
+                    .get_or_init(|| values.max_value_length())
+                    .ok_or_else(|| {
+                        Error::not_supported(
+                            "Cannot bound expanded dictionary bytes from its offsets",
+                        )
+                    })?;
+                let offset_bytes = num_values
+                    .checked_add(1)
+                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
+                num_values
+                    .checked_mul(max_value_size)
+                    .and_then(|values| values.checked_add(offset_bytes?))
+            }
+            _ => {
+                return Err(Error::not_supported(
+                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
+                ));
+            }
+        };
+        bytes.ok_or_else(|| {
+            Error::not_supported(format!(
+                "Expanded dictionary byte count overflowed u64 for {num_values} values",
+            ))
+        })
+    }
+
     fn visit_planned_chunks(
         &self,
         num_rows: u64,
@@ -1645,40 +1826,7 @@ impl StructuralPageDecoder for MiniBlockDecoder {
                 "Expanded dictionary byte planning is unavailable for list reads",
             ));
         }
-        let bytes = match dictionary.as_ref() {
-            DataBlock::FixedWidth(values) => {
-                // Two u64 factors fit in u128, including when only the rounded
-                // byte count fits in u64.
-                let bits = u128::from(num_rows) * u128::from(values.bits_per_value);
-                u64::try_from(bits.div_ceil(8)).ok()
-            }
-            DataBlock::VariableWidth(values) => {
-                let max_value_size = self
-                    .dictionary_max_value_size
-                    .get_or_init(|| values.max_value_length())
-                    .ok_or_else(|| {
-                        Error::not_supported(
-                            "Cannot bound expanded dictionary bytes from its offsets",
-                        )
-                    })?;
-                let offset_bytes = num_rows
-                    .checked_add(1)
-                    .and_then(|count| count.checked_mul(u64::from(values.bits_per_offset / 8)));
-                num_rows
-                    .checked_mul(max_value_size)
-                    .and_then(|values| values.checked_add(offset_bytes?))
-            }
-            _ => {
-                return Err(Error::not_supported(
-                    "Expanded dictionary byte planning requires fixed-width or variable-width values",
-                ));
-            }
-        };
-        bytes.ok_or_else(|| {
-            Error::not_supported(format!(
-                "Expanded dictionary byte count overflowed u64 for {num_rows} rows",
-            ))
-        })
+        self.expanded_dictionary_bytes(dictionary, num_rows)
     }
 
     fn decoded_repeated_bytes(
@@ -1686,68 +1834,14 @@ impl StructuralPageDecoder for MiniBlockDecoder {
         num_rows: u64,
         bits_per_value: Option<u64>,
     ) -> Result<crate::decoder::RepeatedSizeEstimate> {
-        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
-        if num_rows == 0 {
-            return Ok(estimate);
-        }
-        if self.structural_projection.is_some()
-            || self.dictionary.is_some()
-            || !self
-                .def_meaning
-                .iter()
-                .any(DefinitionInterpretation::is_list)
-        {
-            return Err(Error::not_supported(
-                "Repeated MiniBlock planning requires ordinary list values without structural projection",
-            ));
-        }
-        // Scheduling already used the repetition index to locate these chunks.
-        // Count whole boundary chunks, including continuations with no row starts.
-        self.visit_planned_chunks(num_rows, |_, chunk| {
-            let sections = DecodeMiniBlockTask::split_miniblock_chunk(
-                &chunk.data,
-                self.rep_decompressor.is_some(),
-                self.def_decompressor.is_some(),
-                self.num_buffers,
-                self.has_large_chunk,
-            )?;
-            let num_levels = DecodeMiniBlockTask::resolve_num_levels(
-                self.rep_decompressor.as_deref(),
-                sections.rep.as_ref(),
-                self.def_decompressor.as_deref(),
-                sections.def.as_ref(),
-                sections.num_levels,
-            )?;
-            let bytes = match bits_per_value {
-                Some(bits) => {
-                    u64::try_from((u128::from(chunk.items_in_chunk) * u128::from(bits)).div_ceil(8))
-                        .ok()
-                }
-                None => self.value_decompressor.decoded_bytes_from_range(
-                    &sections.value_buffers,
-                    chunk.items_in_chunk,
-                    0..chunk.items_in_chunk,
-                ),
-            }
-            .ok_or_else(|| {
-                Error::not_supported("Repeated value bytes are unavailable or overflowed u64")
-            })?;
-            // Reserve stored buffers per instruction, including repeated selections
-            // of a chunk. Generic offsets need their separate allocation allowance.
-            estimate.bytes = self
-                .value_decompressor
-                .stored_chunk_allocation_overhead(chunk.items_in_chunk)
-                .and_then(|extra| bytes.checked_add(extra))
-                .and_then(|bytes| bytes.checked_add(chunk.data.len() as u64))
-                .and_then(|bytes| estimate.bytes.checked_add(bytes))
-                .ok_or_else(|| Error::not_supported("Repeated MiniBlock bytes overflowed u64"))?;
-            // Empty/null lists contribute levels even when there are no leaf items.
-            estimate.max_items = estimate.max_items.checked_add(num_levels).ok_or_else(|| {
-                Error::not_supported("Repeated MiniBlock level count overflowed u64")
-            })?;
-            Ok(())
-        })?;
-        Ok(estimate)
+        self.repeated_bytes(num_rows, RepeatedValueLayout::Plain(bits_per_value))
+    }
+
+    fn decoded_repeated_dictionary_bytes(
+        &self,
+        num_rows: u64,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        self.repeated_bytes(num_rows, RepeatedValueLayout::RetainedDictionary)
     }
 
     fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
@@ -1760,6 +1854,13 @@ impl StructuralPageDecoder for MiniBlockDecoder {
             return Ok(0);
         }
         if let Some(dictionary) = &self.dictionary {
+            // data_size() only bounds layouts whose Arrow buffers already exist.
+            // All-null values, including nested list children, allocate on decode.
+            if !Self::has_materialized_dictionary_buffers(dictionary) {
+                return Err(Error::not_supported(format!(
+                    "Cannot bound materialized dictionary buffers for {num_rows} rows"
+                )));
+            }
             // Decoded dictionary indices are at most 64 bits wide and the shared
             // dictionary block is counted once per drained batch.
             let index_bytes = num_rows.checked_mul(8).ok_or_else(|| {
@@ -1978,6 +2079,62 @@ impl StructuralPageDecoder for MiniBlockDecoder {
     }
 }
 
+/// Where a mini-block page's buffers are, by role. The scheduler finds its
+/// buffers through this, and so does the estimate of what reading a page
+/// loads, so a change to the layout reaches both.
+#[derive(Debug, Clone, Copy)]
+pub struct MiniBlockBuffers {
+    /// Offset and size of the chunk metadata: one word per chunk, giving its
+    /// size and rows.
+    pub chunk_metadata: (u64, u64),
+    /// Offset and size of the chunks' encoded values.
+    pub chunk_data: (u64, u64),
+    /// Offset and size of the dictionary, for dictionary-encoded pages.
+    pub dictionary: Option<(u64, u64)>,
+    /// Offset and size of the repetition index, for pages that have one.
+    pub repetition_index: Option<(u64, u64)>,
+    /// Bytes per chunk metadata word.
+    pub metadata_word_bytes: u64,
+}
+
+impl MiniBlockBuffers {
+    /// Assigns a page's buffers to their roles from its layout. Fails if the
+    /// page has fewer buffers than the layout needs.
+    pub fn try_new(
+        buffer_offsets_and_sizes: &[(u64, u64)],
+        layout: &metadata::MiniBlockLayout,
+    ) -> Result<Self> {
+        let buffer = |index: usize| {
+            buffer_offsets_and_sizes.get(index).copied().ok_or_else(|| {
+                Error::invalid_input_source(
+                    format!("Mini-block page is missing buffer {index}").into(),
+                )
+            })
+        };
+        let repetition_index = if layout.repetition_index_depth > 0 {
+            Some(*buffer_offsets_and_sizes.last().ok_or_else(|| {
+                Error::invalid_input_source(
+                    "Mini-block page has a repetition index but no buffers".into(),
+                )
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
+            chunk_metadata: buffer(0)?,
+            chunk_data: buffer(1)?,
+            dictionary: layout.dictionary.as_ref().map(|_| buffer(2)).transpose()?,
+            repetition_index,
+            metadata_word_bytes: if layout.has_large_chunk { 4 } else { 2 },
+        })
+    }
+
+    /// The number of chunks in the page: one metadata word each.
+    pub fn num_chunks(&self) -> u64 {
+        (self.chunk_metadata.1 / self.metadata_word_bytes).max(1)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct MiniBlockSchedulerDictionary {
     // These come from the protobuf
@@ -2044,7 +2201,7 @@ pub struct MiniBlockScheduler {
     pub(super) structural_projection: Option<StructuralProjection>,
     structural_cache: Option<WeakLanceCache>,
     // These come from the protobuf
-    pub(super) buffer_offsets_and_sizes: Vec<(u64, u64)>,
+    pub(super) buffers: MiniBlockBuffers,
     priority: u64,
     items_in_page: u64,
     repetition_index: Option<RepetitionIndex>,
@@ -2070,6 +2227,7 @@ impl MiniBlockScheduler {
         layout: &metadata::MiniBlockLayout,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
+        let buffers = MiniBlockBuffers::try_new(buffer_offsets_and_sizes, layout)?;
         let rep_decompressor = layout
             .rep_compression
             .as_ref()
@@ -2137,7 +2295,9 @@ impl MiniBlockScheduler {
             };
             Some(MiniBlockSchedulerDictionary {
                 dictionary_decompressor,
-                dictionary_buf_position_and_size: buffer_offsets_and_sizes[2],
+                dictionary_buf_position_and_size: buffers
+                    .dictionary
+                    .ok_or_else(|| Error::internal("Mini-block dictionary buffer is missing"))?,
                 dictionary_data_alignment,
                 num_dictionary_items,
             })
@@ -2179,7 +2339,7 @@ impl MiniBlockScheduler {
         };
 
         Ok(Self {
-            buffer_offsets_and_sizes: buffer_offsets_and_sizes.to_vec(),
+            buffers,
             structural_projection: None,
             structural_cache: None,
             rep_decompressor,
@@ -2773,7 +2933,6 @@ impl StructuralPageScheduler for MiniBlockScheduler {
 
     fn estimated_size_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            + self.buffer_offsets_and_sizes.capacity() * std::mem::size_of::<(u64, u64)>()
             + self.def_meaning.len() * std::mem::size_of::<DefinitionInterpretation>()
             + self.value_decompressor.estimated_size_bytes()
             + self
@@ -2789,7 +2948,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         // We always need to fetch chunk metadata.  We may also need to fetch a dictionary and
         // we may also need to fetch the repetition index.  Here, we gather what buffers we
         // need.
-        let (meta_buf_position, meta_buf_size) = self.buffer_offsets_and_sizes[0];
+        let (meta_buf_position, meta_buf_size) = self.buffers.chunk_metadata;
         let dictionary_range = self
             .dictionary
             .as_ref()
@@ -2815,8 +2974,7 @@ impl StructuralPageScheduler for MiniBlockScheduler {
         buffers: PageInitializationBuffers,
         _io: &Arc<dyn EncodingsIo>,
     ) -> BoxFuture<'a, Result<Arc<dyn CachedPageData>>> {
-        let base = self.buffer_offsets_and_sizes[1].0;
-        let data_buf_size = self.buffer_offsets_and_sizes[1].1;
+        let (base, data_buf_size) = self.buffers.chunk_data;
 
         async move {
             let [meta_bytes, dictionary_bytes, rep_index_bytes] =
@@ -2988,7 +3146,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeStringArray, StringArray,
+        Array, ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Int32Array,
+        LargeBinaryArray, LargeStringArray, StringArray,
     };
     use arrow_schema::{DataType, Field};
     use bytes::Bytes;
@@ -3013,7 +3172,8 @@ mod tests {
     };
     use crate::encodings::logical::primitive::tests::encoded_u16_frame;
     use crate::encodings::logical::primitive::{
-        LoadedChunk, MINIBLOCK_ALIGNMENT, StructuralPrimitiveFieldDecoder,
+        LoadedChunk, MINIBLOCK_ALIGNMENT, SimpleAllNullScheduler, StructuralPageScheduler,
+        StructuralPrimitiveFieldDecoder,
     };
     #[cfg(feature = "zstd")]
     use crate::encodings::logical::r#struct::StructuralStructDecoder;
@@ -3032,6 +3192,7 @@ mod tests {
     use crate::encodings::physical::value::{ValueDecompressor, ValueEncoder};
     use crate::format::{EncodingUtils, metadata};
     use crate::repdef::DefinitionInterpretation;
+    use crate::testing::SimulatedScheduler;
 
     use super::{
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
@@ -3046,6 +3207,9 @@ mod tests {
     fn test_plan_decoded_bytes_list_metadata_only(
         #[case] bits_per_value: Option<u64>,
         #[case] is_unsupported: bool,
+        #[values(false, true)] has_dictionary: bool,
+        #[values(false, true)] has_continuations: bool,
+        #[values(false, true)] is_nullable: bool,
     ) {
         #[derive(Debug)]
         struct MetadataOnly;
@@ -3064,53 +3228,134 @@ mod tests {
         let mut chunk = 64_u16.to_le_bytes().to_vec();
         chunk.extend_from_slice(&[0; 4]);
         chunk.resize(MINIBLOCK_ALIGNMENT, 0);
+        let dictionary = has_dictionary.then(|| {
+            Arc::new(match bits_per_value {
+                Some(bits_per_value) => DataBlock::FixedWidth(FixedWidthDataBlock {
+                    data: LanceBuffer::empty(),
+                    bits_per_value,
+                    num_values: 1,
+                    block_info: BlockInfo::new(),
+                }),
+                None => DataBlock::from_decoded_array(Arc::new(StringArray::from(vec![
+                    "", "a", "longest",
+                ]))),
+            })
+        });
+        let num_chunks = if has_continuations { 3 } else { 1 };
+        let dictionary_bytes = dictionary
+            .as_ref()
+            .map_or(0, |dictionary| dictionary.data_size());
         let decoder = MiniBlockDecoder {
             structural_projection: None,
             rep_decompressor: Some(Arc::new(MetadataOnly)),
             def_decompressor: None,
             value_decompressor: Arc::new(MetadataOnly),
-            def_meaning: Arc::from([
-                DefinitionInterpretation::AllValidItem,
-                DefinitionInterpretation::EmptyableList,
-                DefinitionInterpretation::AllValidList,
-            ]),
-            loaded_chunks: VecDeque::from([LoadedChunk {
-                byte_range: 0..chunk.len() as u64,
-                data: LanceBuffer::from(chunk),
-                items_in_chunk: 32,
-                chunk_idx: 0,
-            }]),
-            instructions: VecDeque::from([ChunkInstructions {
-                chunk_idx: 0,
-                preamble: PreambleAction::Absent,
-                rows_to_skip: 0,
-                rows_to_take: 1,
-                take_trailer: false,
-            }]),
+            def_meaning: if is_nullable {
+                Arc::from([
+                    DefinitionInterpretation::NullableItem,
+                    DefinitionInterpretation::NullableAndEmptyableList,
+                    DefinitionInterpretation::NullableList,
+                ])
+            } else {
+                Arc::from([
+                    DefinitionInterpretation::AllValidItem,
+                    DefinitionInterpretation::EmptyableList,
+                    DefinitionInterpretation::AllValidList,
+                ])
+            },
+            loaded_chunks: (0..num_chunks)
+                .map(|chunk_idx| LoadedChunk {
+                    byte_range: 0..chunk.len() as u64,
+                    data: LanceBuffer::from(chunk.clone()),
+                    items_in_chunk: 32,
+                    chunk_idx,
+                })
+                .collect(),
+            instructions: (0..num_chunks)
+                .map(|chunk_idx| ChunkInstructions {
+                    chunk_idx,
+                    preamble: if chunk_idx == 0 {
+                        PreambleAction::Absent
+                    } else {
+                        PreambleAction::Take
+                    },
+                    rows_to_skip: 0,
+                    rows_to_take: u64::from(chunk_idx == 0),
+                    take_trailer: chunk_idx + 1 < num_chunks,
+                })
+                .collect(),
             offset_in_current_chunk: 0,
             num_rows: 1,
             num_buffers: 1,
-            dictionary: None,
+            dictionary,
             dictionary_max_value_size: Default::default(),
             has_large_chunk: false,
         };
         let result = decoder.decoded_repeated_bytes(1, bits_per_value);
-        if is_unsupported {
+        if is_unsupported && !(has_dictionary && bits_per_value.is_none()) {
             let err = result.unwrap_err();
             assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-            assert!(err.to_string().contains("unavailable or overflowed"));
+            assert!(
+                err.to_string().contains("unavailable")
+                    || err.to_string().contains("overflowed u64"),
+                "{err}"
+            );
         } else {
             let estimate = result.unwrap();
-            assert_eq!(estimate.max_items, 64);
+            assert_eq!(estimate.max_items, 64 * num_chunks as u64);
             assert_eq!(
                 decoder.decoded_repeated_bytes(1, bits_per_value).unwrap(),
                 estimate
             );
-            assert!(estimate.bytes >= (32 * bits_per_value.unwrap()).div_ceil(8));
+            let per_chunk = if has_dictionary {
+                let expanded = match bits_per_value {
+                    Some(bits) => (64 * bits).div_ceil(8),
+                    None => 64 * 7 + 65 * 4,
+                };
+                expanded + 32 * 8 + chunk.len() as u64
+            } else {
+                (32 * bits_per_value.unwrap()).div_ceil(8) + chunk.len() as u64
+            };
+            assert_eq!(
+                estimate.bytes,
+                dictionary_bytes
+                    + per_chunk * num_chunks as u64
+                    + u64::from(is_nullable) * 3 * 64
+                    + u64::from(bits_per_value == Some(1)) * 64
+            );
+        }
+        assert_eq!(
+            decoder.decoded_repeated_dictionary_bytes(0).unwrap(),
+            Default::default()
+        );
+        let retained = decoder.decoded_repeated_dictionary_bytes(1);
+        if has_dictionary {
+            let retained = retained.unwrap();
+            assert_eq!(retained.max_items, 64 * num_chunks as u64);
+            // Count null/empty structural slots, not just the 32 stored keys,
+            // and retain the dictionary once even across continuation chunks.
+            assert_eq!(
+                retained.bytes,
+                dictionary_bytes
+                    + (64 * 8 + chunk.len() as u64) * num_chunks as u64
+                    + u64::from(is_nullable) * 2 * 64
+            );
+            assert_eq!(
+                decoder.decoded_repeated_dictionary_bytes(1).unwrap(),
+                retained
+            );
+        } else {
+            let error = retained.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("materialized retained dictionary buffers")
+            );
         }
         assert_eq!(decoder.offset_in_current_chunk, 0);
-        assert_eq!(decoder.instructions.len(), 1);
-        assert_eq!(decoder.loaded_chunks.len(), 1);
+        assert_eq!(decoder.instructions.len(), num_chunks);
+        assert_eq!(decoder.loaded_chunks.len(), num_chunks);
     }
 
     #[rstest]
@@ -4530,6 +4775,7 @@ mod tests {
         #[case] max_value_size: Option<u64>,
         #[values(32, 64)] bits_per_offset: u8,
         #[values(false, true)] unaligned: bool,
+        #[values(false, true)] repeated: bool,
     ) {
         let offsets = if bits_per_offset == 32 {
             LanceBuffer::reinterpret_vec(offsets.iter().map(|&v| v as u32).collect::<Vec<_>>())
@@ -4550,9 +4796,25 @@ mod tests {
             num_values,
             block_info: BlockInfo::new(),
         });
-        let page = dictionary_test_page(dictionary, &[], false);
-        assert_eq!(page.decoded_expanded_bytes(0).unwrap(), 0);
-        let result = page.decoded_expanded_bytes(3);
+        let mut page = dictionary_test_page(dictionary, &[0, 0, 0], false);
+        let overhead = page.dictionary.as_ref().unwrap().data_size()
+            + 3 * 8
+            + page.loaded_chunks[0].data.len() as u64;
+        let result = if repeated {
+            page.def_meaning = Arc::from([
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+            ]);
+            assert_eq!(
+                page.decoded_repeated_bytes(0, None).unwrap(),
+                Default::default()
+            );
+            page.decoded_repeated_bytes(3, None)
+                .map(|estimate| estimate.bytes - overhead)
+        } else {
+            assert_eq!(page.decoded_expanded_bytes(0).unwrap(), 0);
+            page.decoded_expanded_bytes(3)
+        };
         if let Some(max_value_size) = max_value_size {
             assert_eq!(
                 result.unwrap(),
@@ -4617,6 +4879,39 @@ mod tests {
         }
     }
 
+    #[rstest]
+    #[case::indices(8, u64::MAX)]
+    #[case::expanded_and_indices(u64::MAX, 1)]
+    #[case::page_total(u64::MAX / 2, 1)]
+    fn test_miniblock_planned_list_dictionary_overflow(
+        #[case] bits_per_value: u64,
+        #[case] items_in_chunk: u64,
+    ) {
+        let dictionary = DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::empty(),
+            bits_per_value,
+            num_values: 1,
+            block_info: BlockInfo::new(),
+        });
+        let mut page = dictionary_test_page(dictionary, &[0; 8], false);
+        page.def_meaning = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::AllValidList,
+        ]);
+        // Metadata-only counts cover overflow without allocating the payload.
+        for chunk in &mut page.loaded_chunks {
+            let mut data = chunk.data.to_vec();
+            data[..2].copy_from_slice(&8_u16.to_le_bytes());
+            chunk.data = LanceBuffer::from(data);
+            chunk.items_in_chunk = items_in_chunk;
+        }
+        let error = page
+            .decoded_repeated_bytes(8, Some(bits_per_value))
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"), "{error}");
+    }
+
     #[test]
     fn test_miniblock_planned_dictionary_retained_output() {
         let dictionary = DataBlock::from_decoded_array(Arc::new(StringArray::from(vec![
@@ -4647,10 +4942,271 @@ mod tests {
         assert_eq!(decoded.array.to_data().child_data()[0].len(), 3);
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn test_miniblock_planned_dictionary_mixed_pages(
+        #[values(false, true)] is_nullable: bool,
+        #[values(false, true)] has_null_page: bool,
+    ) {
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8));
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new(
+                "value",
+                data_type.clone(),
+                is_nullable || has_null_page,
+            )),
+            true,
+        );
+        let mut expected_values = Vec::new();
+        for (page_num, values) in [
+            ["", "abc", "longest value"],
+            ["", "def", "another longest value"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let indices = [2, 1, 0, 2];
+            let dictionary =
+                DataBlock::from_decoded_array(Arc::new(StringArray::from(values.to_vec())));
+            let page = dictionary_test_page(dictionary, &indices, is_nullable);
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+            expected_values.extend(indices.iter().enumerate().map(|(i, &index)| {
+                (!is_nullable || !i.is_multiple_of(3)).then_some(values[index as usize])
+            }));
+            if page_num == 0 && has_null_page {
+                let io: Arc<dyn crate::EncodingsIo> =
+                    Arc::new(SimulatedScheduler::new(Bytes::new()));
+                let page = SimpleAllNullScheduler::default()
+                    .schedule_ranges(&[0..2], &io)
+                    .unwrap()
+                    .pop()
+                    .unwrap()
+                    .decoder_fut
+                    .await
+                    .unwrap();
+                field
+                    .accept_page(LoadedPageShard {
+                        decoder: page,
+                        path: VecDeque::new(),
+                    })
+                    .unwrap();
+                expected_values.extend([None, None]);
+            }
+        }
+
+        let prefix = field.decoded_bytes(4).unwrap();
+        if has_null_page {
+            let err = field.decoded_bytes(5).unwrap_err();
+            assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+            assert!(err.to_string().contains("without a retained dictionary"));
+            assert_eq!(field.decoded_bytes(4).unwrap(), prefix);
+        }
+        let batches: &[u64] = if has_null_page {
+            &[1, 3, 2, 1, 3]
+        } else {
+            &[1, 4, 3]
+        };
+        let mut start = 0;
+        for &num_rows in batches {
+            assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let planned = if has_null_page && start == 4 {
+                for err in [
+                    field.decoded_bytes(num_rows).unwrap_err(),
+                    field.plan_decoded_bytes(num_rows).unwrap_err(),
+                ] {
+                    assert!(matches!(err, lance_core::Error::NotSupported { .. }));
+                    assert!(err.to_string().contains("without a retained dictionary"));
+                }
+                None
+            } else {
+                let planned = field.decoded_bytes(num_rows).unwrap();
+                assert_eq!(field.decoded_bytes(num_rows).unwrap(), planned);
+                Some(planned)
+            };
+            let decoded = field.drain(num_rows).unwrap().decode().unwrap();
+            assert_eq!(decoded.array.data_type(), &data_type);
+            if let Some(planned) = planned {
+                let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+                assert!(planned >= actual, "planned {planned}, actual {actual}");
+            }
+            let end = start + num_rows as usize;
+            let expected = StringArray::from(expected_values[start..end].to_vec());
+            let values = arrow_cast::cast(decoded.array.as_ref(), &DataType::Utf8).unwrap();
+            assert_eq!(values.as_ref(), &expected as &dyn Array);
+            start = end;
+        }
+        assert_eq!(start, expected_values.len());
+        assert_eq!(field.plan_decoded_bytes(0).unwrap(), [0; 8]);
+    }
+
+    #[rstest]
+    #[case::int32(false, false)]
+    #[case::boolean(true, false)]
+    #[case::nested_int32(false, true)]
+    #[case::nested_boolean(true, true)]
+    fn test_miniblock_planned_dictionary_cross_page_validity(
+        #[case] is_boolean: bool,
+        #[case] is_nested: bool,
+    ) {
+        let mut expected_values = Vec::new();
+        for is_nullable in [false, true] {
+            let values: ArrayRef = if is_boolean {
+                Arc::new(BooleanArray::from_iter(
+                    (0..128).map(|i| (!is_nullable || i % 2 != 0).then_some(i % 3 == 0)),
+                ))
+            } else {
+                Arc::new(Int32Array::from_iter(
+                    (0..128).map(|i| (!is_nullable || i % 2 != 0).then_some(i)),
+                ))
+            };
+            let mut values: ArrayRef = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", values.data_type().clone(), true)),
+                128,
+                values,
+                None,
+            ));
+            if is_nested {
+                values = Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new("item", values.data_type().clone(), true)),
+                    1,
+                    values,
+                    None,
+                ));
+            }
+            expected_values.push(values);
+        }
+        let value_type = expected_values[0].data_type().clone();
+        let data_type = DataType::Dictionary(Box::new(DataType::UInt32), Box::new(value_type));
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), false)),
+            true,
+        );
+        for values in &expected_values {
+            let dictionary = DataBlock::from_decoded_array(values.clone());
+            let page = dictionary_test_page(dictionary, &[0], false);
+            field
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+        }
+        let planned = field.decoded_bytes(2).unwrap();
+        let decoded = field.drain(2).unwrap().decode().unwrap();
+        assert_eq!(decoded.array.data_type(), &data_type);
+        let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+        let expected = arrow_select::concat::concat(
+            &expected_values
+                .iter()
+                .map(|array| array.as_ref())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(decoded.array.to_data().child_data()[0], expected.to_data());
+        assert!(planned >= actual, "planned {planned}, actual {actual}");
+    }
+
+    #[rstest]
+    fn test_miniblock_planned_dictionary_materialized_values(
+        #[values(false, true)] is_fsl: bool,
+        #[values(false, true)] has_all_null_values: bool,
+        #[values(false, true)] repeated: bool,
+        #[values(DataType::Boolean, DataType::Int32)] value_type: DataType,
+        #[values(2, 128)] value_count: i32,
+    ) {
+        let mut values: ArrayRef = Arc::new(Int32Array::from_iter(
+            (0..value_count).map(|i| (!has_all_null_values && i % 2 != 0).then_some(i)),
+        ));
+        values = arrow_cast::cast(values.as_ref(), &value_type).unwrap();
+        if is_fsl {
+            values = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", value_type, true)),
+                value_count,
+                values,
+                None,
+            ));
+        }
+        let data_type = DataType::Dictionary(
+            Box::new(DataType::UInt32),
+            Box::new(values.data_type().clone()),
+        );
+        let mut field = StructuralPrimitiveFieldDecoder::new(
+            &Arc::new(Field::new("value", data_type.clone(), false)),
+            true,
+        );
+        let dictionary = DataBlock::from_decoded_array(values.clone());
+        let mut page = dictionary_test_page(dictionary, &[if is_fsl { 0 } else { 1 }], false);
+        if repeated {
+            page.def_meaning = Arc::from([
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+            ]);
+        }
+        field
+            .accept_page(LoadedPageShard {
+                decoder: Box::new(page),
+                path: VecDeque::new(),
+            })
+            .unwrap();
+        assert_eq!(field.decoded_bytes(0).unwrap(), 0);
+        let planned = if repeated {
+            assert_eq!(field.decoded_repeated_bytes(0).unwrap(), Default::default());
+            field
+                .decoded_repeated_bytes(1)
+                .map(|estimate| estimate.bytes)
+        } else {
+            field.decoded_bytes(1)
+        };
+        let decoded = field.drain(1).unwrap().decode().unwrap();
+        assert_eq!(decoded.array.data_type(), &data_type);
+        assert_eq!(decoded.array.to_data().child_data()[0], values.to_data());
+        let actual = decoded.array.to_data().get_slice_memory_size().unwrap() as u64;
+        if has_all_null_values || (repeated && is_fsl) {
+            assert!(
+                matches!(&planned, Err(lance_core::Error::NotSupported { .. })),
+                "planned {planned:?}, materialized {actual} bytes"
+            );
+            let error = planned.unwrap_err();
+            let expected = if repeated && is_fsl {
+                "Repeated byte planning is unavailable"
+            } else {
+                "materialized"
+            };
+            assert!(error.to_string().contains(expected), "{error}");
+        } else {
+            let planned = planned.unwrap();
+            assert!(planned >= actual, "planned {planned}, actual {actual}");
+            if repeated {
+                let retained = decoded.array.get_buffer_memory_size() as u64;
+                assert!(
+                    retained <= 2 * planned + 64,
+                    "retained {retained}, planned {planned}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_miniblock_planned_dictionary_unsupported_layouts() {
-        let page = dictionary_test_page(DataBlock::Empty(), &[], false);
+        let mut page = dictionary_test_page(DataBlock::Empty(), &[0], false);
         let error = page.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("requires fixed-width or variable-width")
+        );
+
+        page.def_meaning = Arc::from([
+            DefinitionInterpretation::AllValidItem,
+            DefinitionInterpretation::AllValidList,
+        ]);
+        let error = page.decoded_repeated_bytes(1, None).unwrap_err();
         assert!(matches!(error, lance_core::Error::NotSupported { .. }));
         assert!(
             error

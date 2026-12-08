@@ -186,9 +186,12 @@ impl ScoredPartitionDoc {
     }
 }
 
+/// Equality and order both run on the cut's whole key, so that a heap of these
+/// evicts the candidate the consumer ranks last rather than an arbitrary member
+/// of the worst score class.
 impl PartialEq for ScoredPartitionDoc {
     fn eq(&self, other: &Self) -> bool {
-        self.score == other.score
+        self.cmp(other) == std::cmp::Ordering::Equal
     }
 }
 
@@ -200,9 +203,32 @@ impl PartialOrd for ScoredPartitionDoc {
     }
 }
 
+/// Greater compares better: higher score first, then the lower partition
+/// ordinal, then the lower doc id.
+///
+/// Comparing the score alone would leave a tie to heap and arrival order, and
+/// partitions are searched concurrently, so arrival order is not stable run to
+/// run. Keying on the whole identity makes a bounded merge a prefix of the
+/// order the caller emits in, which is what `limit`/`offset` paging through a
+/// tie needs.
+///
+/// The prefix only reaches the caller where nothing above re-cuts the result on
+/// a different key. A single-column match over a fully indexed dataset is sorted
+/// by nothing above the leaf and so keeps it; a cross-column `MultiMatch`, and a
+/// match over a dataset with unindexed fragments, both re-cut and do not. The
+/// FTS planner's `fts_score_sort_exprs` in the `lance` crate carries the full
+/// account.
 impl Ord for ScoredPartitionDoc {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.score.cmp(&other.score)
+        self.score
+            .cmp(&other.score)
+            .then_with(|| {
+                other
+                    .document
+                    .partition_ordinal
+                    .cmp(&self.document.partition_ordinal)
+            })
+            .then_with(|| other.document.doc_id.cmp(&self.document.doc_id))
     }
 }
 
@@ -221,20 +247,47 @@ pub(super) fn address_read_concurrency(io_parallelism: usize, largest_read_bytes
     )
 }
 
+/// A [`ScoredDoc`] under the order its consumer emits in: higher score first,
+/// then the lower stored identifier. Greater compares better.
+///
+/// `ScoredDoc`'s own `Ord` compares the score alone, so a heap of them puts an
+/// arbitrary member of the worst score class at the root -- and a cut that
+/// peeks there compares the newcomer against a candidate that is not actually
+/// the one to beat. With `limit = 2` and equal-scoring keys arriving `1`, `100`,
+/// `2`, the root may be `1`, so `2` is rejected and `100` survives in its place.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct RankedScoredDoc(pub(super) ScoredDoc);
+
+impl Ord for RankedScoredDoc {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0
+            .score
+            .cmp(&other.0.score)
+            .then_with(|| other.0.row_id.cmp(&self.0.row_id))
+            .then_with(|| other.0.doc_index.cmp(&self.0.doc_index))
+    }
+}
+
+impl PartialOrd for RankedScoredDoc {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Admit `(key, score)` into a bounded best-`limit` heap keyed on
+/// [`RankedScoredDoc`]'s order.
 pub(super) fn push_scored_key(
-    candidates: &mut BinaryHeap<Reverse<ScoredDoc>>,
+    candidates: &mut BinaryHeap<Reverse<RankedScoredDoc>>,
     limit: usize,
     key: u64,
     score: f32,
 ) {
+    let document = RankedScoredDoc(ScoredDoc::new(key, score));
     if candidates.len() < limit {
-        candidates.push(Reverse(ScoredDoc::new(key, score)));
-    } else if candidates
-        .peek()
-        .is_some_and(|candidate| candidate.0.score.0 < score)
-    {
+        candidates.push(Reverse(document));
+    } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
         candidates.pop();
-        candidates.push(Reverse(ScoredDoc::new(key, score)));
+        candidates.push(Reverse(document));
     }
 }
 
@@ -244,14 +297,12 @@ pub(super) fn push_scored_partition_doc(
     document: PartitionDocId,
     score: f32,
 ) {
+    let document = ScoredPartitionDoc::new(document, score);
     if candidates.len() < limit {
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
-    } else if candidates
-        .peek()
-        .is_some_and(|candidate| candidate.0.score.0 < score)
-    {
+        candidates.push(Reverse(document));
+    } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
         candidates.pop();
-        candidates.push(Reverse(ScoredPartitionDoc::new(document, score)));
+        candidates.push(Reverse(document));
     }
 }
 

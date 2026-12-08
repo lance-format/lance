@@ -12,7 +12,7 @@ use std::{
 };
 
 use arrow_array::{RecordBatchIterator, RecordBatchReader};
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{DataType, Schema as ArrowSchema};
 use async_trait::async_trait;
 use byteorder::{ByteOrder, LittleEndian, ReadBytesExt};
 use bytes::{Bytes, BytesMut};
@@ -23,9 +23,9 @@ pub use lance_encoding::decoder::FilterExpression;
 use lance_encoding::{
     EncodingsIo,
     decoder::{
-        ColumnInfo, DecoderConfig, DecoderPlugins, PageEncoding, ReadBatchTask, RequestedRows,
-        ReusableStructuralScheduler, SchedulerDecoderConfig, StructuralPageSchedulerPool,
-        schedule_and_decode, schedule_and_decode_blocking,
+        ColumnInfo, DecoderConfig, DecoderPlugins, ListReadMode, PageEncoding, PageInfo,
+        ReadBatchTask, RequestedRows, ReusableStructuralScheduler, SchedulerDecoderConfig,
+        StructuralPageSchedulerPool, schedule_and_decode, schedule_and_decode_blocking,
     },
     encoder::EncodedBatch,
 };
@@ -38,6 +38,8 @@ use lance_core::{
     cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache},
     datatypes::{BLOB_V2_DESC_LANCE_FIELD, Field, Schema, first_decimal32_or_decimal64_field},
 };
+use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
+use lance_encoding::format::metadata::page_layout;
 use lance_encoding::format::pb as pbenc;
 use lance_encoding::format::pb21 as pbenc21;
 use lance_io::{
@@ -55,7 +57,9 @@ use crate::{
 };
 
 mod binary_slices;
+pub(crate) mod chunked_read;
 mod observed_tail;
+pub(crate) mod single_get;
 pub(crate) mod structural;
 
 /// Default chunk size for reading large pages (8MiB)
@@ -245,6 +249,8 @@ impl DeepSizeOf for CachedFileMetadata {
 #[derive(Debug, DeepSizeOf)]
 pub struct FileMetadataIndex {
     pub(crate) file_schema: Arc<Schema>,
+    /// Only a schema read from the file descriptor establishes the stored column layout.
+    pub(crate) has_stored_schema: bool,
     pub(crate) num_rows: u64,
     pub(crate) file_buffers: Vec<BufferDescriptor>,
     pub(crate) column_metadata_offsets: Arc<[(u64, u64)]>,
@@ -271,6 +277,55 @@ impl FileMetadataIndex {
     /// Returns the number of physical columns in the file.
     pub fn num_columns(&self) -> u32 {
         self.num_columns
+    }
+
+    /// Load decoded metadata for distinct physical columns in the requested order.
+    /// Each [`ColumnInfo::index`] remains the column's index in the file. Pass
+    /// the same `path` and `cache` used to open the projected reader to share
+    /// its per-column metadata cache.
+    pub async fn read_column_infos(
+        &self,
+        io: &dyn EncodingsIo,
+        path: &Path,
+        cache: &LanceCache,
+        column_indices: &[u32],
+    ) -> Result<Vec<Arc<ColumnInfo>>> {
+        self.validate_column_indices(column_indices)?;
+        let decode_column = versions::read_projection(self.version)?
+            .indexed_column_decoder()
+            .ok_or_else(|| {
+                Error::not_supported(format!(
+                    "Indexed column metadata is unavailable for file version {}",
+                    self.version
+                ))
+            })?;
+        let cache = cache.with_key_prefix(path.as_ref());
+        FileMetadataProvider::load_indexed_column_infos(
+            self,
+            io,
+            &cache,
+            column_indices,
+            decode_column,
+        )
+        .await
+    }
+
+    fn validate_column_indices(&self, column_indices: &[u32]) -> Result<()> {
+        let mut seen = BTreeSet::new();
+        for &index in column_indices {
+            if !seen.insert(index) {
+                return Err(Error::invalid_input(format!(
+                    "The projection specified the column index {index} more than once"
+                )));
+            }
+            if index >= self.num_columns {
+                return Err(Error::invalid_input(format!(
+                    "The projection specified the column index {index} but there are only {} columns in the file",
+                    self.num_columns
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -363,8 +418,8 @@ pub struct ReaderProjection {
     ///
     ///   In other words, this should be a DFS listing of the desired schema.
     ///
-    /// In Lance File Version 2.1 we only need ids for leaf fields.  Any structural
-    /// fields are completely transparent.
+    /// In Lance File Version 2.1 and later, ordinary structural fields are
+    /// transparent. Each leaf, Blob, or packed struct has one physical index.
     ///
     /// For example, if the goal is to load:
     ///
@@ -392,9 +447,18 @@ impl ReaderProjection {
     ///
     /// The caller must already have selected a file format that supports indexed
     /// metadata. This method only evaluates the projection shape and selectivity.
+    /// The reader verifies any opaque fields against the stored schema at open.
     pub fn prefers_indexed_metadata(&self, total_columns: usize) -> bool {
         FileMetadataProvider::projection_matches_indexed_metadata(self)
             && self.column_indices.len().saturating_mul(4) < total_columns
+    }
+
+    /// Whether the projection includes a blob or packed struct, whose stored
+    /// layout must be checked before using indexed metadata.
+    pub fn has_opaque_fields(&self) -> bool {
+        self.schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_packed_struct())
     }
 }
 
@@ -450,6 +514,10 @@ pub(crate) trait ReadProjection: Debug + Send + Sync {
         metadata_index: &FileMetadataIndex,
     ) -> Result<()>;
 
+    fn indexed_column_decoder(&self) -> Option<structural::DecodeColumn> {
+        None
+    }
+
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64>;
 
     async fn prepare(
@@ -473,6 +541,9 @@ struct CachedProjectionPlan {
     /// Pre-built reusable structural scheduler for v2.1+ structural/planar files.
     /// `None` for legacy v2.0 files.
     scheduler: Option<Arc<ReusableStructuralScheduler>>,
+    /// Precomputed exact-aligned single-page index for `O(cols * log(pages))`
+    /// single-GET range reads (`None` for nested/Blob/v2.0 projections).
+    single_get_index: Option<single_get::SingleGetIndex>,
 }
 
 #[derive(Debug, Clone)]
@@ -567,28 +638,6 @@ pub(crate) struct Footer {
 
 /// Size in bytes of the current-format file footer, excluding metadata tables.
 pub const FOOTER_LEN: usize = 40;
-
-// Count the V2.1 physical columns required to reconstruct a projected field.
-// This is the same DFS shape consumed by `ColumnInfoIter`: ordinary structural
-// nodes are transparent and leaves contribute columns. Indexed metadata loading
-// can therefore compact any ordinary structural projection into 0..N while
-// preserving this order.
-//
-// Blob and packed-struct fields remain unsupported by indexed projection. Their
-// opaque decode semantics are handled by the existing full-metadata reader.
-fn indexed_projection_column_count(field: &Field) -> Option<usize> {
-    if field.is_blob() || field.is_packed_struct() {
-        return None;
-    }
-
-    if field.children.is_empty() {
-        return Some(1);
-    }
-
-    field.children.iter().try_fold(0usize, |count, child| {
-        count.checked_add(indexed_projection_column_count(child)?)
-    })
-}
 
 // The reader combines a projection's columns into rectangular batches, so they
 // must all have the same length.  Returns that common length, or a descriptive
@@ -854,7 +903,7 @@ impl FileReader {
         let range = begin..file_size;
         let tail_bytes = match scheduler.try_submit_single_range_sync(&range) {
             Some(res) => res?,
-            None => scheduler.submit_single(range, 0).await?,
+            None => chunked_read::read_range_chunked_scheduler(scheduler, range, 0).await?,
         };
         scheduler.observe_file_tail(file_size, &tail_bytes);
         Ok((tail_bytes, file_size))
@@ -881,7 +930,7 @@ impl FileReader {
             let rel_end = (range.end - tail_offset) as usize;
             Ok(tail_bytes.slice(rel_start..rel_end))
         } else {
-            scheduler.submit_single(range, 0).await
+            chunked_read::read_range_chunked_scheduler(scheduler, range, 0).await
         }
     }
 
@@ -1122,7 +1171,9 @@ impl FileReader {
             let missing_range = start_pos..file_len - data.len() as u64;
             let missing_bytes = match scheduler.try_submit_single_range_sync(&missing_range) {
                 Some(res) => res?,
-                None => scheduler.submit_single(missing_range, 0).await?,
+                None => {
+                    chunked_read::read_range_chunked_scheduler(scheduler, missing_range, 0).await?
+                }
             };
             let mut combined = BytesMut::with_capacity(num_bytes_needed);
             // `extend` with a `Bytes` iterator copies one byte at a time.
@@ -1445,6 +1496,7 @@ impl FileReader {
         let tail_offset = file_len - tail_bytes.len() as u64;
         let (footer, file_version, gbo_table) =
             Self::read_current_footer(scheduler, &tail_bytes, file_len).await?;
+        let has_stored_schema = known_schema.is_none();
         let (file_schema, num_rows) = match known_schema {
             Some((file_schema, num_rows)) => {
                 // The caller's schema skips the file's descriptor, so apply the
@@ -1492,6 +1544,7 @@ impl FileReader {
 
         Ok(FileMetadataIndex {
             file_schema,
+            has_stored_schema,
             num_rows,
             file_buffers: gbo_table,
             column_metadata_offsets,
@@ -1867,6 +1920,7 @@ impl FileReader {
                 self.take_rows_blocking(indices, batch_size, projection, filter)
             }
             ReadBatchParams::Range(range) => {
+                verify_range_order(&params, range.start as u64, range.end as u64)?;
                 verify_bound(&params, range.end as u64, false)?;
                 self.read_range_blocking(
                     range.start as u64..range.end as u64,
@@ -1878,6 +1932,7 @@ impl FileReader {
             ReadBatchParams::Ranges(ranges) => {
                 let mut ranges_u64 = Vec::with_capacity(ranges.len());
                 for range in ranges.as_ref() {
+                    verify_range_order(&params, range.start, range.end)?;
                     verify_bound(&params, range.end, false)?;
                     ranges_u64.push(range.start..range.end);
                 }
@@ -1969,10 +2024,9 @@ impl FileMetadataProvider {
             .schema
             .fields
             .iter()
-            .try_fold(0usize, |count, field| {
-                count.checked_add(indexed_projection_column_count(field)?)
-            })
-            == Some(projection.column_indices.len())
+            .map(structural::physical_column_count)
+            .sum::<usize>()
+            == projection.column_indices.len()
     }
 
     pub(crate) fn validate_indexed_projection_structure(
@@ -1985,22 +2039,7 @@ impl FileMetadataProvider {
                     .to_string(),
             ));
         }
-        let mut column_indices_seen = BTreeSet::new();
-        for column_index in &projection.column_indices {
-            if !column_indices_seen.insert(*column_index) {
-                return Err(Error::invalid_input(format!(
-                    "The projection specified the column index {} more than once",
-                    column_index
-                )));
-            }
-            if *column_index >= metadata_index.num_columns {
-                return Err(Error::invalid_input(format!(
-                    "The projection specified the column index {} but there are only {} columns in the file",
-                    column_index, metadata_index.num_columns
-                )));
-            }
-        }
-        Ok(())
+        metadata_index.validate_column_indices(&projection.column_indices)
     }
 
     pub(crate) fn indexed_projection_error(
@@ -2008,7 +2047,7 @@ impl FileMetadataProvider {
         metadata_index: &FileMetadataIndex,
     ) -> Error {
         Error::not_supported(format!(
-            "lazy column metadata loading requires a V2.1+ ordinary structural projection without blob or packed-struct fields whose physical-column count matches the projection; got file version {:?}, {} schema fields, and {} column indices",
+            "lazy column metadata loading requires a V2.1+ structural projection whose physical-column count matches the projection; got file version {:?}, {} schema fields, and {} column indices",
             metadata_index.version,
             projection.schema.fields.len(),
             projection.column_indices.len()
@@ -2052,8 +2091,8 @@ impl FileMetadataProvider {
 
     pub(crate) async fn load_indexed_column_infos<F>(
         metadata_index: &FileMetadataIndex,
-        io: &Arc<dyn EncodingsIo>,
-        cache: &Arc<LanceCache>,
+        io: &dyn EncodingsIo,
+        cache: &LanceCache,
         column_indices: &[u32],
         decode_column: F,
     ) -> Result<Vec<Arc<ColumnInfo>>>
@@ -2120,6 +2159,57 @@ impl FileMetadataProvider {
     }
 }
 
+/// What reading some rows of a file loads, estimated from its metadata.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReadEstimate {
+    /// Bytes on disk.
+    pub bytes: u64,
+    /// Bytes the rows take once decoded. Fixed-width values take their width;
+    /// other pages count their bytes on disk.
+    pub decoded_bytes: u64,
+    /// The part of `bytes` whose decoded size the metadata does not give, such
+    /// as compressed or dictionary-encoded strings, counted at its size on
+    /// disk in `decoded_bytes`.
+    pub unknown_bytes: u64,
+}
+
+impl ReadEstimate {
+    /// The decoded bytes the metadata gives, without the unknown bytes'
+    /// placeholder.
+    pub fn known_decoded_bytes(&self) -> u64 {
+        self.decoded_bytes.saturating_sub(self.unknown_bytes)
+    }
+}
+
+impl std::ops::Add for ReadEstimate {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            decoded_bytes: self.decoded_bytes + other.decoded_bytes,
+            unknown_bytes: self.unknown_bytes + other.unknown_bytes,
+        }
+    }
+}
+
+impl std::iter::Sum for ReadEstimate {
+    fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
+        iter.fold(Self::default(), |sum, estimate| sum + estimate)
+    }
+}
+
+/// Rejects a range whose start is past its end. The decoder computes row counts as
+/// `end - start`, so a reversed range would underflow.
+fn verify_range_order(params: &ReadBatchParams, start: u64, end: u64) -> Result<()> {
+    if start > end {
+        return Err(Error::invalid_input(format!(
+            "cannot read {params:?}: reversed range {start}..{end}"
+        )));
+    }
+    Ok(())
+}
+
 fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<RequestedRows> {
     let verify_bound = |params: &ReadBatchParams, bound: u64, inclusive: bool| {
         if bound > read_len || (bound == read_len && inclusive) {
@@ -2146,6 +2236,7 @@ fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<R
             Ok(RequestedRows::Indices(indices))
         }
         ReadBatchParams::Range(range) => {
+            verify_range_order(params, range.start as u64, range.end as u64)?;
             verify_bound(params, range.end as u64, false)?;
             Ok(RequestedRows::Ranges(vec![
                 range.start as u64..range.end as u64,
@@ -2154,6 +2245,7 @@ fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<R
         ReadBatchParams::Ranges(ranges) => {
             let mut ranges_u64 = Vec::with_capacity(ranges.len());
             for range in ranges.as_ref() {
+                verify_range_order(params, range.start, range.end)?;
                 verify_bound(params, range.end, false)?;
                 ranges_u64.push(range.start..range.end);
             }
@@ -2178,6 +2270,60 @@ fn projections_match(a: &ReaderProjection, b: &ReaderProjection) -> bool {
 }
 
 impl DecodeEngine {
+    /// What reading `ranges` of `projection` loads. A page that a range covers
+    /// only in part is read only in part, so each overlapping page counts in
+    /// proportion to the rows read from it.
+    async fn estimate_read(
+        &self,
+        ranges: &[Range<u64>],
+        projection: &ReaderProjection,
+    ) -> Result<ReadEstimate> {
+        let (prepared, read_len) = self
+            .read_projection
+            .prepare(
+                &self.metadata_provider,
+                projection,
+                &self.scheduler,
+                &self.cache,
+            )
+            .await?;
+        let projection = &prepared.decoder_projection;
+        let mut leaves = Vec::new();
+        leaf_columns(
+            &projection.schema.fields,
+            &self.options.decoder_config.list_structure,
+            false,
+            Some(1.0),
+            &mut leaves,
+        );
+        // 2.0 files with nested fields do not have one column per leaf, so
+        // their columns get no per-leaf facts.
+        if leaves.len() != projection.column_indices.len() {
+            leaves.clear();
+        }
+        // With full metadata the prepared columns are every column of the file;
+        // the projection's column indices are the ones read.
+        let columns =
+            projection
+                .column_indices
+                .iter()
+                .enumerate()
+                .filter_map(|(position, index)| {
+                    let leaf = leaves.get(position);
+                    if leaf.is_some_and(|leaf| leaf.structure_only) {
+                        return None;
+                    }
+                    let row_width = leaf.and_then(|leaf| leaf.row_width);
+                    Some((prepared.column_infos.get(*index as usize)?, row_width))
+                });
+        Ok(estimate_read_in_ranges(
+            columns,
+            ranges,
+            read_len,
+            self.scheduler.coalesce_gap(),
+        ))
+    }
+
     pub(crate) fn try_new(
         scheduler: Arc<dyn EncodingsIo>,
         base_projection: ReaderProjection,
@@ -2248,6 +2394,16 @@ impl DecodeEngine {
                 prepared.decoder_projection.schema.as_ref(),
             )),
         };
+        let single_get_index = if output_schema.is_none() && scheduler.is_some() {
+            single_get::SingleGetIndex::try_build(
+                &prepared.decoder_projection.schema,
+                &prepared.column_infos,
+                &prepared.decoder_projection.column_indices,
+                read_len,
+            )
+        } else {
+            None
+        };
         Ok(Arc::new(CachedProjectionPlan {
             projection: original_projection,
             prepared,
@@ -2255,6 +2411,7 @@ impl DecodeEngine {
             output_schema,
             arrow_schema,
             scheduler,
+            single_get_index,
         }))
     }
 
@@ -2403,6 +2560,7 @@ impl DecodeEngine {
         batch_readahead: u32,
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
+        prefer_inline_decode: bool,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
         let plan = self.resolve_plan(projection, true).await?;
         if plan.output_schema.is_none()
@@ -2414,9 +2572,45 @@ impl DecodeEngine {
             } else {
                 filter
             };
+            // Exact single-page-per-column single-GET fast path: when every
+            // projected column has exactly one page matching a contiguous row
+            // range within max_iop_size and gap budget, fetch the whole span
+            // in one range GET and serve detached buffers from memory.
+            let io_for_decode: Arc<dyn EncodingsIo> = if single_get::single_get_range_enabled()
+                && effective_filter.is_noop()
+                && let Some(single_get_index) = &plan.single_get_index
+                && let RequestedRows::Ranges(ref ranges) = requested_rows
+                && ranges.len() == 1
+            {
+                let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
+                    .min(self.options.read_chunk_size)
+                    .min(single_get::SINGLE_GET_HARD_MAX_SPAN_BYTES);
+                if let Some(span) = single_get_index.plan_span(
+                    ranges[0].clone(),
+                    max_span,
+                    single_get::SINGLE_GET_MAX_WASTE_BYTES,
+                ) {
+                    let fetched = self.scheduler.submit_request(vec![span.clone()], 0).await?;
+                    let data = fetched.into_iter().next().ok_or_else(|| {
+                        Error::internal("single-GET range read returned no bytes".to_string())
+                    })?;
+                    Arc::new(single_get::SliceEncodingsIo::new(span.start, data))
+                } else {
+                    self.scheduler.clone()
+                }
+            } else {
+                self.scheduler.clone()
+            };
+            // The opt-in applies the existing inline scheduling check to the
+            // whole request. Each decode still uses the caller's batch size.
+            let direct_decode_rows = if prefer_inline_decode {
+                u32::try_from(requested_rows.num_rows()).unwrap_or(batch_size)
+            } else {
+                batch_size
+            };
             if scheduler.can_decode_direct(
                 &requested_rows,
-                batch_size,
+                direct_decode_rows,
                 self.options.batch_size_bytes,
             ) {
                 let batches = scheduler
@@ -2425,7 +2619,7 @@ impl DecodeEngine {
                         effective_filter,
                         batch_size,
                         self.options.batch_size_bytes,
-                        self.scheduler.clone(),
+                        io_for_decode,
                     )
                     .await?;
                 return Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -2439,7 +2633,7 @@ impl DecodeEngine {
                     effective_filter,
                     batch_size,
                     self.options.batch_size_bytes,
-                    self.scheduler.clone(),
+                    io_for_decode,
                 )
                 .await?;
             return Ok(tasks_to_record_batch_stream_with_schema(
@@ -2480,22 +2674,9 @@ impl DecodeEngine {
             return Ok(bytes.clone());
         }
 
-        let bytes = self
-            .scheduler
-            .submit_request(
-                vec![
-                    buffer_desc
-                        .checked_range(index as usize, self.metadata_provider.file_size())?,
-                ],
-                0,
-            )
-            .await?;
-        bytes.into_iter().next().ok_or_else(|| {
-            Error::internal(format!(
-                "global buffer read for index {} returned no bytes",
-                index
-            ))
-        })
+        let range =
+            buffer_desc.checked_range(index as usize, self.metadata_provider.file_size())?;
+        chunked_read::read_range_chunked_io(&self.scheduler, range, 0).await
     }
 
     async fn read_range(
@@ -2597,6 +2778,7 @@ impl DecodeEngine {
                 self.take_rows(indices, batch_size, prepared).await
             }
             ReadBatchParams::Range(range) => {
+                verify_range_order(&params, range.start as u64, range.end as u64)?;
                 verify_bound(&params, range.end as u64, false)?;
                 self.read_range(
                     range.start as u64..range.end as u64,
@@ -2609,6 +2791,7 @@ impl DecodeEngine {
             ReadBatchParams::Ranges(ranges) => {
                 let mut ranges_u64 = Vec::with_capacity(ranges.len());
                 for range in ranges.as_ref() {
+                    verify_range_order(&params, range.start, range.end)?;
                     verify_bound(&params, range.end, false)?;
                     ranges_u64.push(range.start..range.end);
                 }
@@ -2638,6 +2821,18 @@ impl ProjectedFileReader {
     pub fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {
             core: self.core.with_scheduler(scheduler),
+        }
+    }
+
+    /// Returns a clone of this reader whose I/O is additionally recorded into
+    /// `stats`, as [`FileReader::with_io_stats`] does.
+    pub fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Self {
+        match self.core.scheduler.with_io_stats(stats) {
+            Some(scheduler) => self.with_scheduler(scheduler),
+            None => self.clone(),
         }
     }
 
@@ -2837,6 +3032,17 @@ impl FileReader {
         }
     }
 
+    /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
+    /// loads.
+    pub async fn estimate_read(
+        &self,
+        ranges: &[Range<u64>],
+        projection: Option<ReaderProjection>,
+    ) -> Result<ReadEstimate> {
+        let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
+        self.core.estimate_read(ranges, &projection).await
+    }
+
     pub async fn read_tasks(
         &self,
         params: ReadBatchParams,
@@ -2867,6 +3073,30 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
+            false,
+        ))
+        .await
+    }
+
+    /// Prefer inline decode for a small structural read, even when it spans
+    /// multiple output batches. The regular batch limits and decoder options
+    /// still apply. Larger requests use the normal parallel decode path.
+    #[doc(hidden)]
+    pub async fn read_stream_projected_with_inline_decode(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        batch_readahead: u32,
+        projection: ReaderProjection,
+        filter: FilterExpression,
+    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        Box::pin(self.core.read_stream_for_projection(
+            params,
+            batch_size,
+            batch_readahead,
+            Some(projection),
+            filter,
+            true,
         ))
         .await
     }
@@ -2919,6 +3149,7 @@ impl FileReader {
             batch_readahead,
             None,
             filter,
+            false,
         ))
         .await
     }
@@ -3036,6 +3267,17 @@ impl ProjectedFileReader {
         self.core.metadata_provider.version()
     }
 
+    /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
+    /// loads.
+    pub async fn estimate_read(
+        &self,
+        ranges: &[Range<u64>],
+        projection: Option<ReaderProjection>,
+    ) -> Result<ReadEstimate> {
+        let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
+        self.core.estimate_read(ranges, &projection).await
+    }
+
     pub async fn read_tasks(
         &self,
         params: ReadBatchParams,
@@ -3044,13 +3286,233 @@ impl ProjectedFileReader {
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         Box::pin(async move {
-            let plan = self.core.resolve_plan(projection, false).await?;
+            let expand_blobs = matches!(
+                &self.core.metadata_provider,
+                FileMetadataProvider::Indexed(index) if index.has_stored_schema
+            );
+            let plan = self.core.resolve_plan(projection, expand_blobs).await?;
             self.core
                 .read_plan_tasks(&plan, params, batch_size, filter)
                 .await
         })
         .await
     }
+}
+
+/// What the estimate needs to know about one leaf column.
+#[derive(Clone, Copy)]
+struct LeafColumn {
+    /// Read for list structure only, so its values' pages are skipped.
+    structure_only: bool,
+    /// Decoded bytes per row, where the type fixes it.
+    row_width: Option<f64>,
+}
+
+/// Each leaf column of `fields`, in column order. The enclosing fields pass
+/// down whether they are read for list structure only, and how many values
+/// of `fields` each row holds, which fixed-size lists multiply and other
+/// lists leave unknown.
+fn leaf_columns(
+    fields: &[lance_core::datatypes::Field],
+    list_structure: &BTreeMap<i32, ListReadMode>,
+    structure_only: bool,
+    values_per_row: Option<f64>,
+    columns: &mut Vec<LeafColumn>,
+) {
+    for field in fields {
+        let data_type = field.data_type();
+        let structure_only = structure_only || list_structure.contains_key(&field.id);
+        if field.children.is_empty() || field.is_blob() || field.is_packed_struct() {
+            let width = (field.children.is_empty() && !field.is_blob())
+                .then(|| fixed_width(&data_type))
+                .flatten();
+            columns.push(LeafColumn {
+                structure_only,
+                row_width: values_per_row.zip(width).map(|(n, width)| n * width),
+            });
+        } else {
+            let values_per_row = match data_type {
+                DataType::FixedSizeList(_, size) => values_per_row.map(|n| n * size as f64),
+                DataType::Struct(_) => values_per_row,
+                _ => None,
+            };
+            leaf_columns(
+                &field.children,
+                list_structure,
+                structure_only,
+                values_per_row,
+                columns,
+            );
+        }
+    }
+}
+
+/// The decoded bytes of one value of `data_type`, if every value takes the same.
+fn fixed_width(data_type: &DataType) -> Option<f64> {
+    match data_type {
+        DataType::Boolean => Some(0.125),
+        DataType::FixedSizeBinary(width) => Some(*width as f64),
+        DataType::FixedSizeList(item, size) => {
+            fixed_width(item.data_type()).map(|width| width * *size as f64)
+        }
+        _ => data_type.primitive_width().map(|width| width as f64),
+    }
+}
+
+/// What reading `ranges` (sorted and disjoint) of `columns` loads, walking
+/// each column's pages and the ranges together.
+///
+/// A range loads the encoded units holding its rows: whole chunks of a
+/// mini-block page, after the page's chunk metadata, repetition index and
+/// dictionary; a proportional share of other pages. Parts at most
+/// `coalesce_gap` bytes apart are read together with the bytes between them.
+fn estimate_read_in_ranges<'a>(
+    columns: impl Iterator<Item = (&'a Arc<ColumnInfo>, Option<f64>)>,
+    ranges: &[Range<u64>],
+    num_rows: u64,
+    coalesce_gap: u64,
+) -> ReadEstimate {
+    debug_assert!(
+        ranges.windows(2).all(|pair| pair[0].end <= pair[1].start),
+        "ranges must be sorted and disjoint: {ranges:?}"
+    );
+    let mut bytes = 0.0;
+    let mut decoded_bytes = 0.0;
+    let mut unknown_bytes = 0.0;
+    for (column, row_width) in columns {
+        // Pages count their column's own values, such as a fixed-size list's
+        // items, so scale them to the file's rows; a page's starting row (its
+        // priority) is already in rows.
+        let column_rows: u64 = column.page_infos.iter().map(|page| page.num_rows).sum();
+        if column_rows == 0 || num_rows == 0 {
+            continue;
+        }
+        let values_per_row = column_rows as f64 / num_rows as f64;
+        // Older files leave the priority at zero, so fall back to counting rows
+        // from the first page.
+        let mut next_start = 0.0;
+        // The first range that may overlap the current page or a later one.
+        let mut first_range = 0;
+        for page in column.page_infos.iter() {
+            let page_rows = page.num_rows as f64 / values_per_row;
+            let start = if page.priority > 0 {
+                page.priority as f64
+            } else {
+                next_start
+            };
+            let end = start + page_rows;
+            next_start = end;
+            // Pages are in row order: none past the last range is read.
+            if ranges.last().is_none_or(|last| last.end as f64 <= start) {
+                break;
+            }
+            if page.num_rows == 0 {
+                continue;
+            }
+            while first_range < ranges.len() && ranges[first_range].end as f64 <= start {
+                first_range += 1;
+            }
+            let overlapping: Vec<(f64, f64)> = ranges[first_range..]
+                .iter()
+                .take_while(|range| (range.start as f64) < end)
+                .map(|range| ((range.start as f64).max(start), (range.end as f64).min(end)))
+                .filter(|(from, to)| from < to)
+                .collect();
+            if overlapping.is_empty() {
+                continue;
+            }
+            let page_bytes: u64 = page
+                .buffer_offsets_and_sizes
+                .iter()
+                .map(|(_, size)| size)
+                .sum();
+            let page_bytes = page_bytes as f64;
+            // The parts of the page the ranges load, in page byte offsets.
+            let (fixed, loaded): (f64, Vec<(f64, f64)>) = match mini_block_chunks(page) {
+                Some((num_chunks, data_bytes)) => {
+                    // Chunks are assumed to hold equal shares of the page's rows.
+                    let rows_per_chunk = page_rows / num_chunks as f64;
+                    let chunk_bytes = data_bytes as f64 / num_chunks as f64;
+                    let loaded = overlapping
+                        .iter()
+                        .map(|(from, to)| {
+                            let first = ((from - start) / rows_per_chunk).floor();
+                            let last = ((to - start) / rows_per_chunk)
+                                .ceil()
+                                .min(num_chunks as f64);
+                            (first * chunk_bytes, last * chunk_bytes)
+                        })
+                        .collect();
+                    (page_bytes - data_bytes as f64, loaded)
+                }
+                None => {
+                    let bytes_per_row = page_bytes / page_rows;
+                    let loaded = overlapping
+                        .iter()
+                        .map(|(from, to)| {
+                            ((from - start) * bytes_per_row, (to - start) * bytes_per_row)
+                        })
+                        .collect();
+                    (0.0, loaded)
+                }
+            };
+            let mut units = 0.0;
+            let mut loaded_end: Option<f64> = None;
+            for (from, to) in loaded {
+                let from = loaded_end.map_or(from, |end| from.max(end));
+                if to <= from {
+                    continue;
+                }
+                units += to - from;
+                // The bytes between two loaded parts are read too when the
+                // parts are close enough to be read together.
+                if let Some(end) = loaded_end
+                    && from - end <= coalesce_gap as f64
+                {
+                    units += from - end;
+                }
+                loaded_end = Some(to);
+            }
+            // The frozen 2.0 and unstable 2.3 encodings read more around a range
+            // than its rows; allow one coalescing gap per range for them.
+            if !matches!(page.encoding, PageEncoding::Structural(_)) {
+                units += (overlapping.len() as u64).saturating_mul(coalesce_gap) as f64;
+            }
+            let loaded = (fixed + units).min(page_bytes);
+            bytes += loaded;
+            let rows: f64 = overlapping.iter().map(|(from, to)| to - from).sum();
+            decoded_bytes += match row_width {
+                Some(row_width) => rows * row_width,
+                None => {
+                    unknown_bytes += loaded;
+                    loaded
+                }
+            };
+        }
+    }
+    ReadEstimate {
+        bytes: bytes.ceil() as u64,
+        decoded_bytes: decoded_bytes.ceil() as u64,
+        unknown_bytes: unknown_bytes.ceil() as u64,
+    }
+}
+
+/// The number of chunks of a mini-block page and the size of its chunk data,
+/// or `None` for other layouts.
+fn mini_block_chunks(page: &PageInfo) -> Option<(u64, u64)> {
+    let buffers = mini_block_buffers(page)?;
+    Some((buffers.num_chunks(), buffers.chunk_data.1))
+}
+
+/// A mini-block page's buffers, read as its scheduler reads them.
+fn mini_block_buffers(page: &PageInfo) -> Option<MiniBlockBuffers> {
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return None;
+    };
+    let Some(page_layout::Layout::MiniBlockLayout(mini_block)) = &layout.layout else {
+        return None;
+    };
+    MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mini_block).ok()
 }
 
 /// Inspects a page and returns a String describing the page's encoding
@@ -3220,7 +3682,7 @@ mod tests {
         UInt64Array,
         builder::{ListBuilder, StringBuilder},
         cast::AsArray,
-        types::{Float64Type, Int8Type, Int32Type, UInt8Type, UInt32Type, UInt64Type},
+        types::{Float32Type, Float64Type, Int8Type, Int32Type, UInt8Type, UInt32Type, UInt64Type},
     };
     use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
@@ -3256,7 +3718,7 @@ mod tests {
     use crate::reader::{
         EncodedBatchReaderExt, FileReader, FileReaderOptions, ProjectedFileReader, ReaderProjection,
     };
-    use crate::testing::{FsFixture, WrittenFile, test_cache, write_lance_file};
+    use crate::testing::{FsFixture, WrittenFile, open_lance_file, test_cache, write_lance_file};
     use crate::version::{ConcreteFileVersion, LanceFileVersion};
     use crate::versions;
     use crate::writer::{FileWriterOptions, PAGE_BUFFER_ALIGNMENT};
@@ -5144,6 +5606,254 @@ mod tests {
         write_lance_file(reader, fs, version, FileWriterOptions::default()).await
     }
 
+    /// A dictionary's stored bytes say nothing reliable about what its values
+    /// decode to: the dictionary can be compressed, and values repeat unevenly.
+    /// So a dictionary page's decoded size is left unknown, for the scan to
+    /// measure.
+    #[rstest]
+    #[tokio::test]
+    async fn test_estimate_read_leaves_dictionary_pages_unknown(
+        #[values(ConcreteFileVersion::V2_1, ConcreteFileVersion::V2_2)]
+        version: ConcreteFileVersion,
+    ) {
+        const ROWS: usize = 8192;
+        // 100 distinct compressible 512-byte strings.
+        let values: Vec<String> = (0..ROWS)
+            .map(|row| format!("{:03}", row % 100).repeat(171)[..512].to_string())
+            .collect();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "text",
+            DataType::Utf8,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))])
+            .unwrap();
+        let fs = FsFixture::default();
+        let data = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        write_lance_file(data, &fs, version, FileWriterOptions::default()).await;
+        let file_reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        assert!(
+            file_reader.metadata().column_infos[0]
+                .page_infos
+                .iter()
+                .any(|page| super::mini_block_buffers(page)
+                    .is_some_and(|buffers| buffers.dictionary.is_some())),
+            "{version:?}: the column is not dictionary encoded"
+        );
+        let estimate = file_reader
+            .estimate_read(&[0..ROWS as u64], None)
+            .await
+            .unwrap();
+        assert!(estimate.unknown_bytes > 0, "{version:?} {estimate:?}");
+        assert_eq!(
+            estimate.unknown_bytes, estimate.decoded_bytes,
+            "{version:?} {estimate:?}"
+        );
+    }
+
+    /// Fixed-width values decode to their width however they are stored, so
+    /// only the strings' decoded size is left unknown.
+    #[rstest]
+    #[tokio::test]
+    async fn test_estimate_read_knows_fixed_width_decoded_size(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        const ROWS: u64 = 4096;
+        let fs = FsFixture::default();
+        let data = gen_batch()
+            .col("constant", array::fill::<arrow_array::types::Int64Type>(7))
+            .col("vector", array::rand_vec::<Float32Type>(8.into()))
+            .col("flag", array::cycle::<Int8Type>(vec![0, 1]))
+            .col("digest", array::rand_fsb(16))
+            .col("text", array::rand_utf8(16.into(), false))
+            .into_reader_rows(RowCount::from(ROWS), BatchCount::from(1));
+        write_lance_file(data, &fs, version, FileWriterOptions::default()).await;
+        let file_reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        for rows in [0..ROWS, 100..1100] {
+            let estimate = file_reader
+                .estimate_read(std::slice::from_ref(&rows), None)
+                .await
+                .unwrap();
+            let fixed = (rows.end - rows.start) * (8 + 8 * 4 + 1 + 16);
+            assert_eq!(
+                estimate.decoded_bytes - estimate.unknown_bytes,
+                fixed,
+                "{version:?} {estimate:?}"
+            );
+            assert!(estimate.unknown_bytes > 0, "{version:?} {estimate:?}");
+        }
+    }
+
+    #[rstest]
+    #[tokio::test]
+    async fn test_estimate_read(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        const ROWS: u64 = 64 * 1024;
+        const BIG_BYTES_PER_ROW: u64 = 1024;
+        const DIMENSION: u32 = 128;
+        const POINTS_PER_ROW: u64 = 16;
+        let point = DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int64, true)]));
+        let points_type = DataType::FixedSizeList(
+            Arc::new(Field::new("item", point, true)),
+            POINTS_PER_ROW as i32,
+        );
+        let fs = FsFixture::default();
+        // Fixed-size lists of structs are written from 2.2 on.
+        let with_points = !matches!(
+            version,
+            ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1
+        );
+        let mut data = gen_batch()
+            .col("small", array::step::<Int32Type>())
+            .col(
+                "big",
+                array::rand_fixedbin(ByteCount::from(BIG_BYTES_PER_ROW), true),
+            )
+            .col("vector", array::rand_vec::<Float32Type>(DIMENSION.into()));
+        if with_points {
+            data = data.col("points", array::rand_type(&points_type)).col(
+                "images",
+                array::rand_list_any(array::rand_fixedbin(ByteCount::from(256), true), false),
+            );
+        }
+        let data = data.into_reader_rows(RowCount::from(ROWS / 16), BatchCount::from(16));
+        let written_file = write_lance_file(data, &fs, version, FileWriterOptions::default()).await;
+        let file_reader = open_lance_file(
+            &fs,
+            Arc::<DecoderPlugins>::default(),
+            FileReaderOptions::default(),
+        )
+        .await;
+        let field_id_mapping = written_file
+            .field_id_mapping
+            .iter()
+            .copied()
+            .collect::<BTreeMap<_, _>>();
+        let projection = |column: &str| {
+            versions::reader_projection_from_field_ids(
+                file_reader.metadata().version(),
+                &written_file.schema.project(&[column]).unwrap(),
+                &field_id_mapping,
+            )
+            .unwrap()
+        };
+        let estimate = |ranges: Vec<std::ops::Range<u64>>, column: &str| {
+            let projection = projection(column);
+            let file_reader = &file_reader;
+            async move {
+                file_reader
+                    .estimate_read(&ranges, Some(projection))
+                    .await
+                    .unwrap()
+                    .bytes
+            }
+        };
+
+        // Random binary does not compress, so the big column is its raw size.
+        let big = estimate(vec![0..ROWS], "big").await;
+        assert!(
+            (ROWS * BIG_BYTES_PER_ROW..ROWS * BIG_BYTES_PER_ROW * 11 / 10).contains(&big),
+            "{big}"
+        );
+        // A projection is charged only for its own columns.
+        let small = estimate(vec![0..ROWS], "small").await;
+        assert!(small < ROWS * 8, "{small}");
+        // Partly read pages count in proportion to the rows read.
+        let half = estimate(vec![0..ROWS / 4, ROWS / 2..ROWS * 3 / 4], "big").await;
+        assert!(half.abs_diff(big / 2) < big / 20, "{half} vs {big}");
+        // Vectors are estimated by row like any column.
+        let vector_bytes = ROWS * DIMENSION as u64 * 4;
+        let vector = estimate(vec![0..ROWS], "vector").await;
+        assert!(
+            (vector_bytes..vector_bytes * 11 / 10).contains(&vector),
+            "{vector}"
+        );
+        let half = estimate(vec![0..ROWS / 4, ROWS / 2..ROWS * 3 / 4], "vector").await;
+        assert!(
+            half.abs_diff(vector / 2) < vector / 20,
+            "{half} vs {vector}"
+        );
+        assert_eq!(estimate(vec![], "big").await, 0);
+        // Many scattered ranges cost what they cost one at a time.
+        let scattered: Vec<_> = (0..ROWS).step_by(97).map(|row| row..row + 13).collect();
+        let mut one_at_a_time = 0;
+        for range in &scattered {
+            one_at_a_time += estimate(vec![range.clone()], "big").await;
+        }
+        let together = estimate(scattered.clone(), "big").await;
+        assert!(
+            together.abs_diff(one_at_a_time) <= scattered.len() as u64,
+            "{together} vs {one_at_a_time}"
+        );
+        if !with_points {
+            return;
+        }
+        // A fixed-size list of structs stores its children per item.
+        let points_bytes = ROWS * POINTS_PER_ROW * 8;
+        let points = estimate(vec![0..ROWS], "points").await;
+        assert!(
+            (points_bytes..points_bytes * 13 / 10).contains(&points),
+            "{points}"
+        );
+        let half = estimate(vec![0..ROWS / 4, ROWS / 2..ROWS * 3 / 4], "points").await;
+        assert!(
+            half.abs_diff(points / 2) < points / 20,
+            "{half} vs {points}"
+        );
+
+        // A list read for its structure only skips its values' pages.
+        let images = estimate(vec![0..ROWS], "images").await;
+        let options = FileReaderOptions {
+            decoder_config: DecoderConfig {
+                list_structure: Arc::new(BTreeMap::from([(
+                    written_file.schema.field("images").unwrap().id,
+                    lance_encoding::decoder::ListReadMode::Length,
+                )])),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let structure_reader =
+            open_lance_file(&fs, Arc::<DecoderPlugins>::default(), options).await;
+        let structure = structure_reader
+            .estimate_read(&[0..ROWS], Some(projection("images")))
+            .await
+            .unwrap()
+            .bytes;
+        assert!(structure < images / 20, "{structure} vs {images}");
+        assert_eq!(
+            structure_reader
+                .estimate_read(&[0..ROWS], Some(projection("big")))
+                .await
+                .unwrap()
+                .bytes,
+            big
+        );
+    }
+
     async fn create_wide_direct_file(fs: &FsFixture, num_columns: usize) -> WrittenFile {
         let mut reader = gen_batch();
         for column_idx in 0..num_columns {
@@ -6261,6 +6971,159 @@ mod tests {
         assert_eq!(expected, collect_read_tasks(tasks, 16).await);
     }
 
+    #[rstest]
+    #[case::legacy_blob(ConcreteFileVersion::V2_1, true)]
+    #[case::blob_v2_2(ConcreteFileVersion::V2_2, true)]
+    #[case::blob_v2_3(ConcreteFileVersion::V2_3, true)]
+    #[case::packed_struct(ConcreteFileVersion::V2_3, false)]
+    #[tokio::test]
+    async fn test_lazy_reader_loads_only_selected_opaque_column_metadata(
+        #[case] version: ConcreteFileVersion,
+        #[case] is_blob: bool,
+    ) {
+        const TARGET_INDEX: usize = 37;
+        const NUM_COLUMNS: usize = 80;
+        let payloads = [Some(b"first".as_slice()), None, Some(b"second".as_slice())];
+        let (field, values): (Field, ArrayRef) = match (is_blob, version) {
+            (true, ConcreteFileVersion::V2_1) => (
+                Field::new("target", DataType::LargeBinary, true)
+                    .with_metadata(HashMap::from([(BLOB_META_KEY.to_string(), "true".into())])),
+                Arc::new(LargeBinaryArray::from(payloads.to_vec())),
+            ),
+            (true, _) => (
+                prepared_blob_field("target"),
+                Arc::new(prepared_blob_array(&payloads)),
+            ),
+            (false, _) => {
+                let fields = Fields::from(vec![
+                    Field::new("left", DataType::Int32, false),
+                    Field::new("right", DataType::Int32, false),
+                ]);
+                let packed = StructArray::new(
+                    fields.clone(),
+                    vec![
+                        Arc::new(Int32Array::from(vec![2, 5, 8])),
+                        Arc::new(Int32Array::from(vec![1, 3, 7])),
+                    ],
+                    None,
+                );
+                (
+                    Field::new("target", DataType::Struct(fields), false).with_metadata(
+                        HashMap::from([("lance-encoding:packed".into(), "true".into())]),
+                    ),
+                    Arc::new(packed),
+                )
+            }
+        };
+        let mut columns = (0..NUM_COLUMNS - 1)
+            .map(|column| Field::new(format!("c{column}"), DataType::Int32, false))
+            .collect::<Vec<_>>();
+        columns.insert(TARGET_INDEX, field);
+        let filler = Arc::new(Int32Array::from(vec![100, 101, 102])) as ArrayRef;
+        let mut arrays = vec![filler; NUM_COLUMNS - 1];
+        arrays.insert(TARGET_INDEX, values.clone());
+        let schema = Arc::new(ArrowSchema::new(columns));
+        let batch = RecordBatch::try_new(schema.clone(), arrays).unwrap();
+        let fs = FsFixture::default();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            version,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        // Read only the footer initially so the tail cannot satisfy a column read.
+        let file = fs.object_store.open(&fs.tmp_path).await.unwrap();
+        let scheduler = fs
+            .scheduler
+            .open_reader(file.into())
+            .with_block_size(0)
+            .with_metadata_read_size(super::FOOTER_LEN)
+            .unwrap();
+        fs.object_store.io_stats_incremental();
+        let index = Arc::new(FileReader::read_metadata_index(&scheduler).await.unwrap());
+        let mut projection =
+            versions::reader_projection_from_column_names(version, &index.file_schema, &["target"])
+                .unwrap();
+        assert_eq!(projection.column_indices, [TARGET_INDEX as u32]);
+        let field = &mut Arc::make_mut(&mut projection.schema).fields[0];
+        field.name = "output".into();
+        field.id = 0;
+
+        let io = Arc::new(crate::LanceEncodingsIo::new(scheduler));
+        let reader = ProjectedFileReader::try_open_with_metadata_index(
+            io.clone(),
+            (*fs.tmp_path).clone(),
+            Some(projection.clone()),
+            Arc::<DecoderPlugins>::default(),
+            index.clone(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let tasks = reader
+            .read_tasks(
+                ReadBatchParams::RangeFull,
+                1024,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches = collect_read_tasks(tasks, 1).await;
+        let batch = concat_batches(&batches[0].schema(), &batches).unwrap();
+        let actual = &batch["output"];
+        if is_blob && version != ConcreteFileVersion::V2_1 {
+            assert_descriptor(actual.as_struct(), &[Some(5), None, Some(6)], 1);
+        } else {
+            assert_eq!(actual.to_data(), values.to_data());
+        }
+        assert_eq!(batch.num_rows(), 3);
+
+        let (offset, length) = index.column_metadata_offsets[TARGET_INDEX];
+        let metadata_start = index.column_metadata_offsets[0].0;
+        let (last_offset, last_length) = index.column_metadata_offsets[NUM_COLUMNS - 1];
+        let stats = fs.object_store.io_stats_incremental();
+        let ranges = stats
+            .requests
+            .into_iter()
+            .filter_map(|request| request.range)
+            .filter(|range| range.start < last_offset + last_length && range.end > metadata_start)
+            .collect::<Vec<_>>();
+        assert_eq!(ranges, [offset..offset + length]);
+
+        if !is_blob {
+            for reorder in [false, true] {
+                let mut incomplete = projection.clone();
+                let children = &mut Arc::make_mut(&mut incomplete.schema).fields[0].children;
+                if reorder {
+                    children.swap(0, 1);
+                } else {
+                    children.truncate(1);
+                }
+                let error = ProjectedFileReader::try_open_with_metadata_index(
+                    io.clone(),
+                    (*fs.tmp_path).clone(),
+                    Some(incomplete),
+                    Arc::<DecoderPlugins>::default(),
+                    index.clone(),
+                    &test_cache(),
+                    FileReaderOptions::default(),
+                )
+                .await
+                .unwrap_err();
+                assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("stored layout of physical column 37")
+                );
+            }
+        }
+    }
+
     async fn assert_lazy_projection_matches_eager_and_reads_metadata_subset(
         fs: &FsFixture,
         projection: ReaderProjection,
@@ -6515,11 +7378,13 @@ mod tests {
         Arc::make_mut(&mut projection.schema).fields[0]
             .metadata
             .insert(metadata_key.to_string(), "true".to_string());
-        assert!(!projection.prefers_indexed_metadata(100));
+        // A matching count is only a prefilter. The file's column layout
+        // rejects the forged marker even when the projection claims one column.
+        assert!(projection.prefers_indexed_metadata(100));
 
         let err = ProjectedFileReader::try_open(
-            file_scheduler,
-            Some(projection),
+            file_scheduler.clone(),
+            Some(projection.clone()),
             Arc::<DecoderPlugins>::default(),
             &test_cache(),
             FileReaderOptions::default(),
@@ -6530,6 +7395,29 @@ mod tests {
             matches!(err, lance_core::Error::NotSupported { .. }),
             "expected NotSupported for {metadata_key}, got {err:?}"
         );
+        assert!(err.to_string().contains("stored layout of physical column"));
+
+        let index = projection.column_indices[0];
+        for (indices, message) in [
+            (vec![index, index], "more than once"),
+            (vec![u32::MAX], "columns in the file"),
+        ] {
+            let invalid = ReaderProjection {
+                schema: projection.schema.clone(),
+                column_indices: indices,
+            };
+            let error = ProjectedFileReader::try_open(
+                file_scheduler.clone(),
+                Some(invalid),
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 
     // The projection-length validation lives in `DecodeEngine`, shared by the
@@ -6924,6 +7812,63 @@ mod tests {
         let error = reader.try_prepare_binary_value(1, 3).await.unwrap_err();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
         assert!(error.to_string().contains("outside physical column"));
+    }
+
+    #[tokio::test]
+    async fn test_inline_projected_read_preserves_decode_batch_size() {
+        let fs = FsFixture::default();
+        let input = arrow_array::record_batch!(
+            ("value", Utf8, ["a", "bb", "ccc", "dddd", "e", "ff"]),
+            ("other", Int32, [0, 1, 2, 3, 4, 5])
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let projection = versions::reader_projection_from_column_names(
+            reader.version(),
+            reader.schema(),
+            &["value"],
+        )
+        .unwrap();
+        let mut batches = reader
+            .read_stream_projected_with_inline_decode(
+                ReadBatchParams::Ranges(vec![0..2, 3..6].into()),
+                2,
+                2,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let expected = input.project(&[0]).unwrap();
+        for batch in [
+            expected.slice(0, 2),
+            expected.slice(3, 2),
+            expected.slice(5, 1),
+        ] {
+            assert_eq!(batches.try_next().await.unwrap(), Some(batch));
+        }
+        assert!(batches.try_next().await.unwrap().is_none());
+        assert!(batches.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -7513,6 +8458,65 @@ mod tests {
     }
 
     #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[tokio::test]
+    async fn test_read_reversed_range(#[case] version: ConcreteFileVersion) {
+        let fs = FsFixture::default();
+        create_some_file(&fs, version).await;
+        let file_reader = Arc::new(
+            FileReader::try_open(
+                fs.scheduler
+                    .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        // Built as struct literals because clippy rejects a literal reversed range.
+        let reversed = std::ops::Range { start: 7, end: 3 };
+        for params in [
+            ReadBatchParams::Range(reversed.clone()),
+            ReadBatchParams::Ranges(Arc::new([0..2, reversed.start as u64..reversed.end as u64])),
+        ] {
+            let async_error = file_reader
+                .read_stream(params.clone(), 1024, 16, FilterExpression::no_filter())
+                .await
+                .map(drop)
+                .unwrap_err();
+            let file_reader = file_reader.clone();
+            let blocking_params = params.clone();
+            let blocking_error = tokio::task::spawn_blocking(move || {
+                file_reader
+                    .read_stream_projected_blocking(
+                        blocking_params,
+                        1024,
+                        None,
+                        FilterExpression::no_filter(),
+                    )
+                    .map(drop)
+                    .unwrap_err()
+            })
+            .await
+            .unwrap();
+            for error in [async_error, blocking_error] {
+                assert!(
+                    matches!(error, lance_core::Error::InvalidInput { .. }),
+                    "{params:?}: {error}"
+                );
+                assert!(error.to_string().contains("reversed range"), "{error}");
+            }
+        }
+    }
+
+    #[rstest]
     #[case::small_budget(1024 * 1024, false)]
     #[case::medium_budget(4 * 1024 * 1024, true)]
     #[case::large_budget(16 * 1024 * 1024, true)]
@@ -8084,7 +9088,7 @@ mod tests {
         #[case] field: &str,
         #[case] children: Vec<&str>,
         #[case] expected_sizes: [Option<u64>; 3],
-        #[values(false, true)] blocking: bool,
+        #[values("eager", "blocking", "indexed")] read_mode: &str,
     ) {
         let fs = FsFixture::default();
         write_blob_v2_raw_file(&fs, false, true).await;
@@ -8093,49 +9097,67 @@ mod tests {
             .open_file(&fs.tmp_path, &CachedFileSize::unknown())
             .await
             .unwrap();
-        let reader = FileReader::try_open(
-            scheduler,
-            None,
-            Arc::<DecoderPlugins>::default(),
-            &test_cache(),
-            FileReaderOptions::default(),
-        )
-        .await
-        .unwrap();
+        let file_schema = FileReader::read_schema(&scheduler).await.unwrap();
         let paths: Vec<_> = std::iter::once("id".to_owned())
             .chain(children.iter().map(|child| format!("{field}.{child}")))
             .collect();
         let projection = versions::reader_projection_from_column_names(
             ConcreteFileVersion::V2_2,
-            reader.schema(),
+            &file_schema,
             &paths.iter().map(String::as_str).collect::<Vec<_>>(),
         )
         .unwrap();
         let schema = Arc::new(ArrowSchema::from(projection.schema.as_ref()));
         let params = lance_io::ReadBatchParams::RangeFull;
-        let batches = if blocking {
-            tokio::task::spawn_blocking(move || {
-                reader
-                    .read_stream_projected_blocking(
-                        params,
-                        2,
-                        Some(projection),
-                        FilterExpression::no_filter(),
-                    )
-                    .unwrap()
-                    .collect::<ArrowResult<Vec<_>>>()
-                    .unwrap()
-            })
+        let batches = if read_mode == "indexed" {
+            let reader = ProjectedFileReader::try_open(
+                scheduler,
+                Some(projection),
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
             .await
-            .unwrap()
+            .unwrap();
+            let tasks = reader
+                .read_tasks(params, 2, None, FilterExpression::no_filter())
+                .await
+                .unwrap();
+            collect_read_tasks(tasks, 1).await
         } else {
-            reader
-                .read_stream_projected(params, 2, 1, projection, FilterExpression::no_filter())
+            let reader = FileReader::try_open(
+                scheduler,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            if read_mode == "blocking" {
+                tokio::task::spawn_blocking(move || {
+                    reader
+                        .read_stream_projected_blocking(
+                            params,
+                            2,
+                            Some(projection),
+                            FilterExpression::no_filter(),
+                        )
+                        .unwrap()
+                        .collect::<ArrowResult<Vec<_>>>()
+                        .unwrap()
+                })
                 .await
                 .unwrap()
-                .try_collect::<Vec<_>>()
-                .await
-                .unwrap()
+            } else {
+                reader
+                    .read_stream_projected(params, 2, 1, projection, FilterExpression::no_filter())
+                    .await
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            }
         };
         let batch = concat_batches(&schema, &batches).unwrap();
         assert_eq!(

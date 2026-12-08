@@ -945,6 +945,12 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// A successful commit returns the generation from the final-path write.
+    #[doc(hidden)]
+    fn returns_written_manifest_etag(&self) -> bool {
+        false
+    }
+
     /// Reject a write before the commit stages transaction or manifest files.
     /// A read-only handler can return its usual write error here.
     ///
@@ -2027,6 +2033,10 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
     fn is_manifest_write_once(&self) -> bool {
         true
     }

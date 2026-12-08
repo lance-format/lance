@@ -34,14 +34,49 @@ use nom::sequence::preceded;
 use nom::sequence::separated_pair;
 use nom::sequence::terminated;
 
+use crate::constants::MAX_JSON_PATH_DEPTH;
+use crate::constants::MAX_JSON_PATH_LOGICAL_OPERATORS;
 use crate::constants::UNICODE_LEN;
 use crate::error::Error;
 use crate::jsonpath::path::*;
 use crate::number::Number;
 use crate::util::parse_string;
 
+thread_local! {
+    /// The `&&` and `||` operators folded so far in the path being parsed.
+    static LOGICAL_OPERATORS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Parsing the input string to JSON Path.
 pub fn parse_json_path(input: &[u8]) -> Result<JsonPath<'_>, Error> {
+    // Reject parentheses nested deeper than `MAX_JSON_PATH_DEPTH` before
+    // parsing. Characters inside double-quoted string literals are ignored,
+    // and a backslash escapes the next byte both inside strings and in
+    // unquoted field names, as in the parser.
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &c in input {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'(' => {
+                depth += 1;
+                if depth > MAX_JSON_PATH_DEPTH {
+                    return Err(Error::InvalidJsonPath);
+                }
+            }
+            b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+
+    LOGICAL_OPERATORS.with(|operators| operators.set(0));
     match json_path(input) {
         Ok((rest, json_path)) => {
             if !rest.is_empty() {
@@ -156,23 +191,21 @@ pub fn string(input: &[u8]) -> IResult<&[u8], Cow<'_, str>> {
         }
     }
     // The loop stops at the closing quote or at the end of the input; only
-    // the first is a string, so the slice below never starts past the end.
+    // the first is a string, the empty one included.
     if i >= input.len() {
         return Err(nom::Err::Error(NomError::new(input, ErrorKind::Char)));
     }
-    if i > 1 {
-        if escapes == 0 {
-            if let Ok(s) = std::str::from_utf8(&input[1..i]) {
-                return Ok((&input[i + 1..], Cow::Borrowed(s)));
-            }
-        } else {
-            let data = &input[1..i];
-            let len = i - 1 - escapes;
-            let mut idx = 1;
-            let s = parse_string(data, len, &mut idx)
-                .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
-            return Ok((&input[i + 1..], Cow::Owned(s)));
+    if escapes == 0 {
+        if let Ok(s) = std::str::from_utf8(&input[1..i]) {
+            return Ok((&input[i + 1..], Cow::Borrowed(s)));
         }
+    } else {
+        let data = &input[1..i];
+        let len = i - 1 - escapes;
+        let mut idx = 1;
+        let s = parse_string(data, len, &mut idx)
+            .map_err(|_| nom::Err::Error(NomError::new(input, ErrorKind::Char)))?;
+        return Ok((&input[i + 1..], Cow::Owned(s)));
     }
     Err(nom::Err::Error(NomError::new(input, ErrorKind::Char)))
 }
@@ -546,41 +579,53 @@ fn exists_paths(input: &[u8]) -> IResult<&[u8], Vec<Path<'_>>> {
 }
 
 fn expr_and(input: &[u8], is_root_expr: bool) -> IResult<&[u8], Expr<'_>> {
-    map(
-        separated_list1(delimited(multispace0, tag("&&"), multispace0), |i| {
-            expr_atom(i, is_root_expr)
-        }),
-        |exprs| {
-            let mut expr = exprs[0].clone();
-            for right in exprs.iter().skip(1) {
-                expr = Expr::BinaryOp {
-                    op: BinaryOperator::And,
-                    left: Box::new(expr),
-                    right: Box::new(right.clone()),
-                };
-            }
-            expr
-        },
-    )
-    .parse(input)
+    let (rest, exprs) = separated_list1(delimited(multispace0, tag("&&"), multispace0), |i| {
+        expr_atom(i, is_root_expr)
+    })
+    .parse(input)?;
+    fold_logical_chain(rest, exprs, |left, right| Expr::BinaryOp {
+        op: BinaryOperator::And,
+        left,
+        right,
+    })
 }
 
 fn expr_or(input: &[u8], is_root_expr: bool) -> IResult<&[u8], Expr<'_>> {
-    map(
-        separated_list1(delimited(multispace0, tag("||"), multispace0), |i| {
-            expr_and(i, is_root_expr)
-        }),
-        |exprs| {
-            let mut expr = exprs[0].clone();
-            for right in exprs.iter().skip(1) {
-                expr = Expr::BinaryOp {
-                    op: BinaryOperator::Or,
-                    left: Box::new(expr),
-                    right: Box::new(right.clone()),
-                };
-            }
-            expr
-        },
-    )
-    .parse(input)
+    let (rest, exprs) = separated_list1(delimited(multispace0, tag("||"), multispace0), |i| {
+        expr_and(i, is_root_expr)
+    })
+    .parse(input)?;
+    fold_logical_chain(rest, exprs, |left, right| Expr::BinaryOp {
+        op: BinaryOperator::Or,
+        left,
+        right,
+    })
+}
+
+/// Folds the operands of a `&&` or `||` chain into a left-associative tree.
+/// The tree is one level deep per operator and dropping it recurses, so the
+/// operators of the whole path are counted here and a chain past the limit is
+/// cut off before the tree is built.
+fn fold_logical_chain<'a>(
+    rest: &'a [u8],
+    exprs: Vec<Expr<'a>>,
+    combine: impl Fn(Box<Expr<'a>>, Box<Expr<'a>>) -> Expr<'a>,
+) -> IResult<&'a [u8], Expr<'a>> {
+    let operators = LOGICAL_OPERATORS.with(|count| {
+        let total = count.get() + exprs.len() - 1;
+        count.set(total);
+        total
+    });
+    if operators > MAX_JSON_PATH_LOGICAL_OPERATORS {
+        return Err(nom::Err::Failure(NomError::new(rest, ErrorKind::TooLarge)));
+    }
+    // `separated_list1` yields at least one operand.
+    let mut exprs = exprs.into_iter();
+    let mut expr = exprs
+        .next()
+        .expect("separated_list1 yields at least one operand");
+    for right in exprs {
+        expr = combine(Box::new(expr), Box::new(right));
+    }
+    Ok((rest, expr))
 }
