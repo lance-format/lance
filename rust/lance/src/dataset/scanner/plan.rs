@@ -115,6 +115,23 @@ impl Scanner {
         }
     }
 
+    pub(super) fn get_raw_expr_filter(&self) -> Result<Option<Expr>> {
+        if let Some(filter) = &self.filter.expr_filter {
+            let filter_schema = self.filterable_schema()?;
+            let derived_columns = lance_datafusion::projection::raw_derived_columns(
+                &self.projection_plan,
+                &filter_schema,
+            );
+            Ok(Some(filter.to_datafusion_with_arrow_unoptimized(
+                self.dataset.schema(),
+                || Ok(filter_schema),
+                &derived_columns,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
     fn extra_columns(
         &self,
         fts_document_granularity: Option<DocumentGranularity>,
@@ -328,6 +345,11 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
+            if self.pagination.is_some() {
+                return Err(Error::invalid_input(
+                    "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+                ));
+            }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -537,7 +559,7 @@ impl Scanner {
             .into_schema()
     }
 
-    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+    pub(super) fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
         schema
             .resolve(column)?
             .into_iter()
@@ -669,7 +691,7 @@ impl Scanner {
         }
     }
 
-    fn validate_options(&self) -> Result<()> {
+    pub(super) fn validate_options(&self) -> Result<()> {
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
             && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
@@ -812,7 +834,7 @@ impl Scanner {
         (early_expr, Some(late_expr))
     }
 
-    async fn create_filter_plan(
+    pub(super) async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
         query_filter: Option<QueryFilter>,
@@ -1098,6 +1120,11 @@ impl Scanner {
         session: Option<&dyn Session>,
         native_execution: bool,
     ) -> Result<PlanWithDecline> {
+        if self.pagination.is_some() {
+            return Err(Error::invalid_input(
+                "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+            ));
+        }
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
