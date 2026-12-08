@@ -402,8 +402,6 @@ fn corrupt_key(message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use arrow_array::{
         BooleanArray, Date32Array, Date64Array, Float32Array, Float64Array, Int8Array, Int16Array,
         Int32Array, Int64Array, LargeBinaryArray, LargeStringArray, StringArray,
@@ -529,6 +527,7 @@ mod tests {
         mismatches
     }
 
+    // ci/check_arrow_row_goldens.py checks this table against the Arrow ordering fixture.
     #[rstest]
     #[case::boolean(column(
         ASC_NULLS_FIRST,
@@ -863,68 +862,6 @@ mod tests {
             );
         }
         assert!(mismatches[0].contains("expected 017ffffffd\n  actual   017ffffffe"));
-    }
-
-    /// The hex strings that each `#[case::name(..)]` of the rstest function
-    /// `function` in `source` expects, in order: the string literals of
-    /// lowercase hex digits that end a tuple or a `concat!`.
-    fn golden_hex(source: &str, function: &str) -> BTreeMap<String, Vec<String>> {
-        let end = source
-            .find(&format!("fn {function}("))
-            .unwrap_or_else(|| panic!("no fn {function}"));
-        let start = source[..end].rfind("#[rstest]").unwrap();
-        let text = source[start..end]
-            .split_whitespace()
-            .collect::<String>()
-            .replace("\",\"", "");
-        text.split("#[case::")
-            .skip(1)
-            .map(|case| {
-                let (name, body) = case.split_once('(').unwrap();
-                let hex = body
-                    .match_indices("\")")
-                    .filter_map(|(close, _)| {
-                        let open = body[..close].rfind('"')?;
-                        let literal = &body[open + 1..close];
-                        let ends_row =
-                            body[..open].ends_with(',') || body[..open].ends_with("concat!(");
-                        let is_hex = !literal.is_empty()
-                            && literal
-                                .bytes()
-                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-                        (ends_row && is_hex).then(|| literal.to_string())
-                    })
-                    .collect();
-                (name.to_string(), hex)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn goldens_match_the_arrow_ordering_fixture() {
-        let fixture = golden_hex(
-            include_str!("../../../../lance/tests/arrow_ordering.rs"),
-            "row_converter_bytes_match_baseline",
-        );
-        let here = golden_hex(
-            include_str!("arrow_row.rs"),
-            "golden_bytes_match_arrow_row_v1",
-        );
-        assert_eq!(here["utf8"].len(), 4, "{here:#?}");
-        assert_eq!(
-            here["utf8_desc_nulls_first"][3],
-            "fdcfcecdcccbcac9c800c7fffffffffffffffe"
-        );
-        assert_eq!(
-            here["composite_int32_asc_utf8_desc"],
-            ["017ffffffffd9e9dfffffffffffffd", "0000000000ff"]
-        );
-        assert_eq!(
-            here, fixture,
-            "the goldens here and in row_converter_bytes_match_baseline of \
-             rust/lance/tests/arrow_ordering.rs must name the same cases and hold the same \
-             bytes, because both pin arrow_row version 1 (btree.md, Encoding Stability)"
-        );
     }
 
     const OPTIONS: [SortOptions; 4] = [
