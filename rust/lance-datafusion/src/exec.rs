@@ -990,6 +990,80 @@ mod tests {
     }
 
     #[test]
+    fn test_register_filter_function_rejects_reserved_names() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+
+        for name in [
+            crate::planner::IS_VALID_FUNCTION,
+            crate::planner::CAST_LIST_F16_FUNCTION,
+        ] {
+            for variant in [name.to_string(), name.to_ascii_uppercase()] {
+                let err = crate::udf::register_filter_function(test_udf(&variant)).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("conflicts with a built-in function"),
+                    "{err}"
+                );
+            }
+        }
+
+        let aliased = datafusion::logical_expr::create_udf(
+            "test_filter_udf_reserved_name_alias",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["IS_VALID"]);
+        let err = crate::udf::register_filter_function(Arc::new(aliased)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_reserved_filter_names_match_planner_behavior() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new("s", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new(
+                "vec",
+                arrow_schema::DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new(
+                        "item",
+                        arrow_schema::DataType::Float32,
+                        true,
+                    )),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let planner = crate::planner::Planner::new(schema);
+
+        let expr = planner
+            .parse_expr(&format!("{}(s)", crate::planner::IS_VALID_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(expr, datafusion::logical_expr::Expr::IsNotNull(_)),
+            "{expr}"
+        );
+
+        let expr = planner
+            .parse_expr(&format!("{}(vec)", crate::planner::CAST_LIST_F16_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(
+                expr,
+                datafusion::logical_expr::Expr::ScalarFunction(ref call)
+                    if call.func.name() == crate::planner::CAST_LIST_F16_FUNCTION
+            ),
+            "{expr}"
+        );
+    }
+
+    #[test]
     fn test_session_context_cache_lru_eviction() {
         let _lock = CACHE_TEST_LOCK.lock().unwrap();
         let cache = get_session_cache();

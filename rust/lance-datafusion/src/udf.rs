@@ -38,6 +38,11 @@ struct RegisteredFunctions {
     names: HashSet<String>,
 }
 
+const RESERVED_FILTER_NAMES: [&str; 2] = [
+    crate::planner::IS_VALID_FUNCTION,
+    crate::planner::CAST_LIST_F16_FUNCTION,
+];
+
 static FILTER_FUNCTIONS: OnceLock<Mutex<RegisteredFunctions>> = OnceLock::new();
 static FILTER_FUNCTION_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -50,12 +55,19 @@ fn builtin_function_names() -> &'static HashSet<String> {
     NAMES.get_or_init(|| {
         let ctx = SessionContext::new();
         register_builtin_functions(&ctx);
-        ctx.state_ref()
+        let mut names: HashSet<String> = ctx
+            .state_ref()
             .read()
             .scalar_functions()
             .keys()
-            .cloned()
-            .collect()
+            .map(|name| name.to_ascii_lowercase())
+            .collect();
+        names.extend(
+            RESERVED_FILTER_NAMES
+                .iter()
+                .map(|name| name.to_ascii_lowercase()),
+        );
+        names
     })
 }
 
@@ -87,7 +99,7 @@ pub fn register_filter_function(func: Arc<ScalarUDF>) -> Result<()> {
         .collect::<Vec<_>>();
     let builtin_names = builtin_function_names();
     for name in &names {
-        if builtin_names.contains(*name) {
+        if builtin_names.contains(&name.to_ascii_lowercase()) {
             return Err(Error::invalid_input(format!(
                 "filter function '{name}' conflicts with a built-in function"
             )));
@@ -97,7 +109,7 @@ pub fn register_filter_function(func: Arc<ScalarUDF>) -> Result<()> {
         .lock()
         .map_err(|_| Error::internal("filter function registration lock poisoned"))?;
     for name in &names {
-        if registered.names.contains(*name) {
+        if registered.names.contains(&name.to_ascii_lowercase()) {
             return Err(Error::invalid_input(format!(
                 "filter function '{name}' is already registered"
             )));
@@ -105,7 +117,7 @@ pub fn register_filter_function(func: Arc<ScalarUDF>) -> Result<()> {
     }
     registered
         .names
-        .extend(names.iter().map(|name| (*name).to_string()));
+        .extend(names.iter().map(|name| name.to_ascii_lowercase()));
     registered.functions.push(func);
     FILTER_FUNCTION_GENERATION.fetch_add(1, Ordering::Release);
     Ok(())
