@@ -76,37 +76,87 @@ pub(super) fn raw_vector_batch(batch: &RecordBatch, column: &str) -> Result<Reco
     )?)
 }
 
-/// Limit the decoded values passed to serialization and assignment.
-///
-/// Oversized batches are sliced to stay within `budget`, while consecutive tiny
-/// batches (such as single-row constrained multivector scans) are coalesced up
-/// to `budget` so downstream spill range tables stay bounded by `O(bytes / budget)`
-/// rather than `O(rows)`.
+/// Limit the decoded values passed to serialization and assignment. Slices can
+/// still retain the caller's original buffers until its batch is exhausted.
 pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -> BatchStream {
+    let column = column.to_owned();
+    input
+        .map(move |batch| {
+            let batch = raw_vector_batch(&batch?, &column)?;
+            bound_raw_batch(batch, &column, budget)
+                .map(|batches| stream::iter(batches.into_iter().map(Ok)))
+        })
+        .try_flatten()
+        .boxed()
+}
+
+/// Coalesce consecutive small batches (such as single-row constrained
+/// multivector scans) up to `budget` before writing a replay spill so the spill
+/// range table stays bounded by `O(bytes / budget)` rather than `O(rows)`.
+/// Batches already at least `budget / 2` pass through without copying.
+pub(super) fn coalesce_raw_input(input: BatchStream, column: &str, budget: usize) -> BatchStream {
     struct CoalescingRawInput {
         input: BatchStream,
         column: String,
         budget: usize,
         ready: VecDeque<RecordBatch>,
-        pending: Vec<RecordBatch>,
+        compacted: Vec<RecordBatch>,
+        compacted_retained: usize,
+        small: Vec<RecordBatch>,
+        small_retained: usize,
         pending_bytes: usize,
-        pending_retained_bytes: usize,
         exhausted: bool,
     }
 
     impl CoalescingRawInput {
+        fn has_pending(&self) -> bool {
+            !self.compacted.is_empty() || !self.small.is_empty()
+        }
+
+        fn pending_schema(&self) -> Option<arrow_schema::SchemaRef> {
+            self.compacted
+                .first()
+                .or_else(|| self.small.first())
+                .map(RecordBatch::schema)
+        }
+
+        fn compact_small(&mut self) -> Result<()> {
+            if self.small.is_empty() {
+                return Ok(());
+            }
+            let chunk = if self.small.len() == 1 {
+                self.small.pop().unwrap()
+            } else {
+                let schema = self.small[0].schema();
+                let combined = arrow::compute::concat_batches(&schema, &self.small)?;
+                self.small.clear();
+                combined
+            };
+            self.small_retained = 0;
+            self.compacted_retained = self
+                .compacted_retained
+                .saturating_add(chunk.get_array_memory_size());
+            self.compacted.push(chunk);
+            Ok(())
+        }
+
         fn flush_pending(&mut self) -> Result<Option<RecordBatch>> {
-            if self.pending.is_empty() {
+            if !self.has_pending() {
                 return Ok(None);
             }
             self.pending_bytes = 0;
-            self.pending_retained_bytes = 0;
-            if self.pending.len() == 1 {
-                return Ok(self.pending.pop());
+            self.compacted_retained = 0;
+            self.small_retained = 0;
+            let total = self.compacted.len() + self.small.len();
+            if total == 1 {
+                return Ok(self.compacted.pop().or_else(|| self.small.pop()));
             }
-            let schema = self.pending[0].schema();
-            let combined = arrow::compute::concat_batches(&schema, &self.pending)?;
-            self.pending.clear();
+            let schema = self
+                .pending_schema()
+                .ok_or_else(|| Error::internal("missing schema for pending replay batches"))?;
+            self.compacted.append(&mut self.small);
+            let combined = arrow::compute::concat_batches(&schema, &self.compacted)?;
+            self.compacted.clear();
             Ok(Some(combined))
         }
 
@@ -116,22 +166,22 @@ pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -
             }
             let piece_bytes = raw_batch_logical_bytes(&piece, &self.column)?;
             let passthrough_threshold = (self.budget / 2).max(1);
-            if self.pending.is_empty() && piece_bytes >= passthrough_threshold {
+            if !self.has_pending() && piece_bytes >= passthrough_threshold {
                 self.ready.push_back(piece);
                 return Ok(());
             }
-            if !self.pending.is_empty()
+            if self.has_pending()
                 && (self.pending_bytes.saturating_add(piece_bytes) > self.budget
-                    || self.pending[0].schema() != piece.schema())
+                    || self.pending_schema().as_ref() != Some(&piece.schema()))
                 && let Some(flushed) = self.flush_pending()?
             {
                 self.ready.push_back(flushed);
             }
-            if self.pending.is_empty() && piece_bytes >= passthrough_threshold {
+            if !self.has_pending() && piece_bytes >= passthrough_threshold {
                 self.ready.push_back(piece);
                 return Ok(());
             }
-            // Avoid pinning large parent buffers across buffered small slices.
+            // Avoid pinning oversized parent buffers across buffered small slices.
             let piece =
                 if piece.get_array_memory_size() > piece_bytes.saturating_mul(2).max(16 * 1024) {
                     arrow::compute::concat_batches(&piece.schema(), &[piece])?
@@ -139,17 +189,16 @@ pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -
                     piece
                 };
             let retained_bytes = piece.get_array_memory_size().max(piece_bytes);
-            if !self.pending.is_empty()
-                && self.pending_retained_bytes.saturating_add(retained_bytes) > self.budget
-                && let Some(flushed) = self.flush_pending()?
-            {
-                self.ready.push_back(flushed);
-            }
             self.pending_bytes = self.pending_bytes.saturating_add(piece_bytes);
-            self.pending_retained_bytes =
-                self.pending_retained_bytes.saturating_add(retained_bytes);
-            self.pending.push(piece);
-            if (self.pending_bytes >= self.budget || self.pending_retained_bytes >= self.budget)
+            self.small_retained = self.small_retained.saturating_add(retained_bytes);
+            self.small.push(piece);
+
+            let small_compact_threshold = (self.budget / 2).max(1);
+            if self.small.len() >= 2 && self.small_retained >= small_compact_threshold {
+                self.compact_small()?;
+            }
+            if (self.pending_bytes >= self.budget
+                || self.compacted_retained.saturating_add(self.small_retained) >= self.budget)
                 && let Some(flushed) = self.flush_pending()?
             {
                 self.ready.push_back(flushed);
@@ -163,9 +212,11 @@ pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -
         column: column.to_owned(),
         budget: budget.max(1),
         ready: VecDeque::new(),
-        pending: Vec::new(),
+        compacted: Vec::new(),
+        compacted_retained: 0,
+        small: Vec::new(),
+        small_retained: 0,
         pending_bytes: 0,
-        pending_retained_bytes: 0,
         exhausted: false,
     };
 
@@ -182,10 +233,7 @@ pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -
             }
             match state.input.try_next().await? {
                 Some(batch) => {
-                    let raw = raw_vector_batch(&batch, &state.column)?;
-                    for piece in bound_raw_batch(raw, &state.column, state.budget)? {
-                        state.push_piece(piece)?;
-                    }
+                    state.push_piece(batch)?;
                 }
                 None => {
                     state.exhausted = true;
@@ -329,11 +377,12 @@ impl RawVectorSource {
                             fragments.as_deref(),
                         )
                         .await?;
-                        RecordingInput::new(bound_raw_input(
-                            input,
+                        let budget = super::constrained_vector_batch_bytes()
+                            .unwrap_or(RAW_VECTOR_FETCH_BYTES);
+                        RecordingInput::new(coalesce_raw_input(
+                            bound_raw_input(input, column, budget),
                             column,
-                            super::constrained_vector_batch_bytes()
-                                .unwrap_or(RAW_VECTOR_FETCH_BYTES),
+                            budget,
                         ))
                         .finish(dataset.session().spill_store())
                         .await
@@ -936,10 +985,11 @@ mod tests {
         }
 
         let store = LocalSpillStore::new()?;
-        let replay = RecordingInput::new(bound_raw_input(
-            stream::iter(single_row_batches).boxed(),
+        let budget = 8 * 1024;
+        let replay = RecordingInput::new(coalesce_raw_input(
+            bound_raw_input(stream::iter(single_row_batches).boxed(), "vec", budget),
             "vec",
-            8 * 1024,
+            budget,
         ))
         .finish(&store)
         .await?;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::input::{RawVectorSource, RecordingInput, bound_raw_input};
+use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input};
 use super::ivf_update::IvfUpdate;
 use super::*;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
@@ -302,10 +302,11 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
         let VectorInput::Stream(stream) = std::mem::replace(input, VectorInput::Consumed) else {
             return Err(Error::internal("IVF stream input changed before recording"));
         };
-        *input = VectorInput::Recording(Box::new(RecordingInput::new(bound_raw_input(
-            stream,
+        let budget = constrained_vector_batch_bytes().unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        *input = VectorInput::Recording(Box::new(RecordingInput::new(coalesce_raw_input(
+            bound_raw_input(stream, &options.column, budget),
             &options.column,
-            constrained_vector_batch_bytes().unwrap_or(RAW_VECTOR_FETCH_BYTES),
+            budget,
         ))));
     }
     let source = match input {
