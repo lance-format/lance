@@ -766,7 +766,7 @@ async fn check_staged_coverage_record(
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let location = directory.join(STAGED_COVERAGE_FILE);
+    let location = directory.clone().join(STAGED_COVERAGE_FILE);
     let result = match store.inner.get(&location).await {
         Ok(result) => result,
         Err(object_store::Error::NotFound { .. }) => return Ok(empty),
