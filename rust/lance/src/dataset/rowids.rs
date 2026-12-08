@@ -24,7 +24,7 @@ use lance_table::{
         RowIdIndex, RowIdSequence, read_row_ids, segment::U64Segment, version::SpilledRowLineage,
     },
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub use lance_table_runtime::rowids::RowVersionKind;
 pub(crate) use spill::place_carried_row_lineage;
@@ -262,55 +262,166 @@ fn translate_loaded_fragment_into(
             if live.is_empty() {
                 return Ok(());
             }
-            let seq_len = sequence.len();
-            if let Some(max_off) = live.max()
-                && u64::from(max_off) >= seq_len
-            {
-                let first_oob = live.range((seq_len as u32)..).next().unwrap_or(max_off);
-                return Err(Error::internal(format!(
-                    "fragment_id={fragment_id} row-id sequence has no entry at \
-                     physical_offset={first_oob} (sequence len={seq_len})"
-                )));
+            let min_off = u64::from(live.min().expect("live is non-empty"));
+            let max_off = u64::from(live.max().expect("live is non-empty"));
+            let segments = sequence.segments();
+
+            // Sparse selection fast path: avoid serializing `live` into
+            // `PortableRoaring` or iterating non-overlapping segments when only
+            // a few offsets are selected (or far fewer offsets than segments).
+            // OOB validation is folded into this single pass so trailing
+            // segments (and their `RangeWithBitmap::len()` popcounts) are never
+            // scanned when all selected offsets fall in earlier segments.
+            if live.len() <= 256 || live.len().saturating_mul(4) < segments.len() as u64 {
+                let mut seg_idx = 0usize;
+                let mut seg_start = 0u64;
+                // Cache `seg_end` per segment so `U64Segment::len()` (which runs
+                // `bitmap.count_zeros()` on `RangeWithBitmap`) is called at most
+                // once per visited segment rather than once per selected offset.
+                let mut seg_end = segments.first().map_or(0, |s| s.len() as u64);
+                let mut cursor: Option<(usize, lance_table::rowids::segment::SegmentCursor<'_>)> =
+                    None;
+                for phys_off in live.iter() {
+                    let off_u64 = u64::from(phys_off);
+                    while seg_idx < segments.len() && off_u64 >= seg_end {
+                        seg_start = seg_end;
+                        seg_idx += 1;
+                        if let Some(next_seg) = segments.get(seg_idx) {
+                            seg_end += next_seg.len() as u64;
+                        }
+                    }
+                    let segment = segments.get(seg_idx).ok_or_else(|| {
+                        Error::internal(format!(
+                            "fragment_id={fragment_id} row-id sequence has no entry at \
+                             physical_offset={phys_off} (sequence len={seg_end})"
+                        ))
+                    })?;
+                    let local_idx = (off_u64 - seg_start) as usize;
+                    let id = match segment {
+                        U64Segment::Range(range) => range.start + (off_u64 - seg_start),
+                        U64Segment::Ranges { range, runs } => {
+                            let rel = u32::try_from(local_idx)
+                                .ok()
+                                .and_then(|pos| runs.offset_at(pos))
+                                .ok_or_else(|| {
+                                    Error::internal(format!(
+                                        "fragment_id={fragment_id} row-id sequence has no entry at \
+                                         physical_offset={phys_off} (sequence len={})",
+                                        sequence.len()
+                                    ))
+                                })?;
+                            range.start + u64::from(rel)
+                        }
+                        other => {
+                            let seg_cursor = match &mut cursor {
+                                Some((cached_idx, c)) if *cached_idx == seg_idx => c,
+                                slot => &mut slot.insert((seg_idx, other.cursor())).1,
+                            };
+                            seg_cursor.get(local_idx).ok_or_else(|| {
+                                Error::internal(format!(
+                                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                                     physical_offset={phys_off} (sequence len={})",
+                                    sequence.len()
+                                ))
+                            })?
+                        }
+                    };
+                    builder.push_id(id);
+                }
+                return Ok(());
             }
 
-            // Serialize `live` at most once per fragment, lazily only when
-            // the sequence contains at least one `U64Segment::Range`.
-            let has_range = sequence
-                .segments()
+            // Serialize `live` at most once per fragment before the segment pass,
+            // only when at least one segment can use `add_shifted_portable_from`
+            // (`Range` or `Ranges`). Checking the enum discriminant alone avoids
+            // scanning `RangeWithBitmap::len()` more than once per segment.
+            let needs_portable = segments
                 .iter()
-                .any(|segment| matches!(segment, U64Segment::Range(_)));
-            let portable =
-                has_range.then(|| bitmap_builder::PortableRoaring::parse(live.as_ref(), scratch));
+                .any(|s| matches!(s, U64Segment::Range(_) | U64Segment::Ranges { .. }));
+            let portable = needs_portable
+                .then(|| bitmap_builder::PortableRoaring::parse(live.as_ref(), scratch));
             let mut seg_start: u64 = 0;
+            let mut container_cursor: usize = 0;
 
-            for segment in sequence.segments() {
+            for segment in segments {
+                if seg_start > max_off {
+                    break;
+                }
                 let seg_len = segment.len() as u64;
                 if seg_len == 0 {
                     continue;
                 }
                 let seg_end = seg_start + seg_len;
+                if seg_end <= min_off {
+                    seg_start = seg_end;
+                    continue;
+                }
                 match segment {
                     U64Segment::Range(range) => {
-                        if let Some(portable) = portable.as_ref() {
-                            builder.add_shifted_portable(
-                                portable,
+                        if let Some(portable_ref) = portable.as_ref() {
+                            builder.add_shifted_portable_from(
+                                portable_ref,
                                 live.as_ref(),
                                 seg_start,
                                 seg_end,
                                 range.start,
+                                &mut container_cursor,
                             );
+                        }
+                    }
+                    U64Segment::Ranges { range, runs } => {
+                        let lo_u32 = seg_start as u32;
+                        let hi_u32 = (seg_end - 1).min(max_off) as u32;
+                        let live_in_seg = live.range_cardinality(lo_u32..=hi_u32);
+                        if live_in_seg == 0 {
+                            // No selected offsets fall in this segment.
+                        } else if live_in_seg <= runs.num_runs() as u64 || portable.is_none() {
+                            for phys_off in live.range(lo_u32..=hi_u32) {
+                                let local_pos = (u64::from(phys_off) - seg_start) as u32;
+                                let rel = runs.offset_at(local_pos).ok_or_else(|| {
+                                    Error::internal(format!(
+                                        "fragment_id={fragment_id} row-id sequence has no entry at \
+                                         physical_offset={phys_off} (sequence len={})",
+                                        sequence.len()
+                                    ))
+                                })?;
+                                builder.push_id(range.start + u64::from(rel));
+                            }
+                        } else if let Some(portable_ref) = portable.as_ref() {
+                            let mut run_pos = seg_start;
+                            for present in runs.present_ranges() {
+                                let run_len = u64::from(present.end - present.start);
+                                let run_end = run_pos + run_len;
+                                if run_end <= min_off {
+                                    run_pos = run_end;
+                                    continue;
+                                }
+                                if run_pos > max_off {
+                                    break;
+                                }
+                                builder.add_shifted_portable_from(
+                                    portable_ref,
+                                    live.as_ref(),
+                                    run_pos,
+                                    run_end,
+                                    range.start + u64::from(present.start),
+                                    &mut container_cursor,
+                                );
+                                run_pos = run_end;
+                            }
                         }
                     }
                     other => {
                         let lo_u32 = seg_start as u32;
-                        let hi_u32 = (seg_end - 1) as u32;
+                        let hi_u32 = (seg_end - 1).min(max_off) as u32;
                         let mut cursor = other.cursor();
                         for phys_off in live.range(lo_u32..=hi_u32) {
                             let local_idx = (u64::from(phys_off) - seg_start) as usize;
                             let id = cursor.get(local_idx).ok_or_else(|| {
                                 Error::internal(format!(
                                     "fragment_id={fragment_id} row-id sequence has no entry at \
-                                     physical_offset={phys_off} (sequence len={seq_len})"
+                                     physical_offset={phys_off} (sequence len={})",
+                                    sequence.len()
                                 ))
                             })?;
                             builder.push_id(id);
@@ -318,6 +429,19 @@ fn translate_loaded_fragment_into(
                     }
                 }
                 seg_start = seg_end;
+            }
+            // If the loop completed without breaking on `seg_start > max_off`,
+            // `seg_start` is the exact total sequence length. Report the first
+            // out-of-bounds live offset with the exact sequence length.
+            if max_off >= seg_start {
+                let first_oob = live
+                    .range((seg_start as u32)..)
+                    .next()
+                    .unwrap_or(max_off as u32);
+                return Err(Error::internal(format!(
+                    "fragment_id={fragment_id} row-id sequence has no entry at \
+                     physical_offset={first_oob} (sequence len={seg_start})"
+                )));
             }
         }
     }
@@ -610,26 +734,67 @@ pub async fn row_addrs_to_row_ids(
         return Ok(addrs);
     }
 
-    let mut positions_by_fragment: std::collections::HashMap<u32, Vec<usize>> =
+    let mut entries_by_fragment: std::collections::HashMap<u32, Vec<(u32, usize)>> =
         std::collections::HashMap::new();
     for (position, addr) in addrs.iter().enumerate() {
         if let Some(addr) = addr {
-            positions_by_fragment
-                .entry(RowAddress::from(*addr).fragment_id())
+            let row_addr = RowAddress::from(*addr);
+            entries_by_fragment
+                .entry(row_addr.fragment_id())
                 .or_default()
-                .push(position);
+                .push((row_addr.row_offset(), position));
         }
     }
 
     let mut ids: Vec<Option<u64>> = vec![None; addrs.len()];
-    for (fragment_id, positions) in positions_by_fragment {
+    for (fragment_id, mut entries) in entries_by_fragment {
         let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
             continue;
         };
         let sequence = load_row_id_sequence(dataset, fragment.metadata()).await?;
-        for position in positions {
-            let offset = RowAddress::from(addrs[position].expect("grouped from Some")).row_offset();
-            ids[position] = sequence.get(offset as usize);
+        entries.sort_unstable_by_key(|&(offset, _)| offset);
+        let segments = sequence.segments();
+        let mut seg_idx = 0usize;
+        let mut seg_start = 0u64;
+        // Cache `seg_end` per segment so `U64Segment::len()` (which runs
+        // `bitmap.count_zeros()` on `RangeWithBitmap`) is called at most once
+        // per segment across the entire sorted pass.
+        let mut seg_end = segments.first().map_or(0, |s| s.len() as u64);
+        let mut cursor: Option<(usize, lance_table::rowids::segment::SegmentCursor<'_>)> = None;
+        let mut last_resolved: Option<(u32, Option<u64>)> = None;
+        for (offset, position) in entries {
+            if let Some((last_off, last_id)) = last_resolved
+                && last_off == offset
+            {
+                ids[position] = last_id;
+                continue;
+            }
+            let off_u64 = u64::from(offset);
+            while seg_idx < segments.len() && off_u64 >= seg_end {
+                seg_start = seg_end;
+                seg_idx += 1;
+                if let Some(next_seg) = segments.get(seg_idx) {
+                    seg_end += next_seg.len() as u64;
+                }
+            }
+            let resolved = match segments.get(seg_idx) {
+                None => None,
+                Some(U64Segment::Range(range)) => Some(range.start + (off_u64 - seg_start)),
+                Some(U64Segment::Ranges { range, runs }) => u32::try_from(off_u64 - seg_start)
+                    .ok()
+                    .and_then(|pos| runs.offset_at(pos))
+                    .map(|rel| range.start + u64::from(rel)),
+                Some(other) => {
+                    let local_idx = (off_u64 - seg_start) as usize;
+                    let seg_cursor = match &mut cursor {
+                        Some((cached_idx, c)) if *cached_idx == seg_idx => c,
+                        slot => &mut slot.insert((seg_idx, other.cursor())).1,
+                    };
+                    seg_cursor.get(local_idx)
+                }
+            };
+            ids[position] = resolved;
+            last_resolved = Some((offset, resolved));
         }
     }
     Ok(ids)
@@ -700,21 +865,54 @@ pub(crate) async fn live_row_addr_to_row_id_lookup(
         .buffer_unordered(dataset.table_state.object_store.io_parallelism())
         .try_collect()
         .await?;
+    const LINEAR_SEGMENT_LIMIT: usize = 8;
+    struct FragmentLookup {
+        sequence: Arc<RowIdSequence>,
+        deletion_vector: Option<Arc<DeletionVector>>,
+        segment_ends: OnceLock<Vec<u64>>,
+    }
     let fragments: std::collections::HashMap<_, _> = loaded
         .into_iter()
-        .map(|(fragment_id, sequence, deletion_vector)| (fragment_id, (sequence, deletion_vector)))
+        .map(|(fragment_id, sequence, deletion_vector)| {
+            (
+                fragment_id,
+                FragmentLookup {
+                    sequence,
+                    deletion_vector,
+                    segment_ends: OnceLock::new(),
+                },
+            )
+        })
         .collect();
     Ok(move |row_addr: u64| {
         let row_addr = RowAddress::from(row_addr);
-        let (sequence, deletion_vector) = fragments.get(&row_addr.fragment_id())?;
+        let entry = fragments.get(&row_addr.fragment_id())?;
         let offset = row_addr.row_offset();
-        if deletion_vector
+        if entry
+            .deletion_vector
             .as_ref()
             .is_some_and(|deletions| deletions.contains(offset))
         {
             return None;
         }
-        sequence.get(offset as usize)
+        let segments = entry.sequence.segments();
+        if segments.len() <= LINEAR_SEGMENT_LIMIT {
+            return entry.sequence.get(offset as usize);
+        }
+        let ends = entry.segment_ends.get_or_init(|| {
+            let mut ends = Vec::with_capacity(segments.len());
+            let mut acc = 0u64;
+            for seg in segments {
+                acc += seg.len() as u64;
+                ends.push(acc);
+            }
+            ends
+        });
+        let offset_u64 = u64::from(offset);
+        let seg_idx = ends.partition_point(|&end| end <= offset_u64);
+        let seg = segments.get(seg_idx)?;
+        let seg_start = if seg_idx == 0 { 0 } else { ends[seg_idx - 1] };
+        seg.get((offset_u64 - seg_start) as usize)
     })
 }
 
@@ -2193,5 +2391,380 @@ mod test {
                 "case={case_name}: sequences still alive after translation finished"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_translate_fragmented_ranges_and_all_segments() {
+        use lance_table::rowids::{segment::U64Segment, write_row_ids};
+
+        // Build a single sequence containing all 6 `U64Segment` variants,
+        // including a `Ranges` segment (folded on wire decode) with multiple
+        // runs and multiple small `Range` segments packed inside the same
+        // 65,536-row Roaring container and crossing the 65,536 boundary.
+        let mut raw_seq = RowIdSequence::from(10_000..10_100);
+        raw_seq.extend(RowIdSequence::from(20_000..20_100));
+        // Consecutive ascending disjoint Range segments fold into `U64Segment::Ranges`
+        // when round-tripped through `write_row_ids` / `read_row_ids`.
+        for (start, end) in [
+            (30_000u64, 30_010u64),
+            (30_020, 30_050),
+            (30_080, 30_200),
+            (30_250, 30_600),
+            (30_700, 30_900),
+            (30_950, 31_000),
+        ] {
+            raw_seq.extend(RowIdSequence::from(start..end));
+        }
+        // Round-trip the prefix through wire decode to materialize a real `U64Segment::Ranges`.
+        let mut seq = read_row_ids(&write_row_ids(&raw_seq)).unwrap();
+        assert!(
+            seq.segments()
+                .iter()
+                .any(|s| matches!(s, U64Segment::Ranges { .. })),
+            "wire decode should fold ascending disjoint Range runs into U64Segment::Ranges"
+        );
+        // Append RangeWithHoles, RangeWithBitmap, SortedArray, Array, plus 20
+        // non-ascending Range segments spanning past the 65,536 container boundary.
+        let holes_vals: Vec<u64> = (40_000..40_200).filter(|x| x % 50 != 7).collect();
+        assert!(matches!(
+            U64Segment::from_slice(&holes_vals),
+            U64Segment::RangeWithHoles { .. }
+        ));
+        seq.extend(RowIdSequence::try_from_iter(holes_vals).unwrap());
+
+        let bmp_vals: Vec<u64> = (50_000..50_500).filter(|x| x % 3 != 1).collect();
+        assert!(matches!(
+            U64Segment::from_slice(&bmp_vals),
+            U64Segment::RangeWithBitmap { .. }
+        ));
+        seq.extend(RowIdSequence::try_from_iter(bmp_vals).unwrap());
+
+        let sorted_arr_vals = vec![60_001u64, 100_000, 150_000, 190_000];
+        assert!(matches!(
+            U64Segment::from_slice(&sorted_arr_vals),
+            U64Segment::SortedArray(_)
+        ));
+        seq.extend(RowIdSequence::try_from_iter(sorted_arr_vals).unwrap());
+
+        let unsorted_vals = vec![270_050u64, 270_010, 270_099, 270_005];
+        assert!(matches!(
+            U64Segment::from_slice(&unsorted_vals),
+            U64Segment::Array(_)
+        ));
+        seq.extend(RowIdSequence::try_from_iter(unsorted_vals).unwrap());
+
+        for i in 0..20u64 {
+            let base = 500_000 - i * 5_000;
+            seq.extend(RowIdSequence::from(base..(base + 4_000)));
+        }
+        let seq = Arc::new(seq);
+        let total = seq.len() as u32;
+
+        // Scattered deletions across variants.
+        let mut dv_bm = roaring::RoaringBitmap::new();
+        for off in (0..total).step_by(17) {
+            dv_bm.insert(off);
+        }
+        let dv = Arc::new(DeletionVector::Bitmap(dv_bm.clone()));
+
+        let naive_expected = |sel: &RowAddrSelection| -> RowAddrTreeMap {
+            let mut expected = RowAddrTreeMap::new();
+            match sel {
+                RowAddrSelection::Full => {
+                    for off in 0..total {
+                        if !dv_bm.contains(off) {
+                            expected.insert(seq.get(off as usize).unwrap());
+                        }
+                    }
+                }
+                RowAddrSelection::Partial(bm) => {
+                    for off in bm.iter() {
+                        if !dv_bm.contains(off) {
+                            expected.insert(seq.get(off as usize).unwrap());
+                        }
+                    }
+                }
+            }
+            expected
+        };
+
+        // 1. Full selection (tests `add_full_sequence_excluding_deletions` on `Ranges`).
+        let mut full_addrs = RowAddrTreeMap::new();
+        full_addrs.insert_fragment(0);
+        let full_got = translate_addr_treemap_with_loader(&full_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(full_got, naive_expected(&RowAddrSelection::Full));
+
+        // 2. Sparse selection (<= 256 rows across all 6 variants).
+        let mut sparse_bm = roaring::RoaringBitmap::new();
+        let mut seg_off = 0u32;
+        for seg in seq.segments() {
+            let len = seg.len() as u32;
+            if len > 0 {
+                sparse_bm.insert(seg_off);
+                sparse_bm.insert(seg_off + len / 2);
+                sparse_bm.insert(seg_off + len - 1);
+            }
+            seg_off += len;
+        }
+        for boundary in [65_535u32, 65_536, total - 1] {
+            if boundary < total {
+                sparse_bm.insert(boundary);
+            }
+        }
+        assert!(sparse_bm.len() <= 256);
+        let mut sparse_addrs = RowAddrTreeMap::new();
+        sparse_addrs.insert_bitmap(0, sparse_bm.clone());
+        let sparse_got = translate_addr_treemap_with_loader(&sparse_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            sparse_got,
+            naive_expected(&RowAddrSelection::Partial(sparse_bm))
+        );
+
+        // 3. Dense selection (> 256 rows, hitting both `Ranges` dense path and
+        // multi-container `Range` segments with shared `container_cursor`).
+        let dense_bm: roaring::RoaringBitmap = (0..total).step_by(2).collect();
+        let mut dense_addrs = RowAddrTreeMap::new();
+        dense_addrs.insert_bitmap(0, dense_bm.clone());
+        let dense_got = translate_addr_treemap_with_loader(&dense_addrs, 1, |_| {
+            let seq = seq.clone();
+            let dv = Some(dv.clone());
+            Some(async move { Ok((seq, dv)) })
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            dense_got,
+            naive_expected(&RowAddrSelection::Partial(dense_bm))
+        );
+
+        // 4. Out-of-bounds live offset still reports exact `first_oob`.
+        let mut oob_bm = roaring::RoaringBitmap::new();
+        oob_bm.insert(5);
+        oob_bm.insert(total + 3);
+        let mut oob_addrs = RowAddrTreeMap::new();
+        oob_addrs.insert_bitmap(0, oob_bm);
+        let err = translate_addr_treemap_with_loader(&oob_addrs, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(&format!("physical_offset={}", total + 3)),
+            "unexpected OOB error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_row_addrs_to_row_ids_vs_live_lookup_deleted_and_fragmented() {
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = lance_datagen::gen_batch()
+            .col("i", lance_datagen::array::step::<Int32Type>())
+            .into_dataset_with_params(
+                dir.as_str(),
+                FragmentCount::from(12),
+                FragmentRowCount::from(20),
+                Some(WriteParams {
+                    max_rows_per_file: 20,
+                    enable_stable_row_ids: true,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+        // Fragment the row-id sequence by deleting rows from every fragment and compacting.
+        dataset.delete("i % 5 = 0").await.unwrap();
+        compact_files(
+            &mut dataset,
+            CompactionOptions {
+                target_rows_per_fragment: 500,
+                materialize_deletions_threshold: 0.0,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        // Delete one live row in the compacted fragment without compacting again
+        // so the physical slot stays in the fragment's RowIdSequence + DeletionVector.
+        let frag = dataset.fragments()[0].clone();
+        let frag_id = frag.id as u32;
+        let seq = load_row_id_sequence(&dataset, &frag).await.unwrap();
+        let seq_len = seq.len() as u32;
+        dataset.delete("i = 2").await.unwrap();
+
+        let deleted_offset = {
+            let dv = dataset
+                .get_fragment(frag_id as usize)
+                .unwrap()
+                .get_deletion_vector()
+                .await
+                .unwrap()
+                .unwrap();
+            (*dv).clone().into_iter().next().unwrap()
+        };
+        let live_offset = if deleted_offset == 0 { 1 } else { 0 };
+        let mid_offset = seq_len / 2;
+        let tail_offset = seq_len - 1;
+        let deleted_addr = u64::from(RowAddress::new_from_parts(frag_id, deleted_offset));
+        let live_addr = u64::from(RowAddress::new_from_parts(frag_id, live_offset));
+        let mid_addr = u64::from(RowAddress::new_from_parts(frag_id, mid_offset));
+        let tail_addr = u64::from(RowAddress::new_from_parts(frag_id, tail_offset));
+        let oob_addr = u64::from(RowAddress::new_from_parts(frag_id, seq_len + 10));
+        let oob_addr_exact = u64::from(RowAddress::new_from_parts(frag_id, seq_len));
+        let missing_frag_addr = u64::from(RowAddress::new_from_parts(9999, 0));
+
+        // 1. Positional `row_addrs_to_row_ids`: returns `Some(id)` for deleted
+        // slots, preserves out-of-order positions and duplicates across segments,
+        // and yields `None` for None/OOB/missing.
+        let queried = vec![
+            Some(tail_addr),
+            Some(deleted_addr),
+            None,
+            Some(mid_addr),
+            Some(live_addr),
+            Some(oob_addr),
+            Some(tail_addr),
+            Some(oob_addr_exact),
+            Some(live_addr),
+            Some(mid_addr),
+            Some(missing_frag_addr),
+        ];
+        let got_positional = row_addrs_to_row_ids(&dataset, queried).await.unwrap();
+        assert_eq!(
+            got_positional,
+            vec![
+                seq.get(tail_offset as usize),
+                seq.get(deleted_offset as usize),
+                None,
+                seq.get(mid_offset as usize),
+                seq.get(live_offset as usize),
+                None,
+                seq.get(tail_offset as usize),
+                None,
+                seq.get(live_offset as usize),
+                seq.get(mid_offset as usize),
+                None,
+            ]
+        );
+        assert!(
+            got_positional[1].is_some(),
+            "row_addrs_to_row_ids must remain positional for deleted slots"
+        );
+
+        // 2. Live-only `live_row_addr_to_row_id_lookup`: returns `None` for
+        // deleted slots, `Some(id)` for live slots, `None` for OOB/unscoped.
+        let live_lookup = live_row_addr_to_row_id_lookup(&dataset, [frag_id])
+            .await
+            .unwrap();
+        assert_eq!(live_lookup(deleted_addr), None);
+        assert_eq!(live_lookup(live_addr), seq.get(live_offset as usize));
+        assert_eq!(live_lookup(mid_addr), seq.get(mid_offset as usize));
+        assert_eq!(live_lookup(tail_addr), seq.get(tail_offset as usize));
+        assert_eq!(live_lookup(oob_addr), None);
+        assert_eq!(live_lookup(oob_addr_exact), None);
+        assert_eq!(live_lookup(missing_frag_addr), None);
+    }
+
+    #[tokio::test]
+    async fn test_translate_sparse_256_in_single_large_bitmap_segment() {
+        use lance_table::rowids::segment::U64Segment;
+
+        // Build a single large RangeWithBitmap segment (~66K live rows).
+        let vals: Vec<u64> = (10_000..110_000u64).filter(|x| x % 3 != 1).collect();
+        let seg = U64Segment::from_slice(&vals);
+        assert!(matches!(seg, U64Segment::RangeWithBitmap { .. }));
+        let seq = Arc::new(RowIdSequence::try_from_iter(vals).unwrap());
+        assert_eq!(seq.segments().len(), 1);
+        let total = seq.len() as u32;
+
+        // Select exactly 256 offsets spread across the single RangeWithBitmap
+        // segment (hits the `live.len() <= 256` sparse path with cached `seg_end`).
+        let stride = (total / 256).max(1);
+        let sparse_bm: roaring::RoaringBitmap = (0..256u32).map(|i| i * stride).collect();
+        assert_eq!(sparse_bm.len(), 256);
+
+        let mut addrs = RowAddrTreeMap::new();
+        addrs.insert_bitmap(0, sparse_bm.clone());
+        let got = translate_addr_treemap_with_loader(&addrs, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap();
+
+        let mut expected = RowAddrTreeMap::new();
+        for off in sparse_bm.iter() {
+            expected.insert(seq.get(off as usize).unwrap());
+        }
+        assert_eq!(got, expected);
+
+        // Verify folded single-pass OOB reporting preserves the exact first OOB
+        // offset and sequence length in both sparse (<= 256) and dense (> 256)
+        // paths, as well as empty sequences.
+        let mut sparse_oob_bm: roaring::RoaringBitmap = (0..254u32).map(|i| i * stride).collect();
+        sparse_oob_bm.insert(total + 5);
+        sparse_oob_bm.insert(total + 99);
+        assert_eq!(sparse_oob_bm.len(), 256);
+        let mut sparse_oob = RowAddrTreeMap::new();
+        sparse_oob.insert_bitmap(7, sparse_oob_bm);
+        let err = translate_addr_treemap_with_loader(&sparse_oob, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!("physical_offset={}", total + 5))
+                && err.contains(&format!("sequence len={total}")),
+            "unexpected sparse OOB error: {err}"
+        );
+
+        let mut dense_oob_bm: roaring::RoaringBitmap = (0..300u32).collect();
+        dense_oob_bm.insert(total);
+        dense_oob_bm.insert(total + 42);
+        let mut dense_oob = RowAddrTreeMap::new();
+        dense_oob.insert_bitmap(7, dense_oob_bm);
+        let err = translate_addr_treemap_with_loader(&dense_oob, 1, |_| {
+            let seq = seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(&format!("physical_offset={total}"))
+                && err.contains(&format!("sequence len={total}")),
+            "unexpected dense OOB error: {err}"
+        );
+
+        let empty_seq = Arc::new(RowIdSequence::new());
+        let mut empty_oob = RowAddrTreeMap::new();
+        empty_oob.insert_bitmap(7, [3u32, 9].into_iter().collect());
+        let err = translate_addr_treemap_with_loader(&empty_oob, 1, |_| {
+            let seq = empty_seq.clone();
+            Some(async move { Ok((seq, None)) })
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("physical_offset=3") && err.contains("sequence len=0"),
+            "unexpected empty-sequence OOB error: {err}"
+        );
     }
 }

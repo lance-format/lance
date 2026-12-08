@@ -797,16 +797,57 @@ impl RowIdMapBuilder {
         seg_end: u64,
         base_id: u64,
     ) {
+        let mut cursor = 0usize;
+        self.add_shifted_portable_from(
+            portable,
+            orig_bitmap,
+            seg_start,
+            seg_end,
+            base_id,
+            &mut cursor,
+        );
+    }
+
+    /// Monotonic-cursor variant of [`Self::add_shifted_portable`].
+    ///
+    /// Callers traversing ascending `[seg_start, seg_end)` intervals (e.g.
+    /// fragmented `Range` segments or `HoleRuns::present_ranges()` inside
+    /// `U64Segment::Ranges`) pass a shared `container_cursor` to avoid repeated
+    /// binary searches on `portable.containers` — including when many small
+    /// segments fall inside the same 65,536-row Roaring container.
+    pub fn add_shifted_portable_from(
+        &mut self,
+        portable: &PortableRoaring<'_>,
+        orig_bitmap: &RoaringBitmap,
+        seg_start: u64,
+        seg_end: u64,
+        base_id: u64,
+        container_cursor: &mut usize,
+    ) {
         if seg_start >= seg_end || portable.containers.is_empty() {
             return;
         }
         let first_key = (seg_start >> 16) as u16;
         let last_key = ((seg_end - 1) >> 16) as u16;
-        let start_idx = portable.containers.partition_point(|c| c.key < first_key);
 
-        for c in &portable.containers[start_idx..] {
+        let containers = &portable.containers;
+        let mut start_idx = (*container_cursor).min(containers.len());
+        if start_idx > 0 && containers.get(start_idx).is_none_or(|c| c.key > first_key) {
+            start_idx = containers.partition_point(|c| c.key < first_key);
+        } else if start_idx < containers.len() && containers[start_idx].key < first_key {
+            start_idx += 1;
+            if start_idx < containers.len() && containers[start_idx].key < first_key {
+                start_idx += containers[start_idx..].partition_point(|c| c.key < first_key);
+            }
+        }
+        *container_cursor = start_idx;
+
+        for (offset, c) in containers[start_idx..].iter().enumerate() {
             if c.key > last_key {
                 break;
+            }
+            if c.key < last_key {
+                *container_cursor = start_idx + offset + 1;
             }
             let c_start = u64::from(c.key) << 16;
             let c_end = c_start + CONTAINER_SPAN;
@@ -1079,6 +1120,25 @@ impl RowIdMapBuilder {
                         sorted_set_deletes.as_deref(),
                         scratch,
                     );
+                }
+                U64Segment::Ranges { range, runs } => {
+                    let mut run_pos = seg_start;
+                    for present in runs.present_ranges() {
+                        let run_len = u64::from(present.end - present.start);
+                        let run_end = run_pos + run_len;
+                        let id_start = range.start + u64::from(present.start);
+                        let id_end = range.start + u64::from(present.end);
+                        self.add_range_excluding_deletions(
+                            id_start..id_end,
+                            run_pos,
+                            run_end,
+                            dv,
+                            sorted_set_deletes.as_deref(),
+                            scratch,
+                        );
+                        run_pos = run_end;
+                    }
+                    debug_assert_eq!(run_pos, seg_end);
                 }
                 other => {
                     self.add_non_range_segment_excluding_deletions(
