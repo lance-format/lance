@@ -602,9 +602,7 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
             reader.clone(),
             ivf.num_partitions(),
             build_partition,
-            FreshPartitionBuildLimits::for_memory_limit(
-                lance_core::memory::cgroup_memory_limit_bytes(),
-            ),
+            fresh_partition_build_limits(S::name() == HNSW::name()),
         )?
     } else {
         let sources = Arc::new(existing_sources);
