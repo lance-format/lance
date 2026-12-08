@@ -4,10 +4,13 @@
 use std::{num::NonZeroU32, sync::Arc};
 
 use arrow_array::RecordBatch;
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::{StreamExt, join};
-use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch};
+use lance_arrow::BLOB_V2_EXT_NAME;
+use lance_arrow::json::{JSON_EXT_NAME, is_arrow_json_field, is_json_field};
+use lance_core::datatypes::{BlobHandling, Field as LanceField, OnMissing, OnTypeMismatch, Schema};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result, datatypes::Schema};
+use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_table::format::{DataFile, Fragment};
@@ -369,19 +372,33 @@ impl Updater {
         };
 
         let output_schema = first.schema();
-        if let Some(mismatch) = batches.iter().find(|batch| {
-            batch.num_columns() != first.num_columns()
-                || batch
-                    .columns()
-                    .iter()
-                    .zip(first.columns())
-                    .any(|(a, b)| a.data_type() != b.data_type())
-        }) {
+        if let Some(mismatch) = batches
+            .iter()
+            .skip(1)
+            .find(|batch| !batch_schemas_match(batch.schema().as_ref(), output_schema.as_ref()))
+        {
             return Err(Error::invalid_input(format!(
-                "Fragment Updater: new batches have different column types: {:?} != {:?}",
+                "Fragment Updater: new batches have different column names or column types: {:?} != {:?}",
                 mismatch.schema().fields(),
                 output_schema.fields()
             )));
+        }
+
+        if let Some(write_schema) = &self.write_schema {
+            validate_output_schema(output_schema.as_ref(), write_schema)?;
+        } else {
+            // Infer from the caller's batch even when it has no rows. A leading
+            // deleted run may not produce anything writable until a later batch.
+            let mut final_schema = self.fragment.schema().merge(output_schema.as_ref())?;
+            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
+            final_schema.validate()?;
+            let write_schema = final_schema.project_by_schema(
+                output_schema.as_ref(),
+                OnMissing::Error,
+                OnTypeMismatch::Error,
+            )?;
+            self.final_schema = Some(final_schema);
+            self.write_schema = Some(write_schema);
         }
 
         let batches = if !self.deletion_restorer.can_defer() && batches.len() > 1 {
@@ -399,21 +416,6 @@ impl Updater {
                 .filter(|batch| batch.num_rows() > 0)
                 .collect::<Vec<_>>()
         };
-
-        if self.write_schema.is_none() {
-            // Infer from the caller's batch even when it has no rows. A leading
-            // deleted run may not produce anything writable until a later batch.
-            let mut final_schema = self.fragment.schema().merge(output_schema.as_ref())?;
-            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
-            final_schema.validate()?;
-            let write_schema = final_schema.project_by_schema(
-                output_schema.as_ref(),
-                OnMissing::Error,
-                OnTypeMismatch::Error,
-            )?;
-            self.final_schema = Some(final_schema);
-            self.write_schema = Some(write_schema);
-        }
 
         let current_blank_source = batches
             .first()
@@ -623,6 +625,190 @@ impl Updater {
     /// processed.
     pub fn schema(&self) -> Option<&Schema> {
         self.final_schema.as_ref()
+    }
+}
+
+fn batch_schemas_match(actual: &ArrowSchema, expected: &ArrowSchema) -> bool {
+    actual.fields().len() == expected.fields().len()
+        && actual
+            .fields()
+            .iter()
+            .zip(expected.fields().iter())
+            .all(|(a, b)| {
+                a.name() == b.name()
+                    && a.data_type() == b.data_type()
+                    && a.extension_type_name() == b.extension_type_name()
+            })
+}
+
+fn validate_output_schema(output_schema: &ArrowSchema, write_schema: &Schema) -> Result<()> {
+    let actual_fields = output_schema.fields();
+    let expected_fields = &write_schema.fields;
+    let matches = actual_fields.len() == expected_fields.len()
+        && actual_fields
+            .iter()
+            .zip(expected_fields)
+            .all(|(actual, expected)| field_matches_write_field(actual, expected, true));
+    if !matches {
+        let expected = expected_fields
+            .iter()
+            .map(|field| {
+                let data_type = field.data_type();
+                let extension = field
+                    .extension_name()
+                    .or_else(|| (field.logical_type.as_str() == "json").then_some(JSON_EXT_NAME));
+                format_field_summary(&field.name, &data_type, extension)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let actual = actual_fields
+            .iter()
+            .map(|field| {
+                format_field_summary(field.name(), field.data_type(), field.extension_type_name())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(Error::invalid_input(format!(
+            "Fragment Updater: output batch schema does not match write schema: \
+             expected [{expected}], got [{actual}]"
+        )));
+    }
+    Ok(())
+}
+
+fn format_field_summary(name: &str, data_type: &DataType, extension: Option<&str>) -> String {
+    match extension {
+        Some(ext) => format!("{name}: {data_type} ({ext})"),
+        None => format!("{name}: {data_type}"),
+    }
+}
+
+/// Returns whether an incoming batch field matches the expected write-schema field.
+///
+/// Nullability and non-extension metadata are ignored because the file writer
+/// validates null values directly and Lance attaches internal metadata to schema
+/// fields. View types (`Utf8View` / `BinaryView`), Arrow JSON (`arrow.json`), and
+/// Blob v2 logical/prepared/legacy-binary inputs are accepted where the write path
+/// converts them to the stored representation.
+fn field_matches_write_field(actual: &ArrowField, expected: &LanceField, check_name: bool) -> bool {
+    if check_name && actual.name() != expected.name.as_str() {
+        return false;
+    }
+
+    let expected_is_json = expected.logical_type.as_str() == "json"
+        || expected.extension_name() == Some(JSON_EXT_NAME);
+    let actual_is_json = is_json_field(actual) || is_arrow_json_field(actual);
+    if expected_is_json || actual_is_json {
+        return expected_is_json && actual_is_json;
+    }
+
+    // Blob v2 columns accept minimal/full logical structs, prepared structs during
+    // managed-blob rewrite, and legacy binary arrays promoted on write; the blob
+    // preprocessor validates the exact layout.
+    if expected.is_blob_v2() {
+        return match actual.data_type() {
+            DataType::Struct(_) => actual.extension_type_name() == Some(BLOB_V2_EXT_NAME),
+            DataType::Binary | DataType::LargeBinary => actual.extension_type_name().is_none(),
+            _ => false,
+        };
+    }
+
+    if actual.extension_type_name() != expected.extension_name() {
+        return false;
+    }
+
+    match actual.data_type() {
+        DataType::Struct(actual_children) if expected.logical_type.is_struct() => {
+            actual_children.len() == expected.children.len()
+                && actual_children
+                    .iter()
+                    .zip(&expected.children)
+                    .all(|(a, e)| field_matches_write_field(a, e, true))
+        }
+        DataType::List(actual_item) if expected.logical_type.is_list() => expected
+            .children
+            .first()
+            .is_some_and(|e| field_matches_write_field(actual_item, e, false)),
+        DataType::LargeList(actual_item) if expected.logical_type.is_large_list() => expected
+            .children
+            .first()
+            .is_some_and(|e| field_matches_write_field(actual_item, e, false)),
+        DataType::FixedSizeList(actual_item, actual_size)
+            if expected
+                .logical_type
+                .as_str()
+                .starts_with("fixed_size_list:") =>
+        {
+            match expected.data_type() {
+                DataType::FixedSizeList(expected_item, expected_size)
+                    if *actual_size == expected_size =>
+                {
+                    if let Some(expected_child) = expected.children.first() {
+                        field_matches_write_field(actual_item, expected_child, false)
+                    } else {
+                        arrow_field_matches_expected_arrow(actual_item, &expected_item)
+                    }
+                }
+                _ => false,
+            }
+        }
+        DataType::Map(actual_entries, _) if expected.logical_type.is_map() => {
+            let DataType::Struct(actual_fields) = actual_entries.data_type() else {
+                return false;
+            };
+            let Some(expected_entries) = expected.children.first() else {
+                return false;
+            };
+            actual_fields.len() == 2
+                && expected_entries.children.len() == 2
+                && field_matches_write_field(
+                    &actual_fields[0],
+                    &expected_entries.children[0],
+                    false,
+                )
+                && field_matches_write_field(
+                    &actual_fields[1],
+                    &expected_entries.children[1],
+                    false,
+                )
+        }
+        DataType::Utf8View => expected.logical_type.as_str() == "string",
+        DataType::BinaryView => expected.logical_type.as_str() == "binary",
+        actual_type => {
+            !expected.logical_type.is_struct()
+                && !expected.logical_type.is_list()
+                && !expected.logical_type.is_large_list()
+                && !expected.logical_type.is_map()
+                && !expected
+                    .logical_type
+                    .as_str()
+                    .starts_with("fixed_size_list:")
+                && actual_type == &expected.data_type()
+        }
+    }
+}
+
+/// Compares non-struct `FixedSizeList` element types, which Lance encodes directly
+/// in `LogicalType` without child `LanceField` entries.
+fn arrow_field_matches_expected_arrow(actual: &ArrowField, expected: &ArrowField) -> bool {
+    let expected_is_json = is_json_field(expected) || is_arrow_json_field(expected);
+    let actual_is_json = is_json_field(actual) || is_arrow_json_field(actual);
+    if expected_is_json || actual_is_json {
+        return expected_is_json && actual_is_json;
+    }
+    if actual.extension_type_name() != expected.extension_type_name() {
+        return false;
+    }
+    match (actual.data_type(), expected.data_type()) {
+        (
+            DataType::FixedSizeList(actual_item, actual_size),
+            DataType::FixedSizeList(expected_item, expected_size),
+        ) => {
+            actual_size == expected_size
+                && arrow_field_matches_expected_arrow(actual_item, expected_item)
+        }
+        (DataType::Utf8View, DataType::Utf8) | (DataType::BinaryView, DataType::Binary) => true,
+        (actual_type, expected_type) => actual_type == expected_type,
     }
 }
 
@@ -977,7 +1163,8 @@ mod tests {
     use arrow_array::{
         Array, ArrayRef, BinaryArray, BinaryViewArray, DictionaryArray, FixedSizeListArray,
         GenericListArray, Int32Array, LargeBinaryArray, LargeStringArray, MapArray,
-        OffsetSizeTrait, RecordBatch, StringArray, StringViewArray, StructArray, UInt64Array,
+        OffsetSizeTrait, RecordBatch, RecordBatchIterator, StringArray, StringViewArray,
+        StructArray, UInt64Array, record_batch,
     };
     use arrow_array::{cast::AsArray, types::Int32Type};
     use arrow_buffer::{NullBuffer, OffsetBuffer};
@@ -988,8 +1175,11 @@ mod tests {
     use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
     use lance_core::datatypes::Schema as LanceSchema;
     use lance_datagen::RowCount;
-    use lance_file::version::ConcreteFileVersion;
+    use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
+    use lance_table::transaction::{Operation, Transaction};
     use rstest::rstest;
+
+    use crate::{CommitBuilder, FragReadConfig, InsertBuilder, Table, WriteParams};
 
     use super::{
         BlankPlan, DeletionRestorer, Error, add_blanks, blank_plans, compact_blank_source,
@@ -2539,5 +2729,319 @@ mod tests {
             r#"{"name":"Alice"}"#
         );
         assert_eq!(try_decode_json(json.value(1)).unwrap(), "null");
+    }
+
+    async fn int_table_with_deletions(
+        rows: i32,
+        deleted_offsets: &[u32],
+        version: LanceFileVersion,
+        max_rows_per_group: usize,
+    ) -> Table {
+        let batch = batch_of(
+            Field::new("id", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..rows).collect::<Vec<_>>())),
+        );
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let params = WriteParams {
+            data_storage_version: Some(version),
+            max_rows_per_group,
+            ..Default::default()
+        };
+        let table = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute_stream(reader)
+            .await
+            .unwrap();
+        if deleted_offsets.is_empty() {
+            return table;
+        }
+        let fragment = table.get_fragment(0).unwrap();
+        let deleted = fragment
+            .extend_deletions(deleted_offsets.iter().copied())
+            .await
+            .unwrap()
+            .unwrap();
+        let operation = Operation::Delete {
+            updated_fragments: vec![deleted.into()],
+            deleted_fragment_ids: vec![],
+            predicate: "physical offset".into(),
+        };
+        CommitBuilder::new(&table)
+            .execute(Transaction::new(table.version_id(), operation, None))
+            .await
+            .unwrap()
+    }
+
+    #[rstest]
+    #[case::different_name_deleted_in_second_batch(&[3], record_batch!(("b", Int32, [10])).unwrap())]
+    #[case::different_name_deleted_in_first_batch(&[0], record_batch!(("b", Int32, [10, 11])).unwrap())]
+    #[case::different_name_trailing_empty_batch(&[2, 3], record_batch!(("b", Int32, Vec::<i32>::new())).unwrap())]
+    #[case::extra_column(&[0], record_batch!(("a", Int32, [10, 11]), ("b", Int32, [20, 21])).unwrap())]
+    #[case::different_type(&[3], record_batch!(("a", Utf8, ["x"])).unwrap())]
+    #[tokio::test]
+    async fn test_update_batches_rejects_cross_call_schema_drift(
+        #[case] deleted_offsets: &[u32],
+        #[case] second_batch: RecordBatch,
+    ) {
+        let table =
+            int_table_with_deletions(4, deleted_offsets, LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let first_len = updater.next().await.unwrap().unwrap().num_rows();
+        let first_batch = batch_of(
+            Field::new("a", DataType::Int32, false),
+            Arc::new(Int32Array::from((0..first_len as i32).collect::<Vec<_>>())),
+        );
+        updater.update(first_batch).await.unwrap();
+        let row_id_after_first = updater.deletion_restorer.current_row_id;
+
+        let second_len = updater.next().await.unwrap().unwrap().num_rows();
+        assert_eq!(second_len, second_batch.num_rows());
+        let err = updater
+            .update_batches(vec![second_batch])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater") && msg.contains("schema"),
+            "expected Fragment Updater schema mismatch error, got: {msg}"
+        );
+        assert_eq!(
+            updater.deletion_restorer.current_row_id, row_id_after_first,
+            "rejected batch should fail before advancing the deletion restorer"
+        );
+    }
+
+    #[rstest]
+    #[case::v2(LanceFileVersion::V2_2, ConcreteFileVersion::V2_2)]
+    #[case::legacy(LanceFileVersion::Legacy, ConcreteFileVersion::V1)]
+    #[tokio::test]
+    async fn test_update_batches_rejects_within_call_field_name_mismatch(
+        #[case] storage_version: LanceFileVersion,
+        #[case] write_version: ConcreteFileVersion,
+    ) {
+        let table = int_table_with_deletions(4, &[], storage_version, 4).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(4),
+                None,
+                write_version,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 4);
+        let first = record_batch!(("a", Int32, [0, 1])).unwrap();
+        let second = record_batch!(("b", Int32, [2, 3])).unwrap();
+        let err = updater
+            .update_batches(vec![first, second])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Fragment Updater"),
+            "expected Fragment Updater validation error, got: {msg}"
+        );
+        assert!(
+            updater.writer.is_none(),
+            "within-call schema mismatch should fail before opening the writer"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_rejects_mismatch_against_prespecified_write_schema() {
+        let table = int_table_with_deletions(4, &[0], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let expected_arrow = Schema::new(vec![Field::new("a", DataType::Int32, false)]);
+        let mut final_schema = fragment.schema().merge(&expected_arrow).unwrap();
+        final_schema
+            .try_set_field_id(Some(table.manifest.max_field_id()))
+            .unwrap();
+        let write_schema = final_schema
+            .project_by_schema(
+                &expected_arrow,
+                lance_core::datatypes::OnMissing::Error,
+                lance_core::datatypes::OnTypeMismatch::Error,
+            )
+            .unwrap();
+
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                Some((write_schema, final_schema)),
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let err = updater
+            .update(record_batch!(("b", Int32, [42])).unwrap())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("expected [a: Int32]") && msg.contains("got [b: Int32]"),
+            "expected field names and types in error message, got: {msg}"
+        );
+        assert_eq!(updater.deletion_restorer.current_row_id, 0);
+        assert!(updater.writer.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_accepts_view_and_json_across_calls_and_rejects_extension_drift() {
+        // Multi-call updates with Utf8View and Arrow JSON must continue to succeed
+        // because write_schema records their stored representations (Utf8 and lance.json).
+        let table = int_table_with_deletions(4, &[3], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        let view_and_json_schema = Arc::new(Schema::new(vec![
+            Field::new("s", DataType::Utf8View, false),
+            arrow_json_field("j", DataType::Utf8, false),
+        ]));
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let batch1 = RecordBatch::try_new(
+            view_and_json_schema.clone(),
+            vec![
+                Arc::new(StringViewArray::from(vec!["one", "two"])),
+                Arc::new(StringArray::from(vec![r#"{"k":1}"#, r#"{"k":2}"#])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch1).await.unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        // Plain Utf8 for `j` drops the `arrow.json` extension and must be rejected.
+        let bad_batch2 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("s", DataType::Utf8View, false),
+                Field::new("j", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(StringViewArray::from(vec!["three"])),
+                Arc::new(StringArray::from(vec![r#"{"k":3}"#])),
+            ],
+        )
+        .unwrap();
+        let err = updater.update(bad_batch2).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("lance.json"),
+            "expected extension name in error message, got: {err}"
+        );
+
+        // Because the mismatch failed before touching the restorer or writer, a
+        // valid second batch with the expected schema still completes cleanly.
+        let batch2 = RecordBatch::try_new(
+            view_and_json_schema,
+            vec![
+                Arc::new(StringViewArray::from(vec!["three"])),
+                Arc::new(StringArray::from(vec![r#"{"k":3}"#])),
+            ],
+        )
+        .unwrap();
+        updater.update(batch2).await.unwrap();
+        assert!(updater.next().await.unwrap().is_none());
+        let updated = updater.finish().await.unwrap();
+        assert_eq!(updated.files.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_update_batches_rejects_nested_struct_child_name_drift() {
+        let table = int_table_with_deletions(4, &[3], LanceFileVersion::V2_2, 1024).await;
+        let fragment = table.get_fragment(0).unwrap();
+        let mut updater = fragment
+            .updater_with_version::<&str>(
+                None,
+                None,
+                Some(2),
+                None,
+                ConcreteFileVersion::V2_2,
+                || 1024,
+                FragReadConfig::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 2);
+        let fields_x = Fields::from(vec![Field::new("x", DataType::Int32, false)]);
+        let batch1 = batch_of(
+            Field::new("s", DataType::Struct(fields_x.clone()), false),
+            Arc::new(StructArray::new(
+                fields_x,
+                vec![Arc::new(Int32Array::from(vec![1, 2]))],
+                None,
+            )),
+        );
+        updater.update(batch1).await.unwrap();
+
+        assert_eq!(updater.next().await.unwrap().unwrap().num_rows(), 1);
+        let fields_y = Fields::from(vec![Field::new("y", DataType::Int32, false)]);
+        let batch2 = batch_of(
+            Field::new("s", DataType::Struct(fields_y.clone()), false),
+            Arc::new(StructArray::new(
+                fields_y,
+                vec![Arc::new(Int32Array::from(vec![3]))],
+                None,
+            )),
+        );
+        let err = updater.update(batch2).await.unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected InvalidInput, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("output batch schema does not match write schema"),
+            "unexpected message: {msg}"
+        );
     }
 }
