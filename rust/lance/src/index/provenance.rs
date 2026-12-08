@@ -19,6 +19,7 @@ use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::{DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
+use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;

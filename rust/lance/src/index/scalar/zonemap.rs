@@ -140,11 +140,15 @@ pub(in crate::index) async fn verify_staged_coverage(
             let Some(addresses) = stored.row_addrs() else {
                 continue;
             };
-            let visible = RowAddrTreeMap::from_iter(addresses.filter(|addr| {
-                !deleted
-                    .as_ref()
-                    .is_some_and(|deleted| deleted.contains(addr.row_offset()))
-            }));
+            let visible = RowAddrTreeMap::from_iter(
+                addresses
+                    .filter(|addr| {
+                        !deleted
+                            .as_ref()
+                            .is_some_and(|deleted| deleted.contains(addr.row_offset()))
+                    })
+                    .map(u64::from),
+            );
             if &visible != rebuilt_nulls.row_addrs().selected_rows() {
                 continue;
             }
