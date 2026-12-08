@@ -974,7 +974,7 @@ impl CompositionPlanner {
 /// Resolve the FRI remapper shared by scalar and vector index loading, with
 /// its cache identity: [`v0_cache_identity`] for `index_version = 0`, or the
 /// entry UUID for tagged history.
-pub(super) async fn open_row_id_remapping(
+pub(crate) async fn open_row_id_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
     metrics: &dyn MetricsCollector,

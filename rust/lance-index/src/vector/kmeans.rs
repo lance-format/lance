@@ -58,7 +58,7 @@ mod membership_owner_index;
 pub mod profile;
 
 use emeans::assign::{CenteredCentroids, DotCentroids, NearestCentroid, assign_rows_dot};
-use emeans::{EMeansParams, train_emeans};
+use emeans::{BatchSize, EMeansParams, train_emeans};
 use membership_owner_index::MembershipOwnerIndex;
 use profile::{Phase, Work};
 
@@ -1902,8 +1902,16 @@ impl KMeans {
         let train = || match &params.hierarchical_node_algorithm {
             KMeansAlgorithm::Lloyd => Self::train_kmeans::<T, Algo>(&training, k, &node_params),
             KMeansAlgorithm::EMeans(emeans_params) => {
+                // Nodes shrink down the hierarchy, so a fixed batch larger
+                // than a node's training rows uses all of them, as documented
+                // on `BatchSize::Fixed`.
+                let batch_size = match emeans_params.batch_size {
+                    BatchSize::Fixed(rows) => BatchSize::Fixed(rows.min(training_indices.len())),
+                    law => law,
+                };
                 let emeans_params = EMeansParams {
                     seed: node_params.seed,
+                    batch_size,
                     ..emeans_params.clone()
                 };
                 train_emeans(&training, k, &emeans_params)
@@ -4541,6 +4549,24 @@ mod tests {
             emeans <= lloyd * 1.02,
             "hierarchical e-means loss {emeans} exceeds Lloyd loss {lloyd}"
         );
+    }
+
+    /// A fixed batch larger than the deepest nodes' training rows must not
+    /// abort hierarchical training.
+    #[test]
+    fn test_hierarchical_emeans_fixed_batch_larger_than_node() {
+        const K: usize = 300;
+        let data = skewed_training_data(K * 32, 8);
+        let params = KMeansParams {
+            hierarchical_node_algorithm: KMeansAlgorithm::EMeans(EMeansParams {
+                batch_size: BatchSize::Fixed(K * 32),
+                ..Default::default()
+            }),
+            seed: Some(42),
+            ..Default::default()
+        };
+        let kmeans = KMeans::new_with_params(&data, K, &params).unwrap();
+        assert_eq!(kmeans.centroids.len(), K * 8);
     }
 
     #[test]

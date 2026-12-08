@@ -1710,13 +1710,37 @@ impl ObjectStore {
     /// Parameters
     /// - ``path``: Absolute path to the file.
     pub async fn open(&self, path: &Path) -> Result<Box<dyn Reader>> {
+        self.open_range_reader(path, None).await
+    }
+
+    /// Open a reader that can fetch individual ranges even for small files.
+    ///
+    /// `known_size` is the file length in bytes. Pass `Some` to use a stored
+    /// length without checking it against the object. With `None`, the reader
+    /// looks up the length when it needs it.
+    ///
+    /// Use [`Self::open_with_size_u64`] to allow whole-file buffering for small files.
+    ///
+    /// ```
+    /// # use lance_io::object_store::ObjectStore;
+    /// # use object_store::path::Path;
+    /// # async fn example(store: &ObjectStore, path: &Path) -> lance_core::Result<()> {
+    /// let reader = store.open_range_reader(path, Some(1024)).await?;
+    /// let bytes = reader.get_range_u64(1000..1024).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn open_range_reader(
+        &self,
+        path: &Path,
+        known_size: Option<u64>,
+    ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
             "file" if self.has_direct_local_paths() => {
                 LocalObjectReader::open_with_tracker(
                     path,
                     self.block_size,
-                    None,
+                    known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                     None,
@@ -1728,7 +1752,7 @@ impl ObjectStore {
                 DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
-                    None,
+                    known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                 )
@@ -1745,7 +1769,7 @@ impl ObjectStore {
                     UringCurrentThreadReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1754,7 +1778,7 @@ impl ObjectStore {
                     UringReader::open(
                         path,
                         self.block_size,
-                        None,
+                        known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
                     )
@@ -1762,11 +1786,11 @@ impl ObjectStore {
                 }
             }
             _ => Ok(Box::new(
-                CloudObjectReader::new(
+                CloudObjectReader::new_with_size_u64(
                     self.inner.clone(),
                     path.clone(),
                     self.block_size,
-                    None,
+                    known_size,
                     self.download_retry_count,
                 )?
                 .with_transport_stats(self.is_cloud())
@@ -1800,10 +1824,11 @@ impl ObjectStore {
         path: &Path,
         known_size: u64,
     ) -> Result<Box<dyn Reader>> {
-        let io_parallelism = self.io_parallelism();
         // If we know the file is really small, we can read the whole thing
         // as a single request.
         if known_size <= self.block_size.min(isize::MAX as usize) as u64 {
+            // Opening a reader fixes the store's I/O parallelism on first use.
+            self.io_parallelism();
             let known_size = known_size as usize;
             let reader = if self.is_cloud() {
                 SmallReader::new_with_transport_stats(
@@ -1823,68 +1848,7 @@ impl ObjectStore {
             return Ok(Box::new(reader));
         }
 
-        match self.scheme.as_str() {
-            "file" if self.has_direct_local_paths() => {
-                LocalObjectReader::open_with_tracker(
-                    path,
-                    self.block_size,
-                    Some(known_size),
-                    Arc::new(self.io_tracker.clone()),
-                    io_parallelism,
-                    None,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            "file+direct" if self.has_direct_local_paths() => {
-                DirectObjectReader::open_with_tracker(
-                    path,
-                    self.block_size,
-                    Some(known_size),
-                    Arc::new(self.io_tracker.clone()),
-                    io_parallelism,
-                )
-                .await
-            }
-            #[cfg(target_os = "linux")]
-            "file+uring" if self.has_direct_local_paths() => {
-                // Check if current-thread mode enabled
-                let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
-                    .map(|v| str_is_truthy(&v))
-                    .unwrap_or(false);
-
-                if use_current_thread {
-                    UringCurrentThreadReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                } else {
-                    UringReader::open(
-                        path,
-                        self.block_size,
-                        Some(known_size),
-                        Arc::new(self.io_tracker.clone()),
-                        self.io_parallelism.override_value(),
-                    )
-                    .await
-                }
-            }
-            _ => Ok(Box::new(
-                CloudObjectReader::new_with_size_u64(
-                    self.inner.clone(),
-                    path.clone(),
-                    self.block_size,
-                    Some(known_size),
-                    self.download_retry_count,
-                )?
-                .with_transport_stats(self.is_cloud())
-                .with_io_parallelism(io_parallelism),
-            )),
-        }
+        self.open_range_reader(path, Some(known_size)).await
     }
 
     /// Read an immutable published object with the generation from its listing.

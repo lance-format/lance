@@ -1033,7 +1033,7 @@ where
 
 impl FromJObjectWithEnv<Fragment> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<Fragment> {
-        let id = env.call_method(self, "getId", "()I", &[])?.i()? as u64;
+        let id = u64::from(env.call_method(self, "getId", "()I", &[])?.i()? as u32);
         let file_objs = env
             .call_method(self, "getFiles", "()Ljava/util/List;", &[])?
             .l()?;

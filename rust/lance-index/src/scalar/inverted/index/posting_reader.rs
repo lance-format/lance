@@ -338,6 +338,18 @@ impl PostingListReader {
     /// The caller must preserve the index cache namespace: these cells describe
     /// one immutable posting file, not an arbitrary reader with the same schema.
     pub(super) fn with_store(&self, store: Arc<dyn IndexStore>, path: String) -> Result<Self> {
+        self.with_store_and_cache(store, path, None)
+    }
+
+    /// Like [`Self::with_store`], optionally rebinding the weak partition cache
+    /// handle to a live `LanceCache` so posting reads continue hitting cached
+    /// entries after an earlier session handle is dropped.
+    pub(super) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        path: String,
+        index_cache: Option<&LanceCache>,
+    ) -> Result<Self> {
         let PostingMetadata::V2 { metadata } = &self.metadata else {
             return Err(Error::not_supported(
                 "rebinding legacy FTS posting readers requires a full index load",
@@ -358,7 +370,9 @@ impl PostingListReader {
             modern_doc_id_validations: self.modern_doc_id_validations.clone(),
             modern_postings_validated: self.modern_postings_validated.clone(),
             modern_num_docs: self.modern_num_docs,
-            index_cache: self.index_cache.clone(),
+            index_cache: index_cache
+                .map(WeakLanceCache::from)
+                .unwrap_or_else(|| self.index_cache.clone()),
         })
     }
 

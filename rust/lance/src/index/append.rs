@@ -49,6 +49,7 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
+use crate::index::scalar::segment_merge::open_source;
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
@@ -513,13 +514,14 @@ async fn overlay_rescan(
 /// physical address rather than by stable row id (see [`build_old_data_filter`] and
 /// [`overlay_rescan`]). This is the domain the merged index stores, not whether its type
 /// migrated from row ids: BTree, Bitmap, NGram, RTree and MinHash LSH merge as address-domain
-/// segments (a row-id-domain one under stable row ids is rebuilt instead), BloomFilter always
-/// stored addresses, a LabelList segment reports its own domain, and of the other types a JSON
-/// index over an address-domain target and a list-element index store addresses.
+/// segments (a row-id-domain one under stable row ids is rebuilt instead). BloomFilter and
+/// FMIndex store addresses. LabelList reports its own domain. A JSON index over an
+/// address-domain target and a list-element index also store addresses.
 fn old_data_address_domain(index_type: IndexType, reference_index: &dyn ScalarIndex) -> bool {
     match index_type {
         IndexType::BTree
         | IndexType::Bitmap
+        | IndexType::Fm
         | IndexType::NGram
         | IndexType::RTree
         | IndexType::MinHashLsh
@@ -935,6 +937,7 @@ fn has_segment_merge_primitive(index_type: IndexType) -> bool {
     match index_type {
         IndexType::BTree
         | IndexType::Bitmap
+        | IndexType::Fm
         | IndexType::LabelList
         | IndexType::NGram
         | IndexType::MinHashLsh => true,
@@ -1362,6 +1365,7 @@ async fn merge_scalar_indices<'a>(
                 index_type,
                 IndexType::BTree
                     | IndexType::Bitmap
+                    | IndexType::Fm
                     | IndexType::LabelList
                     | IndexType::NGram
                     | IndexType::RTree
@@ -1415,6 +1419,18 @@ async fn merge_scalar_indices<'a>(
                         field_path,
                         &selected_old_indices,
                         new_data_stream,
+                        &new_store,
+                        merge_filters.as_deref().unwrap_or_default(),
+                        None,
+                    )
+                    .await?
+                }
+                IndexType::Fm => {
+                    crate::index::scalar::fmindex::open_and_merge_segments(
+                        dataset.as_ref(),
+                        field_path,
+                        &selected_old_indices,
+                        Some(new_data_stream),
                         &new_store,
                         merge_filters.as_deref().unwrap_or_default(),
                         None,
@@ -2316,35 +2332,40 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 dataset.manifest.version,
             ))
         } else {
-            let mut indices = Vec::with_capacity(old_indices.len());
-            for idx in old_indices {
-                let index = dataset
-                    .open_generic_index_for_maintenance(
-                        &field_path,
-                        &idx.uuid,
-                        &NoOpMetricsCollector,
-                    )
-                    .await
-                    .map_err(|err| {
-                        Error::index(format!(
-                            "Cannot open index '{}' (segment {}) on column '{}': {}",
-                            idx.name, idx.uuid, field_path, err
-                        ))
-                    })?;
-                indices.push(index);
-            }
-
-            if indices
-                .windows(2)
-                .any(|w| w[0].index_type() != w[1].index_type())
+            let open_error = |segment: &IndexMetadata, err: Error| {
+                Error::index(format!(
+                    "Cannot open index '{}' (segment {}) on column '{}': {}",
+                    segment.name, segment.uuid, field_path, err
+                ))
+            };
+            let index_type = if old_indices
+                .iter()
+                .all(|idx| super::segment::segment_has_inverted_details(idx))
             {
-                return Err(Error::index(format!(
-                    "Append index: invalid index deltas: {:?}",
-                    old_indices
-                )));
-            }
-
-            let index_type = indices[0].index_type();
+                IndexType::Inverted
+            } else {
+                let mut kind = None;
+                for idx in old_indices {
+                    let index = dataset
+                        .open_generic_index_for_maintenance(
+                            &field_path,
+                            &idx.uuid,
+                            &NoOpMetricsCollector,
+                        )
+                        .await
+                        .map_err(|err| open_error(idx, err))?;
+                    if kind
+                        .replace(index.index_type())
+                        .is_some_and(|previous| previous != index.index_type())
+                    {
+                        return Err(Error::index(format!(
+                            "Append index: invalid index deltas: {:?}",
+                            old_indices
+                        )));
+                    }
+                }
+                kind.expect("old_indices is nonempty")
+            };
             match index_type {
                 IndexType::Inverted => {
                     let Some(mut selected_old_indices) = select_scalar_segments_to_optimize(
@@ -2365,7 +2386,8 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             &reference_idx.uuid,
                             &NoOpMetricsCollector,
                         )
-                        .await?;
+                        .await
+                        .map_err(|err| open_error(reference_idx, err))?;
                     let update_criteria = reference_index.update_criteria();
                     let reference_inverted_index = reference_index
                         .as_any()
@@ -2458,13 +2480,15 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     let (reference_index, update_criteria) = if selected_old_indices.is_empty()
                         && reference_idx.uuid != old_indices[old_indices.len() - 1].uuid
                     {
+                        let last = old_indices[old_indices.len() - 1];
                         let index = dataset
                             .open_scalar_index_for_maintenance(
                                 &field_path,
-                                &old_indices[old_indices.len() - 1].uuid,
+                                &last.uuid,
                                 &NoOpMetricsCollector,
                             )
-                            .await?;
+                            .await
+                            .map_err(|err| open_error(last, err))?;
                         let criteria = index.update_criteria();
                         (index, criteria)
                     } else {
@@ -2495,7 +2519,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     .await?;
 
                     let mut frag_bitmap = base_unindexed_bitmap;
-                    let mut selected_indices = Vec::with_capacity(selected_old_indices.len());
+
                     // Each segment keeps only its old rows still stored in the
                     // fragments it covers. A row-id-domain segment (legacy,
                     // predating `INVERTED_ROW_ADDR_DOMAIN_VERSION`) needs this:
@@ -2537,29 +2561,11 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         )
                         .await?;
                         old_data_filters.push(filter);
-                        let scalar_index = dataset
-                            .open_scalar_index_for_maintenance(
-                                &field_path,
-                                &idx.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await?;
-                        let inverted_index = scalar_index
-                            .as_any()
-                            .downcast_ref::<InvertedIndex>()
-                            .ok_or_else(|| {
-                                Error::index(format!(
-                                    "Append index: expected inverted index segment {}, got {:?}",
-                                    idx.uuid,
-                                    scalar_index.index_type()
-                                ))
-                            })?;
-                        selected_indices.push(Arc::new(inverted_index.clone()));
                     }
 
                     let new_uuid = Uuid::new_v4();
                     let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
-                    let (created_index, new_dataset_version) = if selected_indices.is_empty() {
+                    let (created_index, new_dataset_version) = if selected_old_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(
                                 dataset.as_ref(),
@@ -2576,11 +2582,29 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         )
                     } else {
                         (
-                            InvertedIndex::merge_segments(
-                                &selected_indices,
+                            InvertedIndex::merge_source_stream(
+                                stream::iter(
+                                    selected_old_indices.iter().copied().zip(old_data_filters),
+                                )
+                                .then(|(idx, filter)| {
+                                    let open = open_source::<InvertedIndex>(
+                                        &dataset,
+                                        &field_path,
+                                        idx,
+                                        None,
+                                        "Inverted",
+                                    );
+                                    async move {
+                                        Ok((
+                                            open.await.map_err(|err| open_error(idx, err))?,
+                                            filter,
+                                        ))
+                                    }
+                                })
+                                .boxed(),
+                                None,
                                 new_data_stream,
                                 &new_store,
-                                &old_data_filters,
                                 options.progress.clone(),
                             )
                             .await?,
@@ -2638,7 +2662,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                 }
                 _ => Err(Error::index(format!(
                     "Append index: invalid index type: {:?}",
-                    indices[0].index_type()
+                    index_type
                 ))),
             }
         }?;
@@ -4911,7 +4935,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_optimize_fmindex_default_rebuilds_old_and_new_rows() {
+    async fn test_optimize_fmindex_default_merges_old_and_new_rows() {
         let test_dir = TempStrDir::default();
         let test_uri = test_dir.as_str();
 
@@ -4968,10 +4992,12 @@ mod tests {
                 .is_empty()
         );
 
+        let indexed_files = indexed_data_files(&dataset, "text_fmindex").await;
         dataset
             .optimize_indices(&OptimizeOptions::default())
             .await
             .unwrap();
+        assert_merged_not_rebuilt(&dataset, "text_fmindex", &indexed_files).await;
 
         let dataset = DatasetBuilder::from_uri(test_uri).load().await.unwrap();
         assert!(

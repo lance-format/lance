@@ -13,7 +13,7 @@ use arrow_array::{Array, ArrayRef, GenericListArray, OffsetSizeTrait, StructArra
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::DataType;
 use futures::{FutureExt, future::BoxFuture};
-use lance_arrow::deepcopy::deep_copy_nulls;
+use lance_arrow::{FieldExt, deepcopy::deep_copy_nulls};
 use lance_core::{Error, Result};
 
 use crate::{
@@ -182,6 +182,112 @@ impl StructuralFieldScheduler for StructuralFixedSizeListScheduler {
 }
 
 #[derive(Debug)]
+pub(crate) struct ReusableFixedSizeListScheduler {
+    child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+    dimension: u64,
+}
+
+impl ReusableFixedSizeListScheduler {
+    pub(crate) fn new(
+        child: Box<dyn crate::decoder::ReusableFieldScheduler>,
+        dimension: i32,
+    ) -> Self {
+        Self {
+            child,
+            dimension: dimension as u64,
+        }
+    }
+
+    fn child_ranges(&self, ranges: &[Range<u64>]) -> Result<Vec<Range<u64>>> {
+        ranges
+            .iter()
+            .map(|range| {
+                let start = range.start.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range start overflowed: {} * {}",
+                        range.start, self.dimension
+                    ))
+                })?;
+                let end = range.end.checked_mul(self.dimension).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "fixed-size-list child range end overflowed: {} * {}",
+                        range.end, self.dimension
+                    ))
+                })?;
+                Ok(start..end)
+            })
+            .collect()
+    }
+}
+
+impl StructuralFieldScheduler for ReusableFixedSizeListScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn StructuralSchedulingJob + 'a>> {
+        let child_ranges = self.child_ranges(ranges)?;
+        let child = self.child.schedule_ranges(&child_ranges, filter)?;
+        Ok(Box::new(StructuralFixedSizeListSchedulingJob::new(
+            child,
+            self.dimension,
+        )))
+    }
+
+    fn initialize<'a>(
+        &'a mut self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+impl crate::decoder::ReusableFieldScheduler for ReusableFixedSizeListScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => self.child.try_pin_initialized(Some(&child_ranges), pinned),
+            Some(Err(_)) => false,
+            None => self.child.try_pin_initialized(None, pinned),
+        }
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        let child_ranges = match requested_ranges.map(|ranges| self.child_ranges(ranges)) {
+            Some(Ok(child_ranges)) => Some(child_ranges),
+            Some(Err(error)) => return std::future::ready(Err(error)).boxed(),
+            None => None,
+        };
+        async move {
+            self.child
+                .initialize_and_pin(child_ranges.as_deref(), filter, context)
+                .await
+        }
+        .boxed()
+    }
+}
+
+#[derive(Debug)]
 struct StructuralFixedSizeListSchedulingJob<'a> {
     child: Box<dyn StructuralSchedulingJob + 'a>,
     dimension: u64,
@@ -222,6 +328,20 @@ pub struct StructuralFixedSizeListDecoder {
 impl StructuralFixedSizeListDecoder {
     pub fn new(child: Box<dyn StructuralFieldDecoder>, data_type: DataType) -> Self {
         Self { child, data_type }
+    }
+}
+
+fn has_packed_or_blob_field(field: &arrow_schema::Field) -> bool {
+    if field.is_packed_struct() || field.is_blob() {
+        return true;
+    }
+    match field.data_type() {
+        DataType::Struct(fields) => fields.iter().any(|field| has_packed_or_blob_field(field)),
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_packed_or_blob_field(child),
+        _ => false,
     }
 }
 
@@ -300,6 +420,44 @@ impl StructuralFieldDecoder for StructuralFixedSizeListDecoder {
 
     fn data_type(&self) -> &DataType {
         &self.data_type
+    }
+
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        if num_rows == 0 {
+            return Ok(0);
+        }
+        let DataType::FixedSizeList(child_field, dimension) = &self.data_type else {
+            return Err(Error::internal(
+                "FixedSizeListDecoder has non-FSL data type",
+            ));
+        };
+        // Packed/blob page bounds omit bitmaps restored on their Struct children.
+        // Keep these compositions unsupported without changing their existing
+        // top-level estimates.
+        if has_packed_or_blob_field(child_field) {
+            return Err(Error::not_supported(
+                "FixedSizeList byte planning is unavailable for packed Struct or blob children",
+            ));
+        }
+        let dimension = u64::try_from(*dimension)
+            .ok()
+            .filter(|&dimension| dimension > 0)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "FixedSizeList dimension must be positive, got {dimension}"
+                ))
+            })?;
+        let child_rows = num_rows.checked_mul(dimension).ok_or_else(|| {
+            Error::not_supported(format!(
+                "Planning {num_rows} FixedSizeList rows with dimension {dimension} overflows child row count"
+            ))
+        })?;
+        let child_bytes = self.child.decoded_bytes(child_rows)?;
+        // The rep/def layer may restore a bitmap even when this field has no
+        // nulls. Reserve one parent bit per row in addition to child validity.
+        child_bytes
+            .checked_add(num_rows.div_ceil(8))
+            .ok_or_else(|| Error::not_supported("FixedSizeList bytes plus validity overflowed u64"))
     }
 }
 

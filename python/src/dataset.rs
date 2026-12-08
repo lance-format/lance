@@ -4745,16 +4745,28 @@ impl PyIndexBuildProgress {
         }
     }
 
-    /// Send a lifecycle event (start/complete) with blocking semantics.
+    /// Send a lifecycle event (start/complete), waiting while the queue is full.
     ///
-    /// These events are rare relative to the channel capacity
-    /// (`INDEX_PROGRESS_QUEUE_SIZE`), so blocking here will not stall
-    /// the tokio runtime in practice.  Progress events use the
-    /// non-blocking `try_send_progress_event` instead.
-    fn send_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
-        self.sender.send(event).map_err(|_| {
-            Error::invalid_input("Index progress callback receiver disconnected".to_string())
-        })
+    /// The queue is drained by the thread that also polls the build future,
+    /// so a blocking send made from that future would wait on itself forever
+    /// once progress events fill the queue. Yielding instead lets the
+    /// dispatcher run and make room.
+    async fn send_event(&self, mut event: IndexProgressEvent) -> lance::Result<()> {
+        loop {
+            match self.sender.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    event = returned;
+                    self.wake.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(Error::invalid_input(
+                        "Index progress callback receiver disconnected".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     fn try_send_progress_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
@@ -4815,7 +4827,8 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             unit: unit.to_string(),
             memory,
             ack: Some(ack),
-        })?;
+        })
+        .await?;
         self.wake.notify_one();
         acked.await.map_err(|_| {
             Error::invalid_input(format!(
@@ -4872,7 +4885,7 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             }
         };
 
-        self.send_event(event)
+        self.send_event(event).await
     }
 }
 
@@ -5118,6 +5131,23 @@ impl Dataset {
     }
 }
 
+/// Extract `value`, raising `ValueError` naming `key` instead of
+/// `OverflowError` when an integer is out of range for the target type
+/// (e.g. a negative value for an unsigned option).
+pub(crate) fn extract_in_range<'py, T: FromPyObjectOwned<'py>>(
+    key: &str,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<T> {
+    value.extract::<T>().map_err(|err| {
+        let err: PyErr = err.into();
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!("{key} is out of range: {value}"))
+        } else {
+            err
+        }
+    })
+}
+
 // Gets a value from the dictionary and attempts to extract it to
 // the desired type.  If the value is None then it treats it as if
 // it were never present in the dictionary.  If the value is not
@@ -5133,14 +5163,7 @@ fn get_dict_opt<'py, D: FromPyObjectOwned<'py>>(
             if v.is_none() {
                 None
             } else {
-                Some(v.extract::<D>().map_err(|err| {
-                    let err: PyErr = err.into();
-                    if err.is_instance_of::<PyOverflowError>(dict.py()) {
-                        PyValueError::new_err(format!("{key} is out of range: {v}"))
-                    } else {
-                        err
-                    }
-                }))
+                Some(extract_in_range::<D>(key, &v))
             }
         })
         .transpose()
@@ -5170,26 +5193,33 @@ fn prepare_vector_index_params(
 
         // Parse sample rate
         if let Some(sample_rate) = kwargs.get_item("sample_rate")? {
-            let sample_rate: usize = sample_rate.extract()?;
+            let sample_rate: usize = extract_in_range("sample_rate", &sample_rate)?;
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {
-            let max_iters: usize = max_iters.extract()?;
+            let max_iters: usize = extract_in_range("max_iters", &max_iters)?;
             ivf_params.max_iters = max_iters;
             pq_params.max_iters = max_iters;
         }
 
         if let Some(streaming_sample_rate) = kwargs.get_item("streaming_sample_rate")? {
-            ivf_params.streaming_sample_rate = Some(streaming_sample_rate.extract()?);
+            ivf_params.streaming_sample_rate = Some(extract_in_range(
+                "streaming_sample_rate",
+                &streaming_sample_rate,
+            )?);
         }
         if let Some(streaming_coreset_rate) = kwargs.get_item("streaming_coreset_rate")? {
-            ivf_params.streaming_coreset_rate = Some(streaming_coreset_rate.extract()?);
+            ivf_params.streaming_coreset_rate = Some(extract_in_range(
+                "streaming_coreset_rate",
+                &streaming_coreset_rate,
+            )?);
         }
         if let Some(streaming_refine_passes) = kwargs.get_item("streaming_refine_passes")? {
-            ivf_params.streaming_refine_passes = streaming_refine_passes.extract()?;
+            ivf_params.streaming_refine_passes =
+                extract_in_range("streaming_refine_passes", &streaming_refine_passes)?;
         }
         if let Some(kmeans_algorithm) = kwargs.get_item("kmeans_algorithm")? {
             let kmeans_algorithm: String = kmeans_algorithm.extract()?;
@@ -5208,15 +5238,16 @@ fn prepare_vector_index_params(
 
         // Parse IVF params
         if let Some(n) = kwargs.get_item("num_partitions")? {
-            ivf_params.num_partitions = Some(n.extract()?)
+            ivf_params.num_partitions = Some(extract_in_range("num_partitions", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("target_partition_size")? {
-            ivf_params.target_partition_size = Some(n.extract()?)
+            ivf_params.target_partition_size = Some(extract_in_range("target_partition_size", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("shuffle_partition_concurrency")? {
-            ivf_params.shuffle_partition_concurrency = n.extract()?
+            ivf_params.shuffle_partition_concurrency =
+                extract_in_range("shuffle_partition_concurrency", &n)?
         };
 
         if let Some(c) = kwargs.get_item("ivf_centroids")? {
@@ -5292,26 +5323,26 @@ fn prepare_vector_index_params(
 
         // Parse HNSW params
         if let Some(max_level) = kwargs.get_item("max_level")? {
-            hnsw_params.max_level = max_level.extract()?;
+            hnsw_params.max_level = extract_in_range("max_level", &max_level)?;
         }
 
         if let Some(m) = kwargs.get_item("m")? {
-            hnsw_params.m = m.extract()?;
+            hnsw_params.m = extract_in_range("m", &m)?;
         }
 
         if let Some(ef_c) = kwargs.get_item("ef_construction")? {
-            hnsw_params.ef_construction = ef_c.extract()?;
+            hnsw_params.ef_construction = extract_in_range("ef_construction", &ef_c)?;
         }
 
         // Parse PQ/RQ params
         if let Some(n) = kwargs.get_item("num_bits")? {
-            let num_bits: u8 = n.extract()?;
+            let num_bits: u8 = extract_in_range("num_bits", &n)?;
             pq_params.num_bits = num_bits as usize;
             rq_params.num_bits = num_bits;
         };
 
         if let Some(n) = kwargs.get_item("num_sub_vectors")? {
-            pq_params.num_sub_vectors = n.extract()?
+            pq_params.num_sub_vectors = extract_in_range("num_sub_vectors", &n)?
         };
 
         if let Some(c) = kwargs.get_item("pq_codebook")? {
@@ -5407,7 +5438,7 @@ fn prepare_vector_index_params(
 mod tests {
     use super::*;
     use std::ffi::CStr;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
     use pyo3::types::{PyCFunction, PyDictMethods};
 
@@ -5459,6 +5490,41 @@ mod tests {
             )
         });
         (handler, tags)
+    }
+
+    /// A build future that overfills the progress queue and then completes a
+    /// stage must not block: the thread polling it is the one that drains the
+    /// queue, so a blocking send there would wait on itself forever.
+    #[test]
+    fn test_index_progress_complete_after_queue_overflow() {
+        let (finished_tx, finished_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut handler, tags) = recording_progress_handler(None);
+            let progress = handler.progress.clone();
+            let result = Dataset::run_index_future(
+                async {
+                    progress
+                        .stage_start("merge_partitions", None, "partitions")
+                        .await?;
+                    for completed in 0..2 * INDEX_PROGRESS_QUEUE_SIZE as u64 {
+                        progress
+                            .stage_progress("merge_partitions", completed)
+                            .await?;
+                    }
+                    progress.stage_complete("merge_partitions").await
+                },
+                Some(&mut handler),
+            );
+            finished_tx.send((result.map(|r| r.is_ok()), tags)).unwrap();
+        });
+        let (result, tags) = finished_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("index build deadlocked after the progress queue overflowed");
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(
+            tags.lock().unwrap().last().map(String::as_str),
+            Some("complete:merge_partitions")
+        );
     }
 
     #[test]

@@ -1572,6 +1572,11 @@ pub fn try_fixed_size_list_block(
 pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock>;
 
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+
     /// Decompress only `range` (`0 <= range.start <= range.end <= num_values`) from a mini-block
     /// chunk containing `num_values` items.
     ///
@@ -1675,6 +1680,65 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
         None
     }
 
+    /// Estimates decoded bytes for a selected range in a chunk containing `num_values` items.
+    ///
+    /// Unlike [`Self::decoded_bytes_from_chunk`], this provides the full chunk count so
+    /// codecs can decode compressed offsets without decompressing value bytes. Returns
+    /// `None` for invalid ranges or when no reliable estimate is available. The default
+    /// delegates to the existing chunk estimator after checking the range.
+    ///
+    /// ```
+    /// use lance_encoding::{
+    ///     buffer::LanceBuffer, compression::MiniBlockDecompressor,
+    ///     encodings::physical::binary::BinaryMiniBlockDecompressor,
+    ///     format::{EncodingUtils, metadata::Variable},
+    /// };
+    /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
+    ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
+    ///     values: None,
+    /// })?;
+    /// let buffers = [LanceBuffer::from(vec![0_u8; 6])];
+    /// // One three-byte value and two four-byte output offsets.
+    /// assert_eq!(decoder.decoded_bytes_from_range(&buffers, 2, 1..2), Some(11));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn decoded_bytes_from_range(
+        &self,
+        chunk_buffers: &[LanceBuffer],
+        num_values: u64,
+        range: Range<u64>,
+    ) -> Option<u64> {
+        if range.start > range.end || range.end > num_values {
+            return None;
+        }
+        self.decoded_bytes_from_chunk(chunk_buffers, range.start, range.end - range.start)
+    }
+
+    /// Additional buffer bytes to include in the stored-chunk allocation bound.
+    ///
+    /// The MiniBlock planner takes the maximum of the selected decoded size and the
+    /// stored chunk size plus this allowance before accounting for allocation growth.
+    /// The default preserves existing codec bounds. Returns `None` if the allowance
+    /// cannot be represented.
+    ///
+    /// ```
+    /// use lance_encoding::{
+    ///     compression::MiniBlockDecompressor,
+    ///     encodings::physical::binary::BinaryMiniBlockDecompressor,
+    ///     format::{EncodingUtils, metadata::Variable},
+    /// };
+    /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
+    ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
+    ///     values: None,
+    /// })?;
+    /// // Two four-byte output offsets are allocated separately from value bytes.
+    /// assert_eq!(decoder.stored_chunk_allocation_overhead(1), Some(8));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn stored_chunk_allocation_overhead(&self, _num_values: u64) -> Option<u64> {
+        Some(0)
+    }
+
     /// Returns a conservative decoded byte bound using only the lengths of this
     /// codec's input buffers, for example after an outer General wrapper.
     ///
@@ -1705,6 +1769,11 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
 pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock>;
+
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
     /// The number of bits in each value
     ///
     /// Currently (and probably long term) this must be a multiple of 8
@@ -1733,6 +1802,11 @@ pub enum VariableWidthOffsets {
 pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock>;
+
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
 
     /// Returns the exact number of bytes that [`Self::decompress_into`] will append
     /// to `out_data` for the values delimited by `offsets` in `data`.

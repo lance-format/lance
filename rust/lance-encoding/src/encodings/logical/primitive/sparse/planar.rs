@@ -850,10 +850,18 @@ impl PlanarSparseScheduler {
 }
 
 impl StructuralPageScheduler for PlanarSparseScheduler {
-    fn set_cache(&mut self, cache: Arc<LanceCache>) {
+    fn set_cache(&mut self, cache: &Arc<LanceCache>) {
         if let ValueStorage::Indexed(scheduler) = &mut self.values {
             scheduler.set_cache(cache);
         }
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.structural_buffers.capacity() * std::mem::size_of::<Range<u64>>()
+            + self
+                .value_scheduler()
+                .map_or(0, |s| s.estimated_size_bytes())
     }
 
     fn init_layout(&self) -> Result<PageInitialization> {
@@ -904,7 +912,7 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                             .checked_add((u64::from(word >> 4) + 1) * MINIBLOCK_ALIGNMENT as u64)
                             .ok_or_else(|| Error::invalid_input("Planar chunk byte sum overflows"))
                     })?;
-                if bytes != scheduler.buffer_offsets_and_sizes[1].1 {
+                if bytes != scheduler.buffers.chunk_data.1 {
                     return Err(Error::invalid_input(
                         "Planar chunk byte sum does not match the value buffer",
                     ));
@@ -1142,18 +1150,21 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         if num_rows == 0 {
             return Ok(0);
         }
-        // Ancestor validity can introduce a leaf bitmap that field planning does
-        // not count. Lists also need a separate parent-to-child row mapping.
+        // Struct validity preserves the leaf row domain. Lists require a
+        // separate parent-to-child row mapping.
         if self.structural_projection.is_some()
             || self.scalar.is_some()
             || self.row_scale != 1
-            || !matches!(
-                self.state.plan.layers.as_slice(),
-                [SparseStructuralLayerPlan::Validity { .. }]
-            )
+            || self.state.plan.layers.is_empty()
+            || self
+                .state
+                .plan
+                .layers
+                .iter()
+                .any(|layer| !matches!(layer, SparseStructuralLayerPlan::Validity { .. }))
         {
             return Err(Error::not_supported(
-                "Sparse byte planning requires a flat leaf with one validity layer",
+                "Sparse byte planning requires row-preserving validity layers",
             ));
         }
         let offset_width = match self.data_type {
@@ -1981,7 +1992,7 @@ mod tests {
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let item_cache = Arc::new(LanceCache::with_capacity(capacity));
         let mut cold = scheduler(&page, &field).unwrap();
-        cold.set_cache(item_cache.clone());
+        cold.set_cache(&item_cache);
         let state = initialize(&mut cold, &io).await.unwrap();
         let (start, size) = page.buffer_offsets_and_sizes[1];
         assert!(
@@ -1994,7 +2005,7 @@ mod tests {
         );
 
         let mut warm = scheduler(&page, &field).unwrap();
-        warm.set_cache(item_cache);
+        warm.set_cache(&item_cache);
         warm.try_load(&state).unwrap();
         recorder.requests.lock().unwrap().clear();
         // Distinct rows share one dictionary item. The selected index domain
@@ -2334,7 +2345,8 @@ mod tests {
     }
 
     enum UnsupportedLayout {
-        AncestorValidity,
+        EmptyLayers,
+        Projection,
         List,
         FixedSizeList,
         ScaledRows,
@@ -2343,7 +2355,8 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ancestor_validity(UnsupportedLayout::AncestorValidity)]
+    #[case::empty_layers(UnsupportedLayout::EmptyLayers)]
+    #[case::projection(UnsupportedLayout::Projection)]
     #[case::list(UnsupportedLayout::List)]
     #[case::fixed_size_list(UnsupportedLayout::FixedSizeList)]
     #[case::scaled_rows(UnsupportedLayout::ScaledRows)]
@@ -2351,22 +2364,31 @@ mod tests {
     #[case::scalar(UnsupportedLayout::Scalar)]
     fn byte_planning_declines_unsupported_layouts(#[case] layout: UnsupportedLayout) {
         let mut decoder = null_decoder(2, DataType::Utf8);
+        let expected_message = if matches!(&layout, UnsupportedLayout::Type) {
+            "requires binary or string values"
+        } else {
+            "requires row-preserving validity layers"
+        };
         let validity = SparseValiditySet {
             meaning: SparseValidityMeaning::NullPositions,
             positions: SparsePositionPlan::empty(),
         };
         match layout {
-            UnsupportedLayout::AncestorValidity => Arc::get_mut(&mut decoder.state)
-                .unwrap()
-                .plan
-                .layers
-                .insert(
-                    0,
-                    SparseStructuralLayerPlan::Validity {
-                        num_slots: 2,
-                        validity,
+            UnsupportedLayout::EmptyLayers => {
+                Arc::get_mut(&mut decoder.state)
+                    .unwrap()
+                    .plan
+                    .layers
+                    .clear();
+            }
+            UnsupportedLayout::Projection => {
+                decoder.structural_projection = Some(
+                    crate::encodings::logical::primitive::structure::StructuralProjection {
+                        mode: crate::decoder::ListReadMode::Length,
+                        data_type: DataType::Utf8,
                     },
-                ),
+                );
+            }
             UnsupportedLayout::List => {
                 Arc::get_mut(&mut decoder.state).unwrap().plan.layers[0] =
                     SparseStructuralLayerPlan::List {
@@ -2391,10 +2413,9 @@ mod tests {
                 decoder.scalar = Some(Arc::new(StringArray::from(vec!["value"])))
             }
         }
-        assert!(matches!(
-            decoder.decoded_expanded_bytes(1),
-            Err(Error::NotSupported { .. })
-        ));
+        let error = decoder.decoded_expanded_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains(expected_message));
     }
 
     #[tokio::test]

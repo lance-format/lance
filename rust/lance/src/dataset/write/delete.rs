@@ -1323,4 +1323,56 @@ mod tests {
         dataset.checkout_latest().await.unwrap();
         assert_eq!(dataset.count_rows(None).await.unwrap(), 90);
     }
+
+    /// A compound item of an `IN` list on an `Int8` struct field keeps numeric
+    /// promotion, so the delete removes only the row that matches: `100 + 100`
+    /// is not the -56 it wraps to as `Int8`, and `x + 128` adds as `Int64`.
+    #[rstest]
+    #[case::constant_sum("s.q IN (100 + 100, 44)", 2)]
+    #[case::column_sum("s.q IN (x + 128)", 3)]
+    #[tokio::test]
+    async fn test_delete_in_list_compound_items_on_int8_field(
+        #[case] predicate: &str,
+        #[case] deleted: i64,
+    ) {
+        use arrow_array::{ArrayRef, Int8Array, Int64Array, StructArray};
+
+        let q = StructArray::from(vec![(
+            Arc::new(ArrowField::new("q", DataType::Int8, true)),
+            Arc::new(Int8Array::from(vec![0, -56, 44, 1, 4])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..5)) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(Int64Array::from(vec![0, 0, 0, -127, 0])) as ArrayRef,
+            ),
+            ("s", Arc::new(q) as ArrayRef),
+        ])
+        .unwrap();
+        let dir = TempStrDir::default();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        dataset.delete(predicate).await.unwrap();
+
+        let batch = Dataset::open(dir.as_str())
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = batch["id"]
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values()
+            .to_vec();
+        ids.sort();
+        let expected = (0..5).filter(|id| *id != deleted).collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{predicate}");
+    }
 }

@@ -188,7 +188,7 @@ impl FullZipScheduler {
                     read_fixed_row_structure(
                         &row_ranges,
                         io.as_ref(),
-                        structural_cache.as_deref(),
+                        structural_cache.as_ref(),
                         &details,
                         bytes as usize,
                         priority,
@@ -285,7 +285,7 @@ impl FixedControlSpan {
 async fn read_fixed_row_structure(
     row_ranges: &[Range<u64>],
     io: &dyn EncodingsIo,
-    cache: Option<&LanceCache>,
+    cache: Option<&WeakLanceCache>,
     details: &FullZipDecodeDetails,
     payload_bytes: usize,
     priority: u64,
@@ -651,6 +651,7 @@ mod tests {
                 (payload_bytes / 4) as i32,
             ),
         };
+        let structural_cache = LanceCache::with_capacity(1024 * 1024);
         let scheduler = FullZipScheduler {
             data_buf_position: data_start as u64,
             data_buf_size: (rows * stride) as u64,
@@ -671,7 +672,7 @@ mod tests {
             cached_state: None,
             enable_cache: false,
             structural_projection: Some(projection.clone()),
-            structural_cache: Some(Arc::new(LanceCache::with_capacity(1024 * 1024))),
+            structural_cache: Some(WeakLanceCache::from(&structural_cache)),
         };
         let expected = selected.clone().map(|row| row % 3 != 1).collect::<Vec<_>>();
         for is_cached in [false, true] {
