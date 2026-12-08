@@ -578,4 +578,103 @@ mod tests {
         // fall back to full index load and surface frag1's missing deletion file.
         assert!(resolve_take_row_ids(&table, &[0], true).await.is_err());
     }
+
+    #[tokio::test]
+    async fn table_single_id_adjacent_wire_ranges_keep_fast_path_past_unrelated_missing_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = ObjectStore::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let f0_file = write_file(
+            &store,
+            &base,
+            "0.lance",
+            &record_batch!(("i", Int32, [0, 1, 2, 3])).unwrap(),
+            version,
+        )
+        .await;
+        let f1_file = write_file(
+            &store,
+            &base,
+            "1.lance",
+            &record_batch!(("i", Int32, [100, 101, 102, 103])).unwrap(),
+            version,
+        )
+        .await;
+
+        // Encode two contiguous wire ranges `0..2` and `2..4` that `read_row_ids`
+        // folds into a single `Range(0..4)`.
+        use prost::Message;
+        let seq0_bytes = lance_table::format::pb::RowIdSequence {
+            segments: vec![
+                lance_table::format::pb::U64Segment {
+                    segment: Some(lance_table::format::pb::u64_segment::Segment::Range(
+                        lance_table::format::pb::u64_segment::Range { start: 0, end: 2 },
+                    )),
+                },
+                lance_table::format::pb::U64Segment {
+                    segment: Some(lance_table::format::pb::u64_segment::Segment::Range(
+                        lance_table::format::pb::u64_segment::Range { start: 2, end: 4 },
+                    )),
+                },
+            ],
+        }
+        .encode_to_vec();
+
+        let frag0 = Fragment {
+            files: vec![f0_file],
+            physical_rows: Some(4),
+            row_id_meta: Some(RowIdMeta::Inline(seq0_bytes.into())),
+            ..Fragment::new(0)
+        };
+        let frag1 = Fragment {
+            files: vec![f1_file],
+            physical_rows: Some(4),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(100..104)).into(),
+            )),
+            deletion_file: Some(DeletionFile {
+                read_version: 1,
+                id: 999,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                path: None,
+                inline: None,
+            }),
+            ..Fragment::new(1)
+        };
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![frag0, frag1]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 200;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let table = TableBuilder::from_uri(dir.path().to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        // Matches baseline single-range folding: querying id 0 succeeds without
+        // touching unrelated frag1's missing deletion file.
+        assert_eq!(
+            resolve_take_row_ids(&table, &[0], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 0))]
+        );
+        assert_eq!(
+            resolve_take_row_ids(&table, &[3], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 3))]
+        );
+    }
 }

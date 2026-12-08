@@ -3,8 +3,8 @@
 
 //! Low-allocation wire-level span inspection and direct lookup for bounded
 //! disjoint inline [`RowIdSequence`](super::RowIdSequence) buffers
-//! (zero-allocation for monotonic sequences; bounded sweep vectors for
-//! non-monotonic sequences).
+//! (zero-allocation span inspection for monotonic sequences; bounded sweep
+//! vectors for non-monotonic sequences; result `Vec` only for lookup).
 //!
 //! Covers `Range`, `RangeWithHoles`, `RangeWithBitmap`, and `SortedArray`
 //! segments directly on the manifest's `InlineRowIds` bytes without decoding
@@ -620,7 +620,8 @@ pub fn inspect_inline_row_id_span(bytes: &[u8]) -> Option<InlineRowIdSpan> {
             return None;
         }
         if let Some((seg_min, seg_max)) = segment.declared_bounds() {
-            if let Some(prev) = prev_max
+            let prior_max = prev_max;
+            if let Some(prev) = prior_max
                 && seg_min <= prev
             {
                 is_monotonic = false;
@@ -629,8 +630,15 @@ pub fn inspect_inline_row_id_span(bytes: &[u8]) -> Option<InlineRowIdSpan> {
             global_max = Some(global_max.map_or(seg_max, |m| m.max(seg_max)));
             prev_max = Some(seg_max);
             non_empty_count += 1;
-            single_range_start = match (non_empty_count, segment) {
-                (1, WireSegment::Range { start, .. }) => Some(start),
+            // Fold contiguous adjacent `Range` segments (`0..2`, `2..4`) into one
+            // `single_range_start`, matching `read_row_ids`'s `push_range` folding.
+            single_range_start = match (single_range_start, non_empty_count, segment) {
+                (_, 1, WireSegment::Range { start, .. }) => Some(start),
+                (Some(first), _, WireSegment::Range { start, .. })
+                    if prior_max.is_some_and(|prev| prev.checked_add(1) == Some(start)) =>
+                {
+                    Some(first)
+                }
                 _ => None,
             };
         }
@@ -992,6 +1000,48 @@ mod tests {
             U64Segment::SortedArray(EncodedU64Array::from(vec![105, 106, 120])),
         ]);
         assert!(inspect_inline_row_id_span(&write_row_ids(&colliding)).is_none());
+    }
+
+    #[test]
+    fn adjacent_wire_ranges_fold_into_single_range_start() {
+        use crate::format::pb;
+        use prost::Message;
+
+        let make_ranges = |ranges: &[(u64, u64)]| {
+            pb::RowIdSequence {
+                segments: ranges
+                    .iter()
+                    .map(|&(start, end)| pb::U64Segment {
+                        segment: Some(pb::u64_segment::Segment::Range(pb::u64_segment::Range {
+                            start,
+                            end,
+                        })),
+                    })
+                    .collect(),
+            }
+            .encode_to_vec()
+        };
+
+        // Contiguous `0..2` + `2..4` folds to `single_range_start: Some(0)`.
+        assert_eq!(
+            inspect_inline_row_id_span(&make_ranges(&[(0, 2), (2, 4)])),
+            Some(InlineRowIdSpan::NonEmpty {
+                min: 0,
+                max: 3,
+                single_range_start: Some(0),
+                is_monotonic: true,
+            })
+        );
+        // Non-contiguous `0..2` + `3..5` does not fold.
+        assert_eq!(
+            inspect_inline_row_id_span(&make_ranges(&[(0, 2), (3, 5)])),
+            Some(InlineRowIdSpan::NonEmpty {
+                min: 0,
+                max: 4,
+                single_range_start: None,
+                is_monotonic: true,
+            })
+        );
     }
 
     #[test]
