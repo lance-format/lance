@@ -1621,6 +1621,42 @@ fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Oper
     assert_eq!(found.committed, Some(committed.len() - 1));
 }
 
+/// A named operation, which cannot state what it did, setting config `key`.
+fn named_config(key: &str) -> Operation {
+    Operation::UpdateConfig {
+        config_updates: Some(UpdateMap {
+            update_entries: vec![UpdateMapEntry::from((key, Some("v")))],
+            replace: false,
+        }),
+        table_metadata_updates: None,
+        schema_metadata_updates: None,
+        field_metadata_updates: HashMap::new(),
+    }
+}
+
+/// A commit is named only when no other could be at fault: not when several
+/// trip a forbid, when a part changed among several commits, or when an
+/// opaque commit, which trips no forbid, could have done the same.
+#[rstest]
+#[case::two_offenders(vec![append(), append()])]
+#[case::changed_part_beside_an_offender(vec![steps_writing(&["t"]), append()])]
+#[case::offender_beside_an_opaque_commit(vec![named_config("u"), append()])]
+fn test_an_uncertain_commit_is_not_named(#[case] committed: Vec<Operation>) {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new(
+            "require c",
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+            )],
+        ),
+    ]));
+
+    let found = conflict(&ours, &committed);
+
+    assert_eq!(found.committed, None);
+}
+
 /// Up to three conflicting steps are named, the lowest first, and the rest
 /// are counted.
 #[test]
