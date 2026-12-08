@@ -3075,9 +3075,9 @@ mod tests {
             .to_string_lossy()
             .to_string();
         let mut nested_blobs = BlobArrayBuilder::new(3);
-        nested_blobs.push_bytes(&[b'a'; 100]).unwrap();
-        nested_blobs.push_bytes(&[b'b'; 100]).unwrap();
-        nested_blobs.push_bytes(&[b'c'; 100]).unwrap();
+        nested_blobs.push_bytes([b'a'; 100]).unwrap();
+        nested_blobs.push_bytes([b'b'; 100]).unwrap();
+        nested_blobs.push_bytes([b'c'; 100]).unwrap();
         let (nested_schema, nested_batch) = nested_blob_v2_batch(nested_blobs.finish().unwrap());
         let nested_ds = Arc::new(
             Dataset::write(
@@ -3382,7 +3382,7 @@ mod tests {
         .await;
         assert_eq!(extract_i32_col(&paged_f, "id"), expected_f);
 
-        // `IsIn` B-tree filter across pages (`ts IN (0, 200)` on indexed multi-segment table).
+        // `IsIn` B-tree filter across pages (4+ elements so DataFusion keeps `InList` -> `SargableQuery::IsIn`).
         let isin_uri = dir
             .path()
             .join("isin_btree_ds")
@@ -3404,7 +3404,7 @@ mod tests {
         let ts_ord = ColumnOrdering::asc_nulls_last("ts".to_owned());
         let expected_isin = oracle_order_keyset_ids(
             &ds_isin,
-            Some("ts IN (0, 200)"),
+            Some("ts IN (0, 100, 200, 999)"),
             std::slice::from_ref(&ts_ord),
         )
         .await;
@@ -3412,7 +3412,7 @@ mod tests {
             &ds_isin,
             2,
             |s| {
-                s.filter("ts IN (0, 200)")
+                s.filter("ts IN (0, 100, 200, 999)")
                     .unwrap()
                     .project(&["id", "ts"])
                     .unwrap()
