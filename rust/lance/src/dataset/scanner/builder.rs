@@ -87,6 +87,8 @@ impl Scanner {
             materialization_readahead_bytes: None,
             limit: None,
             offset: None,
+            pagination: None,
+            scan_boundary_resume: None,
             ordering: None,
             nearest: None,
             nearest_refine: None,
@@ -134,6 +136,17 @@ impl Scanner {
     pub fn blob_handling(&mut self, blob_handling: BlobHandling) -> &mut Self {
         self.blob_handling = blob_handling;
         self.apply_blob_handling();
+        self
+    }
+
+    /// Configure snapshot-bound cursor pagination for this scan.
+    ///
+    /// Mutually exclusive with [`Self::limit`] and [`Self::offset`]. Execute the
+    /// scan with [`Self::try_into_stream_with_metadata`] to observe
+    /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
+    /// at successful end-of-stream.
+    pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
+        self.pagination = Some(request);
         self
     }
 

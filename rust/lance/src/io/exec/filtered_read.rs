@@ -1025,6 +1025,19 @@ impl FilteredReadStream {
             let mut to_read: Vec<Range<u64>> =
                 Self::full_frag_range(*num_physical_rows, deletion_vector);
 
+            if let Some((boundary_frag_id, min_row_offset)) = options.boundary_resume
+                && fragment.id() == boundary_frag_id
+            {
+                let min_off = min_row_offset as u64;
+                if min_off >= *num_physical_rows {
+                    continue;
+                }
+                to_read = Self::intersect_ranges(&to_read, &[min_off..*num_physical_rows]);
+                if to_read.is_empty() {
+                    continue;
+                }
+            }
+
             if let Some(rows) = &options.physical_row_addr_prefilter {
                 let fragment_id = fragment.id() as u32;
                 let Some(selection) = rows.get(&fragment_id) else {
@@ -2062,6 +2075,9 @@ pub struct FilteredReadOptions {
     pub fragments: Option<Arc<Vec<Fragment>>>,
     /// Physical `(fragment_id, row_offset)` allow-list applied before filters.
     pub(crate) physical_row_addr_prefilter: Option<Arc<RowAddrTreeMap>>,
+    /// Optional cursor-pagination boundary `(boundary_frag_id, min_row_offset)`:
+    /// inside `boundary_frag_id`, exclude physical row offsets `< min_row_offset`.
+    pub(crate) boundary_resume: Option<(u64, u32)>,
     /// The projection to use for the scan
     pub projection: Projection,
     /// If there is a scalar index input, and the index result we get from that input is exact,
@@ -2159,6 +2175,7 @@ impl FilteredReadOptions {
             fragment_readahead: None,
             fragments: None,
             physical_row_addr_prefilter: None,
+            boundary_resume: None,
             projection,
             refine_filter: None,
             full_filter: None,
@@ -2293,6 +2310,15 @@ impl FilteredReadOptions {
 
     pub(crate) fn with_physical_row_addr_prefilter(mut self, rows: Arc<RowAddrTreeMap>) -> Self {
         self.physical_row_addr_prefilter = Some(rows);
+        self
+    }
+
+    pub(crate) fn with_boundary_resume(
+        mut self,
+        boundary_frag_id: u64,
+        min_row_offset: u32,
+    ) -> Self {
+        self.boundary_resume = Some((boundary_frag_id, min_row_offset));
         self
     }
 

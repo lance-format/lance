@@ -20,6 +20,8 @@ mod list_structure;
 mod metadata;
 mod minhash;
 mod ordered;
+pub mod pagination;
+mod pagination_exec;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -34,6 +36,11 @@ pub use metadata::{
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
+pub use pagination::{
+    CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
+    ScanResumePoint, compute_query_fingerprint, decode_page_token,
+    decode_page_token_snapshot_version, encode_page_token,
+};
 pub use source::TakeOperation;
 
 use std::collections::{HashMap, HashSet};
@@ -552,6 +559,8 @@ pub struct Scanner {
 
     limit: Option<i64>,
     offset: Option<i64>,
+    pagination: Option<PageRequest>,
+    scan_boundary_resume: Option<(u64, u32)>,
 
     /// If Some then results will be ordered by the provided ordering
     ///

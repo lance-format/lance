@@ -328,6 +328,11 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
+            if self.pagination.is_some() {
+                return Err(Error::invalid_input(
+                    "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+                ));
+            }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.

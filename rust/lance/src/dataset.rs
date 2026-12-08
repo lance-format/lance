@@ -85,7 +85,9 @@ pub use lance_table_runtime::refs;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
+mod snapshot_identity;
 pub mod sql;
+pub use snapshot_identity::SnapshotIdentity;
 pub mod statistics;
 mod take;
 /// Transaction definitions for updating datasets
@@ -1087,6 +1089,14 @@ impl Dataset {
 
     pub fn manifest_location(&self) -> &ManifestLocation {
         self.table_view().manifest_location()
+    }
+
+    /// Compute the immutable [`SnapshotIdentity`] for this opened dataset snapshot.
+    ///
+    /// Returns `None` when the manifest lacks a non-reused `<version>-<uuid>.txn`
+    /// transaction filename or a non-zero commit timestamp.
+    pub fn snapshot_identity(&self) -> Option<SnapshotIdentity> {
+        SnapshotIdentity::for_dataset(self)
     }
 
     /// Create a [`delta::DatasetDeltaBuilder`] to explore changes between dataset versions.
