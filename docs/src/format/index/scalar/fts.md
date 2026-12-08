@@ -115,7 +115,7 @@ The full text search index supports multiple tokenizer types for different text 
 
 The ICU tokenizer uses Unicode word boundary rules and dictionary-based segmentation for complex scripts. It is useful for mixed-language text where the default `simple` tokenizer would keep an unspaced CJK span as one large token.
 
-By default, Lance preserves ICU word segments as returned by ICU. Use `base_tokenizer: "icu/split"` to split ICU word segments again on non-alphanumeric delimiters such as underscores and punctuation. For example, `hello_world こんにちは世界` is tokenized as `hello`, `world`, `こんにちは`, and `世界`.
+By default, Lance preserves ICU word segments as returned by ICU, with one exception: a Korean list separator (`·` U+00B7 MIDDLE DOT, `・` U+30FB KATAKANA MIDDLE DOT, or `ㆍ` U+318D HANGUL LETTER ARAEA) between two precomposed Hangul syllables (U+AC00–U+D7A3) separates words, so `보고서·기획안` is tokenized as `보고서` and `기획안`. Both `icu` and `icu/split` apply this split. Use `base_tokenizer: "icu/split"` to split ICU word segments again on non-alphanumeric delimiters such as underscores and punctuation. For example, `hello_world こんにちは世界` is tokenized as `hello`, `world`, `こんにちは`, and `世界`.
 
 - **Models**: Uses compiled ICU4X segmenter data bundled with Lance
 - **Usage**: Specify as `icu`, or `icu/split` to split punctuation-delimited identifiers
