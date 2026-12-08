@@ -2749,6 +2749,14 @@ def test_open_dataset_rejects_invalid_sizes(tmp_path: Path, param, value, match)
         lance.dataset(tmp_path, **{param: value})
 
 
+@pytest.mark.parametrize("block_size", [1, 4, 8, 15, 16, 4096])
+def test_dataset_valid_block_size(tmp_path: Path, block_size: int):
+    table = pa.table({"id": range(4)})
+    lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+
+    assert lance.dataset(tmp_path, block_size=block_size).to_table() == table
+
+
 @pytest.mark.parametrize(
     "param",
     [
