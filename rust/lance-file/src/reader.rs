@@ -3080,10 +3080,6 @@ impl DecodeEngine {
 }
 
 impl ProjectedFileReader {
-    pub(crate) fn base_projection(&self) -> &ReaderProjection {
-        &self.core.base_projection
-    }
-
     /// Returns a clone of this reader using a different scheduler.
     pub fn with_scheduler(&self, scheduler: Arc<dyn EncodingsIo>) -> Self {
         Self {

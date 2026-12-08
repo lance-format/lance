@@ -484,7 +484,7 @@ pub(super) fn prepare_reader(
                             unknown_bytes: 0,
                         });
                     }
-                    let unit = admission.reserve(rows, estimate).await;
+                    let unit = admission.reserve(rows, estimate).await?;
                     let tasks = reader
                         .with_io_stats(unit.clone())
                         .read_all(batch_size)

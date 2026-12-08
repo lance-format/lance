@@ -2469,7 +2469,7 @@ impl ObjectStore {
         object_store.open(&os_path).await
     }
 
-    /// Open a direct local reader with accounted file state, metadata calls and
+    /// Open a native local reader with accounted file state, metadata calls and
     /// reads. Unsupported backends fail before I/O; small objects are not cached
     /// in an independent reader. A known size skips the metadata request.
     ///
@@ -2491,7 +2491,7 @@ impl ObjectStore {
         known_size: Option<usize>,
         pool: Arc<dyn lance_core::utils::memory::MemoryReserver>,
     ) -> Result<Box<dyn Reader>> {
-        if self.scheme != "file" || !self.has_direct_local_paths() {
+        if self.scheme != "file" || !self.has_native_local_reader() {
             return Err(Error::not_supported(format!(
                 "resource-aware reader opening is not implemented for storage scheme '{}'",
                 self.scheme
@@ -2504,6 +2504,7 @@ impl ObjectStore {
             Arc::new(self.io_tracker.clone()),
             self.io_parallelism(),
             pool,
+            self.rooted_local(),
         )
         .await
     }
