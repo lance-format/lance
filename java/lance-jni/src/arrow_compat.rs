@@ -9,9 +9,9 @@
 //! the boundary is therefore widened to `Decimal128` on the way to Java and
 //! rejected on the way in. Schemas alone carry no buffers and pass unchanged.
 //!
-//! TODO(https://github.com/lance-format/lance/issues/11681): accept Decimal128
+//! TODO(<https://github.com/lance-format/lance/issues/11681>): accept Decimal128
 //! input for Decimal32/Decimal64 columns, and drop the widening once Arrow Java
-//! supports these widths (https://github.com/apache/arrow-java/issues/1228).
+//! supports these widths (<https://github.com/apache/arrow-java/issues/1228>).
 
 use std::io::Cursor;
 use std::sync::Arc;
