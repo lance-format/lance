@@ -879,20 +879,11 @@ impl PostingListReader {
                     block_size,
                 )?;
                 if let Some(num_docs) = num_docs {
-                    for token_id in start..end {
-                        let posting = group
-                            .posting_list(
-                                (token_id - start) as usize,
-                                Some(loaded.max_scores[token_id as usize]),
-                                Some(loaded.lengths[token_id as usize]),
-                            )?
-                            .ok_or_else(|| {
-                                Error::index(format!(
-                                    "token {token_id} is missing from prewarm posting group [{start}, {end})"
-                                ))
-                            })?;
-                        Self::validate_modern_posting(token_id, &posting, num_docs)?;
-                    }
+                    group.validate_modern_doc_ids(
+                        start,
+                        Some(&loaded.lengths[start as usize..end as usize]),
+                        num_docs,
+                    )?;
                 }
                 groups.push((start, end, group));
             }
