@@ -1061,7 +1061,7 @@ impl Scanner {
         })
     }
 
-    fn into_paginated_query_result(
+    fn build_paginated_query_result(
         &self,
         batches: Vec<RecordBatch>,
         out_schema: SchemaRef,
@@ -1672,7 +1672,7 @@ impl Scanner {
             None
         };
 
-        Ok(self.into_paginated_query_result(batches, out_schema, counter, next_token))
+        Ok(self.build_paginated_query_result(batches, out_schema, counter, next_token))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1833,7 +1833,7 @@ impl Scanner {
             None
         };
 
-        Ok(self.into_paginated_query_result(batches, out_schema, counter, next_token))
+        Ok(self.build_paginated_query_result(batches, out_schema, counter, next_token))
     }
 
     #[allow(clippy::too_many_arguments)]
