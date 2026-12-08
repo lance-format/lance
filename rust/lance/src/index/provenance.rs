@@ -10,7 +10,9 @@
 // These helpers stay crate-visible so callers do not depend on private parameter types.
 #![allow(clippy::redundant_pub_crate)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use lance_core::datatypes::{Field, Schema as LanceSchema};
@@ -656,7 +658,18 @@ pub(crate) async fn unverified_staged_coverage(
 
 const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+tokio::task_local! {
+    static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, StagedCoverageRecord>>;
+}
+
+/// Keep writer evidence through validation and retries in a single optimize call.
+pub(super) fn with_local_optimize_coverage<T>(
+    operation: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    LOCAL_OPTIMIZE_COVERAGE.scope(RefCell::new(HashMap::new()), operation)
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct StagedIndexFile {
     path: String,
     size: u64,
@@ -664,7 +677,7 @@ struct StagedIndexFile {
     version: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct StagedCoverageRecord {
     uuid: Uuid,
     fields: Vec<i32>,
@@ -709,9 +722,8 @@ fn index_file_details(segment: &IndexMetadata) -> Option<String> {
         .map(|details| blake3::hash(&details.encode_to_vec()).to_hex().to_string())
 }
 
-/// Write evidence for the new file set of a merge whose inputs were validated
-/// before the merge ran. The trusted snapshot resolves the source files even
-/// when another process publishes the output.
+/// Record evidence for the output files of a merge whose inputs were validated.
+/// Persist it when the worker output can be published in a separate call.
 pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -746,6 +758,12 @@ pub(crate) async fn record_written_coverage(
         files,
         fragments: unverified.into_iter().collect(),
     };
+    if LOCAL_OPTIMIZE_COVERAGE
+        .try_with(|records| records.borrow_mut().insert(record.uuid, record.clone()))
+        .is_ok()
+    {
+        return Ok(());
+    }
     let payload = serde_json::to_vec(&record).map_err(|error| {
         Error::internal(format!("Could not encode staged index coverage: {error}"))
     })?;
@@ -766,15 +784,25 @@ async fn check_staged_coverage_record(
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let location = directory.clone().join(STAGED_COVERAGE_FILE);
-    let result = match store.inner.get(&location).await {
-        Ok(result) => result,
-        Err(object_store::Error::NotFound { .. }) => return Ok(empty),
-        Err(error) => return Err(error.into()),
-    };
-    let bytes = result.bytes().await?;
-    let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
-        return Ok(empty);
+    let local_record = LOCAL_OPTIMIZE_COVERAGE
+        .try_with(|records| records.borrow().get(&segment.uuid).cloned())
+        .ok()
+        .flatten();
+    let record = match local_record {
+        Some(record) => record,
+        None => {
+            let location = directory.clone().join(STAGED_COVERAGE_FILE);
+            let result = match store.inner.get(&location).await {
+                Ok(result) => result,
+                Err(object_store::Error::NotFound { .. }) => return Ok(empty),
+                Err(error) => return Err(error.into()),
+            };
+            let bytes = result.bytes().await?;
+            let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
+                return Ok(empty);
+            };
+            record
+        }
     };
     if segment.uuid != record.uuid
         || record.fields != segment.fields

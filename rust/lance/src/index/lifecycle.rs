@@ -54,7 +54,7 @@ use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
     normalize_staged_coverage, prune_stale_segment_coverage, record_written_coverage,
-    remap_merged_segment_coverage, replay_staged_segments,
+    remap_merged_segment_coverage, replay_staged_segments, with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -2186,9 +2186,10 @@ impl DatasetIndexExt for Dataset {
             scope.finish();
             Ok(())
         };
+        let optimize = with_local_optimize_coverage(optimize);
         match num_threads {
             Some(num_threads) => Box::pin(with_compute_concurrency(num_threads, optimize)).await,
-            None => optimize.await,
+            None => Box::pin(optimize).await,
         }
     }
 }
