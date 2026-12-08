@@ -182,9 +182,11 @@ pub(super) fn coalesce_raw_input(input: BatchStream, column: &str, budget: usize
                 return Ok(());
             }
             // Avoid pinning oversized parent buffers across buffered small slices.
+            // `concat_batches(&[piece])` returns a zero-copy slice in Arrow, so
+            // deep-copy only the visible rows with `shrink_to_fit`.
             let piece =
                 if piece.get_array_memory_size() > piece_bytes.saturating_mul(2).max(16 * 1024) {
-                    arrow::compute::concat_batches(&piece.schema(), &[piece])?
+                    piece.shrink_to_fit()?
                 } else {
                     piece
                 };
@@ -1032,6 +1034,90 @@ mod tests {
             }
         }
         assert_eq!(seen_rows, ROWS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn coalesce_raw_input_compacts_slices_from_shared_parent_buffer() -> Result<()> {
+        // Build one ~1 MiB parent RecordBatch and yield 1,000 single-row slices
+        // sharing that backing buffer. Each slice reports the full ~1 MiB parent
+        // buffer size (> budget = 32 KiB); `shrink_to_fit` must copy only the
+        // visible row so slices pack into O(total_bytes / budget) replay ranges
+        // rather than flushing one range per row.
+        const ROWS: usize = 1_000;
+        const DIM: usize = 256;
+        let flat: Vec<f32> = (0..ROWS * DIM)
+            .map(|i| ((i / DIM) as f32) + ((i % DIM) as f32) * 0.001)
+            .collect();
+        let fsl = arrow_array::FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(flat),
+            DIM as i32,
+        )?;
+        let vec_field = Arc::new(arrow_schema::Field::new(
+            "item",
+            fsl.data_type().clone(),
+            true,
+        ));
+        let offsets: Vec<i32> = (0..=ROWS as i32).collect();
+        let list = ListArray::new(
+            vec_field.clone(),
+            arrow_buffer::OffsetBuffer::new(offsets.into()),
+            Arc::new(fsl),
+            None,
+        );
+        let schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new(lance_core::ROW_ID, DataType::UInt64, false),
+            arrow_schema::Field::new("vec", DataType::List(vec_field), true),
+        ]));
+        let parent = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(arrow_array::UInt64Array::from_iter_values(0..ROWS as u64)),
+                Arc::new(list),
+            ],
+        )?;
+        let budget = 32 * 1024;
+        assert!(
+            parent.slice(0, 1).get_array_memory_size() > budget * 10,
+            "each 1-row slice must initially retain the large shared parent buffer"
+        );
+
+        let slices = (0..ROWS).map(move |row| Ok(parent.slice(row, 1)));
+        let store = LocalSpillStore::new()?;
+        let replay = RecordingInput::new(coalesce_raw_input(
+            bound_raw_input(stream::iter(slices).boxed(), "vec", budget),
+            "vec",
+            budget,
+        ))
+        .finish(&store)
+        .await?;
+
+        assert!(
+            replay.ranges.len() < 64,
+            "shared-parent slices must coalesce instead of writing 1 range/row, got {}",
+            replay.ranges.len()
+        );
+
+        let replayed = replay.open().await?.try_collect::<Vec<_>>().await?;
+        let mut seen = 0usize;
+        for batch in replayed {
+            let ids = batch[lance_core::ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+            let lists = batch["vec"].as_list::<i32>();
+            for i in 0..batch.num_rows() {
+                assert_eq!(ids.value(i), seen as u64);
+                let vals = lists
+                    .value(i)
+                    .as_fixed_size_list()
+                    .values()
+                    .as_primitive::<arrow_array::types::Float32Type>()
+                    .values();
+                assert_eq!(vals.len(), DIM);
+                assert_eq!(vals[0], seen as f32);
+                assert_eq!(vals[DIM - 1], (seen as f32) + ((DIM - 1) as f32) * 0.001);
+                seen += 1;
+            }
+        }
+        assert_eq!(seen, ROWS);
         Ok(())
     }
 }
