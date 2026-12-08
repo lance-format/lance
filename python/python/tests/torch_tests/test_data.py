@@ -717,6 +717,16 @@ def test_dict_columns(tmp_path: Path):
     assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
     assert seen == payloads
 
+    # Changing the caller's dict after construction must not change the projection.
+    seen.clear()
+    columns = {"doubled": "int * 2", "blob": "val"}
+    torch_ds = LanceDataset(
+        dataset, batch_size=4, columns=columns, to_tensor_fn=to_tensor_fn
+    )
+    columns["_rowid"] = "7 - int"
+    assert torch.cat(list(torch_ds)).tolist() == [i * 2 for i in range(8)]
+    assert seen == payloads
+
 
 def test_blob_api(tmp_path: Path):
     ints = pa.array(range(100), type=pa.int64())

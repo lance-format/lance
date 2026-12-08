@@ -343,6 +343,12 @@ class LanceDataset(torch.utils.data.IterableDataset):
             dataset_options = dataset_options or {}
             dataset = lance.dataset(dataset, **dataset_options)
         self.dataset = dataset
+        # Copy the projection so that later changes to the caller's dict or list
+        # cannot bypass the validation and blob routing derived from it below.
+        if isinstance(columns, dict):
+            columns = dict(columns)
+        elif columns is not None:
+            columns = list(columns)
         self.columns = columns
         self.batch_size = batch_size
         self.samples: Optional[int] = samples
