@@ -2111,3 +2111,395 @@ async fn test_with_store_and_cache_rebinds_across_session_turnover_and_overlappi
         post_load_token_opens
     );
 }
+
+#[test]
+fn test_prewarm_weighted_chunk_ranges_isolates_heavy_tokens() {
+    // 2 heavy tokens + 100 tiny tokens; total file = 24 MiB, target = 8 MiB.
+    let mut lengths = vec![50_000u32, 50_000];
+    lengths.extend(std::iter::repeat_n(1u32, 100));
+    let file_size = 24 << 20;
+    let target = 8 << 20;
+
+    // Without fixed group snapping, each ~12 MiB heavy token is isolated into
+    // its own 1-token chunk while the 100 tiny tokens stay packed together.
+    let ranges = prewarm_weighted_chunk_ranges(&PostingGrouping::None, &lengths, file_size, target);
+    assert_eq!(ranges, vec![(0, 1), (1, 2), (2, 102)]);
+
+    // With SyntheticFixed(8), chunk boundaries stay aligned to group multiples.
+    let fixed_ranges = prewarm_weighted_chunk_ranges(
+        &PostingGrouping::SyntheticFixed { group_size: 8 },
+        &lengths,
+        file_size,
+        target,
+    );
+    assert_eq!(fixed_ranges[0], (0, 8));
+    assert_eq!(fixed_ranges.last().unwrap().1, lengths.len());
+    assert!(
+        fixed_ranges
+            .iter()
+            .take(fixed_ranges.len() - 1)
+            .all(|(start, end)| start % 8 == 0 && end % 8 == 0)
+    );
+
+    // Empty and zero-posting edge cases do not panic or stall.
+    assert!(
+        prewarm_weighted_chunk_ranges(&PostingGrouping::None, &[], file_size, target).is_empty()
+    );
+    let zero_ranges =
+        prewarm_weighted_chunk_ranges(&PostingGrouping::None, &[0, 0, 0, 0], 1024, target);
+    assert_eq!(zero_ranges, vec![(0, 4)]);
+}
+
+#[rstest::rstest]
+#[case::byte_grouping(false)]
+#[case::synthetic_fixed_128(true)]
+#[tokio::test]
+async fn test_prewarm_same_df_high_tf_skew_preserves_positions_and_boundaries(
+    #[case] synthetic_fixed: bool,
+) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, true, TokenSetFormat::default(), format);
+    // Every token has identical document frequency (df = 4), while selected
+    // tokens carry 256x more positions per document (high per-doc TF skew).
+    let num_tokens = 136u32;
+    let docs_per_token = 4u32;
+    let mut expected: Vec<Vec<(u32, u32, Vec<u32>)>> = Vec::with_capacity(num_tokens as usize);
+    for doc_id in 0..docs_per_token {
+        builder.docs.append(u64::from(doc_id), 1024);
+    }
+    for token_id in 0..num_tokens {
+        builder.tokens.get_or_add(&format!("skew_{token_id:03}"));
+        let mut posting =
+            PostingListBuilder::new_with_posting_tail_codec(true, format.posting_tail_codec());
+        let tf: u32 = if token_id == 0 || token_id == 63 || token_id == 129 {
+            256
+        } else {
+            1
+        };
+        let mut rows = Vec::with_capacity(docs_per_token as usize);
+        for doc_id in 0..docs_per_token {
+            let positions: Vec<u32> = (0..tf)
+                .map(|p| doc_id * 1000 + p * 3 + (token_id % 5))
+                .collect();
+            posting.add(doc_id, PositionRecorder::Position(positions.clone().into()));
+            rows.push((doc_id, tf, positions));
+        }
+        expected.push(rows);
+        builder.posting_lists.push(posting);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    let file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let backend = Arc::new(SerializedPostingCache::default());
+    let cache = LanceCache::with_backend(backend);
+    let mut reader = PostingListReader::try_new(file.clone(), &cache)
+        .await
+        .unwrap();
+    reader.modern_num_docs = Some(docs_per_token as usize);
+    let budget = 256usize;
+    reader.grouping = if synthetic_fixed {
+        PostingGrouping::SyntheticFixed { group_size: 128 }
+    } else {
+        PostingGrouping::byte_bounded(budget)
+    };
+
+    let chunk_count = reader
+        .prewarm_posting_lists_chunked(true, Some(16), 4)
+        .await
+        .unwrap();
+    assert!(chunk_count > 1);
+
+    let expected_bounds = if !synthetic_fixed {
+        let key = PostingGroupBoundariesKey {
+            max_bytes: budget,
+            token_count: num_tokens as usize,
+        };
+        Some(cache.get_with_key(&key).await.unwrap().ends.clone())
+    } else {
+        None
+    };
+
+    // Reopen reader from serialized cache only; verify zero physical loads and
+    // bit-exact doc IDs, frequencies, and positions for both light and heavy-TF terms.
+    drop(reader);
+    let mut reopened = PostingListReader::try_new(file, &cache).await.unwrap();
+    reopened.modern_num_docs = Some(docs_per_token as usize);
+    reopened.grouping = if synthetic_fixed {
+        PostingGrouping::SyntheticFixed { group_size: 128 }
+    } else {
+        let g = PostingGrouping::byte_bounded(budget);
+        g.restore(num_tokens as usize, &cache).await;
+        g
+    };
+    reopened.ensure_metadata_loaded().await.unwrap();
+
+    for token_id in 0..num_tokens {
+        let (start, end) = reopened.group_range_for_token(token_id).unwrap();
+        let group = reopened
+            .index_cache
+            .get_with_key(&posting_list_group_cache_key(
+                start,
+                end,
+                reopened.has_impacts,
+            ))
+            .await
+            .unwrap();
+        assert!(group.is_packed());
+        assert!(!group.needs_external_metadata());
+
+        let metrics = LocalMetricsCollector::default();
+        let posting = reopened
+            .posting_list_with_policy(token_id, true, &metrics, PostingReadPolicy::CacheAwareExact)
+            .await
+            .unwrap();
+        assert_eq!(metrics.parts_loaded.load(Ordering::Relaxed), 0);
+        let actual = posting
+            .iter()
+            .map(|(doc, freq, pos)| (doc as u32, freq, pos.unwrap().collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual, expected[token_id as usize],
+            "token {token_id} mismatch"
+        );
+    }
+
+    // Re-prewarming with different chunk size & concurrency yields identical byte boundaries.
+    if let Some(expected_ends) = expected_bounds {
+        reopened
+            .prewarm_posting_lists_chunked(true, Some(7), 2)
+            .await
+            .unwrap();
+        let key = PostingGroupBoundariesKey {
+            max_bytes: budget,
+            token_count: num_tokens as usize,
+        };
+        assert_eq!(cache.get_with_key(&key).await.unwrap().ends, expected_ends);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DirectPrepareMode {
+    PassThrough,
+    ReturnNone,
+    ReturnErr,
+}
+
+struct DirectPrepareTestReader {
+    inner: Arc<dyn IndexReader>,
+    mode: DirectPrepareMode,
+    prepare_calls: Arc<std::sync::atomic::AtomicUsize>,
+    arrow_position_reads: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[async_trait]
+impl IndexReader for DirectPrepareTestReader {
+    fn metadata_cache(&self) -> Option<lance_core::cache::WeakLanceCache> {
+        self.inner.metadata_cache()
+    }
+
+    async fn try_prepare_binary_value(
+        &self,
+        column: &str,
+        row: u64,
+    ) -> Result<Option<Arc<dyn crate::scalar::IndexBinaryReader>>> {
+        self.prepare_calls.fetch_add(1, Ordering::Relaxed);
+        match self.mode {
+            DirectPrepareMode::PassThrough => {
+                self.inner.try_prepare_binary_value(column, row).await
+            }
+            DirectPrepareMode::ReturnNone => Ok(None),
+            DirectPrepareMode::ReturnErr => {
+                Err(Error::io("injected direct prepare error".to_owned()))
+            }
+        }
+    }
+
+    async fn read_record_batch(&self, n: u64, batch_size: u64) -> Result<RecordBatch> {
+        self.inner.read_record_batch(n, batch_size).await
+    }
+
+    async fn read_record_batches(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+    ) -> Result<Vec<RecordBatch>> {
+        self.inner
+            .read_record_batches(batch_numbers, batch_size)
+            .await
+    }
+
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.inner
+            .read_record_batches_projected(batch_numbers, batch_size, projection)
+            .await
+    }
+
+    async fn read_global_buffer(&self, index: u32) -> Result<bytes::Bytes> {
+        self.inner.read_global_buffer(index).await
+    }
+
+    async fn read_range(
+        &self,
+        range: std::ops::Range<usize>,
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        if projection.is_some_and(|cols| cols.contains(&COMPRESSED_POSITION_COL)) {
+            self.arrow_position_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.read_range(range, projection).await
+    }
+
+    async fn read_ranges(
+        &self,
+        ranges: &[std::ops::Range<usize>],
+        projection: Option<&[&str]>,
+    ) -> Result<RecordBatch> {
+        if projection.is_some_and(|cols| cols.contains(&COMPRESSED_POSITION_COL)) {
+            self.arrow_position_reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.inner.read_ranges(ranges, projection).await
+    }
+
+    async fn num_batches(&self, batch_size: u64) -> u32 {
+        self.inner.num_batches(batch_size).await
+    }
+
+    fn num_rows(&self) -> usize {
+        self.inner.num_rows()
+    }
+
+    fn schema(&self) -> &lance_core::datatypes::Schema {
+        self.inner.schema()
+    }
+
+    fn file_size_bytes(&self) -> Option<u64> {
+        self.inner.file_size_bytes()
+    }
+}
+
+#[rstest::rstest]
+#[case::direct(DirectPrepareMode::PassThrough)]
+#[case::fallback_none(DirectPrepareMode::ReturnNone)]
+#[case::error_propagates(DirectPrepareMode::ReturnErr)]
+#[tokio::test]
+async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: DirectPrepareMode) {
+    if !whole_positions::enabled() {
+        return;
+    }
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::with_format_version(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+        lance_file::version::ConcreteFileVersion::V2_2,
+    ));
+    let format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, true, TokenSetFormat::default(), format);
+    let mut expected = Vec::new();
+    for doc_id in 0..4u32 {
+        builder.docs.append(u64::from(doc_id), 8);
+    }
+    for token_id in 0..4u32 {
+        builder.tokens.get_or_add(&format!("direct_{token_id}"));
+        let mut posting =
+            PostingListBuilder::new_with_posting_tail_codec(true, format.posting_tail_codec());
+        let mut rows = Vec::new();
+        for doc_id in 0..3u32 {
+            let pos = vec![token_id + 1, token_id + 5];
+            posting.add(doc_id, PositionRecorder::Position(pos.clone().into()));
+            rows.push((doc_id, 2u32, pos));
+        }
+        expected.push(rows);
+        builder.posting_lists.push(posting);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+    super::query::rewrite_miniblock_position_encoding(&store, 0..1)
+        .await
+        .unwrap();
+
+    let inner = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let prepare_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let arrow_position_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let wrapped: Arc<dyn IndexReader> = Arc::new(DirectPrepareTestReader {
+        inner,
+        mode,
+        prepare_calls: prepare_calls.clone(),
+        arrow_position_reads: arrow_position_reads.clone(),
+    });
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut reader = PostingListReader::try_new(wrapped, &cache).await.unwrap();
+    reader.modern_num_docs = Some(4);
+    reader.grouping = PostingGrouping::byte_bounded(256);
+
+    let outcome = reader
+        .prewarm_posting_lists_chunked_with_threshold(true, Some(1), 2, 0)
+        .await;
+
+    let bounds_key = PostingGroupBoundariesKey {
+        max_bytes: 256,
+        token_count: 4,
+    };
+    match mode {
+        DirectPrepareMode::ReturnErr => {
+            let err = outcome.unwrap_err();
+            assert!(
+                err.to_string().contains("injected direct prepare error"),
+                "{err}"
+            );
+            assert!(
+                cache.get_with_key(&bounds_key).await.is_none(),
+                "error must not publish PostingGroupBoundaries"
+            );
+        }
+        DirectPrepareMode::ReturnNone => {
+            assert_eq!(outcome.unwrap(), 4);
+            assert_eq!(prepare_calls.load(Ordering::Relaxed), 4);
+            assert_eq!(arrow_position_reads.load(Ordering::Relaxed), 4);
+            assert!(cache.get_with_key(&bounds_key).await.is_some());
+            for (token_id, expected_rows) in expected.iter().enumerate() {
+                let actual = reader
+                    .posting_list(token_id as u32, true, &NoOpMetricsCollector)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|(d, f, p)| (d as u32, f, p.unwrap().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>();
+                assert_eq!(&actual, expected_rows);
+            }
+        }
+        DirectPrepareMode::PassThrough => {
+            assert_eq!(outcome.unwrap(), 4);
+            assert_eq!(prepare_calls.load(Ordering::Relaxed), 4);
+            assert_eq!(
+                arrow_position_reads.load(Ordering::Relaxed),
+                0,
+                "mini-block V2.2 fixture must prewarm single-token positions via direct reads without Arrow fallback"
+            );
+            assert!(cache.get_with_key(&bounds_key).await.is_some());
+            for (token_id, expected_rows) in expected.iter().enumerate() {
+                let actual = reader
+                    .posting_list(token_id as u32, true, &NoOpMetricsCollector)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .map(|(d, f, p)| (d as u32, f, p.unwrap().collect::<Vec<_>>()))
+                    .collect::<Vec<_>>();
+                assert_eq!(&actual, expected_rows);
+            }
+        }
+    }
+}

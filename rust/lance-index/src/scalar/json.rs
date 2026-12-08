@@ -189,10 +189,8 @@ impl JsonIndex {
     ///
     /// Prefers what the details already recorded, so a variant this build does
     /// not recognize survives. Falls back to asking the target index, which
-    /// upgrades an index built before the field existed: total on the `update`
-    /// path, which already requires the target to report its training type, and
-    /// BTree-only on the `remap` path, where an index that cannot answer is left
-    /// no worse off than before.
+    /// can recover the type for an index built before the field existed.
+    /// If the target cannot report its type, the value remains unspecified.
     ///
     /// Deliberately infallible: a type with no representation here is recorded
     /// as `Unspecified`, leaving details exactly as lossy as they already were,
@@ -416,9 +414,9 @@ impl ScalarIndex for JsonIndex {
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
         let target_criteria = self.target_index.update_criteria().data_criteria;
-        let target_type = self.target_index.training_data_type().ok_or_else(|| {
+        let target_type = self.resolve_target_data_type()?.map(DataType::from).ok_or_else(|| {
             Error::not_supported(format!(
-                "JSON index updates for path '{}' require target index {} to report its training data type",
+                "JSON index updates for path '{}' cannot recover the training data type of target index {}",
                 self.path,
                 self.target_index.index_type()
             ))

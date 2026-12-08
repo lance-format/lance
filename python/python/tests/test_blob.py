@@ -3691,6 +3691,25 @@ def test_to_pandas_lazy_blob_with_stored_index(tmp_path, index, ignore_metadata)
     pd.testing.assert_frame_equal(actual, expected)
 
 
+@pytest.mark.parametrize("blob_mode", ["descriptions", "bytes", "lazy"])
+def test_fragment_to_pandas_preserves_scan_ordering(tmp_path, blob_mode):
+    dataset = lance.write_dataset(
+        _complete_blob_table([2, 1, 4, 3], [b"two", b"one", b"four", b"three"]),
+        tmp_path,
+        max_rows_per_file=2,
+        data_storage_version="2.2",
+    )
+    fragment = dataset.get_fragments()[0]
+    ordering = ColumnOrdering("id")
+    scanner = fragment.scanner(order_by=[ordering], limit=1)
+
+    ordering.ascending = False
+    descending = fragment.scanner(order_by=[ordering], limit=1)
+    assert descending.to_table()["id"].to_pylist() == [2]
+    assert scanner.to_table()["id"].to_pylist() == [1]
+    assert scanner.to_pandas(blob_mode=blob_mode)["id"].tolist() == [1]
+
+
 def test_fragment_to_pandas_blob(dataset_for_pandas_blob_tests):
     fragment = dataset_for_pandas_blob_tests.get_fragments()[0]
     df = fragment.to_pandas(columns=["id", "blob"], batch_size=1, blob_mode="bytes")
