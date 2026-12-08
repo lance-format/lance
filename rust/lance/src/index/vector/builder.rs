@@ -1545,6 +1545,35 @@ struct MergeTarget<'a> {
     write_pipeline_depth: usize,
 }
 
+/// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
+/// (`num_partitions * num_storage_cols`) for default-on per-partition page
+/// colocation on `IVF_PQ` and `IVF_RQ` indexes.
+const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
+
+pub(crate) fn should_colocate_partition_pages(
+    index_type: &str,
+    num_partitions: usize,
+    num_storage_cols: usize,
+) -> bool {
+    // Strictly scoped to flat-subindex IVF_PQ and IVF_RQ; HNSW variants
+    // (IVF_HNSW_PQ, IVF_HNSW_RQ, etc.) and IVF_FLAT stay excluded even under
+    // env override.
+    if !matches!(index_type, "IVF_PQ" | "IVF_RQ") {
+        return false;
+    }
+    match std::env::var("LANCE_IVF_COLOCATE_PARTITION_PAGES") {
+        Ok(value) => !matches!(
+            value.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        Err(_) => {
+            num_partitions > 0
+                && num_storage_cols > 0
+                && num_partitions.saturating_mul(num_storage_cols) <= MAX_COLOCATED_AUX_PAGES
+        }
+    }
+}
+
 #[instrument(name = "merge_partitions", level = "debug", skip_all)]
 async fn merge_partitions(
     ivf: &IvfModel,
@@ -1580,6 +1609,7 @@ async fn merge_partitions(
     let index_path = index_dir.clone().join(INDEX_FILE_NAME);
 
     let writer_options = FileWriterOptions::default();
+    let num_storage_cols = storage_fields.len();
     let mut storage_writer = if is_flat {
         None
     } else {
@@ -1604,6 +1634,8 @@ async fn merge_partitions(
     let mut partition_index_metadata = Vec::with_capacity(ivf.num_partitions());
 
     let num_partitions = ivf.num_partitions();
+    let colocate_partition_pages =
+        should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
     log::info!("merging {} partitions", num_partitions);
@@ -1689,6 +1721,9 @@ async fn merge_partitions(
                         let writer = storage_writer
                             .as_mut()
                             .expect("storage writer must be initialized before write");
+                        if colocate_partition_pages && batch.num_rows() > 0 {
+                            writer.prepare_for_flush();
+                        }
                         if write_pipeline_depth == 0 {
                             writer.write_batch(&batch).await?;
                         } else {
@@ -2368,6 +2403,44 @@ mod tests {
         ShufflePartition, ShufflePartitionWindow, ShufflePartitionWindowPlan,
     };
     use tokio::sync::Notify;
+
+    #[test]
+    #[serial_test::serial]
+    fn test_should_colocate_partition_pages_scope_and_cap() {
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+        // IVF_PQ and IVF_RQ obey the heuristic page cap (65,536).
+        assert!(should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(should_colocate_partition_pages("IVF_RQ", 8192, 8));
+        assert!(!should_colocate_partition_pages("IVF_RQ", 8193, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 32768, 2));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 32769, 2));
+
+        // HNSW variants and IVF_FLAT stay excluded below threshold by default.
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+        assert!(!should_colocate_partition_pages("IVF_FLAT", 128, 2));
+
+        // Env override = 1 forces IVF_PQ/IVF_RQ above cap, but STILL excludes HNSW variants.
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "1");
+        }
+        assert!(should_colocate_partition_pages("IVF_RQ", 65536, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 65536, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+
+        // Env override = 0 disables colocation even below cap.
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0");
+        }
+        assert!(!should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 4096, 2));
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+    }
 
     lance_testing::define_stage_event_progress!(BuildProgress, IndexBuildProgress, Result<()>);
 
