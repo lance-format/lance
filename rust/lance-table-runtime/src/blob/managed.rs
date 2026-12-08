@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cmp::Reverse;
 use std::collections::HashSet;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray, cast::AsArray, types::UInt64Type};
@@ -10,6 +11,7 @@ use lance_core::{
     Error, ROW_ADDR, Result,
     datatypes::{BlobV2Layout, Field as LanceField, Schema},
 };
+use lance_io::object_store::uri_to_url;
 use lance_io::stream::SendableRecordBatchStream;
 
 use super::locate::{BlobLocator, StoredBlob};
@@ -210,12 +212,7 @@ pub async fn preserve_managed_descriptors(
         )));
     }
     dataset.view().blob_base_path(target_base_id)?;
-    let primary_base_id = dataset
-        .manifest
-        .base_paths
-        .values()
-        .find(|base| base.path == dataset.uri())
-        .map(|base| base.id);
+    let primary_base_id = target_base_id.and_then(|_| find_primary_base_id(dataset));
     let preserve_base = |source_base_id: Option<u32>| -> Result<Option<u32>> {
         match (source_base_id, target_base_id) {
             (None, Some(target)) => primary_base_id.map(Some).ok_or_else(|| {
@@ -315,4 +312,49 @@ pub async fn preserve_managed_descriptors(
         }
     }
     Ok(builder.finish()?.into_parts().1)
+}
+
+/// Find the registered base ID that resolves to the same storage location as
+/// `dataset`'s primary root, tolerating URI spelling differences (trailing
+/// slash, scheme case, percent-encoding, local path vs `file://`) while still
+/// requiring both the extracted path and store prefix to match.
+fn find_primary_base_id(dataset: &Table) -> Option<u32> {
+    let registry = dataset.session().store_registry();
+    let primary_path = &dataset.state.base;
+    let primary_store_prefix = &dataset.state.object_store.store_prefix;
+
+    let mut best_match: Option<(bool, bool, u32)> = None;
+    for base in dataset.manifest.base_paths.values() {
+        let exact_match = base.path == dataset.uri();
+        let location_match = exact_match || {
+            let Ok(url) = uri_to_url(&base.path) else {
+                continue;
+            };
+            let Some(provider) = registry.get_provider(url.scheme()) else {
+                continue;
+            };
+            let Ok(extracted_path) = provider.extract_path(&url) else {
+                continue;
+            };
+            if &extracted_path != primary_path {
+                continue;
+            }
+            let store_params = dataset.state.store_params_for_base(Some(base));
+            matches!(
+                provider
+                    .calculate_object_store_prefix_for_match(&url, store_params.storage_options()),
+                Ok(Some(prefix)) if prefix == *primary_store_prefix
+            )
+        };
+        if !location_match {
+            continue;
+        }
+        // Prefer an explicit dataset-root entry, then an exact URI match, then
+        // the smallest base ID for deterministic selection across HashMap order.
+        let candidate = (base.is_dataset_root, exact_match, Reverse(base.id));
+        if best_match.is_none_or(|current| candidate > (current.0, current.1, Reverse(current.2))) {
+            best_match = Some((base.is_dataset_root, exact_match, base.id));
+        }
+    }
+    best_match.map(|(_, _, id)| id)
 }

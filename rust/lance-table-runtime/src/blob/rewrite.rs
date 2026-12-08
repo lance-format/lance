@@ -861,7 +861,13 @@ pub async fn transform_blob_v2_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blob::{BlobArrayBuilder, BlobFieldOptions, blob_field_with_options};
+    use crate::{InsertBuilder, TableBuilder, WriteParams};
     use arrow_schema::{DataType, Field, Schema};
+    use lance_core::ROW_ADDR;
+    use lance_core::utils::tempfile::TempDir;
+    use lance_file::version::LanceFileVersion;
+    use lance_table::format::BasePath;
 
     #[test]
     fn test_blob_v2_rewrite_plan_skips_non_blob_list_subtree() {
@@ -913,5 +919,199 @@ mod tests {
             BlobV2Layout::classify(blob_children),
             Some(BlobV2Layout::Logical)
         );
+    }
+
+    #[rstest::rstest]
+    #[case::trailing_slash("memory:///ds", "memory:///ds/")]
+    #[case::scheme_case("memory:///ds", "MEMORY:///ds")]
+    #[tokio::test]
+    async fn test_preserve_managed_descriptors_matches_normalized_primary_base_uri(
+        #[case] registered_uri: &str,
+        #[case] open_uri: &str,
+    ) {
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default().with_inline_size_threshold(0),
+        );
+        let mut blob_builder = BlobArrayBuilder::new(1);
+        blob_builder.push_bytes(b"hello").unwrap();
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let batch = RecordBatch::try_new(schema, vec![blob_builder.finish().unwrap()]).unwrap();
+
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![
+                BasePath::new(
+                    1,
+                    registered_uri.to_string(),
+                    Some("primary".to_string()),
+                    true,
+                ),
+                BasePath::new(
+                    2,
+                    "memory:///other".to_string(),
+                    Some("other".to_string()),
+                    false,
+                ),
+            ]),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new(open_uri)
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let field_id = u32::try_from(table.schema().field("blob").unwrap().id).unwrap();
+        let projection = table
+            .schema()
+            .project_preserve_system_columns(&["blob", ROW_ADDR])
+            .unwrap();
+        let desc_batch = table.take(&[0], &projection).await.unwrap();
+        let desc_arr = desc_batch.column_by_name("blob").unwrap().as_struct();
+        let row_addrs = desc_batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_primitive::<UInt64Type>()
+            .values();
+
+        let prepared =
+            preserve_managed_descriptors(&table, field_id, desc_arr, row_addrs, &field, Some(2))
+                .await
+                .unwrap();
+        let prepared_struct = prepared.as_struct();
+        let blob_ids = prepared_struct
+            .column_by_name("blob_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>();
+        assert_eq!(blob_ids.value(0), 1);
+    }
+
+    #[tokio::test]
+    async fn test_preserve_managed_descriptors_matches_percent_encoded_file_uri() {
+        let root = TempDir::default();
+        let ds_path = root.std_path().join("my ds");
+        std::fs::create_dir_all(&ds_path).unwrap();
+        let other_path = root.std_path().join("other");
+        std::fs::create_dir_all(&other_path).unwrap();
+
+        let registered_uri = format!("file://{}", ds_path.display()).replace(' ', "%20");
+        let open_uri = format!("file://{}/", ds_path.display());
+        let other_uri = format!("file://{}", other_path.display());
+
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default().with_inline_size_threshold(0),
+        );
+        let mut blob_builder = BlobArrayBuilder::new(1);
+        blob_builder.push_bytes(b"hello").unwrap();
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let batch = RecordBatch::try_new(schema, vec![blob_builder.finish().unwrap()]).unwrap();
+
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![
+                BasePath::new(1, registered_uri, Some("primary".to_string()), true),
+                BasePath::new(2, other_uri, Some("other".to_string()), false),
+            ]),
+            ..Default::default()
+        };
+        InsertBuilder::new(ds_path.to_str().unwrap())
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let reopened = TableBuilder::from_uri(&open_uri).load().await.unwrap();
+        let field_id = u32::try_from(reopened.schema().field("blob").unwrap().id).unwrap();
+        let projection = reopened
+            .schema()
+            .project_preserve_system_columns(&["blob", ROW_ADDR])
+            .unwrap();
+        let desc_batch = reopened.take(&[0], &projection).await.unwrap();
+        let desc_arr = desc_batch.column_by_name("blob").unwrap().as_struct();
+        let row_addrs = desc_batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_primitive::<UInt64Type>()
+            .values();
+
+        let prepared =
+            preserve_managed_descriptors(&reopened, field_id, desc_arr, row_addrs, &field, Some(2))
+                .await
+                .unwrap();
+        let prepared_struct = prepared.as_struct();
+        let blob_ids = prepared_struct
+            .column_by_name("blob_id")
+            .unwrap()
+            .as_primitive::<UInt32Type>();
+        assert_eq!(blob_ids.value(0), 1);
+    }
+
+    #[tokio::test]
+    async fn test_preserve_managed_descriptors_rejects_unregistered_or_different_store_base() {
+        let root = TempDir::default();
+        let ds_path = root.std_path().join("ds");
+        std::fs::create_dir_all(&ds_path).unwrap();
+        let other_path = root.std_path().join("other");
+        std::fs::create_dir_all(&other_path).unwrap();
+
+        // Register a base with the same extracted path as `ds_path` but on a
+        // different store (`memory://` instead of `file://`), plus another
+        // `is_dataset_root = true` base at a different location. Neither should
+        // match the primary dataset root.
+        let same_path_other_store = format!("memory://{}", ds_path.display());
+        let other_root = format!("file://{}", other_path.display());
+
+        let field = blob_field_with_options(
+            "blob",
+            true,
+            BlobFieldOptions::default().with_inline_size_threshold(0),
+        );
+        let mut blob_builder = BlobArrayBuilder::new(1);
+        blob_builder.push_bytes(b"hello").unwrap();
+        let schema = Arc::new(Schema::new(vec![field.clone()]));
+        let batch = RecordBatch::try_new(schema, vec![blob_builder.finish().unwrap()]).unwrap();
+
+        let params = WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            initial_bases: Some(vec![
+                BasePath::new(
+                    1,
+                    same_path_other_store,
+                    Some("wrong_store".to_string()),
+                    true,
+                ),
+                BasePath::new(2, other_root, Some("other_root".to_string()), true),
+            ]),
+            ..Default::default()
+        };
+        let table = InsertBuilder::new(ds_path.to_str().unwrap())
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+
+        let field_id = u32::try_from(table.schema().field("blob").unwrap().id).unwrap();
+        let projection = table
+            .schema()
+            .project_preserve_system_columns(&["blob", ROW_ADDR])
+            .unwrap();
+        let desc_batch = table.take(&[0], &projection).await.unwrap();
+        let desc_arr = desc_batch.column_by_name("blob").unwrap().as_struct();
+        let row_addrs = desc_batch
+            .column_by_name(ROW_ADDR)
+            .unwrap()
+            .as_primitive::<UInt64Type>()
+            .values();
+
+        let err =
+            preserve_managed_descriptors(&table, field_id, desc_arr, row_addrs, &field, Some(2))
+                .await
+                .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
+        assert!(err.to_string().contains("has no registered base"), "{err}");
     }
 }
