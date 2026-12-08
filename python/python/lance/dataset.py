@@ -2157,7 +2157,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def take_row_ids(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
@@ -2175,8 +2175,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        row_ids : list of int or pyarrow.Array
-            Row IDs to select. Duplicate IDs produce duplicate rows.
+        row_ids : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Row IDs to select. Duplicate IDs produce duplicate rows. Arrow
+            integers, such as a ``_rowid`` column, are read without converting
+            each value to Python.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
@@ -2206,7 +2208,7 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> row_ids = ds.to_table(
         ...     columns=[], filter="a > 1", with_row_id=True
-        ... )["_rowid"].to_pylist()
+        ... )["_rowid"]
         >>> ds.take_row_ids(row_ids, columns=["b"]).to_pydict()
         {'b': ['y', 'z']}
         """
@@ -2227,7 +2229,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def _take_rows(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
