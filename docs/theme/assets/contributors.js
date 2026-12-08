@@ -336,8 +336,10 @@
 
   var companyLogo = null;   // set by render() just before it draws
   // One size for company logos on every card: PMC fronts draw it beside the
-  // Lance logo, maintainer fronts in the Guild row. Very wide ones are capped.
-  var COMPANY_LOGO_H = 36, COMPANY_LOGO_MAX_W = 310;
+  // Lance logo, maintainer fronts in the Guild row. It matches the Lance logo's
+  // height on PMC fronts (LOGO_H there) so the company never outranks Lance.
+  // Very wide ones are capped.
+  var COMPANY_LOGO_H = 32, COMPANY_LOGO_MAX_W = 310;
   function companyLogoSize(img, maxW) {
     var lh = COMPANY_LOGO_H, lw = lh * img.width / img.height;
     if (lw > maxW) { lw = maxW; lh = lw * img.height / img.width; }
