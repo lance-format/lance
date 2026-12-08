@@ -44,7 +44,11 @@ use lance_select::RowAddrMask;
 use roaring::RoaringBitmap;
 
 use super::adaptive_probe::AutoProbePolicy;
-use super::{AnnIndexMetrics, LateSearchBudget, restrict_to_segment, segment_owns_rows};
+use super::{
+    AnnIndexMetrics, LateSearchBudget, restrict_to_segment, retain_rows_with_vectors,
+    segment_owns_rows,
+};
+use crate::dataset::Dataset;
 use crate::index::prefilter::DatasetPreFilter;
 
 /// One query's probe plan against one index delta.
@@ -419,6 +423,10 @@ impl LateSearchProgress {
 /// at `+inf` distance when fewer than `k` rows can match). Rounds admit whole
 /// queries under a shared probe cap; deltas share each query's found count, so
 /// a query stops as soon as its budget is met.
+///
+/// `vector_column` names the dataset and column the indexed vectors come from;
+/// the unseen prefilter rows are read from it to drop rows without a vector.
+/// `None` skips that check, for indices with no backing dataset.
 pub(super) async fn late_search(
     deltas: &[BatchDelta],
     dim: usize,
@@ -426,6 +434,7 @@ pub(super) async fn late_search(
     pre_filter: Arc<DatasetPreFilter>,
     candidates: &mut [TopHits],
     metrics: &AnnIndexMetrics,
+    vector_column: Option<(&Dataset, &str)>,
 ) -> DataFusionResult<()> {
     let query_count = candidates.len();
     let needs_late: Vec<bool> = (0..query_count)
@@ -450,10 +459,30 @@ pub(super) async fn late_search(
     // Rows found so far, counted like the single-query `initial_ids` (capped at k).
     let mut found: Vec<usize> = candidates.iter().map(|c| k - c.missing()).collect();
     let mut is_active: Vec<bool> = Vec::with_capacity(query_count);
+    // Allowed rows that have a vector, read once for every query that needs them.
+    let mut allowed_with_vectors: Option<HashSet<u64>> = None;
     for query_index in 0..query_count {
         if !needs_late[query_index] || found[query_index] >= k {
             is_active.push(false);
             continue;
+        }
+        if stop.emits_unseen_rows(found[query_index])
+            && allowed_with_vectors.is_none()
+            && let Some((dataset, column)) = vector_column
+        {
+            // The shortcut below returns at most k allowed rows; read them once.
+            let rows = prefilter_mask
+                .iter_addrs()
+                .into_iter()
+                .flatten()
+                .map(u64::from)
+                .collect();
+            allowed_with_vectors = Some(
+                retain_rows_with_vectors(dataset, column, rows)
+                    .await?
+                    .into_iter()
+                    .collect(),
+            );
         }
         if stop.emits_unseen_rows(found[query_index])
             && let Some(allowed) = prefilter_mask.iter_addrs()
@@ -474,13 +503,16 @@ pub(super) async fn late_search(
             let unseen: Vec<MinHashHit> = allowed
                 .map(u64::from)
                 .filter(|&addr| {
-                    (is_unrestricted
-                        || joining.iter().any(|delta| {
-                            delta
-                                .seg_mask
-                                .as_ref()
-                                .is_some_and(|mask| mask.selected(addr))
-                        }))
+                    allowed_with_vectors
+                        .as_ref()
+                        .is_none_or(|rows| rows.contains(&addr))
+                        && (is_unrestricted
+                            || joining.iter().any(|delta| {
+                                delta
+                                    .seg_mask
+                                    .as_ref()
+                                    .is_some_and(|mask| mask.selected(addr))
+                            }))
                         && seen.insert(addr)
                 })
                 .map(|row_id| MinHashHit {
@@ -790,6 +822,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -822,6 +855,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -863,6 +897,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -945,6 +980,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -976,6 +1012,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -1002,6 +1039,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -1038,6 +1076,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
@@ -1062,6 +1101,7 @@ mod tests {
             pre_filter,
             &mut candidates,
             prepared_metrics().as_ref(),
+            None,
         )
         .await
         .unwrap();
