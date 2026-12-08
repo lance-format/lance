@@ -807,7 +807,7 @@ fn log_manifest_retry_exhausted(
 }
 
 pub(super) fn ensure_prepared_on_published(transaction: &Transaction) -> Result<()> {
-    if transaction.read_version == u64::MAX {
+    if transaction.read_version == lance_table::format::STAGED_VERSION {
         return Err(Error::invalid_input(format!(
             "Transaction {} was prepared on an uncommitted staged dataset. Prepare it on a committed dataset",
             transaction.uuid

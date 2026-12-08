@@ -569,6 +569,10 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Publish only if `version` is still the latest version, with no rebase or retry.
+    ///
+    /// `version` must equal the transaction's read version. Detached commits and
+    /// new datasets ignore it.
     pub fn with_expected_latest_version(mut self, version: u64) -> Self {
         self.expected_latest_version = Some(version);
         self

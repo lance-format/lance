@@ -27,16 +27,7 @@ use crate::datatypes::Schema;
 use crate::index::loading::load_all_indices;
 use crate::{Dataset, Error, Result};
 
-/// Version carried by every uncommitted staged dataset.
-///
-/// `base_version + 1` is not safe. Another writer can commit that version
-/// first, and a scan prepared against the uncommitted snapshot would then
-/// describe the other writer's rows.
-///
-/// Staged snapshots use `u64::MAX` instead. It sits at the top of the detached
-/// range, and detached commits draw again when they land on it. A transaction
-/// or manifest copied from the snapshot keeps this version, so commit rejects it.
-pub const STAGED_VERSION: u64 = u64::MAX;
+pub use lance_table::format::STAGED_VERSION;
 
 /// An experimental append transaction committed as one dataset version.
 ///
@@ -169,17 +160,6 @@ struct StagedState {
     /// Scan already handed out row ids, or a step cannot be replayed onto a
     /// newer version.
     requires_original_version: bool,
-}
-
-/// Refuse a transaction prepared against an uncommitted staged dataset.
-pub fn ensure_prepared_on_published(transaction: &Transaction) -> Result<()> {
-    if transaction.read_version == STAGED_VERSION {
-        return Err(Error::invalid_input(format!(
-            "Transaction {} was prepared on an uncommitted staged dataset. Prepare it on a committed dataset",
-            transaction.uuid
-        )));
-    }
-    Ok(())
 }
 
 impl Dataset {

@@ -90,8 +90,11 @@ mod schema_evolution;
 mod snapshot_identity;
 pub mod sql;
 pub use snapshot_identity::SnapshotIdentity;
+mod staged;
 pub mod statistics;
 mod take;
+pub use staged::{StagedCommitBuilder, StagedTransaction};
+
 /// Transaction definitions for updating datasets
 ///
 /// Prior to creating a new manifest, a transaction must be created representing
@@ -106,12 +109,6 @@ mod take;
 ///
 /// For more details please refer to the
 /// [Transaction Specification](https://lance.org/format/table/transaction/#transaction-types).
-mod staged;
-pub mod statistics;
-mod take;
-pub(crate) use staged::ensure_prepared_on_published;
-pub use staged::{StagedCommitBuilder, StagedTransaction};
-
 pub mod transaction {
     pub use lance_table::transaction::{
         DataOverlayGroup, DataReplacementGroup, Operation, ReadVersionState, RewriteGroup,
