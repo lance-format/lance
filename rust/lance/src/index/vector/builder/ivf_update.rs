@@ -454,7 +454,7 @@ async fn sample_new_vectors(
         .collect()
 }
 
-const SPLIT_SAMPLE_RESERVOIR_SEED: u64 = 0x4509_5350_4c49_54;
+const SPLIT_SAMPLE_RESERVOIR_SEED: u64 = 0x0045_0953_504c_4954;
 
 struct BoundedVectorReservoir {
     max_vectors: Option<usize>,
