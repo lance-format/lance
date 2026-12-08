@@ -159,15 +159,10 @@ pub(super) async fn resolve_take_row_ids(
     if !dataset.manifest.uses_stable_row_ids() {
         return Ok(None);
     }
-    if let [id] = row_ids
-        && let Some(address) = lance_table_runtime::rowids::try_resolve_point_take_row_id(
-            &dataset.table_view().to_table(),
-            *id,
-            with_deletions,
-        )
-        .await?
+    if let Some(addresses) =
+        resolve::try_resolve_inline_take_row_ids(dataset, row_ids, with_deletions).await?
     {
-        return Ok(Some(vec![address]));
+        return Ok(Some(addresses));
     }
     resolve_row_ids(dataset, row_ids, with_deletions).await
 }

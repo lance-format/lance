@@ -107,7 +107,9 @@ pub struct CatchUpSnapshot {
 }
 
 /// The cell coalesces concurrent first resolutions into one build.
-type BaseObjectStores = Arc<Mutex<HashMap<u32, Arc<OnceCell<Arc<ObjectStore>>>>>>;
+/// Keyed by `(base_id, base_path)` so cloned manifest views that rebind the same
+/// `base_id` to a different bucket or URI cannot share an object store.
+type BaseObjectStores = Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<ObjectStore>>>>>>;
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.

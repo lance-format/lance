@@ -24,6 +24,7 @@ pub mod segment;
 mod serde;
 pub mod version;
 mod wire_index;
+mod wire_lookup;
 
 use lance_core::deepsize::DeepSizeOf;
 // These are the public API.
@@ -35,6 +36,11 @@ use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 pub use offsets::{FragmentRowOffset, compute_row_offset_array};
 pub use serde::{is_range_only_inline, parse_single_inline_range, read_row_ids, write_row_ids};
 pub use wire_index::InlineRangeWireIndex;
+#[doc(hidden)]
+pub use wire_lookup::{
+    INLINE_WIRE_LOOKUP_MAX_BYTES, INLINE_WIRE_LOOKUP_MAX_SEGMENTS, InlineRowIdSpan,
+    inspect_inline_row_id_span, is_first_segment_wire_range, lookup_inline_row_ids,
+};
 
 use crate::utils::LanceIteratorExtension;
 use roaring::RoaringTreemap;
