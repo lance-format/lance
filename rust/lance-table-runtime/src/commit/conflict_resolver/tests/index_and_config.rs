@@ -1017,6 +1017,43 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     }
 }
 
+/// A named operation in the window has no footprint, so an action set
+/// catching up across it retries; the error names that operation, not the
+/// last commit.
+#[tokio::test]
+async fn test_an_action_catch_up_names_the_operation_it_cannot_check() {
+    let read = test_dataset(10, 2).await;
+    let named = Transaction::new_from_version(
+        read.manifest.version,
+        Operation::UpdateConfig {
+            config_updates: None,
+            table_metadata_updates: None,
+            schema_metadata_updates: None,
+            field_metadata_updates: HashMap::new(),
+        },
+    );
+    let actions = action_table_metadata_txn(read.manifest.version + 1, "b");
+    let mut rebase = TransactionRebase::try_new(
+        &read,
+        action_table_metadata_txn(read.manifest.version, "a"),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let named_version = read.manifest.version + 1;
+    let result = rebase.check_txns(&[(named_version, &named), (named_version + 1, &actions)]);
+    match result {
+        Err(Error::RetryableCommitConflict {
+            version, source, ..
+        }) => {
+            assert_eq!(version, named_version);
+            assert!(source.to_string().contains("UpdateConfig"), "{source}");
+        }
+        other => panic!("expected a retryable conflict, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn test_add_bases_name_conflict() {
     let dataset = test_dataset(10, 2).await;
