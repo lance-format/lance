@@ -10,7 +10,7 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{DataFile, IndexMetadata, Manifest};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
@@ -592,7 +592,7 @@ async fn validate_unhooked_index_coverage(
         return Ok(());
     }
     let registered = table.load_index_metadata().await?;
-    let mut snapshots = HashMap::new();
+    let mut build_snapshots = HashMap::new();
     for index in older {
         let Some(bitmap) = &index.fragment_bitmap else {
             continue;
@@ -614,13 +614,21 @@ async fn validate_unhooked_index_coverage(
             continue;
         }
         if index.dataset_version < table.version_id() {
+            let mut appended = unverified.clone();
             if let Some(build) =
-                coverage_snapshot(table, &mut snapshots, index.dataset_version).await?
+                build_snapshot(table, &mut build_snapshots, index.dataset_version).await?
             {
-                unverified -= build.fragment_bitmap().as_ref();
+                let direct = &unverified & build.fragment_bitmap().as_ref();
+                appended -= &direct;
+                let fields = index.dependency_fields();
+                for id in direct {
+                    if indexed_fragment_unchanged(&build, table, u64::from(id), &fields).await? {
+                        unverified.remove(id);
+                    }
+                }
             }
-            if !unverified.is_empty() {
-                verify_appended_coverage(table, &mut snapshots, index, &mut unverified).await?;
+            if !appended.is_empty() {
+                verify_appended_coverage(table, index, appended, &mut unverified).await?;
             }
         }
         if !unverified.is_empty() {
@@ -633,7 +641,7 @@ async fn validate_unhooked_index_coverage(
     Ok(())
 }
 
-async fn coverage_snapshot(
+async fn build_snapshot(
     table: &Table,
     snapshots: &mut HashMap<u64, Option<Arc<Table>>>,
     version: u64,
@@ -641,28 +649,33 @@ async fn coverage_snapshot(
     if let Some(snapshot) = snapshots.get(&version) {
         return Ok(snapshot.clone());
     }
-    let snapshot = match table.checkout_version(version).await {
-        Ok(snapshot) => Some(Arc::new(snapshot)),
-        Err(
-            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
-        ) => None,
-        Err(error) => return Err(error),
-    };
+    let snapshot = coverage_snapshot(table, version).await?.map(Arc::new);
     snapshots.insert(version, snapshot.clone());
     Ok(snapshot)
 }
 
+async fn coverage_snapshot(table: &Table, version: u64) -> Result<Option<Table>> {
+    match table.checkout_version(version).await {
+        Ok(snapshot) => Ok(Some(snapshot)),
+        Err(
+            Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
+        ) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 async fn verify_appended_coverage(
     table: &Table,
-    snapshots: &mut HashMap<u64, Option<Arc<Table>>>,
     index: &IndexMetadata,
+    mut pending: RoaringBitmap,
     unverified: &mut RoaringBitmap,
 ) -> Result<()> {
     let fields = index.dependency_fields();
-    let mut pending = unverified.clone();
-    let mut later = Arc::new(table.clone());
+    let mut later = table.clone();
+    // Each transition only needs the adjacent manifests. Keep older
+    // snapshots out of the build-version cache as this walk proceeds.
     for version in (index.dataset_version..table.version_id()).rev() {
-        let Some(earlier) = coverage_snapshot(table, snapshots, version).await? else {
+        let Some(earlier) = coverage_snapshot(table, version).await? else {
             break;
         };
         let introduced = &pending - earlier.fragment_bitmap().as_ref();
@@ -689,6 +702,18 @@ async fn verify_appended_coverage(
     Ok(())
 }
 
+fn data_file_identity(file: &DataFile) -> (&str, &[i32], &[i32], Option<u32>, u32, u32) {
+    // Readers can populate the cached size without changing the file.
+    (
+        &file.path,
+        &file.fields,
+        &file.column_indices,
+        file.base_id,
+        file.file_major_version,
+        file.file_minor_version,
+    )
+}
+
 async fn indexed_fragment_unchanged(
     earlier: &Table,
     later: &Table,
@@ -701,7 +726,7 @@ async fn indexed_fragment_unchanged(
     ) else {
         return Ok(false);
     };
-    let uses_index_fields = |file: &lance_table::format::DataFile| {
+    let uses_index_fields = |file: &DataFile| {
         file.fields
             .iter()
             .any(|&field| field_affects_index(field, fields, later.schema()))
@@ -715,15 +740,34 @@ async fn indexed_fragment_unchanged(
             .files
             .iter()
             .filter(|file| uses_index_fields(file))
-            .eq(after.files.iter().filter(|file| uses_index_fields(file)))
+            .map(data_file_identity)
+            .eq(after
+                .files
+                .iter()
+                .filter(|file| uses_index_fields(file))
+                .map(data_file_identity))
         || !before
             .overlays
             .iter()
             .filter(|overlay| uses_index_fields(&overlay.data_file))
+            .map(|overlay| {
+                (
+                    data_file_identity(&overlay.data_file),
+                    &overlay.coverage,
+                    overlay.committed_version,
+                )
+            })
             .eq(after
                 .overlays
                 .iter()
-                .filter(|overlay| uses_index_fields(&overlay.data_file)))
+                .filter(|overlay| uses_index_fields(&overlay.data_file))
+                .map(|overlay| {
+                    (
+                        data_file_identity(&overlay.data_file),
+                        &overlay.coverage,
+                        overlay.committed_version,
+                    )
+                }))
         || !after
             .files
             .iter()

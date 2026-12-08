@@ -2776,16 +2776,18 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::unchanged(false, false, None)]
-    #[case::changed_after_merge(false, true, None)]
-    #[case::built_after_change(true, false, None)]
-    #[case::standalone_append(false, false, Some(false))]
-    #[case::detached_append(false, false, Some(true))]
-    #[case::standalone_stale_append(false, true, Some(false))]
+    #[case::unchanged(false, None, None)]
+    #[case::changed_after_merge(false, Some(1), None)]
+    #[case::built_after_change(true, None, None)]
+    #[case::standalone_append(false, None, Some(false))]
+    #[case::detached_append(false, None, Some(true))]
+    #[case::standalone_stale_append(false, Some(1), Some(false))]
+    #[case::standalone_stale_build(false, Some(0), Some(false))]
+    #[case::detached_stale_build(false, Some(0), Some(true))]
     #[tokio::test]
     async fn test_mixed_version_zonemap_verifies_null_positions(
         #[case] change_before_build: bool,
-        #[case] change_after_merge: bool,
+        #[case] changed_after_merge: Option<u64>,
         #[case] standalone: Option<bool>,
     ) {
         let dir = TempStrDir::default();
@@ -2812,8 +2814,13 @@ mod tests {
             .merge_existing_index_segments(vec![first, second])
             .await
             .unwrap();
-        if change_after_merge {
-            rewrite_values(dataset, dir.as_str(), 1, &[2, 3], &[Some(53), None]).await;
+        if let Some(fragment) = changed_after_merge {
+            let values = if fragment == 0 {
+                [None, Some(2)]
+            } else {
+                [Some(53), None]
+            };
+            rewrite_values(dataset, dir.as_str(), fragment, &[2, 3], &values).await;
         }
 
         let mut fresh = Dataset::open(dir.as_str()).await.unwrap();
@@ -2839,7 +2846,7 @@ mod tests {
                 .with_detached(detached)
                 .execute(transaction)
                 .await;
-            if change_after_merge {
+            if changed_after_merge.is_some() {
                 let error = committed.unwrap_err();
                 assert!(matches!(error, Error::InvalidInput { .. }));
                 assert!(error.to_string().contains("unverified coverage"), "{error}");
@@ -2857,7 +2864,7 @@ mod tests {
             .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
             .await
             .unwrap();
-        let expected = if change_after_merge {
+        let expected = if changed_after_merge.is_some() {
             RoaringBitmap::from_iter([0])
         } else {
             RoaringBitmap::from_iter([0, 1])

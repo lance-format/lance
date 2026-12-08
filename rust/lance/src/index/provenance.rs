@@ -746,7 +746,18 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
                 .fragments
                 .binary_search_by_key(&u64::from(*id), |fragment| fragment.id)
                 .ok()?;
-            manifest.fragments.get(i)
+            let mut fragment = manifest.fragments.get(i)?.clone();
+            // Sizing a file mutates this cache on one handle. It is not
+            // part of the snapshot identity shared with another process.
+            for file in fragment.files.iter_mut().chain(
+                fragment
+                    .overlays
+                    .iter_mut()
+                    .map(|overlay| &mut overlay.data_file),
+            ) {
+                file.file_size_bytes = Default::default();
+            }
+            Some(fragment)
         })
         .collect::<Option<Vec<_>>>();
     let Some(fragments) = fragments else {
