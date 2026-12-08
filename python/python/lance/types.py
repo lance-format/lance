@@ -314,10 +314,11 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
         # ``Dataset.data`` is the backing table, which still holds the rows
         # that ``select``, ``filter``, ``shuffle`` or ``train_test_split``
         # removed or reordered through an indices mapping. Iterating in Arrow
-        # format applies that mapping.
+        # format applies that mapping. The mapped tables come in one-row
+        # chunks, so combine them to avoid writing one-row batches.
         def hf_batches():
             for table in data_obj.with_format("arrow").iter(batch_size=1000):
-                yield from table.to_batches()
+                yield from table.combine_chunks().to_batches()
 
         return _WriteSource.from_reader(
             pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())
