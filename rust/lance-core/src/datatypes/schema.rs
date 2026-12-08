@@ -919,13 +919,14 @@ impl Schema {
     ///
     /// If this schema is not associated with a dataset, pass `None` to
     /// `max_existing_id`. This is the same as passing [Self::max_field_id()].
+    ///
+    /// # Panics
+    ///
+    /// Panics when the ID space is exhausted. Prefer [`Self::try_set_field_id`],
+    /// which reports the same condition as an error.
     pub fn set_field_id(&mut self, max_existing_id: Option<i32>) {
-        let schema_max_id = self.max_field_id().unwrap_or(-1);
-        let max_existing_id = max_existing_id.unwrap_or(-1);
-        let mut current_id = schema_max_id.max(max_existing_id) + 1;
-        self.fields
-            .iter_mut()
-            .for_each(|f| f.set_id(-1, &mut current_id));
+        self.try_set_field_id(max_existing_id)
+            .expect("field ID space is exhausted while assigning field IDs");
     }
 
     /// Assign IDs to every unassigned field using checked arithmetic.
@@ -1443,7 +1444,7 @@ impl BlobHandling {
             return field;
         }
         if self.should_unload(&field) {
-            field.unloaded_mut();
+            field.unload();
             return field;
         }
         field.children = field
@@ -2233,6 +2234,19 @@ mod tests {
             assert!(matches!(err, Error::InvalidInput { .. }), "{err}");
             assert!(err.to_string().contains("IDs are exhausted"), "{err}");
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "field ID space is exhausted")]
+    fn test_set_field_id_panics_when_id_space_is_exhausted() {
+        let arrow_schema = ArrowSchema::new(vec![ArrowField::new(
+            "field_0",
+            ArrowDataType::Int32,
+            false,
+        )]);
+        let mut schema = Schema::try_from(&arrow_schema).unwrap();
+        schema.reset_id();
+        schema.set_field_id(Some(i32::MAX));
     }
 
     #[test]

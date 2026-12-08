@@ -264,6 +264,18 @@ pub trait IndexReader: Send + Sync {
             .try_collect()
             .await
     }
+    /// Read several record batches with an optional column projection.
+    ///
+    /// Readers that support range-based column projection override this to skip
+    /// reading unprojected columns (e.g. `values` on fully-matched BTree pages).
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        _projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.read_record_batches(batch_numbers, batch_size).await
+    }
     /// Reads a global buffer by index.
     async fn read_global_buffer(&self, _index: u32) -> Result<Bytes> {
         Err(Error::not_supported(

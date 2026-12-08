@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::ROW_ADDR;
 use lance_core::cache::{
     CacheBackend, CacheCodec, CacheEntry, InternalCacheKey, QuickCacheBackend,
 };
@@ -351,7 +352,7 @@ async fn load_counted_v3_index(
             Utf8,
             ["t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"]
         ),
-        (ROW_ID, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
+        (ROW_ADDR, UInt64, [0, 1, 2, 3, 4, 5, 6, 7])
     )
     .unwrap();
     let params = InvertedIndexParams::default()
@@ -1275,14 +1276,19 @@ async fn test_default_posting_read_keeps_read_ahead_group() {
 }
 
 #[rstest::rstest]
-#[case::dense_alternatives(4, [0, 0], 1, 4, 1)]
-#[case::sparse_alternatives(8, [0, 0], 1, 8, 1)]
-#[case::dense_terms(4, [0, 1], 1, 4, 2)]
-#[case::sparse_terms(8, [0, 1], 2, 2, 2)]
+// OR scores same-position expansions as separate postings; AND still merges
+// them into one. Both must keep the coalesced group read.
+#[case::dense_alternatives_or(4, [0, 0], Operator::Or, 1, 4, 2)]
+#[case::dense_alternatives_and(4, [0, 0], Operator::And, 1, 4, 1)]
+#[case::sparse_alternatives_or(8, [0, 0], Operator::Or, 1, 8, 2)]
+#[case::sparse_alternatives_and(8, [0, 0], Operator::And, 1, 8, 1)]
+#[case::dense_terms(4, [0, 1], Operator::Or, 1, 4, 2)]
+#[case::sparse_terms(8, [0, 1], Operator::Or, 2, 2, 2)]
 #[tokio::test]
 async fn test_cache_aware_same_group_expansions_bound_read_amplification(
     #[case] group_size: u32,
     #[case] positions: [u32; 2],
+    #[case] operator: Operator,
     #[case] expected_reads: usize,
     #[case] expected_rows: usize,
     #[case] expected_postings: usize,
@@ -1307,7 +1313,7 @@ async fn test_cache_aware_same_group_expansions_bound_read_amplification(
         .load_posting_lists_with_policy(
             &tokens,
             &FtsSearchParams::new(),
-            Operator::Or,
+            operator,
             &scorer,
             &metrics,
             PostingLoadOptions::cache_aware_exact(),

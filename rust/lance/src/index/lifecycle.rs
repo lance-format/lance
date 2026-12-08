@@ -209,6 +209,7 @@ pub(super) async fn build_index_metadata_from_segments(
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();
         let metadata = segment.metadata().clone();
+        let file_metadata_sizes = segment.file_metadata_sizes().clone();
         let (
             uuid,
             fragment_bitmap,
@@ -241,6 +242,13 @@ pub(super) async fn build_index_metadata_from_segments(
         let index_dir = dataset.indices_dir().join(uuid.to_string());
         let mut files =
             list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
+        for file in &mut files {
+            if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
+        }
         if is_inverted_index {
             retain_committed_inverted_files(&mut files);
         }
@@ -437,10 +445,20 @@ impl Dataset {
             )
             .await?
         } else if all_fmindex {
+            // V0 remapping checks that every carried fragment's indexed values
+            // are current. A tagged plan can be identity and says nothing about
+            // newer overlays on those fragments.
+            let v0_remapped = staged.is_none() && has_remapped_source_coverage;
+            let dataset_version = if v0_remapped {
+                merged_dataset_version
+            } else {
+                source_dataset_version
+            };
             crate::index::scalar::fmindex::merge_segments(
                 self,
                 source_segments,
-                has_remapped_source_coverage,
+                dataset_version,
+                v0_remapped,
                 staged,
             )
             .await?
@@ -1776,23 +1794,25 @@ impl DatasetIndexExt for Dataset {
         // this cache, which is shared by every dataset opened at the URI.
         // `None` is not proof that two observations share an incarnation (see
         // `ManifestLocation::e_tag`), so derive privately and never publish.
-        let Some(e_tag) = self.table_state.manifest_location.e_tag.as_deref() else {
+        let e_tag = self.table_state.manifest_location.e_tag.as_deref();
+        let Some(cache) = self
+            .table_state
+            .index_listing_cache(&self.manifest, &self.index_cache)
+            .filter(|_| e_tag.is_some())
+        else {
             return Ok(derive().await?.indices);
         };
         let derived_key = QueryIndexListingKey(DerivedIndexListingKey {
             version: self.manifest.version,
             store_identity: &self.table_state.object_store.store_prefix,
-            e_tag: Some(e_tag),
+            e_tag,
         });
-        let (listing, was_cached) = self
-            .index_cache
+        let (listing, was_cached) = cache
             .get_or_insert_with_key_hit(derived_key, derive)
             .await?;
         if was_cached && listing.retry_derivation {
             let refreshed = Arc::new(derive().await?);
-            self.index_cache
-                .insert_with_key(&derived_key, refreshed.clone())
-                .await;
+            cache.insert_with_key(&derived_key, refreshed.clone()).await;
             return Ok(refreshed.indices.clone());
         }
         Ok(listing.indices.clone())

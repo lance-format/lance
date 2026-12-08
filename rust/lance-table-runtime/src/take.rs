@@ -9,6 +9,7 @@ mod projection;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -23,11 +24,13 @@ use lance_core::datatypes::{Projection, Schema};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, ROW_OFFSET, Result};
+use lance_io::read_budget::{QueryId, ReadMemoryBudget, Reservation};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_select::bitmap_to_ranges;
 use lance_table::rowids::compute_row_offset_array;
 
 use crate::rowids::resolve_take_row_ids;
-use crate::{FileFragment, FragReadConfig, Table};
+use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
 #[doc(hidden)]
 pub use offsets::row_offsets_to_row_addresses;
@@ -240,7 +243,19 @@ impl Table {
         }
         let row_addrs = match selection {
             TakeSelection::Indices(indices) => {
-                Cow::Owned(row_offsets_to_row_addresses(&self.get_fragments(), indices).await?)
+                let row_addrs =
+                    row_offsets_to_row_addresses(&self.get_fragments(), indices).await?;
+                if let Some(position) = row_addrs
+                    .iter()
+                    .position(|&addr| addr == RowAddress::TOMBSTONE_ROW)
+                {
+                    return Err(Error::invalid_input(format!(
+                        "take index {} is out of bounds for a table with {} rows",
+                        indices[position],
+                        self.count_rows().await?
+                    )));
+                }
+                Cow::Owned(row_addrs)
             }
             TakeSelection::RowIds(row_ids) => self.resolve_row_ids(row_ids, options).await?,
             TakeSelection::RowAddresses(row_addrs) => Cow::Borrowed(row_addrs),
@@ -363,8 +378,13 @@ impl Table {
             let reader = fragment
                 .open_with_io_stats(&schema, config, io_stats)
                 .await?;
+            let range = first.row_offset() as u64..last.row_offset() as u64 + 1;
+            let _charge = charge_read(self.state.session.read_budget(), &reader, || {
+                vec![range.clone()]
+            })
+            .await?;
             return reader
-                .read_range_as_batch(first.row_offset() as usize..last.row_offset() as usize + 1)
+                .read_range_as_batch(range.start as usize..range.end as usize)
                 .await;
         }
 
@@ -449,19 +469,24 @@ impl Table {
             io_stats.record_fragments_selected(groups.len());
         }
 
-        let batches: Vec<RecordBatch> = futures::stream::iter(groups)
-            .map(|(fragment, offsets)| {
-                read_fragment(
-                    fragment,
-                    offsets,
-                    schema.clone(),
-                    config.clone(),
-                    io_stats.clone(),
-                )
-            })
-            .buffered(concurrency)
-            .try_collect()
-            .await?;
+        let read_budget = self.state.session.read_budget().cloned();
+        let (batches, _charges): (Vec<RecordBatch>, Vec<Option<Reservation>>) =
+            futures::stream::iter(groups)
+                .map(|(fragment, offsets)| {
+                    read_fragment(
+                        fragment,
+                        offsets,
+                        schema.clone(),
+                        config.clone(),
+                        io_stats.clone(),
+                        read_budget.clone(),
+                    )
+                })
+                .buffered(concurrency)
+                .try_collect::<Vec<_>>()
+                .await?
+                .into_iter()
+                .unzip();
         let first = batches
             .first()
             .ok_or_else(|| Error::internal("No fragments resolved for a nonempty take"))?;
@@ -472,6 +497,25 @@ impl Table {
     }
 }
 
+/// Charges what reading `ranges` with `reader` loads to the session's read
+/// memory budget, without waiting: a take's caller may hold a paused scan
+/// whose memory only it can release. `ranges` is built only under a read memory limit.
+async fn charge_read(
+    read_budget: Option<&Arc<ReadMemoryBudget>>,
+    reader: &FragmentReader,
+    ranges: impl FnOnce() -> Vec<Range<u64>>,
+) -> Result<Option<Reservation>> {
+    let Some(read_budget) = read_budget else {
+        return Ok(None);
+    };
+    let estimate = reader.estimate_read(ranges().into()).await?;
+    Ok(Some(
+        read_budget
+            .reader(QueryId::unique())
+            .charge(estimate.bytes + estimate.decoded_bytes),
+    ))
+}
+
 // Spell out the Send bound for callers buffering reads across fragments.
 #[allow(clippy::manual_async_fn)]
 fn read_fragment(
@@ -480,11 +524,17 @@ fn read_fragment(
     schema: Arc<Schema>,
     config: FragReadConfig,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
-) -> impl Future<Output = Result<RecordBatch>> + Send {
+    read_budget: Option<Arc<ReadMemoryBudget>>,
+) -> impl Future<Output = Result<(RecordBatch, Option<Reservation>)>> + Send {
     async move {
-        fragment
-            .take_rows_with_io_stats(&offsets, &schema, config, io_stats)
-            .await
+        let reader = fragment
+            .open_with_io_stats(&schema, config, io_stats)
+            .await?;
+        let charge = charge_read(read_budget.as_ref(), &reader, || {
+            bitmap_to_ranges(&offsets.iter().copied().collect())
+        })
+        .await?;
+        Ok((reader.take_rows(&offsets).await?, charge))
     }
 }
 

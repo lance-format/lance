@@ -145,6 +145,11 @@ message ANNIvfSubIndexExecProto {
   lance.datafusion.TableIdentifier table = 2;
   repeated lance.table.IndexMetadata indices = 3;
   PreFilterType prefilter_type = 4;
+  /* Positive candidate overfetch factor for in-index quantized refinement
+   * (IVF_RQ Fast-to-Accurate, IVF_SQ8, or IVF_HNSW_SQ8). Absent disables
+   * quantized refinement and runs the standard sub-index search.
+   */
+  optional uint32 quantized_refine_factor = 5;
 }
 
 // Serializable form of ANNIvfPartitionExec — the IVF centroid routing node.

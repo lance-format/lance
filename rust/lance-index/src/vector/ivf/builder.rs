@@ -95,11 +95,43 @@ pub struct IvfBuildParams {
     /// The input is expected to be (/dir/to/buffers, [buffer1.lance, buffer2.lance, ...])
     pub precomputed_shuffle_buffers: Option<(Path, Vec<String>)>,
 
+    /// URI of an encoded partition artifact for a whole-dataset V3 IVF_PQ build.
+    ///
+    /// Build the artifact from the same checked-out dataset snapshot and vector
+    /// column that will be indexed. Use the `_rowid` values returned by that
+    /// scan and emit one entry per eligible vector, skipping null and non-finite
+    /// vectors. A multivector row can contribute several entries with the same ID.
+    /// Finalize with the same distance metric, IVF centroids, and PQ codebook
+    /// used by the producer, with `retrain` set to false.
+    ///
+    /// Supply codes in row-major order, before Lance transposes them. With
+    /// 4-bit PQ, each byte packs two codeword IDs in sub-vector order. The low
+    /// nibble holds the even-indexed sub-vector and the high nibble holds the
+    /// following odd-indexed sub-vector, using zero-based indices.
+    ///
+    /// This is mutually exclusive with `precomputed_partitions_file` and
+    /// `precomputed_shuffle_buffers`. When absent, the build uses the ordinary
+    /// shuffle inputs.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use arrow_array::{Array, FixedSizeListArray};
+    /// # use lance_index::vector::ivf::IvfBuildParams;
+    /// # fn example(centroids: Arc<FixedSizeListArray>) -> lance_core::Result<IvfBuildParams> {
+    /// let mut ivf = IvfBuildParams::try_with_centroids(centroids.len(), centroids)?;
+    /// ivf.precomputed_partition_artifact_uri = Some("/scratch/ivf-artifact".to_owned());
+    /// # Ok(ivf)
+    /// # }
+    /// ```
+    pub precomputed_partition_artifact_uri: Option<String>,
+
     pub shuffle_partition_batches: usize,
 
     pub shuffle_partition_concurrency: usize,
 
-    /// Storage options used to load precomputed partitions.
+    /// Storage options used to load precomputed partitions or a partition artifact.
     pub storage_options: Option<HashMap<String, String>>,
 }
 
@@ -118,6 +150,7 @@ impl Default for IvfBuildParams {
             kmeans_algorithm: KMeansAlgorithm::Lloyd,
             precomputed_partitions_file: None,
             precomputed_shuffle_buffers: None,
+            precomputed_partition_artifact_uri: None,
             shuffle_partition_batches: 1024 * 10,
             shuffle_partition_concurrency: 2,
             storage_options: None,
@@ -160,49 +193,46 @@ impl IvfBuildParams {
         })
     }
 
-    /// Check the field combinations the precomputed inputs above declare.
-    ///
-    /// Both precomputed inputs carry partition ids that were assigned against
-    /// one particular set of centroids, so neither says anything about an index
-    /// whose centroids are trained from the data instead, and supplying both at
-    /// once means one of the two assignments is silently unused.
+    /// Validate the inputs that carry partition IDs assigned against supplied centroids.
     pub fn validate(&self) -> Result<()> {
-        if self.precomputed_shuffle_buffers.is_some() && self.precomputed_partitions_file.is_some()
-        {
-            return Err(Error::invalid_input(
-                "precomputed_shuffle_buffers and precomputed_partitions_file are mutually \
-                 exclusive, but both were set",
-            ));
+        let mut precomputed_inputs = [
+            (
+                self.precomputed_shuffle_buffers.is_some(),
+                "precomputed_shuffle_buffers",
+            ),
+            (
+                self.precomputed_partitions_file.is_some(),
+                "precomputed_partitions_file",
+            ),
+            (
+                self.precomputed_partition_artifact_uri.is_some(),
+                "precomputed_partition_artifact_uri",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(is_set, name)| is_set.then_some(name));
+        let Some(input) = precomputed_inputs.next() else {
+            return Ok(());
+        };
+        if let Some(other) = precomputed_inputs.next() {
+            return Err(Error::invalid_input(format!(
+                "{input} and {other} are mutually exclusive, but both were set"
+            )));
         }
         if self.retrain {
-            if self.precomputed_shuffle_buffers.is_some() {
-                return Err(Error::invalid_input(
-                    "precomputed_shuffle_buffers cannot be used with retrain=true: the buffers \
-                     hold partition ids assigned against the original centroids, but retraining \
-                     changes the centroids",
-                ));
-            }
-            if self.precomputed_partitions_file.is_some() {
-                return Err(Error::invalid_input(
-                    "precomputed_partitions_file cannot be used with retrain=true: the file \
-                     holds partition ids assigned against the original centroids, but retraining \
-                     changes the centroids",
-                ));
-            }
+            return Err(Error::invalid_input(format!(
+                "{input} cannot be used with retrain=true because retraining changes the centroids used for partition assignment"
+            )));
         }
         if self.centroids.is_none() {
-            if self.precomputed_shuffle_buffers.is_some() {
-                return Err(Error::invalid_input(
-                    "precomputed_shuffle_buffers requires centroids to be set: the buffers hold \
-                     partition ids assigned against the centroids they were built with",
-                ));
-            }
-            if self.precomputed_partitions_file.is_some() {
-                return Err(Error::invalid_input(
-                    "precomputed_partitions_file requires centroids to be set: the file holds \
-                     partition ids assigned against the centroids it was built with",
-                ));
-            }
+            return Err(Error::invalid_input(format!(
+                "{input} requires centroids to be set to those used for partition assignment"
+            )));
+        }
+        if self.precomputed_partition_artifact_uri.as_deref() == Some("") {
+            return Err(Error::invalid_input(
+                "precomputed_partition_artifact_uri must be nonempty",
+            ));
         }
         Ok(())
     }
@@ -295,9 +325,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::buffers_and_partitions_file(true, true, true, false, "mutually exclusive")]
+    #[case::buffers_and_partitions_file(true, true, false, true, false, "mutually exclusive")]
+    #[case::artifact_and_buffers(true, false, true, true, false, "mutually exclusive")]
+    #[case::artifact_and_partitions_file(false, true, true, true, false, "mutually exclusive")]
     #[case::buffers_with_retrained_centroids(
         true,
+        false,
         false,
         true,
         true,
@@ -306,12 +339,22 @@ mod tests {
     #[case::partitions_file_with_retrained_centroids(
         false,
         true,
+        false,
         true,
         true,
         "precomputed_partitions_file cannot be used with retrain=true"
     )]
+    #[case::artifact_with_retrained_centroids(
+        false,
+        false,
+        true,
+        true,
+        true,
+        "precomputed_partition_artifact_uri cannot be used with retrain=true"
+    )]
     #[case::buffers_without_centroids(
         true,
+        false,
         false,
         false,
         false,
@@ -322,11 +365,21 @@ mod tests {
         true,
         false,
         false,
+        false,
         "precomputed_partitions_file requires centroids"
+    )]
+    #[case::artifact_without_centroids(
+        false,
+        false,
+        true,
+        false,
+        false,
+        "precomputed_partition_artifact_uri requires centroids"
     )]
     fn test_validate_rejects_precomputed_inputs(
         #[case] with_buffers: bool,
         #[case] with_partitions_file: bool,
+        #[case] with_artifact: bool,
         #[case] with_centroids: bool,
         #[case] with_retrain: bool,
         #[case] expected: &str,
@@ -337,6 +390,9 @@ mod tests {
         }
         if with_partitions_file {
             params.precomputed_partitions_file = Some("partitions.lance".to_owned());
+        }
+        if with_artifact {
+            params.precomputed_partition_artifact_uri = Some("artifact".to_owned());
         }
         if with_centroids {
             params.centroids = Some(centroids(2));

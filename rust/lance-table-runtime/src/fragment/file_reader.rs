@@ -19,7 +19,9 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
-use lance_file::reader::{CachedFileMetadata, FileMetadataIndex, ProjectedFileReader};
+use lance_file::reader::{
+    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
+};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::scheduler::{FileScheduler, ScanScheduler, SchedulerConfig};
@@ -70,6 +72,16 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         take_priority: Option<u32>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
 
+    /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
+    /// loads. Readers that cannot read ranges (v1) report nothing.
+    fn estimate_read(
+        &self,
+        _ranges: Arc<[Range<u64>]>,
+        _projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        futures::future::ready(Ok(ReadEstimate::default())).boxed()
+    }
+
     /// Return the number of rows in the file
     fn len(&self) -> u32;
 
@@ -82,6 +94,12 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     // Clone the reader, this is needed because Box<dyn Foo: Clone> doesn't
     // implement Clone
     fn clone_box(&self) -> Box<dyn GenericFileReader>;
+
+    /// A clone whose I/O is also recorded into `stats`. Readers that cannot
+    /// record (v1, all-null) return a plain clone.
+    fn with_io_stats(&self, _stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
+        self.clone_box()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +109,25 @@ enum MetadataMode {
 }
 
 impl FileFragment {
+    /// Keep a speculative tail read within byte backpressure; zero means unbounded.
+    fn read_fits_io_buffer(read_size: usize, io_buffer_size: u64) -> bool {
+        io_buffer_size == 0
+            || u64::try_from(read_size).is_ok_and(|read_size| read_size <= io_buffer_size)
+    }
+
+    /// Use a plausible persisted suffix to fetch full metadata in one scheduled read.
+    /// Invalid or over-budget hints preserve footer-directed loading as the fallback.
+    fn full_metadata_read_size(data_file: &DataFile, io_buffer_size: u64) -> Option<usize> {
+        let metadata_size = data_file.file_metadata_size_bytes?;
+        let file_size = data_file.file_size_bytes.get()?;
+        if metadata_size > file_size || metadata_size.get() < lance_file::reader::FOOTER_LEN as u64
+        {
+            return None;
+        }
+        let metadata_size = usize::try_from(metadata_size.get()).ok()?;
+        Self::read_fits_io_buffer(metadata_size, io_buffer_size).then_some(metadata_size)
+    }
+
     pub(crate) async fn open_reader(
         &self,
         data_file: &DataFile,
@@ -310,7 +347,8 @@ impl FileFragment {
             .clone()
             .or_else(|| self.table.state.file_reader_options.as_deref().cloned())
             .unwrap_or_default();
-        let file_scheduler = if file_reader_options.decoder_config.list_structure.is_empty() {
+        let standard_metadata_layout = file_reader_options.decoder_config.list_structure.is_empty();
+        let file_scheduler = if standard_metadata_layout {
             store_scheduler
                 .open_file_with_priority(&path, reader_priority as u64, &data_file.file_size_bytes)
                 .await?
@@ -334,6 +372,14 @@ impl FileFragment {
         let file_scheduler = match io_stats {
             Some(stats) => file_scheduler.with_io_stats(stats),
             None => file_scheduler,
+        };
+        let full_metadata_scheduler = if standard_metadata_layout {
+            Self::full_metadata_read_size(data_file, file_scheduler.io_buffer_size())
+                .map(|read_size| file_scheduler.with_metadata_read_size(read_size))
+                .transpose()?
+                .unwrap_or_else(|| file_scheduler.clone())
+        } else {
+            file_scheduler.clone()
         };
         let path = file_scheduler.reader().path().clone();
         let metadata_cache = self.table.state.metadata_cache.file_metadata_cache(&path);
@@ -364,7 +410,7 @@ impl FileFragment {
                 // Blob projections always open the reader with the full footer. A 2.2
                 // file reads it first, to see which of its blob columns keep the legacy
                 // layout.
-                let file_metadata = self.get_file_metadata(&file_scheduler).await?;
+                let file_metadata = self.get_file_metadata(&full_metadata_scheduler).await?;
                 let legacy_blobs = v2::legacy_blob_fields(
                     &schema_per_file,
                     &field_id_to_column_idx,
@@ -378,6 +424,8 @@ impl FileFragment {
                 )
             }
         };
+        // Narrow lazy projections on V2.1+ try indexed metadata first;
+        // unsupported or insufficiently selective cases fall back to full metadata.
         let prefer_indexed = metadata_mode == MetadataMode::LazyAllowed
             && reader_projection.column_indices.len().saturating_mul(4)
                 < data_file
@@ -427,7 +475,7 @@ impl FileFragment {
             || async {
                 let file_metadata = match blob_file_metadata {
                     Some(file_metadata) => file_metadata,
-                    None => self.get_file_metadata(&file_scheduler).await?,
+                    None => self.get_file_metadata(&full_metadata_scheduler).await?,
                 };
                 // The adapter reads with an explicit projection, so a whole-file base
                 // projection would only be built and dropped.
@@ -632,6 +680,68 @@ impl FileFragment {
     }
 }
 
+#[cfg(test)]
+mod metadata_hint_tests {
+    use std::num::NonZero;
+
+    use lance_file::version::ConcreteFileVersion;
+    use lance_table::format::DataFile;
+
+    use super::FileFragment;
+
+    fn data_file(file_size: Option<u64>, metadata_size: Option<u64>) -> DataFile {
+        let mut data_file = DataFile::new(
+            "data.lance",
+            vec![0],
+            vec![0],
+            ConcreteFileVersion::V2_1,
+            file_size.and_then(NonZero::new),
+            None,
+        );
+        data_file.file_metadata_size_bytes = metadata_size.and_then(NonZero::new);
+        data_file
+    }
+
+    #[test]
+    fn zero_io_buffer_allows_unbounded_metadata_reads() {
+        assert!(FileFragment::read_fits_io_buffer(usize::MAX, 0));
+        assert!(FileFragment::read_fits_io_buffer(1024, 1024));
+        assert!(!FileFragment::read_fits_io_buffer(1025, 1024));
+    }
+
+    #[test]
+    fn full_metadata_hint_requires_valid_bounded_suffix() {
+        let footer_len = lance_file::reader::FOOTER_LEN as u64;
+        let valid = data_file(Some(4096), Some(2048));
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&valid, 2048),
+            Some(2048)
+        );
+        assert_eq!(FileFragment::full_metadata_read_size(&valid, 2047), None);
+        assert_eq!(FileFragment::full_metadata_read_size(&valid, 0), Some(2048));
+
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(Some(4096), None), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(None, Some(2048)), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(&data_file(Some(1024), Some(2048)), 4096),
+            None
+        );
+        assert_eq!(
+            FileFragment::full_metadata_read_size(
+                &data_file(Some(4096), Some(footer_len - 1)),
+                4096,
+            ),
+            None
+        );
+    }
+}
+
 /// A reader where all rows are null. Used when there are fields that have no
 /// data files in a fragment.
 #[derive(Debug, Clone)]
@@ -770,21 +880,31 @@ fn data_file_schema_for_projection(
 
 /// `projection` intersected with a data file's schema. A nested field none of
 /// whose projected children are in the file keeps one file leaf, which still
-/// carries its validity and offsets; the final projection drops it.
+/// carries its validity and offsets. Packed structs keep all stored children
+/// in physical order for decoding; the final projection drops unrequested fields.
 fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Schema> {
-    fn keep_a_leaf(field: &mut lance_core::datatypes::Field, file_schema: &Schema) -> Result<()> {
-        if field.is_blob() || field.is_packed_struct() {
+    fn restore_physical_fields(
+        field: &mut lance_core::datatypes::Field,
+        file_schema: &Schema,
+    ) -> Result<()> {
+        if field.is_blob() {
             return Ok(());
         }
-        if !field.children.is_empty() {
+        if !field.is_packed_struct() && !field.children.is_empty() {
             return field
                 .children
                 .iter_mut()
-                .try_for_each(|child| keep_a_leaf(child, file_schema));
+                .try_for_each(|child| restore_physical_fields(child, file_schema));
         }
         let Some(file_field) = file_schema.field_by_id(field.id) else {
             return Ok(());
         };
+        if field.is_packed_struct() {
+            // Packed decoders consume children by position within one physical
+            // column. Pruning or reordering them here would read the wrong values.
+            field.children.clone_from(&file_field.children);
+            return Ok(());
+        }
         if file_field.children.is_empty() {
             return Ok(());
         }
@@ -807,7 +927,7 @@ fn data_file_projection(projection: &Schema, file_schema: &Schema) -> Result<Sch
     }
     let mut schema = projection.intersection_ignore_types(file_schema)?;
     for field in &mut schema.fields {
-        keep_a_leaf(field, file_schema)?;
+        restore_physical_fields(field, file_schema)?;
     }
     Ok(schema)
 }

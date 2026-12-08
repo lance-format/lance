@@ -34,6 +34,7 @@ import org.lance.index.OptimizeOptions;
 import org.lance.index.scalar.ZoneStats;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FtsGlobalStatistics;
+import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
@@ -44,6 +45,7 @@ import org.lance.memwal.ShardWriterConfig;
 import org.lance.merge.MergeInsertAnalysis;
 import org.lance.merge.MergeInsertParams;
 import org.lance.merge.MergeInsertResult;
+import org.lance.merge.UncommittedMergeInsertResult;
 import org.lance.namespace.LanceNamespace;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
@@ -88,6 +90,11 @@ import java.util.stream.Collectors;
  * provides functionality to open and manage datasets with native code. The native library is loaded
  * statically and utilized through native methods. It implements the {@link java.io.Closeable}
  * interface to ensure proper resource management.
+ *
+ * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
+ * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
+ * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
+ * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
  */
 public class Dataset implements Closeable {
   static {
@@ -779,6 +786,31 @@ public class Dataset implements Closeable {
   }
 
   /**
+   * Commit a prepared merge insert and return a new dataset at the committed version.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(UncommittedMergeInsertResult result) {
+    return commitTransaction(result, false, true);
+  }
+
+  /**
+   * Commit a prepared merge insert with the options of {@link #commitTransaction(Transaction,
+   * boolean, boolean)}.
+   *
+   * @param result the result of {@link #mergeInsertUncommitted}
+   * @param detached whether to commit outside the main dataset lineage
+   * @param enableV2ManifestPaths whether to use v2 manifest paths when creating a dataset
+   * @return the committed dataset
+   */
+  public Dataset commitTransaction(
+      UncommittedMergeInsertResult result, boolean detached, boolean enableV2ManifestPaths) {
+    Preconditions.checkNotNull(result, "Merge insert result must not be null");
+    return commitTransaction(result.transaction(), detached, enableV2ManifestPaths);
+  }
+
+  /**
    * Drop a Dataset, deleting everything under {@code path} recursively.
    *
    * <p>To limit the damage a mistyped or misconfigured path can do, {@code path} must be a dataset
@@ -1446,6 +1478,32 @@ public class Dataset implements Closeable {
   private native void nativeRestore();
 
   /**
+   * Restore the currently checked out version of the dataset as the latest version, but only if
+   * {@code expectedLatestVersion} is still the latest version. The argument is a fence, not the
+   * version to restore from: the version restored is the one this dataset is checked out at.
+   *
+   * <p>Unlike {@link #restore()}, this never rebases over commits that landed after the caller
+   * inspected the table. If the latest version has advanced, or another writer publishes while the
+   * restore is being committed, a {@link RuntimeException} reporting a retryable commit conflict is
+   * thrown and this dataset is left unchanged. Reload the latest version, validate it again and
+   * retry. The restore is published through the commit handler of this dataset, including
+   * namespace-managed version registration.
+   *
+   * @param expectedLatestVersion the latest version the caller observed and validated before
+   *     deciding to restore; must not be negative
+   * @throws IllegalArgumentException if {@code expectedLatestVersion} is negative
+   * @throws RuntimeException if the latest version is not {@code expectedLatestVersion}
+   */
+  public void restoreFrom(long expectedLatestVersion) {
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      nativeRestoreFrom(expectedLatestVersion);
+    }
+  }
+
+  private native void nativeRestoreFrom(long expectedLatestVersion);
+
+  /**
    * Creates a new index on the dataset
    *
    * @param columns the columns to index from
@@ -1741,6 +1799,35 @@ public class Dataset implements Closeable {
   private native long nativeCountRows(Optional<String> filter);
 
   /**
+   * Find fragment IDs that may contain rows matching a SQL filter in this dataset snapshot.
+   *
+   * <p>This uses manifest and index metadata. Scan the returned candidates in the same snapshot and
+   * apply the same filter to the rows. Bind query-scoped values such as {@code now()} once before
+   * passing the filter to this method and the workers. Some fragments may contain no matching rows.
+   *
+   * <p>Fragment IDs are unsigned 32-bit values. IDs at or above 2^31 are returned as negative ints
+   * with the same bit pattern; pass them unchanged to {@link ScanOptions.Builder#fragmentIds(List)}
+   * and use {@link Integer#toUnsignedLong(int)} to display them.
+   *
+   * <pre>
+   * int[] candidates = dataset.candidateFragmentIds("collection = 'manuals'");
+   * </pre>
+   *
+   * @param filter a SQL boolean expression
+   * @return candidate fragment IDs in ascending unsigned order
+   */
+  public int[] candidateFragmentIds(String filter) {
+    Preconditions.checkArgument(
+        filter != null && !filter.isEmpty(), "filter cannot be null or empty");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeCandidateFragmentIds(filter);
+    }
+  }
+
+  private native int[] nativeCandidateFragmentIds(String filter);
+
+  /**
    * Returns the session associated with this dataset.
    *
    * <p>The session holds runtime state for the dataset, including index and metadata caches. If a
@@ -1839,9 +1926,9 @@ public class Dataset implements Closeable {
       Optional<List<Integer>> fragmentIds);
 
   /**
-   * Calculate the size of the dataset.
+   * Sum the encoded page-buffer sizes reported for the snapshot's fields.
    *
-   * @return the size of the dataset
+   * @return field bytes on disk
    */
   public long calculateDataSize() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
@@ -1856,6 +1943,29 @@ public class Dataset implements Closeable {
    * @return the statistics of the dataset
    */
   private native DataStatistics nativeGetDataStatistics();
+
+  /**
+   * Count distinct Lance-owned Blob v2 objects referenced by live rows of this snapshot. Each
+   * shared object's full length is included once per resolved storage client and path. Inline
+   * values and external objects are excluded. This scans descriptors, may spill object keys to
+   * disk, and requests the length of each distinct object.
+   *
+   * <pre>{@code
+   * try (Dataset snapshot = Dataset.open(uri, allocator)) {
+   *   long blobBytes = snapshot.getReferencedBlobObjectBytes();
+   * }
+   * }</pre>
+   *
+   * @return the sum of the referenced object lengths in bytes
+   */
+  public long getReferencedBlobObjectBytes() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeReferencedBlobObjectBytes();
+    }
+  }
+
+  private native long nativeReferencedBlobObjectBytes();
 
   /**
    * Get all fragments in this dataset.
@@ -1930,7 +2040,8 @@ public class Dataset implements Closeable {
   private native ColumnLayoutStatistics nativeGetColumnLayoutStatistics();
 
   /**
-   * Gets the arrow schema of the dataset.
+   * Gets the arrow schema of the dataset. Decimal32 and Decimal64 fields keep their stored type
+   * here, while data read from them arrives as Decimal128 (see {@link Dataset}).
    *
    * @return the arrow schema
    */
@@ -2115,14 +2226,36 @@ public class Dataset implements Closeable {
    * @return opaque, protobuf-encoded global FTS statistics
    */
   public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query) {
+    return getFtsGlobalStatistics(query, FtsQueryOptions.builder().build());
+  }
+
+  /**
+   * Builds global BM25 statistics using the requested logical FTS index. The index must match the
+   * query's single field and document granularity. Statistics cover all its committed segments,
+   * excluding unindexed data, with the same transport contract as {@link
+   * #getFtsGlobalStatistics(FullTextQuery)}.
+   *
+   * <pre>{@code
+   * FtsQueryOptions options = FtsQueryOptions.builder().indexName("text_raw").build();
+   * FtsGlobalStatistics statistics = dataset.getFtsGlobalStatistics(query, options);
+   * }</pre>
+   *
+   * @param query query whose token statistics should be collected
+   * @param options logical FTS index selection; must not be null
+   * @return opaque, protobuf-encoded global FTS statistics
+   */
+  public FtsGlobalStatistics getFtsGlobalStatistics(FullTextQuery query, FtsQueryOptions options) {
     Preconditions.checkNotNull(query, "query must not be null");
+    Preconditions.checkNotNull(options, "options must not be null");
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
-      return FtsGlobalStatistics.fromBytes(nativeGetFtsGlobalStatistics(query));
+      return FtsGlobalStatistics.fromBytes(
+          nativeGetFtsGlobalStatistics(query, options.getIndexName()));
     }
   }
 
-  private native byte[] nativeGetFtsGlobalStatistics(FullTextQuery query);
+  private native byte[] nativeGetFtsGlobalStatistics(
+      FullTextQuery query, Optional<String> indexName);
 
   /**
    * Describe indices on this dataset filtered by criteria.
@@ -2888,7 +3021,8 @@ public class Dataset implements Closeable {
 
   /**
    * Execute SQL query on the dataset. The underlying SQL engine is DataFusion. Please refer to the
-   * DataFusion documentation for supported SQL syntax.
+   * DataFusion documentation for supported SQL syntax. The {@code hybrid} table function combines
+   * vector and full-text search on this snapshot using the configured SQL table name.
    *
    * @param sql SELECT statement to execute. The default FROM table name is `dataset`, for example:
    *     SELECT * FROM `dataset` LIMIT 10. If FROM table name is a custom value, the {@link
@@ -2956,6 +3090,36 @@ public class Dataset implements Closeable {
   }
 
   private native MergeInsertResult nativeMergeInsert(
+      MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
+
+  /**
+   * Execute a merge insert and prepare its transaction for a later commit.
+   *
+   * <p>Preparation consumes the source stream and may write data and deletion files. The prepared
+   * transaction publishes a new version when committed. Use the returned transaction with {@link
+   * CommitBuilder#execute(Transaction)} or {@link #commitTransaction(Transaction)} to retain the
+   * row information needed for conflict resolution. In case of a conflict, prepare again against
+   * the latest version with a new source stream.
+   *
+   * <pre>{@code
+   * try (UncommittedMergeInsertResult result = dataset.mergeInsertUncommitted(params, source);
+   *     Dataset committed = dataset.commitTransaction(result.transaction())) {
+   *   // Read the committed dataset.
+   * }
+   * }</pre>
+   *
+   * @param mergeInsert merge insert options
+   * @param source source data, consumed by this call
+   * @return the prepared transaction and execution statistics
+   */
+  public UncommittedMergeInsertResult mergeInsertUncommitted(
+      MergeInsertParams mergeInsert, ArrowArrayStream source) {
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return nativeMergeInsertUncommitted(mergeInsert, source.memoryAddress());
+    }
+  }
+
+  private native UncommittedMergeInsertResult nativeMergeInsertUncommitted(
       MergeInsertParams mergeInsert, long arrowStreamMemoryAddress);
 
   /**

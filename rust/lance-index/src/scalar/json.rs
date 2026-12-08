@@ -477,7 +477,6 @@ pub struct JsonIndexParameters {
 /// (the `params` field of the `ScalarIndexParams` that `JsonIndex::derive_index_params`
 /// returns -- not the target's own params). `None` if `params_json` doesn't parse as
 /// [`JsonIndexParameters`].
-#[deprecated(note = "no longer used by Lance; parse `JsonIndexParameters` directly")]
 pub fn json_wrapped_target_type(params_json: &str) -> Option<String> {
     serde_json::from_str::<JsonIndexParameters>(params_json)
         .ok()
@@ -641,14 +640,14 @@ impl JsonQuery {
         if let Some(query) = query.downcast_ref::<BloomFilterQuery>() {
             return match query {
                 BloomFilterQuery::Equals(value) => Some(value.data_type()),
-                BloomFilterQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                BloomFilterQuery::IsIn(values) => Some(values.data_type().clone()),
                 BloomFilterQuery::IsNull() => None,
             };
         }
         if let Some(query) = query.downcast_ref::<SargableQuery>() {
             return match query {
                 SargableQuery::Equals(value) => Some(value.data_type()),
-                SargableQuery::IsIn(values) => values.first().map(|v| v.data_type()),
+                SargableQuery::IsIn(values) => Some(values.data_type().clone()),
                 SargableQuery::LikePrefix(prefix) => Some(prefix.data_type()),
                 SargableQuery::FullTextSearch(_) => Some(DataType::Utf8),
                 SargableQuery::IsNull() => None,
@@ -883,7 +882,7 @@ impl ScalarQueryParser for JsonQueryParser {
         } else {
             (
                 self.target_parser.visit_in_list(column, &keys)?,
-                SargableQuery::IsIn(serialized),
+                SargableQuery::IsIn(ScalarValue::iter_to_array(serialized).ok()?),
             )
         };
         let Some(ScalarIndexExpr::Query(mut search)) = target.scalar_query else {
@@ -1776,8 +1775,11 @@ impl ScalarIndexPlugin for JsonIndexPlugin {
     }
 
     fn provides_exact_answer(&self) -> bool {
-        // TODO: Need to lookup target plugin via details to figure this out correctly
-        true
+        // It answers equality on the value at a path, not on the whole
+        // document, which is what a merge-insert join on the column asks for.
+        // No target plugin changes that, so the target's own answer is not
+        // consulted.
+        false
     }
 
     fn attach_registry(&self, registry: Arc<IndexPluginRegistry>) {
@@ -2179,6 +2181,11 @@ impl crate::pb::JsonIndexDetails {
         self.target_index_version
             .or_else(|| legacy_target_index_version(target))
             .unwrap_or(0)
+    }
+
+    /// Arrow type explicitly recorded by this wrapper.
+    pub fn recorded_target_data_type(&self) -> Option<DataType> {
+        JsonIndexTargetType::from_pb(self.target_data_type).map(Into::into)
     }
 
     /// The query domain this wrapper proves from recorded metadata for its resolved target.
@@ -2908,7 +2915,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_json_wrapped_target_type() {
         assert_eq!(
             json_wrapped_target_type(r#"{"target_index_type":"btree","path":"x"}"#),
@@ -4205,7 +4211,7 @@ mod tests {
     /// Before `target_index_version` was recorded, `JsonIndexPlugin::load_index`
     /// passed the target plugin's current max version unconditionally, so a
     /// freshly trained JSON-wrapped Bitmap/BTree target -- whose postings are
-    /// always address-valued (see `BitmapTrainingRequest`'s and the BTree
+    /// always address-valued (see `bitmap_training_criteria` and the BTree
     /// trainer's own criteria) -- would load as address-domain even though
     /// those builds only ever stored row ids through this wrapper. Details
     /// missing `target_index_version` (the legacy case `load_index`'s fallback

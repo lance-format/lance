@@ -88,6 +88,122 @@ fn rtree_index_version(results_are_row_addresses: bool) -> u32 {
     }
 }
 const RTREE_PAGES_NAME: &str = "page_data.lance";
+
+/// Footer and schema facts from a native RTree segment.
+#[derive(Debug)]
+pub struct RTreeScanSummary {
+    pub num_items: Option<u64>,
+    pub num_pages: Option<u64>,
+    pub page_size: Option<u64>,
+    pub bounds: Option<([f64; 2], [f64; 2])>,
+}
+
+/// Inspect stored RTree structure without reading nodes or leaf items.
+pub async fn read_rtree_scan_summary(store: &dyn IndexStore) -> Result<RTreeScanSummary> {
+    let reader = store.open_index_file(RTREE_PAGES_NAME).await?;
+    let metadata = &reader.schema().metadata;
+    let corrupt = |message| Error::corrupt_file_named(RTREE_PAGES_NAME, message);
+    let expected = lance_core::datatypes::Schema::try_from(RTREE_PAGE_SCHEMA.as_ref())?;
+    reader
+        .schema()
+        .check_compatible(&expected, &Default::default())
+        .map_err(|error| corrupt(format!("invalid RTree page schema: {error}")))?;
+    let parse = |key| -> Result<Option<u64>> {
+        metadata
+            .get(key)
+            .map(|value| {
+                value
+                    .parse()
+                    .map_err(|error| corrupt(format!("invalid {key}: {error}")))
+            })
+            .transpose()
+    };
+    let rows = reader.num_rows() as u64;
+    let num_items = parse("num_items")?.or((rows == 0).then_some(0));
+    let page_size = parse("page_size")?;
+    if page_size.is_some_and(|size| size == 0 || size > u64::from(u32::MAX))
+        || num_items.is_some_and(|items| items > rows || (items == 0 && rows != 0))
+    {
+        return Err(corrupt(format!(
+            "invalid RTree item count {num_items:?} or page size {page_size:?} for {rows} rows"
+        )));
+    }
+    let num_pages = if num_items == Some(0) {
+        Some(0)
+    } else if let (Some(mut items), Some(size)) = (num_items, page_size) {
+        if size == 1 && items > 1 {
+            return Err(corrupt(format!(
+                "RTree page size 1 cannot represent {items} items"
+            )));
+        }
+        let mut pages = 0u64;
+        let mut total_rows = 0u64;
+        loop {
+            total_rows = total_rows
+                .checked_add(items)
+                .filter(|&total| total <= rows)
+                .ok_or_else(|| corrupt(format!("RTree levels exceed {rows} stored rows")))?;
+            let level_pages = items.div_ceil(size);
+            pages += level_pages;
+            if level_pages == 1 {
+                break;
+            }
+            items = level_pages;
+        }
+        if total_rows != rows {
+            return Err(corrupt(format!(
+                "RTree levels account for {total_rows} of {rows} stored rows"
+            )));
+        }
+        Some(pages)
+    } else {
+        None
+    };
+    let bounds = metadata
+        .get("bbox")
+        .filter(|_| rows != 0)
+        .map(|encoded| {
+            let bbox: serde_json::Value = serde_json::from_str(encoded)
+                .map_err(|error| corrupt(format!("invalid bbox: {error}")))?;
+            let mut coords = [None; 4];
+            for (key, coord) in ["minx", "miny", "maxx", "maxy"]
+                .into_iter()
+                .zip(&mut coords)
+            {
+                match bbox.get(key) {
+                    // JSON serializes non-finite floating point coordinates as null.
+                    Some(serde_json::Value::Null) => {}
+                    Some(value) if value.is_number() => *coord = value.as_f64(),
+                    _ => {
+                        return Err(corrupt(format!(
+                            "invalid bbox coordinate {key} in {encoded}"
+                        )));
+                    }
+                }
+            }
+            let [Some(minx), Some(miny), Some(maxx), Some(maxy)] = coords else {
+                return Ok(None);
+            };
+            let lower = [minx, miny];
+            let upper = [maxx, maxy];
+            if lower
+                .iter()
+                .zip(upper)
+                .any(|(&min, max)| !min.is_finite() || !max.is_finite() || min > max)
+            {
+                return Err(corrupt(format!("invalid bbox {encoded}")));
+            }
+            Ok(Some((lower, upper)))
+        })
+        .transpose()?
+        .flatten();
+    Ok(RTreeScanSummary {
+        num_items,
+        num_pages,
+        page_size,
+        bounds,
+    })
+}
 const RTREE_NULLS_NAME: &str = "nulls.lance";
 
 fn validate_page_size(page_size: u32) -> Result<()> {
@@ -1760,6 +1876,48 @@ mod tests {
         assert_eq!(RTreeMetadata::from(&metadata).num_pages, 1);
     }
 
+    #[rstest::rstest]
+    #[case::missing(None, false)]
+    #[case::invalid(Some("two"), true)]
+    #[case::zero(Some("0"), true)]
+    #[tokio::test]
+    async fn test_rtree_scan_summary_page_size(
+        #[case] page_size: Option<&str>,
+        #[case] is_invalid: bool,
+    ) {
+        let tmpdir = TempObjDir::default();
+        let store = LanceIndexStore::new(
+            Arc::new(ObjectStore::local()),
+            tmpdir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        );
+        let mut writer = store
+            .new_index_file(RTREE_PAGES_NAME, RTREE_PAGE_SCHEMA.clone())
+            .await
+            .unwrap();
+        let metadata = page_size
+            .map(|size| ("page_size".to_owned(), size.to_owned()))
+            .into_iter()
+            .collect();
+        writer.finish_with_metadata(metadata).await.unwrap();
+
+        match read_rtree_scan_summary(&store).await {
+            Ok(summary) => {
+                assert!(!is_invalid);
+                assert_eq!((summary.num_items, summary.num_pages), (Some(0), Some(0)));
+                assert_eq!((summary.page_size, summary.bounds), (None, None));
+            }
+            Err(error) => {
+                assert!(is_invalid);
+                assert!(matches!(error, Error::CorruptFile { .. }));
+                assert!(
+                    error.to_string().contains("page size")
+                        || error.to_string().contains("page_size")
+                );
+            }
+        }
+    }
+
     fn convert_bbox_rowid_batch_stream(
         geo_array: &dyn GeoArrowArray,
         row_id_array: ArrayRef,
@@ -1819,6 +1977,17 @@ mod tests {
         let stored = &pages_reader.schema().metadata;
         let metadata = RTreeMetadata::from(stored);
         assert_eq!(metadata.num_items, num_items);
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.num_items, Some(num_items as u64));
+        assert_eq!(
+            scan.num_pages,
+            Some(expected_num_pages(num_items, page_size))
+        );
+        assert_eq!(scan.page_size, Some(u64::from(page_size)));
+        assert_eq!(
+            scan.bounds.is_some(),
+            num_items != 0 && serde_json::from_str::<BoundingBox>(&stored["bbox"]).is_ok()
+        );
         // Loading derives the page count, so check the key the writer stored:
         // older readers still start their page walk from it.
         assert_eq!(
@@ -2046,6 +2215,9 @@ mod tests {
         let (index, store, _tmpdir) = train_index(&bounds, Some(4)).await;
         let pages_reader = store.open_index_file(RTREE_PAGES_NAME).await.unwrap();
         assert!(pages_reader.schema().metadata["bbox"].contains("null"));
+        let scan = read_rtree_scan_summary(store.as_ref()).await.unwrap();
+        assert_eq!(scan.num_items, Some(2));
+        assert_eq!(scan.bounds, None);
 
         let query = BoundingBox::new_with_rect(&Rect::new(
             coord! { x: 9.0, y: 9.0 },

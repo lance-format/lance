@@ -166,7 +166,7 @@ impl std::fmt::Debug for QuickCacheBackend {
 
 /// Minimum weight budget (4 GiB) per shard: shards don't borrow capacity, and
 /// an entry heavier than ~its shard's budget is silently refused admission.
-const MIN_SHARD_SHARE: usize = 4 << 30;
+const MIN_SHARD_SHARE: u64 = 4 << 30;
 
 /// Recommended shard count: `min(cpus / 2, capacity / 4 GiB)`, power of two
 /// in `[1, 1024]`. The cpu term bounds lock contention; the capacity term
@@ -184,7 +184,8 @@ fn recommended_cache_shards_for_parallelism(
     available_parallelism: usize,
 ) -> usize {
     let by_cpu = available_parallelism / 2;
-    let shards = (capacity / MIN_SHARD_SHARE).min(by_cpu).max(1);
+    let by_capacity = (capacity as u64 / MIN_SHARD_SHARE) as usize;
+    let shards = by_capacity.min(by_cpu).max(1);
     let shards = if shards.is_power_of_two() {
         shards
     } else {
@@ -970,6 +971,10 @@ impl CacheBackend for QuickCacheBackend {
         };
         drop(admission);
         drop((resized, dropped));
+    }
+
+    fn clear_epoch(&self) -> Option<u64> {
+        Some(self.generation.load(Ordering::Acquire))
     }
 
     async fn num_entries(&self) -> usize {
@@ -1868,6 +1873,13 @@ mod tests {
         entry
     }
 
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn all_representable_capacities_fit_one_shard() {
+        assert_eq!(recommended_cache_shards_for_parallelism(usize::MAX, 8), 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
     #[test]
     fn recommended_shards_cover_large_capacity_boundaries() {
         assert_eq!(recommended_cache_shards_for_parallelism(8 << 30, 4), 2);

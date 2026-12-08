@@ -2,6 +2,9 @@
 
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
+For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
+or the [Apache Spark integration guide](../integrations/spark/index.md).
+
 ## Writing Lance Dataset
 
 Create a new Lance dataset from an Arrow table or record batch reader:
@@ -600,6 +603,7 @@ Currently, Lance supports a growing list of expressions.
 * `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
+* `CASE WHEN ... THEN ... [ELSE ...] END` and `CASE value WHEN ... THEN ... [ELSE ...] END`
 
 For example, the following filter string is acceptable:
 

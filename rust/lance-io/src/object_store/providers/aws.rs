@@ -4,6 +4,8 @@
 use crate::object_store::copy_diagnostics::{
     CopyOperationEvent, credential_lock_acquired, record_current,
 };
+use std::error::Error as _;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
 
@@ -22,10 +24,12 @@ use aws_config::ecs::EcsCredentialsProvider;
 use aws_config::provider_config::ProviderConfig;
 use aws_config::web_identity_token::WebIdentityTokenCredentialsProvider;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
-use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
+use aws_credential_types::provider::{
+    ProvideCredentials, SharedCredentialsProvider, error::CredentialsError,
+};
+use aws_smithy_runtime_api::client::result::ConnectorError;
 use object_store::{
-    ClientOptions, CredentialProvider, Result as ObjectStoreResult, RetryConfig,
-    StaticCredentialProvider,
+    ClientOptions, CredentialProvider, Result as ObjectStoreResult, StaticCredentialProvider,
     aws::{
         AmazonS3, AmazonS3Builder, AmazonS3ConfigKey, AwsCredential as ObjectStoreAwsCredential,
         AwsCredentialProvider, S3CopyIfNotExists,
@@ -167,11 +171,7 @@ impl AwsStoreProvider {
     ) -> Result<(Arc<dyn OSObjectStore>, Arc<AmazonS3>)> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let region = resolve_s3_region(base_path, &resolved_s3_options).await?;
 
@@ -399,13 +399,14 @@ impl ObjectStoreProvider for AwsStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts,
             list_is_lexically_ordered: !is_s3_express,
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            commit_handler_type: None,
         })
     }
 }
@@ -887,9 +888,21 @@ impl AwsCredentialAdapter {
             cache: self.cache_id,
             success: result.is_ok(),
         });
-        let credentials = Arc::new(
-            result.map_err(|e| Error::io(format!("Failed to get AWS credentials: {:?}", e)))?,
-        );
+        let credentials = Arc::new(result.map_err(|error| {
+            let message = format!("Failed to get AWS credentials: {error:?}");
+            // Keep the connector timeout typed so callers can use their own retry policy.
+            if matches!(error, CredentialsError::ProviderError(_))
+                && std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
+                    cause
+                        .downcast_ref::<ConnectorError>()
+                        .is_some_and(ConnectorError::is_timeout)
+                })
+            {
+                Error::io_source(Box::new(io::Error::new(io::ErrorKind::TimedOut, message)))
+            } else {
+                Error::io(message)
+            }
+        })?);
         *self.credentials.write().await = Some(credentials.clone());
         Ok(credentials)
     }
@@ -972,7 +985,7 @@ mod tests {
     use crate::object_store::StorageOptionsProvider;
     #[allow(deprecated)]
     use aws_config::profile::profile_file::{ProfileFileKind, ProfileFiles};
-    use aws_credential_types::provider::error::CredentialsError;
+    use aws_smithy_runtime_api::client::result::SdkError;
     use mock_instant::thread_local::MockClock;
     use object_store::path::Path;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1160,7 +1173,9 @@ mod tests {
     }
 
     #[derive(Debug)]
-    struct FailingAwsCredentialsProvider;
+    struct FailingAwsCredentialsProvider {
+        timeout: bool,
+    }
 
     impl ProvideCredentials for FailingAwsCredentialsProvider {
         fn provide_credentials<'a>(
@@ -1170,17 +1185,25 @@ mod tests {
             Self: 'a,
         {
             aws_credential_types::provider::future::ProvideCredentials::new(async {
-                Err(CredentialsError::provider_error(Box::new(
-                    std::io::Error::other("Glue credential endpoint unavailable"),
-                )))
+                let cause = Box::new(std::io::Error::other("synthetic HTTP connect timeout"));
+                let connector = if self.timeout {
+                    ConnectorError::timeout(cause)
+                } else {
+                    ConnectorError::user(cause)
+                };
+                let failure = SdkError::<io::Error, ()>::dispatch_failure(connector);
+                Err(CredentialsError::provider_error(failure))
             })
         }
     }
 
+    #[rstest::rstest]
+    #[case::connect_timeout(true)]
+    #[case::permanent_error_with_same_message(false)]
     #[tokio::test]
-    async fn test_aws_credential_failure_is_io_error() {
+    async fn test_aws_credential_failure_is_io_error(#[case] timeout: bool) {
         let provider = AwsCredentialAdapter::new(
-            Arc::new(FailingAwsCredentialsProvider),
+            Arc::new(FailingAwsCredentialsProvider { timeout }),
             Duration::from_secs(60),
         );
 
@@ -1188,14 +1211,15 @@ mod tests {
         let object_store::Error::Generic { source, .. } = &error else {
             panic!("expected a generic object store error, got {error}");
         };
-        assert!(matches!(
-            source.downcast_ref::<Error>(),
-            Some(Error::IO { .. })
-        ));
+        let Some(Error::IO { source, .. }) = source.downcast_ref::<Error>() else {
+            panic!("expected a Lance I/O error, got {source}");
+        };
+        let kind = source.downcast_ref::<io::Error>().map(io::Error::kind);
+        assert_eq!(kind, timeout.then_some(io::ErrorKind::TimedOut));
 
         let message = error.to_string();
         assert!(message.contains("Failed to get AWS credentials"));
-        assert!(message.contains("Glue credential endpoint unavailable"));
+        assert!(message.contains("synthetic HTTP connect timeout"));
         assert!(!message.contains("Encountered internal error"));
     }
 

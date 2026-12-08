@@ -869,7 +869,7 @@ mod tests {
                 }
                 layout.dense_execution_layout().unwrap()
             }
-            PageEncoding::Structural(layout) => layout.clone(),
+            PageEncoding::Structural(layout) => layout.as_ref().clone(),
             _ => panic!("expected structural page"),
         };
         match dense.layout.unwrap() {
