@@ -437,85 +437,6 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 // landing over a rewrite would carry the values it read.
 #[case::a_compaction_and_a_delete(compaction(0), delete_rows(0), Conflicts, Conflicts)]
 #[case::a_compaction_and_a_rewrite(compaction(0), replace_c(0), Conflicts, Conflicts)]
-// Overlays commute with each other and with a re-encode of the data beneath.
-// New base values tombstone every overlay on the column as they land, a newer
-// one included, so they conflict with an overlay in either order.
-#[case::two_overlays(overlay(0), overlay(0), Lands, Lands)]
-#[case::an_overlay_and_a_rewrite(overlay(0), replace_c(0), Conflicts, Conflicts)]
-#[case::an_overlay_and_a_rewrite_elsewhere(overlay(0), replace_c(1), Lands, Lands)]
-#[case::an_overlay_and_a_reencode(overlay(0), reencode_c(0), Lands, Lands)]
-// A drop tombstones the field out of every fragment it finds; data written
-// for it into new fragments needs it to still be there.
-#[case::a_drop_and_an_append(drop_c(), append(), Lands, Conflicts)]
-#[case::a_drop_and_a_rewrite(drop_c(), replace_c(0), Lands, Conflicts)]
-#[case::a_drop_and_an_overlay(drop_c(), overlay(0), Lands, Conflicts)]
-#[case::a_drop_and_a_rename(drop_c(), alter_c(|alter| alter.with_name("d")), Conflicts, Conflicts)]
-#[case::a_struct_drop_and_a_child_added(drop_s(), add_child_under_s(), Conflicts, Conflicts)]
-// Schema changes against rows.
-#[case::a_rename_and_an_append(alter_c(|alter| alter.with_name("d")), append(), Lands, Lands)]
-#[case::two_renames(
-    alter_c(|alter| alter.with_name("d")),
-    alter_c(|alter| alter.with_name("e")),
-    Conflicts,
-    Conflicts
-)]
-#[case::a_tightening_and_an_append(
-    alter_c(|alter| alter.with_nullable(false)),
-    append(),
-    Conflicts,
-    Conflicts
-)]
-#[case::a_tightening_and_a_rewrite(
-    alter_c(|alter| alter.with_nullable(false)),
-    replace_c(1),
-    Conflicts,
-    Conflicts
-)]
-// A tightening holds while no values were written for that field.
-#[case::a_tightening_and_a_rewrite_of_another_field(
-    alter_c(|alter| alter.with_nullable(false)),
-    replace(A, 0),
-    Lands,
-    Conflicts
-)]
-#[case::a_tightening_and_a_delete(
-    alter_c(|alter| alter.with_nullable(false)),
-    delete_rows(0),
-    Lands,
-    Lands
-)]
-#[case::a_required_column_and_an_append(add_column(false), append(), Conflicts, Conflicts)]
-#[case::a_nullable_column_and_an_append(add_column(true), append(), Lands, Lands)]
-#[case::a_child_added_and_an_append(add_child_under_s(), append(), Lands, Conflicts)]
-// Keys: an assertion is a precondition on its own commit.
-#[case::an_assertion_and_an_append(merge_insert(&[1]), append(), Conflicts, Lands)]
-#[case::an_assertion_and_a_rewrite_of_the_key(merge_insert(&[1]), set(vec![
-    Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(A)])),
-]), Conflicts, Lands)]
-#[case::disjoint_assertions(merge_insert(&[1]), merge_insert(&[2]), Lands, Lands)]
-#[case::colliding_assertions(merge_insert(&[1]), merge_insert(&[1]), Conflicts, Conflicts)]
-// Cells read stay as read.
-#[case::cells_and_a_rewrite(assert_unchanged_in(C, 0), replace_c(0), Conflicts, Lands)]
-#[case::cells_and_an_overlay(assert_unchanged_in(C, 0), overlay(0), Conflicts, Lands)]
-#[case::cells_and_a_delete(assert_unchanged_in(C, 0), delete_rows(0), Lands, Lands)]
-#[case::cells_elsewhere(assert_unchanged_in(C, 1), replace_c(0), Lands, Lands)]
-// Indices: segments may not describe one fragment twice.
-#[case::segments_over_one_fragment(index_over(&[0]), index_over(&[0]), Conflicts, Conflicts)]
-#[case::segments_over_different_fragments(index_over(&[0]), index_over(&[1]), Lands, Lands)]
-#[case::a_segment_and_a_rewrite(index_over(&[0]), replace_c(0), Lands, Lands)]
-// String maps and bases, key by key.
-#[case::one_config_key(config("k"), config("k"), Conflicts, Conflicts)]
-#[case::different_config_keys(config("k"), config("j"), Lands, Lands)]
-#[case::one_base_name(add_base("b", "s3://x"), add_base("b", "s3://y"), Conflicts, Conflicts)]
-#[case::different_bases(add_base("b", "s3://x"), add_base("d", "s3://y"), Lands, Lands)]
-// A reset that landed first leaves nothing of what was read; one landing
-// second wins.
-#[case::a_reset_and_an_append(reset(), append(), Lands, Conflicts)]
-#[case::a_reset_and_a_rewrite(reset(), replace_c(0), Lands, Conflicts)]
-// A row-moving update re-creates the rows it moves elsewhere and only adds
-// deletions here, so the cells read show no change.
-#[case::cells_and_a_moving_update(assert_unchanged_in(C, 0), moving_update(0), Conflicts, Lands)]
-#[case::an_opaque_operation(Operation::UpdateMemWalState { compacted_sstables: vec![], dir_id: String::new() }, config("k"), Conflicts, Conflicts)]
 // Data, field by field and fragment by fragment.
 #[case::different_fields_in_one_fragment(replace(A, 0), replace_c(0), Lands, Lands)]
 #[case::a_removal_and_a_rewrite_elsewhere(remove(0), replace_c(1), Lands, Lands)]
@@ -532,6 +453,13 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Lands,
     Lands
 )]
+// Overlays commute with each other and with a re-encode of the data beneath.
+// New base values tombstone every overlay on the column as they land, a newer
+// one included, so they conflict with an overlay in either order.
+#[case::two_overlays(overlay(0), overlay(0), Lands, Lands)]
+#[case::an_overlay_and_a_rewrite(overlay(0), replace_c(0), Conflicts, Conflicts)]
+#[case::an_overlay_and_a_rewrite_elsewhere(overlay(0), replace_c(1), Lands, Lands)]
+#[case::an_overlay_and_a_reencode(overlay(0), reencode_c(0), Lands, Lands)]
 // An overlay commutes with deletions; its field must still be there, in a
 // fragment the transaction mints too.
 #[case::an_overlay_and_a_delete(overlay(0), delete_rows(0), Lands, Lands)]
@@ -585,6 +513,49 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+// A drop tombstones the field out of every fragment it finds; data written
+// for it into new fragments needs it to still be there.
+#[case::a_drop_and_an_append(drop_c(), append(), Lands, Conflicts)]
+#[case::a_drop_and_a_rewrite(drop_c(), replace_c(0), Lands, Conflicts)]
+#[case::a_drop_and_an_overlay(drop_c(), overlay(0), Lands, Conflicts)]
+#[case::a_drop_and_a_rename(drop_c(), alter_c(|alter| alter.with_name("d")), Conflicts, Conflicts)]
+#[case::a_struct_drop_and_a_child_added(drop_s(), add_child_under_s(), Conflicts, Conflicts)]
+// Schema changes against rows.
+#[case::a_rename_and_an_append(alter_c(|alter| alter.with_name("d")), append(), Lands, Lands)]
+#[case::two_renames(
+    alter_c(|alter| alter.with_name("d")),
+    alter_c(|alter| alter.with_name("e")),
+    Conflicts,
+    Conflicts
+)]
+#[case::a_tightening_and_an_append(
+    alter_c(|alter| alter.with_nullable(false)),
+    append(),
+    Conflicts,
+    Conflicts
+)]
+#[case::a_tightening_and_a_rewrite(
+    alter_c(|alter| alter.with_nullable(false)),
+    replace_c(1),
+    Conflicts,
+    Conflicts
+)]
+// A tightening holds while no values were written for that field.
+#[case::a_tightening_and_a_rewrite_of_another_field(
+    alter_c(|alter| alter.with_nullable(false)),
+    replace(A, 0),
+    Lands,
+    Conflicts
+)]
+#[case::a_tightening_and_a_delete(
+    alter_c(|alter| alter.with_nullable(false)),
+    delete_rows(0),
+    Lands,
+    Lands
+)]
+#[case::a_required_column_and_an_append(add_column(false), append(), Conflicts, Conflicts)]
+#[case::a_nullable_column_and_an_append(add_column(true), append(), Lands, Lands)]
+#[case::a_child_added_and_an_append(add_child_under_s(), append(), Lands, Conflicts)]
 // Schema changes against values: a cast holds while no values were written
 // for the field it replaces, and a tightening while no nulls can have been.
 #[case::a_cast_and_an_append(action_cast_c(), append(), Conflicts, Conflicts)]
@@ -621,6 +592,21 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Lands,
     Lands
 )]
+// Keys: an assertion is a precondition on its own commit.
+#[case::an_assertion_and_an_append(merge_insert(&[1]), append(), Conflicts, Lands)]
+#[case::an_assertion_and_a_rewrite_of_the_key(merge_insert(&[1]), set(vec![
+    Action::TombstoneFieldData(TombstoneFieldData::new(Ref::Committed(0), vec![FieldRef::Committed(A)])),
+]), Conflicts, Lands)]
+#[case::disjoint_assertions(merge_insert(&[1]), merge_insert(&[2]), Lands, Lands)]
+#[case::colliding_assertions(merge_insert(&[1]), merge_insert(&[1]), Conflicts, Conflicts)]
+// Cells read stay as read.
+#[case::cells_and_a_rewrite(assert_unchanged_in(C, 0), replace_c(0), Conflicts, Lands)]
+#[case::cells_and_an_overlay(assert_unchanged_in(C, 0), overlay(0), Conflicts, Lands)]
+#[case::cells_and_a_delete(assert_unchanged_in(C, 0), delete_rows(0), Lands, Lands)]
+#[case::cells_elsewhere(assert_unchanged_in(C, 1), replace_c(0), Lands, Lands)]
+// A row-moving update re-creates the rows it moves elsewhere and only adds
+// deletions here, so the cells read show no change.
+#[case::cells_and_a_moving_update(assert_unchanged_in(C, 0), moving_update(0), Conflicts, Lands)]
 // Keys and cells.
 #[case::an_assertion_and_a_rewrite_of_another_column(merge_insert(&[1]), replace_c(0), Lands, Lands)]
 #[case::an_assertion_and_a_removal(merge_insert(&[1]), remove(1), Lands, Lands)]
@@ -646,6 +632,10 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Lands,
     Lands
 )]
+// Indices: segments may not describe one fragment twice.
+#[case::segments_over_one_fragment(index_over(&[0]), index_over(&[0]), Conflicts, Conflicts)]
+#[case::segments_over_different_fragments(index_over(&[0]), index_over(&[1]), Lands, Lands)]
+#[case::a_segment_and_a_rewrite(index_over(&[0]), replace_c(0), Lands, Lands)]
 // Indices: a segment landing after a rewrite of what it indexes would describe
 // values it never saw; landing first, the rewrite prunes it as it applies.
 // Removals and overlays leave a trace a reader can act on.
@@ -697,6 +687,11 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Lands,
     Lands
 )]
+// String maps and bases, key by key.
+#[case::one_config_key(config("k"), config("k"), Conflicts, Conflicts)]
+#[case::different_config_keys(config("k"), config("j"), Lands, Lands)]
+#[case::one_base_name(add_base("b", "s3://x"), add_base("b", "s3://y"), Conflicts, Conflicts)]
+#[case::different_bases(add_base("b", "s3://x"), add_base("d", "s3://y"), Lands, Lands)]
 // String maps, field metadata, and bases.
 #[case::a_map_replaced_and_an_edit(replace_config("a"), config("k"), Conflicts, Lands)]
 #[case::a_map_replaced_and_another_map_edited(
@@ -725,6 +720,10 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts,
     Conflicts
 )]
+// A reset that landed first leaves nothing of what was read; one landing
+// second wins.
+#[case::a_reset_and_an_append(reset(), append(), Lands, Conflicts)]
+#[case::a_reset_and_a_rewrite(reset(), replace_c(0), Lands, Conflicts)]
 // A reset preempts even what claims nothing.
 #[case::a_reset_and_rows_moved_in(reset(), rows_moved_in(), Lands, Conflicts)]
 #[case::a_reset_and_a_reservation(
@@ -734,6 +733,8 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
     Conflicts
 )]
 #[case::two_resets(reset(), reset(), Conflicts, Conflicts)]
+// A named operation's footprint cannot be stated: it conflicts with everything.
+#[case::an_opaque_operation(Operation::UpdateMemWalState { compacted_sstables: vec![], dir_id: String::new() }, config("k"), Conflicts, Conflicts)]
 fn test_pairs(
     #[case] ours: Operation,
     #[case] theirs: Operation,
