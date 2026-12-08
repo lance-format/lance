@@ -237,11 +237,10 @@ fn append_nested_field_names(
                     .into(),
                 ));
             };
-            let substrait_element = substrait_list.r#type.as_ref().ok_or_else(|| {
-                Error::invalid_input_source(
-                    "the provided substrait schema contained a list without an element type".into(),
-                )
-            })?;
+            let substrait_element = substrait_list
+                .r#type
+                .as_ref()
+                .ok_or_else(missing_list_element_type)?;
             append_nested_field_names(substrait_element, arrow_field.data_type(), names)?;
         }
         _ => {}
@@ -361,6 +360,39 @@ fn missing_field(what: &str) -> Error {
     Error::invalid_input(format!(
         "filter expression was missing a required {what} field"
     ))
+}
+
+fn missing_list_element_type() -> Error {
+    Error::invalid_input_source(
+        "the provided substrait schema contained a list without an element type".into(),
+    )
+}
+
+/// `Type.kind` is a oneof and `List.element_type` is optional, but the schema
+/// walkers behind `remove_extension_types` unwrap both. Reject a malformed
+/// schema before walking it.
+fn validate_schema_types(substrait_type: &Type) -> Result<()> {
+    let kind = substrait_type.kind.as_ref().ok_or_else(|| {
+        Error::invalid_input_source(
+            "the provided substrait schema contained a type without a kind".into(),
+        )
+    })?;
+    match kind {
+        Kind::Struct(struct_type) => {
+            for child in &struct_type.types {
+                validate_schema_types(child)?;
+            }
+        }
+        Kind::List(list_type) => {
+            let element = list_type
+                .r#type
+                .as_ref()
+                .ok_or_else(missing_list_element_type)?;
+            validate_schema_types(element)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 /// Substrait's deprecated `timestamp`/`timestamp_tz` literals are always microseconds, but
@@ -856,7 +888,10 @@ pub async fn parse_substrait(
             "the provided substrait expression was missing its base schema".into(),
         ));
     };
-    let substrait_schema = if base_schema.r#struct.is_some() {
+    let substrait_schema = if let Some(struct_type) = &base_schema.r#struct {
+        for field in &struct_type.types {
+            validate_schema_types(field)?;
+        }
         let (substrait_schema, _, index_mapping) =
             remove_extension_types(base_schema, input_schema.clone())?;
 
@@ -1656,6 +1691,68 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
         assert!(error.to_string().contains("base schema"), "{error}");
+    }
+
+    /// `Type.kind` and `List.element_type` are optional in the proto, and the
+    /// schema walkers used to unwrap them.
+    #[tokio::test]
+    async fn test_schema_types_without_kind_are_errors() {
+        let schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]));
+        let state = session_state();
+        let bytes = encode_substrait(col("id").eq(lit(1i32)), schema.clone(), &state).unwrap();
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = Type { kind: None };
+        let error = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("without a kind"), "{error}");
+
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        let list = datafusion_substrait::substrait::proto::r#type::List {
+            r#type: None,
+            ..Default::default()
+        };
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = substrait_type(Kind::List(list.into()));
+        let error = parse_substrait(&envelope.encode_to_vec(), schema.clone(), &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(
+            error.to_string().contains("without an element type"),
+            "{error}"
+        );
+
+        // Nested types are validated recursively, not only at the top level.
+        let mut envelope = ExtendedExpression::decode(bytes.as_slice()).unwrap();
+        envelope
+            .base_schema
+            .as_mut()
+            .unwrap()
+            .r#struct
+            .as_mut()
+            .unwrap()
+            .types[0] = struct_type(vec![Type { kind: None }]);
+        let error = parse_substrait(&envelope.encode_to_vec(), schema, &state)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("without a kind"), "{error}");
     }
 
     /// Helper to create a simple equality filter on the "id" field
