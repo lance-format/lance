@@ -559,7 +559,7 @@ impl Scanner {
             .into_schema()
     }
 
-    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+    pub(super) fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
         schema
             .resolve(column)?
             .into_iter()
