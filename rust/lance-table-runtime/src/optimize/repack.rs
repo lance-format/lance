@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 use lance_core::{Error, Result};
 use lance_table::transaction::{DataReplacementGroup, Operation, TransactionBuilder};
 
+use super::column_layout::is_dead_user_slot;
 use super::commit::{CompactionPhaseOutcome, publish_compaction};
 use super::execution::compaction_snapshot;
 use super::reader::with_io_schedulers;
@@ -54,6 +55,13 @@ fn holds_blob(field: &LanceField) -> bool {
     field.is_blob() || field.is_blob_v2() || field.children.iter().any(holds_blob)
 }
 
+fn supports_v2_repack(fragment: &Fragment) -> bool {
+    fragment.files.iter().all(|file| {
+        file.file_version()
+            .is_ok_and(|version| version != ConcreteFileVersion::V1)
+    })
+}
+
 /// What a commit of one new file holding `columns` (top-level field ids) leaves
 /// of `fragment`, or `None` when the commit would refuse that file. The file
 /// stands in for the one a repack writes: it has no path and takes the version
@@ -65,6 +73,73 @@ fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<i32>) -> Opt
     let version = fragment.files.first()?.file_version().ok()?;
     let file = DataFile::new("", fields, column_indices, version, None, None);
     fragment.replace_files(schema, &[file]).ok()
+}
+
+/// Pick the first mixed file whose live columns can move without changing any
+/// other live file. The same projection and replacement rules apply at commit.
+pub(super) fn plan_fragment_reclaim(
+    schema: &Schema,
+    schema_ids: &HashSet<i32>,
+    shared_paths: &HashSet<&str>,
+    fragment: &Fragment,
+) -> Option<Vec<Vec<i32>>> {
+    if !supports_v2_repack(fragment) {
+        return None;
+    }
+    let spilled = fragment.spilled_row_lineage_field_ids();
+    let is_live = |file: &DataFile| file.fields.iter().any(|id| schema_ids.contains(id));
+    fragment.files.iter().enumerate().find_map(|(index, file)| {
+        if file.base_id.is_some()
+            || shared_paths.contains(file.path.as_str())
+            || !is_live(file)
+            || file.fields.iter().any(|id| spilled.contains(id))
+            || !file
+                .fields
+                .iter()
+                .any(|id| is_dead_user_slot(*id, schema_ids))
+        {
+            return None;
+        }
+
+        let coverage = file.covered_field_ids(schema);
+        let mut columns = BTreeSet::new();
+        for field in &schema.fields {
+            let mut leaves = HashSet::new();
+            leaf_ids(field, &mut leaves);
+            if leaves.is_disjoint(&coverage) {
+                continue;
+            }
+            if !leaves.is_subset(&coverage) || holds_blob(field) {
+                return None;
+            }
+            columns.insert(field.id);
+        }
+        if columns.is_empty() {
+            return None;
+        }
+        let after = propose(schema, fragment, &columns)?;
+        let other_live_files =
+            fragment
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(other_index, other)| {
+                    (other_index != index && is_live(other)).then_some(other)
+                });
+        let surviving_live_files = after
+            .files
+            .iter()
+            .filter(|file| !file.path.is_empty() && is_live(file));
+        if after
+            .files
+            .iter()
+            .any(|remaining| remaining.path == file.path && remaining.base_id.is_none())
+            || !surviving_live_files.eq(other_live_files)
+        {
+            return None;
+        }
+        Some(vec![columns.into_iter().collect()])
+    })
 }
 
 /// The new files a repack of `fragment` should write, each the top-level
@@ -90,11 +165,7 @@ pub fn plan_fragment_repack(
         return None;
     }
     // A V1 file cannot tombstone single fields.
-    if fragment.files.iter().any(|file| {
-        !file
-            .file_version()
-            .is_ok_and(|version| version != ConcreteFileVersion::V1)
-    }) {
+    if !supports_v2_repack(fragment) {
         return None;
     }
     let schema_ids: HashSet<i32> = schema.fields_pre_order().map(|field| field.id).collect();
@@ -377,11 +448,7 @@ fn validate_repack_fragment_spec(
             "explicit column repacks require a V2 file version".into(),
         ));
     }
-    if fragment.files.iter().any(|file| {
-        !file
-            .file_version()
-            .is_ok_and(|version| version != ConcreteFileVersion::V1)
-    }) {
+    if !supports_v2_repack(fragment) {
         return Err(Error::not_supported_source(
             format!(
                 "cannot repack fragment {} because it contains legacy V1 data files",

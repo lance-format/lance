@@ -47,6 +47,7 @@ class DatasetOptimizer:
         excluded_fragment_ids: Optional[list[int]] = None,
         data_storage_version: Optional[str] = None,
         max_data_files_per_fragment: Optional[int] = None,
+        reclaim_dead_columns: bool = False,
         scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]] = None,
         data_cache_bytes: Optional[int] = None,
     ) -> CompactionMetrics:
@@ -194,13 +195,16 @@ class DatasetOptimizer:
             backfill adds one file per fragment. A repack rewrites only the
             columns that move and keeps rows, fragment ids and indices as they
             are. If not specified, uses the manifest config value, or no limit.
-            The file count is the only repack trigger.
+        reclaim_dead_columns: bool, default False
+            Repack one eligible V2 file per fragment that holds both live and
+            dead columns. Whole-fragment rewrites take precedence. Requires a
+            scope that allows repacks and a mode that allows re-encoding.
         scope: str, optional
             Which tasks to plan: ``"rewrite_fragments"`` only rewrites
             fragments, ``"repack_columns"`` only repacks columns, and
             ``"all"`` (the default) does both. ``"repack_columns"`` requires
-            ``max_data_files_per_fragment``, as an argument or from the table
-            config, and refuses the ``"force_binary_copy"`` mode. A run that
+            ``max_data_files_per_fragment`` or ``reclaim_dead_columns=True``
+            and refuses the ``"force_binary_copy"`` mode. A run that
             does both commits the rewrites and the repacks separately; if the
             repack commit fails, the rewrites stay committed and the dataset is
             left at their version, or at its previous version if another thread
@@ -244,6 +248,7 @@ class DatasetOptimizer:
                 excluded_fragment_ids=excluded_fragment_ids,
                 data_storage_version=data_storage_version,
                 max_data_files_per_fragment=max_data_files_per_fragment,
+                reclaim_dead_columns=reclaim_dead_columns,
                 scope=scope,
                 data_cache_bytes=data_cache_bytes,
             ).items()

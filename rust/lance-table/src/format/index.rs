@@ -150,6 +150,18 @@ pub enum IndexDetailsType {
 }
 
 impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
     /// Recognize the complete case-insensitive protobuf name, including
     /// explicitly supported historical spellings.
     pub fn from_url(type_url: &str) -> Option<Self> {

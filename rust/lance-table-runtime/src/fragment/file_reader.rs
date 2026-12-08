@@ -355,11 +355,12 @@ impl FileFragment {
         } else {
             // Even a small file must remain a range reader: SmallReader fetches
             // its entire body on the first metadata request.
+            let file_size = data_file.file_size_bytes.get().map(|size| size.get());
             let reader = self
                 .table
                 .object_store(data_file.base_id)
                 .await?
-                .open(&path)
+                .open_range_reader(&path, file_size)
                 .await?;
             // Current-format footers occupy 40 bytes. A full tail block may
             // otherwise fetch image payload before the structural read begins.
