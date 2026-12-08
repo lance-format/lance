@@ -10,7 +10,9 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_table::format::RowIdMeta;
-use lance_table::rowids::{InlineRowIdSpan, inspect_inline_row_id_span};
+use lance_table::rowids::{
+    InlineRowIdSpan, inspect_inline_row_id_span, read_row_ids, segment::U64Segment,
+};
 
 use super::get_row_id_index_with_cache;
 use crate::Table;
@@ -18,11 +20,96 @@ use crate::caches::RowIdIndexKey;
 use crate::io::deletion::read_table_deletion_file;
 
 /// Maximum number of span-overlapping candidate fragments handled by direct
-/// inline wire lookup before falling back to the general index / group path.
+/// inline wire lookup in `Dataset` before falling back to the general index /
+/// group path.
 #[doc(hidden)]
 pub const INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS: usize = 16;
 
-/// Declared inclusive ID span of one validated inline fragment in a snapshot.
+/// A dense fragment maps an ID to a physical offset by subtraction. Cache only
+/// its endpoints and manifest slot. Prefix maxima let a point lookup skip
+/// disjoint ranges and still find old and new copies after an update.
+#[derive(DeepSizeOf)]
+struct InlineRowIdRange {
+    start: u64,
+    end: u64,
+    prefix_end: u64,
+    slot: usize,
+}
+
+struct InlineRowIdRangesKey<'a> {
+    version: u64,
+    e_tag: Option<&'a str>,
+}
+
+impl CacheKey for InlineRowIdRangesKey<'_> {
+    type ValueType = Option<Vec<InlineRowIdRange>>;
+
+    fn key(&self) -> Cow<'_, str> {
+        format!(
+            "inline_row_id_ranges/{}/{}",
+            self.version,
+            self.e_tag.unwrap_or_default()
+        )
+        .into()
+    }
+
+    fn type_name() -> &'static str {
+        "InlineRowIdRanges"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.dataset.inline-row-id-ranges", 1)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u64(self.version);
+        builder.write_str(self.e_tag.unwrap_or_default());
+    }
+}
+
+fn inline_row_id_ranges(table: &Table) -> Result<Option<Vec<InlineRowIdRange>>> {
+    let mut ranges = Vec::new();
+    for (slot, fragment) in table.iter_fragments().enumerate() {
+        let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+            return Ok(None);
+        };
+        // A protobuf sequence with one Range (two u64 varints) fits in 32
+        // bytes. Avoid decoding an arbitrarily large inline array to reject it.
+        if data.len() > 32 {
+            return Ok(None);
+        }
+        let sequence = read_row_ids(data)?;
+        let [U64Segment::Range(range)] = sequence.segments() else {
+            return Ok(None);
+        };
+        // Leave legacy or unrepresentable physical addresses to the existing index.
+        if u32::try_from(fragment.id).is_err()
+            || range.end.saturating_sub(range.start) > u64::from(u32::MAX) + 1
+            || slot > 0 && table.manifest.fragments[slot - 1].id >= fragment.id
+        {
+            return Ok(None);
+        }
+        if range.is_empty() {
+            continue;
+        }
+        ranges.push(InlineRowIdRange {
+            start: range.start,
+            end: range.end,
+            prefix_end: 0,
+            slot,
+        });
+    }
+    ranges.sort_unstable_by_key(|range| range.start);
+    let mut prefix_end = 0;
+    for range in &mut ranges {
+        prefix_end = prefix_end.max(range.end);
+        range.prefix_end = prefix_end;
+    }
+    Ok(Some(ranges))
+}
+
+/// Declared inclusive ID span of one validated inline fragment in a snapshot,
+/// used by `Dataset`'s bounded direct wire lookup path (`with_deletions=true`).
 ///
 /// Prefix maxima let a lookup skip disjoint spans in O(log F) and still find
 /// old and new copies after an update.
@@ -44,17 +131,17 @@ pub struct InlineRowIdSpanEntry {
     pub is_monotonic: bool,
 }
 
-struct InlineRowIdRangesKey<'a> {
+struct InlineRowIdSpansKey<'a> {
     version: u64,
     e_tag: Option<&'a str>,
 }
 
-impl CacheKey for InlineRowIdRangesKey<'_> {
+impl CacheKey for InlineRowIdSpansKey<'_> {
     type ValueType = Option<Vec<InlineRowIdSpanEntry>>;
 
     fn key(&self) -> Cow<'_, str> {
         format!(
-            "inline_row_id_ranges/{}/{}",
+            "inline_row_id_spans/{}/{}",
             self.version,
             self.e_tag.unwrap_or_default()
         )
@@ -66,7 +153,7 @@ impl CacheKey for InlineRowIdRangesKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.inline-row-id-ranges", 2)
+        CacheKeySchema::new("lance.dataset.inline-row-id-spans", 1)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -128,7 +215,7 @@ pub async fn cached_inline_row_id_spans(
     cache: &LanceCache,
 ) -> Result<Arc<Option<Vec<InlineRowIdSpanEntry>>>> {
     let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
-    let key = InlineRowIdRangesKey {
+    let key = InlineRowIdSpansKey {
         version: table.manifest.version,
         e_tag,
     };
@@ -137,78 +224,48 @@ pub async fn cached_inline_row_id_spans(
         .await
 }
 
-/// Whether span `idx` overlaps any other span in `spans` (which are sorted by
-/// inclusive `start` with running inclusive `prefix_end`).
-#[doc(hidden)]
-#[inline]
-pub fn inline_span_overlaps(spans: &[InlineRowIdSpanEntry], idx: usize) -> bool {
-    let span = &spans[idx];
-    idx > 0 && spans[idx - 1].prefix_end >= span.start
-        || spans
-            .get(idx + 1)
-            .is_some_and(|next| next.start <= span.end)
-}
-
-/// Resolve one stable ID using only bounded inline wire spans and candidate
-/// deletion files. The outer `None` means the snapshot needs the general index;
-/// the inner `None` means the ID is missing or deleted.
+/// Resolve one stable ID using only a dense inline snapshot and its candidate
+/// deletion files. The outer None means the snapshot needs the general index;
+/// the inner None means the ID is missing or deleted.
 async fn lookup_inline_row_id(
     table: &Table,
     row_id: u64,
     with_deletions: bool,
     cache: &LanceCache,
 ) -> Result<Option<Option<RowAddress>>> {
-    let spans = cached_inline_row_id_spans(table, cache).await?;
-    let Some(spans) = spans.as_ref() else {
+    let (cache, e_tag) = table.state.row_visibility_cache(&table.manifest, cache);
+    let key = InlineRowIdRangesKey {
+        version: table.manifest.version,
+        e_tag,
+    };
+    let ranges = cache
+        .get_or_insert_with_key(key, || async { inline_row_id_ranges(table) })
+        .await?;
+    let Some(ranges) = ranges.as_ref() else {
         return Ok(None);
     };
-    // Preserve Table's single-ID error boundary: non-range inline fragments
-    // fall back to `get_row_id_index_with_cache` so missing deletion files on
-    // non-candidate fragments remain observable.
-    if spans.iter().any(|span| span.single_range_start.is_none()) {
-        return Ok(None);
-    }
-    let lower = spans.partition_point(|span| span.prefix_end < row_id);
-    let upper = spans.partition_point(|span| span.start <= row_id);
-    let mut matching_indices = Vec::new();
-    for (idx, span) in spans.iter().enumerate().take(upper).skip(lower) {
-        if span.end >= row_id {
-            matching_indices.push(idx);
-            if matching_indices.len() > INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS {
-                return Ok(None);
-            }
+    let lower = ranges.partition_point(|range| range.prefix_end <= row_id);
+    let upper = ranges.partition_point(|range| range.start <= row_id);
+    let mut lookups = Vec::new();
+    for idx in lower..upper {
+        let range = &ranges[idx];
+        if range.end <= row_id {
+            continue;
         }
-    }
-
-    let mut lookups = Vec::with_capacity(matching_indices.len());
-    for idx in matching_indices {
-        let span = &spans[idx];
-        let fragment = &table.manifest.fragments[span.slot];
-        let Some(start) = span.single_range_start else {
-            return Ok(None);
-        };
-        let offset = Some((row_id - start) as u32);
+        let fragment = &table.manifest.fragments[range.slot];
+        let address = RowAddress::new_from_parts(fragment.id as u32, (row_id - range.start) as u32);
         // The general ignore-deletions index also applies tombstones to a
-        // fragment whose declared span overlaps another, even for its unique IDs.
-        let overlaps = inline_span_overlaps(spans, idx);
-        let address = offset.map(|off| RowAddress::new_from_parts(fragment.id as u32, off));
+        // fragment whose span overlaps another, even for its unique IDs.
+        let overlaps = idx > 0 && ranges[idx - 1].prefix_end > range.start
+            || ranges
+                .get(idx + 1)
+                .is_some_and(|next| next.start < range.end);
         lookups.push(async move {
-            // Load the deletion file whenever the fragment's span overlaps the
-            // query and deletions apply, preserving missing-deletion-file errors
-            // even if `row_id` lands on a hole inside a bitmap/holed segment.
-            let deleted = if (with_deletions || overlaps)
+            if (with_deletions || overlaps)
                 && let Some(file) = &fragment.deletion_file
-            {
-                Some(read_table_deletion_file(table, fragment.id, file).await?)
-            } else {
-                None
-            };
-            let Some(address) = address else {
-                return Ok(None);
-            };
-            if deleted
-                .as_ref()
-                .is_some_and(|dv| dv.contains(address.row_offset()))
+                && read_table_deletion_file(table, fragment.id, file)
+                    .await?
+                    .contains(address.row_offset())
             {
                 return Ok(None);
             }
@@ -393,8 +450,9 @@ mod tests {
             .await
             .unwrap();
         let spans = spans.as_ref().as_ref().expect("inline spans computed");
-        assert!(inline_span_overlaps(spans, 0));
-        assert!(inline_span_overlaps(spans, 1));
+        assert_eq!(spans.len(), 2);
+        assert_eq!((spans[0].start, spans[0].end), (10, 12));
+        assert_eq!((spans[1].start, spans[1].end), (10, 10));
         // Table's point-take fast path falls back on non-range bitmap fragments
         // to preserve Table's missing-deletion-file error boundary.
         assert_eq!(
@@ -675,6 +733,181 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             vec![Some(RowAddress::new_from_parts(0, 3))]
+        );
+    }
+
+    #[tokio::test]
+    async fn table_single_id_five_adjacent_wire_ranges_over_32_bytes_surfaces_unrelated_missing_deletion()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = ObjectStore::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let f0_file = write_file(
+            &store,
+            &base,
+            "0.lance",
+            &record_batch!(("i", Int32, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9])).unwrap(),
+            version,
+        )
+        .await;
+        let f1_file = write_file(
+            &store,
+            &base,
+            "1.lance",
+            &record_batch!(("i", Int32, [100, 101, 102, 103])).unwrap(),
+            version,
+        )
+        .await;
+
+        // Five contiguous wire ranges `0..2`..`8..10` encode to > 32 bytes, so
+        // Table's 32-byte eligibility gate falls back to full index load and
+        // surfaces frag1's missing deletion file.
+        use prost::Message;
+        let seq0_bytes = lance_table::format::pb::RowIdSequence {
+            segments: [(0, 2), (2, 4), (4, 6), (6, 8), (8, 10)]
+                .into_iter()
+                .map(|(start, end)| lance_table::format::pb::U64Segment {
+                    segment: Some(lance_table::format::pb::u64_segment::Segment::Range(
+                        lance_table::format::pb::u64_segment::Range { start, end },
+                    )),
+                })
+                .collect(),
+        }
+        .encode_to_vec();
+        assert!(seq0_bytes.len() > 32, "encoded len={}", seq0_bytes.len());
+
+        let frag0 = Fragment {
+            files: vec![f0_file],
+            physical_rows: Some(10),
+            row_id_meta: Some(RowIdMeta::Inline(seq0_bytes.into())),
+            ..Fragment::new(0)
+        };
+        let frag1 = Fragment {
+            files: vec![f1_file],
+            physical_rows: Some(4),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(100..104)).into(),
+            )),
+            deletion_file: Some(DeletionFile {
+                read_version: 1,
+                id: 999,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                path: None,
+                inline: None,
+            }),
+            ..Fragment::new(1)
+        };
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![frag0, frag1]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 200;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let table = TableBuilder::from_uri(dir.path().to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        assert!(resolve_take_row_ids(&table, &[0], true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn table_single_id_seventeen_overlapping_ranges_keeps_fast_path_past_unrelated_missing_deletion()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = ObjectStore::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let mut fragments = Vec::new();
+        for frag_id in 0..17u64 {
+            let file = write_file(
+                &store,
+                &base,
+                &format!("{frag_id}.lance"),
+                &record_batch!(("i", Int32, [0, 1, 2, 3])).unwrap(),
+                version,
+            )
+            .await;
+            let deletion_file = if frag_id < 16 {
+                write_deletion_file(
+                    &base,
+                    frag_id,
+                    1,
+                    &DeletionVector::from_iter([0u32]),
+                    &store,
+                    0,
+                )
+                .await
+                .unwrap()
+            } else {
+                None
+            };
+            fragments.push(Fragment {
+                files: vec![file],
+                physical_rows: Some(4),
+                row_id_meta: Some(RowIdMeta::Inline(
+                    write_row_ids(&RowIdSequence::from(0..4)).into(),
+                )),
+                deletion_file,
+                ..Fragment::new(frag_id)
+            });
+        }
+        // Unrelated 18th fragment with missing deletion file must not be read.
+        let extra_file = write_file(
+            &store,
+            &base,
+            "17.lance",
+            &record_batch!(("i", Int32, [100, 101, 102, 103])).unwrap(),
+            version,
+        )
+        .await;
+        fragments.push(Fragment {
+            files: vec![extra_file],
+            physical_rows: Some(4),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(100..104)).into(),
+            )),
+            deletion_file: Some(DeletionFile {
+                read_version: 1,
+                id: 999,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                path: None,
+                inline: None,
+            }),
+            ..Fragment::new(17)
+        });
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(fragments),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 200;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let table = TableBuilder::from_uri(dir.path().to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_take_row_ids(&table, &[0], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(16, 0))]
         );
     }
 }

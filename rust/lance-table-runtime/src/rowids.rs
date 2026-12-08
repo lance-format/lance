@@ -42,7 +42,7 @@ pub(crate) use take::resolve_take_row_ids;
 #[doc(hidden)]
 pub use take::{
     INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, InlineRowIdSpanEntry, cached_inline_row_id_spans,
-    inline_span_overlaps, try_resolve_point_take_row_id,
+    try_resolve_point_take_row_id,
 };
 pub use validate::validate_stable_row_ids;
 
