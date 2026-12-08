@@ -196,9 +196,9 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
-/// Some retained index segment sets a nonzero `IndexMetadata.minor_version`.
-/// Writer-only: writers that do not record minor versions would drop or
-/// mis-state them.
+/// The table records `IndexMetadata.minor_version`; set only on request, never
+/// cleared. Writer-only: writers that do not record minor versions would drop
+/// or misstate them.
 ///
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to write a table that sets it.

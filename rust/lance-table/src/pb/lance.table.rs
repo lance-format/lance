@@ -1318,12 +1318,11 @@ pub struct IndexMetadata {
     /// fragments the segment covers, exactly as for an unsupported index_version.
     #[prost(uint64, tag = "15")]
     pub index_feature_flags: u64,
-
     /// Minor version of this segment's layout within its index_version: a
     /// staleness signal for maintenance that readers ignore. Absent reads as 0.
-    /// Requires writer flag 1 << 25 (FLAG_INDEX_MINOR_VERSIONS) while any retained
-    /// segment sets a nonzero value. See "Minor version" in the index format
-    /// specification.
+    /// Recorded only in a manifest that sets writer flag 1 << 25
+    /// (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in
+    /// the index format specification.
     #[prost(uint32, optional, tag = "16")]
     pub minor_version: ::core::option::Option<u32>,
 }

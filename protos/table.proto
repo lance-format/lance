@@ -512,9 +512,9 @@ message IndexMetadata {
 
   /* Minor version of this segment's layout within its index_version: a
    * staleness signal for maintenance that readers ignore. Absent reads as 0.
-   * Requires writer flag 1 << 25 (FLAG_INDEX_MINOR_VERSIONS) while any retained
-   * segment sets a nonzero value. See "Minor version" in the index format
-   * specification.
+   * Recorded only in a manifest that sets writer flag 1 << 25
+   * (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in
+   * the index format specification.
    */
   optional uint32 minor_version = 16;
 }

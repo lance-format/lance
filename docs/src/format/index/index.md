@@ -412,10 +412,11 @@ A segment is **behind** when its minor version is lower than the latest one the 
 produces for its `version` and details. An engine may rebuild a behind segment, keeping its
 `version` and details, and should bound how much it rebuilds at a time.
 
-A manifest in which any segment has a nonzero minor version sets
-`FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) in `writer_feature_flags`, so writers that do not
-record minor versions are refused. A table whose segments are all at minor version 0 does
-not need it.
+Recording minor versions is opt-in per table, because it refuses older writers. A table
+opts in by setting `FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) in `writer_feature_flags`,
+which refuses writers that do not record minor versions. A writer sets the flag only when
+the application asks for it, and does not clear it. In a manifest without the flag,
+writers leave `minor_version` absent and maintenance does not use it.
 
 ## Handling deleted and invalidated rows
 
