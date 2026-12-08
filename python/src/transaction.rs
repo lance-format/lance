@@ -574,7 +574,9 @@ impl PyInsertedRowsFilter {
     ///
     /// `values` is a pyarrow Array (one key column), RecordBatch, or Table
     /// whose columns are in `field_ids` order. A null in any key column is
-    /// reported as absent.
+    /// reported as absent. Each column must have its key field's type: a
+    /// float, time or decimal key of another width, unit or scale is reported
+    /// as absent.
     fn might_contain(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<bool>> {
         let columns = key_columns_from_pyarrow(values)?;
         self.inner.might_contain_columns(&columns).infer_error()

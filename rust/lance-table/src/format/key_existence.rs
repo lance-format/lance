@@ -263,7 +263,10 @@ impl KeyExistenceFilter {
 
     /// Check one key per row. `columns` are in `field_ids` order.
     ///
-    /// A null in any key column is reported as absent.
+    /// A null in any key column is reported as absent. Pass each column with
+    /// its key field's type: integers of any width match, but a float of
+    /// another width, a time of another unit or a decimal of another scale
+    /// encodes another key.
     pub fn might_contain_columns(&self, columns: &[ArrayRef]) -> Result<Vec<bool>> {
         if columns.is_empty() {
             return Err(lance_core::Error::invalid_input(
@@ -450,10 +453,12 @@ fn extract_key_value(array: &dyn Array, row_idx: usize) -> Option<KeyValue> {
             KeyValue::Int64(arr.value(row_idx) as i64)
         }
         // The other primary key types map onto the existing variants: widened
-        // integers, IEEE bit patterns, or raw bytes. A column's type is fixed,
-        // so keys the merge join tells apart get different bytes. A type that
-        // falls through to `None` leaves the inserted-rows filter empty, and
-        // then concurrent inserts of the same key do not conflict.
+        // integers, IEEE bit patterns, or raw bytes. A column's width, unit and
+        // scale are fixed, so keys the merge join tells apart get different
+        // bytes, and a view type shares the variant of its plain type. A type
+        // that falls through to `None`, such as FixedSizeList, leaves the
+        // inserted-rows filter empty, and then concurrent inserts of the same
+        // key do not conflict.
         DataType::Int8 => {
             let arr = array.as_primitive::<arrow_array::types::Int8Type>();
             KeyValue::Int64(arr.value(row_idx) as i64)
@@ -578,6 +583,14 @@ fn extract_key_value(array: &dyn Array, row_idx: usize) -> Option<KeyValue> {
             let arr = array.as_fixed_size_binary();
             KeyValue::Binary(arr.value(row_idx).to_vec())
         }
+        DataType::Decimal32(_, _) => {
+            let arr = array.as_primitive::<arrow_array::types::Decimal32Type>();
+            KeyValue::Binary(arr.value(row_idx).to_le_bytes().to_vec())
+        }
+        DataType::Decimal64(_, _) => {
+            let arr = array.as_primitive::<arrow_array::types::Decimal64Type>();
+            KeyValue::Binary(arr.value(row_idx).to_le_bytes().to_vec())
+        }
         DataType::Decimal128(_, _) => {
             let arr = array.as_primitive::<arrow_array::types::Decimal128Type>();
             KeyValue::Binary(arr.value(row_idx).to_le_bytes().to_vec())
@@ -669,11 +682,12 @@ mod tests {
     use arrow_array::builder::{Int32Builder, ListBuilder, StringBuilder};
     use arrow_array::types::ArrowPrimitiveType;
     use arrow_array::{
-        BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal128Array, Decimal256Array,
-        DictionaryArray, DurationMicrosecondArray, FixedSizeBinaryArray, Float16Array,
-        Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, RecordBatch, StringArray,
-        StringViewArray, StructArray, Time32SecondArray, Time64MicrosecondArray,
-        TimestampNanosecondArray, UInt8Array, UInt16Array,
+        BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array, Decimal32Array,
+        Decimal64Array, Decimal128Array, Decimal256Array, DictionaryArray,
+        DurationMicrosecondArray, FixedSizeBinaryArray, Float16Array, Float32Array, Float64Array,
+        Int8Array, Int16Array, Int32Array, RecordBatch, StringArray, StringViewArray, StructArray,
+        Time32SecondArray, Time64MicrosecondArray, TimestampNanosecondArray, UInt8Array,
+        UInt16Array,
     };
     use arrow_buffer::i256;
     use arrow_schema::{Field, Schema};
@@ -1132,6 +1146,14 @@ mod tests {
         Arc::new(DurationMicrosecondArray::from(vec![100, 200])),
         KeyValue::Int64(200)
     )]
+    #[case::decimal32(
+        Arc::new(Decimal32Array::from(vec![1, 2])),
+        KeyValue::Binary(2i32.to_le_bytes().to_vec())
+    )]
+    #[case::decimal64(
+        Arc::new(Decimal64Array::from(vec![1, 2])),
+        KeyValue::Binary(2i64.to_le_bytes().to_vec())
+    )]
     #[case::decimal128(
         Arc::new(Decimal128Array::from(vec![1, 2])),
         KeyValue::Binary(2i128.to_le_bytes().to_vec())
@@ -1194,6 +1216,24 @@ mod tests {
                 .might_contain_columns(batch.columns())
                 .unwrap(),
             vec![true, false]
+        );
+    }
+
+    /// Lance stores a view type and its plain type as one logical type, so two
+    /// writers can send the same key as either; both must produce one key.
+    #[test]
+    fn test_extract_view_and_plain_keys_match() {
+        let key = |array: ArrayRef| {
+            let batch = RecordBatch::try_from_iter([("id", array)]).unwrap();
+            extract_key_value_from_batch(&batch, 0, &["id".to_string()]).unwrap()
+        };
+        assert_eq!(
+            key(Arc::new(StringArray::from(vec!["k"]))),
+            key(Arc::new(StringViewArray::from(vec!["k"])))
+        );
+        assert_eq!(
+            key(Arc::new(BinaryArray::from(vec![&b"k"[..]]))),
+            key(Arc::new(BinaryViewArray::from(vec![&b"k"[..]])))
         );
     }
 
