@@ -59,7 +59,7 @@ maps require the same flag; see
 ## Enforced Clustering Providers
 
 A snapshot with active enforced providers sets both `FLAG_OBJECT_METADATA`
-(`1 << 17`) and `FLAG_ENFORCED_CLUSTERING` (`1 << 24`) in
+(`1 << 17`) and `FLAG_ENFORCED_CLUSTERING` (`1 << 28`) in
 `Manifest.writer_feature_flags`. Its `Manifest.table_metadata` entry
 `lance.clustering.enforced` is a JSON array of distinct nonzero unsigned
 32-bit clustering IDs. The array must be nonempty. Each ID must resolve to
