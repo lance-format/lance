@@ -864,7 +864,7 @@ fn test_a_column_replacement_over_a_replacement_moving_it_to_another_base() {
     for id in [1, 2] {
         read.base_paths.insert(
             id,
-            crate::format::BasePath::new(id, format!("s3://example/base{id}"), None, false),
+            BasePath::new(id, format!("s3://example/base{id}"), None, false),
         );
     }
     let mut fragments = read.fragments.as_ref().clone();
@@ -892,9 +892,6 @@ fn test_named_new_fragments_claim_their_row_ids(
     #[case] action_ids: std::ops::Range<u64>,
     #[case] expected: Outcome,
 ) {
-    use crate::format::RowIdMeta;
-    use crate::rowids::write_row_ids;
-
     let inline = |ids: std::ops::Range<u64>| RowIdMeta::Inline(write_row_ids(&ids.into()).into());
     let mut actions = append_actions();
     actions[0] = Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {

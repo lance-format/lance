@@ -193,8 +193,7 @@ pub(super) fn known_bug(ours: Scenario, theirs: Scenario) -> Option<&'static str
 const PARITY_GAPS: &[(Scenario, &str)] = &[(Scenario::Project, SCHEMA_RESTATED)];
 
 const SCHEMA_RESTATED: &str = "a legacy Project or Merge restates the whole schema, which no \
-     footprint coordinate describes, so it fails closed against an action set; conflict \
-     parity 2/5 diffs its manifests instead";
+     footprint coordinate describes, so it fails closed against an action set";
 
 fn parity_gap_reason(ours: Scenario, theirs: Scenario) -> Option<&'static str> {
     [ours, theirs].into_iter().find_map(|scenario| {

@@ -28,8 +28,8 @@ impl Footprint {
     pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
         let mut footprint = Self::default();
         match operation {
-            Operation::CompositeOperation(composite_operation) => {
-                return Self::from(composite_operation);
+            Operation::CompositeOperation(_) => {
+                unreachable!("Footprint::of states an action set from its actions")
             }
             Operation::Append { fragments } => footprint.append(fragments),
             Operation::Delete {

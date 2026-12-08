@@ -926,8 +926,9 @@ fn committed_manifest(dataset: &Table, committed: &Transaction) -> Manifest {
     manifest
 }
 
-/// Check `ours` against `theirs`, committed as version 2. A conflict must be retryable, not incompatible: the loser
-/// re-runs against the winner rather than giving up.
+/// Check `ours` against `theirs`, committed as version 2. A conflict must be
+/// retryable, not incompatible: the loser re-runs against the winner rather
+/// than giving up.
 async fn assert_retryable_or_ok(
     dataset: &Table,
     ours: Transaction,
