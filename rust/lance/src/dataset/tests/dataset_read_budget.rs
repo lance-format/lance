@@ -14,8 +14,9 @@ use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type};
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, Int32Array, Int64Array, ListArray, MapArray, RecordBatch,
-    RecordBatchIterator, StringArray, StructArray, UInt8Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    ListArray, MapArray, RecordBatch, RecordBatchIterator, StringArray, StructArray, UInt8Array,
+    UInt64Array,
 };
 use arrow_buffer::OffsetBuffer;
 use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
@@ -1957,6 +1958,181 @@ async fn test_row_stream_list_growth_doubling_and_map_take_capacity_bounded() {
         }
         assert_eq!(empty_maps, 1);
         assert_eq!(big_maps, REPEATS);
+        assert_released(&dataset);
+    }
+}
+
+/// Gate-2 Round 2 regression:
+/// 1. Nested `List<List<FixedSizeList<Float32, 768>>>` (1 row with 64 inner
+///    lists and 1 total vector, repeated 32×): Arrow `MutableArrayData::new`
+///    propagates initial capacity `64 × chunk_rows` down into the
+///    `FixedSizeList` builder (`64 × 32 × 768 × 4 B = 6 MiB` if unchunked).
+///    Actual total Arrow buffer capacity per chunk must stay `<= unit_bytes` (4 MiB).
+/// 2. `List<Binary>` (1 row with 4,096 valid empty binaries, repeated 224×):
+///    Arrow `new_buffers` preallocates `1 B/slot` in the Binary values buffer
+///    alongside `4 B/slot` offsets (`> 4.375 MiB` if unchunked). Actual total
+///    Arrow buffer capacity per chunk must stay `<= unit_bytes` (4 MiB).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_row_stream_nested_list_and_list_of_empty_binary_capacity_bounded() {
+    const LIMIT: u64 = 64 * 1024 * 1024; // unit_bytes = 4 MiB
+    const UNIT_BYTES: usize = 4 * 1024 * 1024;
+
+    // --- Case 1: List<List<FixedSizeList<Float32, 768>>> ---
+    {
+        const INNER_LISTS: usize = 64;
+        const DIM: i32 = 768;
+        const REPEATS: usize = 32;
+
+        let dir = TempStrDir::default();
+        let f32_field = Arc::new(Field::new("item", DataType::Float32, false));
+        let fsl_field = Arc::new(Field::new(
+            "item",
+            DataType::FixedSizeList(f32_field.clone(), DIM),
+            false,
+        ));
+        let inner_list_field =
+            Arc::new(Field::new("item", DataType::List(fsl_field.clone()), false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "nested",
+            DataType::List(inner_list_field.clone()),
+            false,
+        )]));
+
+        let f32_vals = Arc::new(Float32Array::from(vec![1.5f32; DIM as usize])) as ArrayRef;
+        let fsl = Arc::new(FixedSizeListArray::new(f32_field, DIM, f32_vals, None)) as ArrayRef;
+        // 63 empty inner lists + 1 inner list holding the single 768-d vector.
+        let mut inner_offsets = vec![0i32; INNER_LISTS];
+        inner_offsets.push(1i32);
+        let inner_list = Arc::new(ListArray::new(
+            fsl_field,
+            OffsetBuffer::new(inner_offsets.into()),
+            fsl,
+            None,
+        )) as ArrayRef;
+        let outer_list = ListArray::new(
+            inner_list_field,
+            OffsetBuffer::new(vec![0i32, INNER_LISTS as i32].into()),
+            inner_list,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(outer_list)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected nested List<List<FixedSizeList<Float32, 768>>> to split 32 repeats into >= 2 chunks"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["nested"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "nested list take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                let inner = col.value(i);
+                let inner_list = inner.as_list::<i32>();
+                assert_eq!(inner_list.len(), INNER_LISTS);
+                assert_eq!(inner_list.value_length(0), 0);
+                assert_eq!(inner_list.value_length(INNER_LISTS - 1), 1);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
+        assert_released(&dataset);
+    }
+
+    // --- Case 2: List<Binary> with 4,096 valid empty binary entries × 224 ---
+    {
+        const ELEMS: usize = 4096;
+        const REPEATS: usize = 224;
+
+        let dir = TempStrDir::default();
+        let bin_field = Arc::new(Field::new("item", DataType::Binary, false));
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "bins",
+            DataType::List(bin_field.clone()),
+            false,
+        )]));
+        let empty_bins = Arc::new(BinaryArray::from(vec![b"".as_slice(); ELEMS])) as ArrayRef;
+        let list_array = ListArray::new(
+            bin_field,
+            OffsetBuffer::new(vec![0i32, ELEMS as i32].into()),
+            empty_bins,
+            None,
+        );
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list_array)]).unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 1,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        };
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            &dir,
+            Some(params),
+        )
+        .await
+        .unwrap();
+
+        let dataset = open(&dir, Some(LIMIT)).await;
+        let input_batch = RecordBatch::try_from_iter([(
+            ROW_ID,
+            Arc::new(UInt64Array::from(vec![0u64; REPEATS])) as ArrayRef,
+        )])
+        .unwrap();
+        let input_schema = input_batch.schema();
+        let input =
+            MemorySourceConfig::try_new_exec(&[vec![input_batch]], input_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(512);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input)).unwrap();
+        let batches = within(300, collect(&plan)).await;
+
+        assert!(
+            batches.len() >= 2,
+            "expected List<Binary> (4096 empty × 224) to split into >= 2 chunks"
+        );
+        let mut total_rows = 0usize;
+        for batch in &batches {
+            let col = batch["bins"].as_list::<i32>();
+            let total_cap = total_array_buffer_capacity(&col.to_data());
+            assert!(
+                total_cap <= UNIT_BYTES,
+                "List<Binary> take buffer capacity {total_cap} exceeded {UNIT_BYTES} (rows={})",
+                batch.num_rows()
+            );
+            for i in 0..batch.num_rows() {
+                assert_eq!(col.value_length(i) as usize, ELEMS);
+                total_rows += 1;
+            }
+        }
+        assert_eq!(total_rows, REPEATS);
         assert_released(&dataset);
     }
 }

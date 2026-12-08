@@ -41,282 +41,484 @@ fn chunk_base_overhead(schema: &ArrowSchema) -> u64 {
         .sum()
 }
 
-/// Summarizes `MutableArrayData::new` preallocation parameters for a list/map
-/// child array: `(fixed_bytes_per_elem, base_fixed_bytes, null_bitmap_count, var_buffer_count)`.
-fn mutable_child_layout(child: &dyn Array, parent_use_nulls: bool) -> (u64, u64, u64, u64) {
-    let use_nulls = parent_use_nulls || child.null_count() > 0;
-    let self_null = u64::from(use_nulls);
-    if let Some(bw) = child.data_type().byte_width_opt() {
-        return (bw as u64, 0, self_null, 0);
-    }
-    match child.data_type() {
-        DataType::Boolean => (1, 0, self_null, 0),
-        DataType::Binary | DataType::Utf8 => (4, 4, self_null, 1),
-        DataType::LargeBinary | DataType::LargeUtf8 => (8, 8, self_null, 1),
-        DataType::BinaryView | DataType::Utf8View => (16, 0, self_null, 1),
-        DataType::FixedSizeList(_, len) => {
-            let fsl = child.as_fixed_size_list();
-            let (cf, cb, cn, cv) = mutable_child_layout(fsl.values().as_ref(), use_nulls);
-            (
-                cf.saturating_mul(*len as u64),
-                cb,
-                self_null.saturating_add(cn),
-                cv,
-            )
-        }
-        DataType::Struct(_) => {
-            let mut fixed = 0u64;
-            let mut base = 0u64;
-            let mut nulls = self_null;
-            let mut vars = 0u64;
-            for col in child.as_struct().columns() {
-                let (cf, cb, cn, cv) = mutable_child_layout(col.as_ref(), use_nulls);
-                fixed = fixed.saturating_add(cf);
-                base = base.saturating_add(cb);
-                nulls = nulls.saturating_add(cn);
-                vars = vars.saturating_add(cv);
+/// One `MutableBuffer` allocated inside Arrow's `MutableArrayData::new` tree
+/// during `take_list` / `take_map`.
+enum BufferInit {
+    /// `round_up_64(root_init_elems * mult + base)`
+    Bytes { mult: u64, base: u64 },
+    /// `round_up_64((root_init_elems * mult).div_ceil(8))`
+    Bits { mult: u64 },
+}
+
+struct MutableBufferModel {
+    init: BufferInit,
+    /// Fixed initial bytes written before rows are appended (e.g. initial `0` offset).
+    base_bytes: u64,
+    is_bits: bool,
+    /// Actual bytes (or bits, when `is_bits`) appended for each source row `0..source_rows`.
+    row_amount: Vec<u64>,
+}
+
+impl MutableBufferModel {
+    fn capacity_bytes(&self, root_init_elems: u64, chunk_amount: u64) -> u64 {
+        let init = match self.init {
+            BufferInit::Bytes { mult, base } => {
+                round_up_64(root_init_elems.saturating_mul(mult).saturating_add(base))
             }
-            (fixed, base, nulls, vars)
+            BufferInit::Bits { mult } => {
+                round_up_64(root_init_elems.saturating_mul(mult).div_ceil(8))
+            }
+        };
+        let actual_raw = if self.is_bits {
+            chunk_amount.div_ceil(8)
+        } else {
+            chunk_amount.saturating_add(self.base_bytes)
+        };
+        if actual_raw <= init {
+            init
+        } else {
+            round_up_64(actual_raw).saturating_mul(2)
         }
-        DataType::List(_) | DataType::Map(_, _) => (4, 4, self_null, 1),
-        DataType::LargeList(_) => (8, 8, self_null, 1),
-        _ => (
-            (child.get_array_memory_size() as u64)
-                .div_ceil(child.len().max(1) as u64)
-                .max(1),
-            0,
-            self_null,
-            1,
-        ),
     }
 }
 
-/// Computes `(fixed_or_offset_bytes, var_or_nested_bytes)` copied from
-/// `child[start..end]` by `MutableArrayData::try_extend`.
-fn mutable_child_slice_bytes(child: &dyn Array, start: usize, end: usize) -> (u64, u64) {
-    if start >= end {
-        return (0, 0);
+/// Recursively builds one [`MutableBufferModel`] for every `MutableBuffer`
+/// created by Arrow 59.3.3 `MutableArrayData::with_capacities` (matching
+/// `arrow-data::data::new_buffers` and `transform::MutableArrayData::new`),
+/// propagating `cap_mult` through `List` / `LargeList` / `Map` / `Struct` and
+/// multiplying by `size` through `FixedSizeList`.
+fn collect_mutable_buffers(
+    array: &dyn Array,
+    cap_mult: u64,
+    parent_use_nulls: bool,
+    row_ranges: &[Option<(usize, usize)>],
+    out: &mut Vec<MutableBufferModel>,
+) {
+    let use_nulls = parent_use_nulls || array.null_count() > 0;
+    let range_elems =
+        |r: Option<(usize, usize)>| r.map_or(0u64, |(s, e)| e.saturating_sub(s) as u64);
+    if use_nulls {
+        out.push(MutableBufferModel {
+            init: BufferInit::Bits { mult: cap_mult },
+            base_bytes: 0,
+            is_bits: true,
+            row_amount: row_ranges.iter().copied().map(range_elems).collect(),
+        });
     }
-    let count = (end - start) as u64;
-    if let Some(bw) = child.data_type().byte_width_opt() {
-        return (count.saturating_mul(bw as u64), 0);
-    }
-    match child.data_type() {
-        DataType::Boolean => (count, 0),
+
+    match array.data_type() {
+        DataType::Null => {}
+        DataType::Boolean => {
+            out.push(MutableBufferModel {
+                init: BufferInit::Bits { mult: cap_mult },
+                base_bytes: 0,
+                is_bits: true,
+                row_amount: row_ranges.iter().copied().map(range_elems).collect(),
+            });
+        }
         DataType::Binary => {
-            let offsets = child.as_binary::<i32>().value_offsets();
-            let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            (count.saturating_mul(4), payload)
+            let offsets = array.as_binary::<i32>().value_offsets();
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(4),
+                    base: 4,
+                },
+                base_bytes: 4,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(4))
+                    .collect(),
+            });
+            // Arrow `new_buffers` preallocates `capacity * size_of::<u8>()` for values.
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult,
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| r.map_or(0, |(s, e)| (offsets[e] - offsets[s]).max(0) as u64))
+                    .collect(),
+            });
         }
         DataType::Utf8 => {
-            let offsets = child.as_string::<i32>().value_offsets();
-            let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            (count.saturating_mul(4), payload)
+            let offsets = array.as_string::<i32>().value_offsets();
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(4),
+                    base: 4,
+                },
+                base_bytes: 4,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(4))
+                    .collect(),
+            });
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult,
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| r.map_or(0, |(s, e)| (offsets[e] - offsets[s]).max(0) as u64))
+                    .collect(),
+            });
         }
         DataType::LargeBinary => {
-            let offsets = child.as_binary::<i64>().value_offsets();
-            let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            (count.saturating_mul(8), payload)
+            let offsets = array.as_binary::<i64>().value_offsets();
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(8),
+                    base: 8,
+                },
+                base_bytes: 8,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(8))
+                    .collect(),
+            });
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult,
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| r.map_or(0, |(s, e)| (offsets[e] - offsets[s]).max(0) as u64))
+                    .collect(),
+            });
         }
         DataType::LargeUtf8 => {
-            let offsets = child.as_string::<i64>().value_offsets();
-            let payload = (offsets[end] - offsets[start]).max(0) as u64;
-            (count.saturating_mul(8), payload)
+            let offsets = array.as_string::<i64>().value_offsets();
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(8),
+                    base: 8,
+                },
+                base_bytes: 8,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(8))
+                    .collect(),
+            });
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult,
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| r.map_or(0, |(s, e)| (offsets[e] - offsets[s]).max(0) as u64))
+                    .collect(),
+            });
         }
-        DataType::BinaryView | DataType::Utf8View => (count.saturating_mul(16), 0),
+        DataType::BinaryView | DataType::Utf8View => {
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(16),
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(16))
+                    .collect(),
+            });
+        }
         DataType::FixedSizeList(_, len) => {
-            let fsl = child.as_fixed_size_list();
+            let fsl = array.as_fixed_size_list();
             let len = *len as usize;
-            mutable_child_slice_bytes(fsl.values().as_ref(), start * len, end * len)
+            let child_ranges: Vec<Option<(usize, usize)>> = row_ranges
+                .iter()
+                .copied()
+                .map(|r| r.map(|(s, e)| (s * len, e * len)))
+                .collect();
+            collect_mutable_buffers(
+                fsl.values().as_ref(),
+                cap_mult.saturating_mul(len as u64),
+                use_nulls,
+                &child_ranges,
+                out,
+            );
         }
         DataType::Struct(_) => {
-            let mut fixed = 0u64;
-            let mut var = 0u64;
-            for col in child.as_struct().columns() {
-                let (cf, cv) = mutable_child_slice_bytes(col.as_ref(), start, end);
-                fixed = fixed.saturating_add(cf);
-                var = var.saturating_add(cv);
+            for col in array.as_struct().columns() {
+                collect_mutable_buffers(col.as_ref(), cap_mult, use_nulls, row_ranges, out);
             }
-            (fixed, var)
         }
         DataType::List(_) => {
-            let list = child.as_list::<i32>();
+            let list = array.as_list::<i32>();
             let offsets = list.value_offsets();
-            let inner_start = offsets[start] as usize;
-            let inner_end = offsets[end] as usize;
-            let (ifixed, ivar) =
-                mutable_child_slice_bytes(list.values().as_ref(), inner_start, inner_end);
-            (count.saturating_mul(4), ifixed.saturating_add(ivar))
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(4),
+                    base: 4,
+                },
+                base_bytes: 4,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(4))
+                    .collect(),
+            });
+            let child_ranges: Vec<Option<(usize, usize)>> = row_ranges
+                .iter()
+                .copied()
+                .map(|r| r.map(|(s, e)| (offsets[s] as usize, offsets[e] as usize)))
+                .collect();
+            collect_mutable_buffers(
+                list.values().as_ref(),
+                cap_mult,
+                use_nulls,
+                &child_ranges,
+                out,
+            );
         }
         DataType::LargeList(_) => {
-            let list = child.as_list::<i64>();
+            let list = array.as_list::<i64>();
             let offsets = list.value_offsets();
-            let inner_start = offsets[start] as usize;
-            let inner_end = offsets[end] as usize;
-            let (ifixed, ivar) =
-                mutable_child_slice_bytes(list.values().as_ref(), inner_start, inner_end);
-            (count.saturating_mul(8), ifixed.saturating_add(ivar))
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(8),
+                    base: 8,
+                },
+                base_bytes: 8,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(8))
+                    .collect(),
+            });
+            let child_ranges: Vec<Option<(usize, usize)>> = row_ranges
+                .iter()
+                .copied()
+                .map(|r| r.map(|(s, e)| (offsets[s] as usize, offsets[e] as usize)))
+                .collect();
+            collect_mutable_buffers(
+                list.values().as_ref(),
+                cap_mult,
+                use_nulls,
+                &child_ranges,
+                out,
+            );
         }
         DataType::Map(_, _) => {
-            let map = child.as_map();
+            let map = array.as_map();
             let offsets = map.value_offsets();
-            let inner_start = offsets[start] as usize;
-            let inner_end = offsets[end] as usize;
-            let (ifixed, ivar) = mutable_child_slice_bytes(map.entries(), inner_start, inner_end);
-            (count.saturating_mul(4), ifixed.saturating_add(ivar))
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(4),
+                    base: 4,
+                },
+                base_bytes: 4,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(4))
+                    .collect(),
+            });
+            let child_ranges: Vec<Option<(usize, usize)>> = row_ranges
+                .iter()
+                .copied()
+                .map(|r| r.map(|(s, e)| (offsets[s] as usize, offsets[e] as usize)))
+                .collect();
+            collect_mutable_buffers(map.entries(), cap_mult, use_nulls, &child_ranges, out);
         }
-        _ => {
-            let per_row = (child.get_array_memory_size() as u64)
-                .div_ceil(child.len().max(1) as u64)
-                .max(1);
-            (0, count.saturating_mul(per_row))
+        DataType::Dictionary(key_type, _) => {
+            let kw = key_type.byte_width_opt().unwrap_or(4) as u64;
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(kw),
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(kw))
+                    .collect(),
+            });
+        }
+        dt => {
+            let per_elem = dt.byte_width_opt().map_or_else(
+                || {
+                    (array.get_array_memory_size() as u64)
+                        .div_ceil(array.len().max(1) as u64)
+                        .max(1)
+                },
+                |bw| bw as u64,
+            );
+            out.push(MutableBufferModel {
+                init: BufferInit::Bytes {
+                    mult: cap_mult.saturating_mul(per_elem),
+                    base: 0,
+                },
+                base_bytes: 0,
+                is_bits: false,
+                row_amount: row_ranges
+                    .iter()
+                    .copied()
+                    .map(|r| range_elems(r).saturating_mul(per_elem))
+                    .collect(),
+            });
         }
     }
 }
 
-/// Exact chunk-level estimator for one `List`, `LargeList`, or `Map` column
-/// (including nested inside a `Struct`) taken via Arrow's `take_list`.
-///
-/// Models both `MutableArrayData::new`'s initial preallocation
-/// (`(child.len() / source_rows) * chunk_rows`) and `MutableBuffer::reserve`'s
-/// `2×` capacity doubling when appended child bytes exceed the initial capacity
-/// (or when variable-width child buffers start at 0).
+/// Exact per-buffer chunk estimator for one `List`, `LargeList`, or `Map`
+/// column (including nested inside `Struct` or `FixedSizeList`) taken via
+/// Arrow's `take_list`.
 struct ListTakeColumn {
     offset_width: u64,
+    /// Multiplies `chunk_rows` when computing the root `MutableArrayData`
+    /// initial capacity (1 for top-level/struct lists; `len` inside `FixedSizeList`).
+    rows_mult: u64,
     init_elems_per_row: u64,
-    fixed_per_elem: u64,
-    base_fixed_bytes: u64,
-    null_bitmap_count: u64,
-    var_buffer_count: u64,
-    row_elems: Vec<u64>,
-    row_fixed_bytes: Vec<u64>,
-    row_var_bytes: Vec<u64>,
+    buffers: Vec<MutableBufferModel>,
 }
 
 impl ListTakeColumn {
     fn from_list_like(
         source_rows: usize,
         offset_width: u64,
+        rows_mult: u64,
         child: &dyn Array,
-        mut row_range: impl FnMut(usize) -> Option<(usize, usize)>,
+        row_ranges: Vec<Option<(usize, usize)>>,
     ) -> Self {
         let init_elems_per_row = child.len().checked_div(source_rows).unwrap_or(0) as u64;
-        let (fixed_per_elem, base_fixed_bytes, null_bitmap_count, var_buffer_count) =
-            mutable_child_layout(child, child.null_count() > 0);
-        let mut row_elems = Vec::with_capacity(source_rows);
-        let mut row_fixed_bytes = Vec::with_capacity(source_rows);
-        let mut row_var_bytes = Vec::with_capacity(source_rows);
-        for row in 0..source_rows {
-            if let Some((start, end)) = row_range(row) {
-                let elems = end.saturating_sub(start) as u64;
-                let (fixed, var) = mutable_child_slice_bytes(child, start, end);
-                row_elems.push(elems);
-                row_fixed_bytes.push(fixed);
-                row_var_bytes.push(var);
-            } else {
-                row_elems.push(0);
-                row_fixed_bytes.push(0);
-                row_var_bytes.push(0);
-            }
-        }
+        let mut buffers = Vec::new();
+        collect_mutable_buffers(child, 1, child.null_count() > 0, &row_ranges, &mut buffers);
         Self {
             offset_width,
+            rows_mult,
             init_elems_per_row,
-            fixed_per_elem,
-            base_fixed_bytes,
-            null_bitmap_count,
-            var_buffer_count,
-            row_elems,
-            row_fixed_bytes,
-            row_var_bytes,
+            buffers,
         }
     }
 
-    fn chunk_capacity_bytes(
-        &self,
-        chunk_rows: u64,
-        chunk_elems: u64,
-        chunk_fixed_bytes: u64,
-        chunk_var_bytes: u64,
-    ) -> u64 {
-        let offsets_bytes = chunk_rows
+    fn chunk_capacity_bytes(&self, chunk_rows: u64, buf_amounts: &[u64]) -> u64 {
+        let effective_rows = chunk_rows.saturating_mul(self.rows_mult);
+        let offsets_bytes = effective_rows
             .saturating_add(1)
             .saturating_mul(self.offset_width);
-        let init_elems = self.init_elems_per_row.saturating_mul(chunk_rows);
-        let init_nulls = self
-            .null_bitmap_count
-            .saturating_mul(round_up_64(init_elems.div_ceil(8)));
-        let init_fixed = round_up_64(
-            init_elems
-                .saturating_mul(self.fixed_per_elem)
-                .saturating_add(self.base_fixed_bytes),
-        )
-        .saturating_add(init_nulls);
-        let fixed_cap = if chunk_elems <= init_elems {
-            init_fixed
-        } else {
-            let actual_nulls = self
-                .null_bitmap_count
-                .saturating_mul(round_up_64(chunk_elems.div_ceil(8)));
-            let actual_fixed = round_up_64(chunk_fixed_bytes.saturating_add(self.base_fixed_bytes))
-                .saturating_add(actual_nulls);
-            init_fixed.max(actual_fixed.saturating_mul(2))
-        };
-        let var_cap = if chunk_var_bytes == 0 {
-            0
-        } else {
-            round_up_64(chunk_var_bytes)
-                .saturating_add(self.var_buffer_count.saturating_mul(64))
-                .saturating_mul(2)
-        };
-        offsets_bytes
-            .saturating_add(fixed_cap)
-            .saturating_add(var_cap)
+        let root_init_elems = self.init_elems_per_row.saturating_mul(effective_rows);
+        let child_bytes = self
+            .buffers
+            .iter()
+            .zip(buf_amounts.iter())
+            .map(|(buf, &amt)| buf.capacity_bytes(root_init_elems, amt))
+            .fold(0u64, u64::saturating_add);
+        offsets_bytes.saturating_add(child_bytes)
     }
 }
 
-fn collect_list_take_columns(array: &dyn Array, out: &mut Vec<ListTakeColumn>) {
+fn collect_list_take_columns(
+    array: &dyn Array,
+    source_rows: usize,
+    rows_mult: u64,
+    out: &mut Vec<ListTakeColumn>,
+) {
     match array.data_type() {
         DataType::List(_) => {
             let list = array.as_list::<i32>();
             let offsets = list.value_offsets();
+            let stride = rows_mult as usize;
+            let row_ranges = (0..source_rows)
+                .map(|row| {
+                    let s = row * stride;
+                    let e = s + stride;
+                    let any_valid = (s..e).any(|i| !list.is_null(i));
+                    any_valid.then(|| (offsets[s] as usize, offsets[e] as usize))
+                })
+                .collect();
             out.push(ListTakeColumn::from_list_like(
                 list.len(),
                 4,
+                rows_mult,
                 list.values().as_ref(),
-                |row| {
-                    (!list.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
-                },
+                row_ranges,
             ));
         }
         DataType::LargeList(_) => {
             let list = array.as_list::<i64>();
             let offsets = list.value_offsets();
+            let stride = rows_mult as usize;
+            let row_ranges = (0..source_rows)
+                .map(|row| {
+                    let s = row * stride;
+                    let e = s + stride;
+                    let any_valid = (s..e).any(|i| !list.is_null(i));
+                    any_valid.then(|| (offsets[s] as usize, offsets[e] as usize))
+                })
+                .collect();
             out.push(ListTakeColumn::from_list_like(
                 list.len(),
                 8,
+                rows_mult,
                 list.values().as_ref(),
-                |row| {
-                    (!list.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
-                },
+                row_ranges,
             ));
         }
         DataType::Map(_, _) => {
             let map = array.as_map();
             let offsets = map.value_offsets();
+            let stride = rows_mult as usize;
+            let row_ranges = (0..source_rows)
+                .map(|row| {
+                    let s = row * stride;
+                    let e = s + stride;
+                    let any_valid = (s..e).any(|i| !map.is_null(i));
+                    any_valid.then(|| (offsets[s] as usize, offsets[e] as usize))
+                })
+                .collect();
             out.push(ListTakeColumn::from_list_like(
                 map.len(),
                 4,
+                rows_mult,
                 map.entries(),
-                |row| {
-                    (!map.is_null(row)).then(|| (offsets[row] as usize, offsets[row + 1] as usize))
-                },
+                row_ranges,
             ));
         }
         DataType::Struct(_) => {
             for col in array.as_struct().columns() {
-                collect_list_take_columns(col.as_ref(), out);
+                collect_list_take_columns(col.as_ref(), source_rows, rows_mult, out);
             }
+        }
+        DataType::FixedSizeList(_, len) => {
+            let fsl = array.as_fixed_size_list();
+            collect_list_take_columns(
+                fsl.values().as_ref(),
+                source_rows,
+                rows_mult.saturating_mul(*len as u64),
+                out,
+            );
         }
         _ => {}
     }
@@ -342,8 +544,9 @@ fn flat_array_row_take_bytes(array: &dyn Array, row: usize) -> u64 {
             let fsl = array.as_fixed_size_list();
             let len = *len as usize;
             let start = row * len;
-            let (fixed, var) = mutable_child_slice_bytes(fsl.values().as_ref(), start, start + len);
-            fixed.saturating_add(var)
+            (start..start + len)
+                .map(|i| flat_array_row_take_bytes(fsl.values().as_ref(), i))
+                .fold(0u64, u64::saturating_add)
         }
         DataType::Struct(_) => array
             .as_struct()
@@ -609,16 +812,22 @@ impl RowStreamRead {
             .collect();
         let mut list_cols = Vec::new();
         for col in new_fields_data.columns() {
-            collect_list_take_columns(col.as_ref(), &mut list_cols);
+            collect_list_take_columns(col.as_ref(), new_fields_data.num_rows(), 1, &mut list_cols);
         }
 
         let mut chunks = VecDeque::new();
-        let mut list_acc = vec![(0u64, 0u64, 0u64); list_cols.len()];
+        let mut list_buf_acc: Vec<Vec<u64>> = list_cols
+            .iter()
+            .map(|c| vec![0u64; c.buffers.len()])
+            .collect();
+        let mut scratch_buf: Vec<u64> = Vec::new();
         let mut start = 0usize;
         while start < all_indices.len() {
             let mut end = start;
             let mut sum_flat_bytes = 0u64;
-            list_acc.fill((0, 0, 0));
+            for acc in &mut list_buf_acc {
+                acc.fill(0);
+            }
             let mut chunk_est = base_bytes;
             while end < all_indices.len() {
                 let u = all_indices[end] as usize;
@@ -626,13 +835,16 @@ impl RowStreamRead {
                 let next_len = (end - start + 1) as u64;
                 let null_bytes = nullable_cols.saturating_mul(next_len.div_ceil(8));
                 let mut list_bytes = 0u64;
-                for (col, &(elems, fixed, var)) in list_cols.iter().zip(list_acc.iter()) {
-                    let next_elems = elems.saturating_add(col.row_elems[u]);
-                    let next_fixed = fixed.saturating_add(col.row_fixed_bytes[u]);
-                    let next_var = var.saturating_add(col.row_var_bytes[u]);
-                    list_bytes = list_bytes.saturating_add(
-                        col.chunk_capacity_bytes(next_len, next_elems, next_fixed, next_var),
+                for (col, acc) in list_cols.iter().zip(list_buf_acc.iter()) {
+                    scratch_buf.clear();
+                    scratch_buf.extend(
+                        col.buffers
+                            .iter()
+                            .zip(acc.iter())
+                            .map(|(b, &prev)| prev.saturating_add(b.row_amount[u])),
                     );
+                    list_bytes =
+                        list_bytes.saturating_add(col.chunk_capacity_bytes(next_len, &scratch_buf));
                 }
                 let next_total = base_bytes
                     .saturating_add(sum_flat_bytes)
@@ -643,10 +855,10 @@ impl RowStreamRead {
                     break;
                 }
                 sum_flat_bytes = sum_flat_bytes.saturating_add(row_flat_bytes);
-                for (col, acc) in list_cols.iter().zip(list_acc.iter_mut()) {
-                    acc.0 = acc.0.saturating_add(col.row_elems[u]);
-                    acc.1 = acc.1.saturating_add(col.row_fixed_bytes[u]);
-                    acc.2 = acc.2.saturating_add(col.row_var_bytes[u]);
+                for (col, acc) in list_cols.iter().zip(list_buf_acc.iter_mut()) {
+                    for (b, prev) in col.buffers.iter().zip(acc.iter_mut()) {
+                        *prev = prev.saturating_add(b.row_amount[u]);
+                    }
                 }
                 chunk_est = next_total;
                 end += 1;
