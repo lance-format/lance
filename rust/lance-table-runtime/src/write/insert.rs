@@ -14,7 +14,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::{SendableRecordBatchStream, StreamingWriteSource};
 use lance_table::feature_flags::can_write_dataset;
-use lance_table::format::Fragment;
+use lance_table::format::{ColumnGroupPlacement, Fragment};
 use lance_table::io::commit::{CommitHandler, commit_handler_from_url_and_store};
 use lance_table::transaction::{Operation, Transaction, TransactionBuilder};
 use object_store::path::Path;
@@ -34,7 +34,8 @@ use super::{
     WriteStats,
 };
 use super::{
-    cleanup_data_fragments, validate_and_resolve_target_bases_with_primary, write_fragments,
+    cleanup_data_fragments, resolve_column_group_bases,
+    validate_and_resolve_target_bases_with_primary, write_fragments,
 };
 
 /// Insert or create a new dataset.
@@ -389,6 +390,14 @@ impl<'a> InsertBuilder<'a> {
         } else {
             Some(BlobPayloadInventory::default())
         };
+        let mut cleanup_bases = target_base_info.clone().unwrap_or_default();
+        if !staged
+            && let Some(table) = context.dest.table()
+            && let Some(placement) = ColumnGroupPlacement::from_manifest(&table.manifest)?
+        {
+            resolve_column_group_bases(table, &placement, &mut cleanup_bases).await?;
+        }
+        let cleanup_bases = (!cleanup_bases.is_empty()).then_some(cleanup_bases);
         let (written_fragments, written_schema) = Box::pin(write_fragments(
             context.storage_version,
             context.dest.table(),
@@ -411,7 +420,7 @@ impl<'a> InsertBuilder<'a> {
 
         let transaction = Self::build_transaction(written_schema, written_fragments, &context)?;
 
-        context.target_bases = target_base_info;
+        context.target_bases = cleanup_bases;
         context.created_blob_payloads = created_blob_payloads;
 
         Ok((transaction, context))

@@ -29,7 +29,9 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use super::{CompactionHooks, CompactionIndexSegment, RewriteResult, repack};
+use super::{
+    CompactionHooks, CompactionIndexSegment, RewriteResult, repack, validate_automatic_repacks,
+};
 use crate::commit::index::{index_usability, open_v0_frag_reuse_index};
 use crate::commit::load_all_indices;
 use crate::frag_reuse::validate_stable_row_id_recording_format;
@@ -299,6 +301,8 @@ pub struct CompactionOptions {
     /// file could go, one is kept if a merge can leave it, the largest if
     /// possible. Repack tasks come after every rewrite task, so the
     /// `max_source_*` budgets reach them only once the rewrites fit.
+    /// With active column group placement, planning returns `NotSupported`
+    /// if the tasks selected by the source budget include a column repack.
     ///
     /// Defaults to `None`. When set, must be at least 1. A
     /// [`CompactionScope::RepackColumns`] run needs either this limit or
@@ -1747,6 +1751,9 @@ impl DefaultCompactionPlanner {
 
         let (tasks, source_budget) =
             limit_tasks_to_source_budget(&self.options, dataset.schema(), all_tasks)?;
+
+        // Repacks excluded by the budget cannot affect this run's placement.
+        validate_automatic_repacks(&dataset.manifest, tasks.iter().map(|task| &task.kind))?;
 
         // A repack keeps every row where it is, so it neither records moves
         // nor remaps an index: only a plan that rewrites fragments is checked.

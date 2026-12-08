@@ -8,7 +8,8 @@ use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
-    IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
+    COLUMN_GROUPS_PLACEMENT_KEY, ColumnGroupPlacement, IndexMetadata, Manifest,
+    ManifestBuildConfig, operation_may_change_schema, pb,
 };
 use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
 use lance_table::transaction::{Operation, Transaction, validate_operation};
@@ -238,7 +239,21 @@ pub async fn commit_new_dataset_with_publication(
             // Deep clone: build a manifest that references local files (no external bases)
             let mut new_manifest = source_manifest.clone();
             if !source_manifest.has_managed_blobs() {
+                let placement = ColumnGroupPlacement::from_manifest(&source_manifest)?;
                 new_manifest.base_paths.clear();
+                if let Some(mut placement) = placement
+                    && placement.groups.iter().any(|group| group.base_id.is_some())
+                {
+                    // Keep the column split, but place each group on the clone's local base.
+                    for group in &mut placement.groups {
+                        group.base_id = None;
+                    }
+                    let metadata =
+                        ColumnGroupPlacement::prepare_metadata(&new_manifest, placement.groups)?;
+                    new_manifest
+                        .table_metadata
+                        .insert(COLUMN_GROUPS_PLACEMENT_KEY.to_string(), metadata);
+                }
             }
             new_manifest.branch = None;
             new_manifest.tag = None;

@@ -9,9 +9,7 @@ use std::sync::atomic::AtomicUsize;
 use arrow_array::RecordBatch;
 use arrow_schema::Schema as ArrowSchema;
 use futures::{StreamExt, TryStreamExt};
-use lance_core::utils::tracing::{
-    AUDIT_MODE_CREATE, AUDIT_MODE_DELETE, AUDIT_TYPE_DATA, TRACE_FILE_AUDIT,
-};
+use lance_core::utils::tracing::{AUDIT_MODE_DELETE, AUDIT_TYPE_DATA, TRACE_FILE_AUDIT};
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
@@ -19,11 +17,12 @@ use lance_io::stream::SendableRecordBatchStream;
 use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
-use lance_table::format::Fragment;
+use lance_table::format::{ColumnGroupPlacement, Fragment};
 use object_store::path::Path;
 use tracing::info;
 
 use super::bases::blob_v2_external_base_resolver;
+use super::column_groups::{ColumnWriteGroups, FragmentWriter};
 use super::dictionary_budget::DictionaryValueBudget;
 use super::file::{GenericWriter, WriterOptions, open_writer};
 use super::schema::{
@@ -110,6 +109,7 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     preassigned_data_file_name: Option<Arc<String>>,
     created_blob_payloads: Option<BlobPayloadInventory>,
     mut dictionary_budget: Option<DictionaryValueBudget>,
+    mut column_groups: Option<ColumnWriteGroups>,
 ) -> Result<Vec<Fragment>>
 where
     OpenWriter: Fn(Arc<ObjectStore>, Schema, Path, WriterOptions) -> OpenWriterFuture + Send + Sync,
@@ -123,7 +123,10 @@ where
         created_blob_payloads,
         ..WriterOptions::from_params(&params, external_base_resolver)
     };
-    let cleanup_bases = target_bases_info.clone();
+    let cleanup_bases = column_groups
+        .as_ref()
+        .map(|groups| groups.registered_bases().to_vec())
+        .or_else(|| target_bases_info.clone());
     let writer_generator = WriterGenerator::new(
         object_store.clone(),
         base_dir,
@@ -132,7 +135,7 @@ where
         target_bases_info,
         options,
     );
-    let mut writer: Option<Box<dyn GenericWriter>> = None;
+    let mut writer: Option<FragmentWriter> = None;
     let mut num_rows_in_current_file = 0;
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut bytes_completed: u64 = 0;
@@ -208,7 +211,15 @@ where
                         .collect::<Result<Vec<_>>>()?;
 
                     if writer.is_none() {
-                        let (new_writer, new_fragment) = writer_generator.new_writer().await?;
+                        let (new_writer, new_fragment) = if let Some(groups) = column_groups.as_mut() {
+                            (
+                                writer_generator.open_column_groups(groups).await?,
+                                Fragment::new(0),
+                            )
+                        } else {
+                            let (writer, fragment) = writer_generator.new_writer().await?;
+                            (FragmentWriter::Single(writer), fragment)
+                        };
                         params.progress.begin(&new_fragment).await?;
                         writer = Some(new_writer);
                         fragments.push(new_fragment);
@@ -235,21 +246,9 @@ where
                         .unwrap_or(8 * 1024 * 1024);
                     let flush_last =
                         reaches_row_limit && input_memory > data_cache_bytes as usize;
-                    if flush_last {
-                        let (last, prefix) = batch_chunk
-                            .split_last()
-                            .ok_or_else(|| Error::internal("empty writer batch chunk"))?;
-                        if !prefix.is_empty() {
-                            active_writer.write(prefix).await?;
-                        }
-                        active_writer.prepare_for_flush();
-                        active_writer.write(std::slice::from_ref(last)).await?;
-                    } else {
-                        active_writer.write(&batch_chunk).await?;
-                    }
-                    for batch in &batch_chunk {
-                        seeds.observe(batch)?;
-                    }
+                    active_writer
+                        .write(&batch_chunk, flush_last, &mut seeds, column_groups.as_mut())
+                        .await?;
                     num_rows_in_current_file += batch_chunk_rows;
                     // The writer owns the values it needs (either borrowed for an
                     // immediate page or detached into the queue).  Do not keep the
@@ -282,10 +281,8 @@ where
                         false
                     };
 
-                    let written_bytes = active_writer.tell().await?;
-                    current_encoded_bytes = written_bytes
-                        .checked_add(active_writer.pending_encoded_bytes(written_bytes))
-                        .ok_or_else(|| Error::internal("Encoded data file size overflows u64"))?;
+                    let (written_bytes, max_file_bytes) = active_writer.file_sizes().await?;
+                    current_encoded_bytes = max_file_bytes;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
                             bytes_written: bytes_completed + written_bytes,
@@ -327,27 +324,25 @@ where
                         }
                     }
 
-                    let mut w = writer.take().ok_or_else(|| {
-                        Error::internal("Writer disappeared before completing a file")
+                    let mut output = writer.take().ok_or_else(|| {
+                        Error::internal("Writer disappeared before completing a fragment")
                     })?;
-                    seeds.flush(w.as_mut()).await?;
-                    let (num_rows, data_file) = w.finish().await?;
-                    info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
+                    let fragment = fragments.last_mut().ok_or_else(|| {
+                        Error::internal("Writer completed files without a pending fragment")
+                    })?;
+                    let num_rows = output
+                        .finish(fragment, &mut seeds, column_groups.as_mut())
+                        .await?;
                     debug_assert_eq!(num_rows as usize, num_rows_in_current_file);
-                    bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
+                    fragment.physical_rows = Some(num_rows as usize);
+                    for file in &fragment.files {
+                        bytes_completed += file.file_size_bytes.get().map_or(0, |size| size.get());
+                        files_written += 1;
+                    }
                     rows_completed += num_rows as u64;
-                    files_written += 1;
-                    let last_fragment = fragments.last_mut().ok_or_else(|| {
-                        Error::internal("Writer completed a file without a pending fragment")
-                    })?;
-                    last_fragment.physical_rows = Some(num_rows as usize);
-                    last_fragment.files.push(data_file);
-                    // Notify after pushing the data file so it's tracked for cleanup
-                    // if the callback fails.
-                    let completed_fragment = fragments.last().ok_or_else(|| {
-                        Error::internal("Writer completed a file without a fragment")
-                    })?;
-                    params.progress.complete(completed_fragment).await?;
+                    // Track the files before notifying the progress hook so a
+                    // callback error cleans up the entire completed fragment.
+                    params.progress.complete(fragment).await?;
                     if let Some(cb) = &params.write_progress {
                         cb.call(WriteStats {
                             bytes_written: bytes_completed,
@@ -387,10 +382,34 @@ where
         return Err(e);
     }
 
-    // Complete the final writer
-    if let Some(mut writer) = writer.take() {
-        if let Err(e) = seeds.flush(writer.as_mut()).await {
-            drop(writer);
+    // Complete the final partial fragment with the same cleanup guarantees.
+    if let Some(mut output) = writer.take() {
+        let result: Result<()> = async {
+            let fragment = fragments.last_mut().ok_or_else(|| {
+                Error::internal("Writer completed files without a pending fragment")
+            })?;
+            let num_rows = output
+                .finish(fragment, &mut seeds, column_groups.as_mut())
+                .await?;
+            fragment.physical_rows = Some(num_rows as usize);
+            for file in &fragment.files {
+                bytes_completed += file.file_size_bytes.get().map_or(0, |size| size.get());
+                files_written += 1;
+            }
+            rows_completed += num_rows as u64;
+            params.progress.complete(fragment).await?;
+            if let Some(cb) = &params.write_progress {
+                cb.call(WriteStats {
+                    bytes_written: bytes_completed,
+                    rows_written: rows_completed,
+                    files_written,
+                });
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(err) = result {
+            drop(output);
             cleanup_data_fragments(
                 &object_store,
                 base_dir,
@@ -398,48 +417,7 @@ where
                 &fragments,
             )
             .await;
-            return Err(e);
-        }
-        match writer.finish().await {
-            Ok((num_rows, data_file)) => {
-                info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_CREATE, r#type=AUDIT_TYPE_DATA, path = &data_file.path);
-                bytes_completed += data_file.file_size_bytes.get().map_or(0, |s| s.get());
-                rows_completed += num_rows as u64;
-                files_written += 1;
-                let last_fragment = fragments.last_mut().unwrap();
-                last_fragment.physical_rows = Some(num_rows as usize);
-                last_fragment.files.push(data_file);
-                // Notify after pushing the data file so it's tracked for cleanup
-                // if the callback fails.
-                if let Err(e) = params.progress.complete(last_fragment).await {
-                    cleanup_data_fragments(
-                        &object_store,
-                        base_dir,
-                        cleanup_bases.as_deref(),
-                        &fragments,
-                    )
-                    .await;
-                    return Err(e);
-                }
-                if let Some(cb) = &params.write_progress {
-                    cb.call(WriteStats {
-                        bytes_written: bytes_completed,
-                        rows_written: rows_completed,
-                        files_written,
-                    });
-                }
-            }
-            Err(e) => {
-                drop(writer);
-                cleanup_data_fragments(
-                    &object_store,
-                    base_dir,
-                    cleanup_bases.as_deref(),
-                    &fragments,
-                )
-                .await;
-                return Err(e);
-            }
+            return Err(err);
         }
     }
 
@@ -592,24 +570,59 @@ where
         // Use temporary ID 0; will assign ID later.
         let fragment = Fragment::new(0);
 
-        let writer = if let Some(base_info) = self.select_target_base() {
+        let writer = self
+            .open_file(&self.schema, self.select_target_base())
+            .await?;
+        Ok((writer, fragment))
+    }
+
+    async fn open_column_groups(&self, groups: &mut ColumnWriteGroups) -> Result<FragmentWriter> {
+        let default_base = self.select_target_base();
+        let mut writers = Vec::with_capacity(groups.groups.len());
+        for index in 0..groups.groups.len() {
+            let (schema, destination) = {
+                let group = &groups.groups[index];
+                (&group.schema, group.destination)
+            };
+            let base = groups.output_base(destination, default_base)?;
+            if let Some(base) = base
+                && schema
+                    .fields_pre_order()
+                    .any(|field| field.is_blob() || field.is_blob_v2())
+            {
+                return Err(Error::not_supported(format!(
+                    "Column group files with Blob columns cannot be written to base ID {}",
+                    base.base_id,
+                )));
+            }
+            writers.push(self.open_file(schema, base).await?);
+        }
+        Ok(FragmentWriter::ColumnGroups(writers))
+    }
+
+    async fn open_file(
+        &self,
+        schema: &Schema,
+        base: Option<&TargetBaseInfo>,
+    ) -> Result<Box<dyn GenericWriter>> {
+        if let Some(base) = base {
             (self.open_writer)(
-                base_info.object_store.clone(),
-                self.schema.clone(),
-                base_info.base_dir.clone(),
+                base.object_store.clone(),
+                schema.clone(),
+                base.base_dir.clone(),
                 WriterOptions {
-                    add_data_dir: base_info.is_dataset_root,
+                    add_data_dir: base.is_dataset_root,
                     // Primary-storage slots stamp no base id, like a write
                     // without target bases.
-                    base_id: (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id),
+                    base_id: (base.base_id != PRIMARY_BASE_ID).then_some(base.base_id),
                     ..self.options.clone()
                 },
             )
-            .await?
+            .await
         } else {
             (self.open_writer)(
                 self.object_store.clone(),
-                self.schema.clone(),
+                schema.clone(),
                 self.base_dir.clone(),
                 WriterOptions {
                     add_data_dir: true,
@@ -617,10 +630,8 @@ where
                     ..self.options.clone()
                 },
             )
-            .await?
-        };
-
-        Ok((writer, fragment))
+            .await
+        }
     }
 }
 
@@ -726,6 +737,31 @@ pub async fn write_fragments_direct(
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
+    let mut seeds = seeds;
+    let column_groups = if let Some(table) = dataset
+        && let Some(placement) = ColumnGroupPlacement::from_manifest(&table.manifest)?
+    {
+        if version == ConcreteFileVersion::V1
+            || preassigned_data_file_name.is_some()
+            || matches!(params.mode, WriteMode::Overwrite)
+        {
+            return Err(Error::not_supported(
+                "Column group placement requires V2 appends and fragment rewrites without fixed file names",
+            ));
+        }
+        Some(
+            ColumnWriteGroups::try_new(
+                table,
+                placement,
+                schema,
+                target_bases_info.as_deref(),
+                &mut seeds,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
         if let Some(rows) = file_row_counts.iter().find(|rows| **rows == 0) {
             return Err(Error::invalid_input(format!(
@@ -813,6 +849,7 @@ pub async fn write_fragments_direct(
         preassigned_data_file_name,
         created_blob_payloads,
         dictionary_budget,
+        column_groups,
     )
     .await
 }

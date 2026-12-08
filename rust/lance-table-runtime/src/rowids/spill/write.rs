@@ -96,8 +96,8 @@ pub fn inline_row_lineage_max_bytes(dataset: &Table) -> Result<Option<usize>> {
 }
 
 /// Which of a compaction task's sequences leave the manifest as hidden columns
-/// of the data files it writes. Every file the task writes carries the same
-/// columns, so this holds for all of its output fragments.
+/// of the data files it writes. Each output fragment carries the same set of
+/// hidden columns, even when its schema spans multiple files.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RowLineageSpill {
     pub row_ids: bool,

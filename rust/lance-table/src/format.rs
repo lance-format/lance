@@ -5,6 +5,7 @@ use arrow_buffer::ToByteSlice;
 use uuid::Uuid;
 
 pub(crate) mod clustering;
+pub mod column_groups;
 mod encoded_fragments;
 mod fragment;
 mod index;
@@ -22,6 +23,9 @@ pub use crate::rowids::version::{
 pub use clustering::{
     ClusteringDefinition, apply_complete_clustering_definitions,
     refuse_key_fields_that_changed_identity, same_field_identity, validate_clustering,
+};
+pub use column_groups::{
+    COLUMN_GROUPS_PLACEMENT_KEY, ColumnGroupDestination, ColumnGroupPlacement, ColumnGroupSpec,
 };
 pub use fragment::*;
 pub use index::{
