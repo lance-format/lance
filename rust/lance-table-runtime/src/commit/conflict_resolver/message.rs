@@ -52,14 +52,12 @@ pub fn window_conflict_message(
         1 => " 1 other step also conflicts.".to_string(),
         count => format!(" {count} other steps also conflict."),
     };
-    // A named operation has no steps to name.
-    let ours_steps = match ours {
-        Operation::CompositeOperation(ours) => Some(ours),
-        _ => None,
+    let ours = match ours {
+        Operation::CompositeOperation(ours) => steps(ours, &conflict.steps),
+        named => format!("this {}", named.name()),
     };
     format!(
-        "Commit conflict with {theirs} in {}: {}.{others} Retry the operation.",
-        steps(ours_steps, &conflict.steps),
+        "Commit conflict with {theirs} in {ours}: {}.{others} Retry the operation.",
         cause_clause(&conflict.cause, read_schema)
     )
 }
@@ -104,17 +102,17 @@ pub fn replay_conflict_message(
     }
     format!(
         "Commit conflict with concurrent commits ({listed}) in {}: {}. Retry the operation.",
-        steps(Some(ours), step.as_slice()),
+        steps(ours, step.as_slice()),
         reason.trim_end_matches('.')
     )
 }
 
 /// `indices` of `operation`'s steps, the first [`NAMED_STEPS`] named and the
-/// rest counted. With no indices, or no steps to name, the whole operation.
-fn steps(operation: Option<&CompositeOperation>, indices: &[usize]) -> String {
-    let Some(operation) = operation.filter(|_| !indices.is_empty()) else {
+/// rest counted. With no indices, the whole operation.
+fn steps(operation: &CompositeOperation, indices: &[usize]) -> String {
+    if indices.is_empty() {
         return "this operation".to_string();
-    };
+    }
     let named = indices.len().min(NAMED_STEPS);
     let mut listed = indices[..named]
         .iter()

@@ -237,7 +237,7 @@ fn test_a_named_operations_window_conflict_names_the_operation() {
     assert_eq!(
         message,
         "Commit conflict with a concurrent step \"delete duplicates\" (version 7) in this \
-         operation: the deletion file of fragment 12 changed. Retry the operation."
+         Delete: the deletion file of fragment 12 changed. Retry the operation."
     );
 }
 

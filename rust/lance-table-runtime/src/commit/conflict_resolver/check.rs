@@ -109,24 +109,25 @@ impl<'a> TransactionRebase<'a> {
     ///
     /// An action set is checked once, against the change from `since` to
     /// `latest` (see [`Footprint`]). A named operation is checked pair by
-    /// pair, as [`Self::check_txn`] does, except against an action set: when
-    /// what it touches can be stated, that pair is checked against the whole
-    /// window with only the action set's footprint stated. That holds what
-    /// the other commits changed against it too, so it fails safe, at the
-    /// cost of conflicting on a part only a named commit changed.
+    /// pair, as [`Self::check_txn`] does, except that a stated one meets an
+    /// action set over the whole window, holding it to the action set's facts.
+    /// What the other commits changed then conflicts too, which fails safe.
     pub fn check_txns(
         &mut self,
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
+        // On a retry `since` is newer than what this transaction read, but it
+        // was already checked against what came before.
         let pending = Footprint::of(&self.transaction, since);
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
-        let stated = !pending.is_opaque();
         for (index, &(version, transaction)) in committed.iter().enumerate() {
-            if stated && matches!(transaction.operation, Operation::CompositeOperation(_)) {
+            if !pending.is_opaque()
+                && matches!(transaction.operation, Operation::CompositeOperation(_))
+            {
                 self.check_window(&pending, since, latest, committed, |other| other == index)?;
                 self.record_row_changes(transaction, version);
             } else {
@@ -153,9 +154,7 @@ impl<'a> TransactionRebase<'a> {
             return Ok(());
         };
         // Of a committed footprint only what it did is read, which does not
-        // depend on the manifest it read, so `since` stands in for it. A
-        // retry's `since` is newer than what this transaction read, but it
-        // was already checked against what came before.
+        // depend on the manifest it read, so `since` stands in for it.
         let footprints = committed
             .iter()
             .enumerate()
