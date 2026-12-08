@@ -11,8 +11,8 @@
 //! operation whose post-image is the whole schema, as `Merge` and `Project`
 //! carry, is not described yet and fails closed.
 //!
-//! Committed, only the facts are read (see [`Footprint`]), and a named
-//! operation states those the same way an action set does.
+//! Of a committed operation only what it did is read (see [`Footprint`]),
+//! and a named operation states that as an action set does.
 
 use super::{ConfigMap, FieldRef, Footprint, IndexWrite, Part, Ref, field_refs};
 use crate::format::key_existence::KeyExistenceFilter;
@@ -24,7 +24,7 @@ use crate::transaction::action::{AddOverlays, ConfigUpdate};
 use crate::transaction::{Operation, RewriteGroup, RewrittenIndex};
 
 impl Footprint {
-    /// What the named `operation`, which read `read`, reads and writes.
+    /// What the named `operation` reads and writes; see [`Footprint::of`].
     pub(super) fn of_named(operation: &Operation, read: &Manifest) -> Self {
         let mut footprint = Self::default();
         match operation {
@@ -130,10 +130,8 @@ impl Footprint {
                     footprint.add_base(base);
                 }
             }
-            // A restore reinstates an older schema, and with it that schema's
-            // metadata. A concurrent metadata edit it lands over is lost, and
-            // legacy treats that pair as incompatible rather than letting the
-            // restore win, so the restore reads every map it puts back.
+            // A restore puts back an older schema's metadata, and legacy rejects
+            // a concurrent metadata edit rather than lose it.
             Operation::Restore { .. } => {
                 footprint.reset_table();
                 footprint.touch(Part::Map(ConfigMap::TableMetadata));
@@ -239,9 +237,8 @@ impl Footprint {
     }
 
     /// The segments a `CreateIndex` adds and removes. Legacy replaces a
-    /// same-named index rather than adding to it, so each new segment
-    /// replaces the index, bringing what its bitmap names under it, and needs
-    /// the data it was built from there as it read it (see
+    /// same-named index rather than adding to it, so each new segment replaces
+    /// the index and needs the data under its bitmap unchanged (see
     /// [`Part::IndexedFieldData`]).
     fn index_changes(&mut self, new_indices: &[IndexMetadata], removed_indices: &[IndexMetadata]) {
         for index in new_indices {

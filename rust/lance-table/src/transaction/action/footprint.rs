@@ -177,10 +177,8 @@ enum Forbid {
     /// writes: in either order, the moved rows lose the write.
     RelocationFrom(u64),
     /// No index coverage was added over these fragments, whose rows the
-    /// transaction moves while carrying the indices over them along, through
-    /// a remap computed at its read version. Dropping or replacing an index
-    /// without adding coverage is no conflict:
-    /// the remap finds nothing to carry along.
+    /// transaction moves and remaps the indices for as of its read version.
+    /// Dropping an index adds no coverage, so the remap misses nothing.
     IndexOver(HashSet<u64>),
     /// No new fragment carries any of these row ids: one id names one row.
     RowIds(RoaringTreemap),
@@ -439,7 +437,8 @@ pub enum Collision {
 }
 
 impl Footprint {
-    /// What `transaction`, which read `read`, reads and writes.
+    /// What `transaction` reads and writes. `read` is the manifest it read,
+    /// whose field metadata a `Restore` puts back.
     pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
         match &transaction.operation {
             Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
