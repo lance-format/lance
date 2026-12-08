@@ -155,6 +155,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
                 let start = p * 128;
                 let end = start + 128;
 
+                // SAFETY: Serialized via #[serial].
                 unsafe {
                     std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "0");
                 }
@@ -172,6 +173,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
                     .unwrap();
 
                 let _ = store.io_stats_incremental();
+                // SAFETY: Serialized via #[serial].
                 unsafe {
                     std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
                 }
@@ -206,6 +208,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
         }
     }
 
+    // SAFETY: Serialized via #[serial].
     unsafe {
         std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
     }
@@ -217,6 +220,7 @@ async fn test_v21_v22_v23_colocated_single_get_deferred_and_legacy_fallback() {
 #[tokio::test]
 #[serial]
 async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
+    // SAFETY: Serialized via #[serial].
     unsafe {
         std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
         std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
@@ -327,6 +331,7 @@ async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
         let run = |sg: bool| {
             let query = query.clone();
             async move {
+                // SAFETY: Serialized via #[serial].
                 unsafe {
                     std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", if sg { "1" } else { "0" });
                 }
@@ -379,6 +384,7 @@ async fn test_ivf_rq_and_ivf_pq_default_colocation_and_exact_search_parity() {
         );
     }
 
+    // SAFETY: Serialized via #[serial].
     unsafe {
         std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
     }

@@ -19,13 +19,13 @@ use lance_encoding::{EncodingsIo, SubmittedIoRequest};
 
 /// Default maximum gap bytes tolerated when coalescing a partition's aligned
 /// single-page column buffers into one Range GET.
-pub(crate) const SINGLE_GET_MAX_WASTE_BYTES: u64 = 64 * 1024;
+pub(super) const SINGLE_GET_MAX_WASTE_BYTES: u64 = 64 * 1024;
 
 /// Hard upper bound on a single-GET span so skewed partitions still stream in chunks.
-pub(crate) const SINGLE_GET_HARD_MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const SINGLE_GET_HARD_MAX_SPAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Enabled by default; set `LANCE_FILE_SINGLE_GET_RANGE=0` to disable.
-pub(crate) fn single_get_range_enabled() -> bool {
+pub(super) fn single_get_range_enabled() -> bool {
     match std::env::var("LANCE_FILE_SINGLE_GET_RANGE") {
         Ok(value) => !matches!(
             value.trim(),
@@ -40,7 +40,7 @@ pub(crate) fn single_get_range_enabled() -> bool {
 /// non-nested types or single-level `FixedSizeList` of a flat non-nested child).
 /// Nested types such as `Struct`, `List`, `Map`, `Union`, or
 /// `FixedSizeList<Struct, N>` return `false` and fall back to the normal reader.
-pub(crate) fn is_supported_single_get_schema(
+pub(super) fn is_supported_single_get_schema(
     projected_schema: &Schema,
     column_indices: &[u32],
 ) -> bool {
@@ -74,7 +74,7 @@ struct IndexedColumnPages {
 /// reads. Built once when a projection plan is created and reused across all
 /// reads against that plan.
 #[derive(Debug)]
-pub(crate) struct SingleGetIndex {
+pub(super) struct SingleGetIndex {
     file_num_rows: u64,
     columns: Vec<IndexedColumnPages>,
 }
@@ -84,7 +84,7 @@ impl SingleGetIndex {
     /// offsets for each projected column. Returns `None` if the projection or
     /// any projected column is ineligible (nested schema, column-wide buffers,
     /// `BlobLayout` pages, or `sum(page.num_rows) != file_num_rows`).
-    pub(crate) fn try_build(
+    pub(super) fn try_build(
         projected_schema: &Schema,
         column_infos: &[Arc<ColumnInfo>],
         column_indices: &[u32],
@@ -153,7 +153,7 @@ impl SingleGetIndex {
     /// Page lookup performs one binary search per column (`O(cols * log(pages))`),
     /// followed by sorting the `B` non-empty buffer ranges from those matched
     /// pages (`O(B log B)`).
-    pub(crate) fn plan_span(
+    pub(super) fn plan_span(
         &self,
         row_range: Range<u64>,
         max_span_bytes: u64,
@@ -227,13 +227,13 @@ impl SingleGetIndex {
 /// repetition indexes stored in `LanceCache`) never pin the full multi-column
 /// single-GET allocation.
 #[derive(Debug)]
-pub(crate) struct SliceEncodingsIo {
+pub(super) struct SliceEncodingsIo {
     base_offset: u64,
     data: Bytes,
 }
 
 impl SliceEncodingsIo {
-    pub(crate) fn new(base_offset: u64, data: Bytes) -> Self {
+    pub(super) fn new(base_offset: u64, data: Bytes) -> Self {
         Self { base_offset, data }
     }
 
@@ -571,6 +571,7 @@ mod tests {
         let col_indices: Vec<u32> = (0..meta.column_metadatas.len() as u32).collect();
         assert!(!is_supported_single_get_schema(&lance_schema, &col_indices));
 
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
         }
@@ -584,6 +585,7 @@ mod tests {
             .await
             .unwrap();
         let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
         }
@@ -678,6 +680,7 @@ mod tests {
         file_cache.clear().await;
         assert_eq!(file_cache.size().await, 0);
 
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
         }
@@ -696,6 +699,7 @@ mod tests {
             assert_eq!(got, p0);
             // Drop `batches` and `stream` at end of scope.
         }
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
         }
@@ -795,6 +799,7 @@ mod tests {
         .await
         .unwrap();
 
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::set_var("LANCE_FILE_SINGLE_GET_RANGE", "1");
         }
@@ -904,6 +909,7 @@ mod tests {
             arrow_select::concat::concat_batches(&arrow_schema, &v20_batches).unwrap(),
             p0
         );
+        // SAFETY: Serialized via ENV_LOCK in this test module.
         unsafe {
             std::env::remove_var("LANCE_FILE_SINGLE_GET_RANGE");
         }

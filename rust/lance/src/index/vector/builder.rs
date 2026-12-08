@@ -1550,7 +1550,7 @@ struct MergeTarget<'a> {
 /// colocation on `IVF_PQ` and `IVF_RQ` indexes.
 const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
 
-pub(crate) fn should_colocate_partition_pages(
+fn should_colocate_partition_pages(
     index_type: &str,
     num_partitions: usize,
     num_storage_cols: usize,
@@ -2407,6 +2407,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn test_should_colocate_partition_pages_scope_and_cap() {
+        // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
         }
@@ -2423,6 +2424,7 @@ mod tests {
         assert!(!should_colocate_partition_pages("IVF_FLAT", 128, 2));
 
         // Env override = 1 forces IVF_PQ/IVF_RQ above cap, but STILL excludes HNSW variants.
+        // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "1");
         }
@@ -2432,11 +2434,13 @@ mod tests {
         assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
 
         // Env override = 0 disables colocation even below cap.
+        // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0");
         }
         assert!(!should_colocate_partition_pages("IVF_RQ", 4096, 8));
         assert!(!should_colocate_partition_pages("IVF_PQ", 4096, 2));
+        // SAFETY: Serialized via #[serial_test::serial].
         unsafe {
             std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
         }
