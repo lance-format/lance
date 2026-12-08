@@ -37,9 +37,10 @@ pub use window::Window;
 
 use super::{Action, CompositeOperation, FieldRef, Ref};
 use crate::format::BasePath;
+use crate::format::Manifest;
 use crate::format::key_existence::KeyExistenceFilter;
 use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
-use crate::transaction::UpdateMap;
+use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -438,6 +439,14 @@ pub enum Collision {
 }
 
 impl Footprint {
+    /// What `transaction`, which read `read`, reads and writes.
+    pub fn of(transaction: &Transaction, read: &Manifest) -> Self {
+        match &transaction.operation {
+            Operation::CompositeOperation(composite_operation) => Self::from(composite_operation),
+            operation => Self::of_named(operation, read),
+        }
+    }
+
     /// Whether what this transaction touches cannot be stated, so it
     /// conflicts with everything.
     pub fn is_opaque(&self) -> bool {
