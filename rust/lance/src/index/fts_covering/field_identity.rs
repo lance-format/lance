@@ -184,7 +184,7 @@ async fn legacy_fields_survived(
                 if op.iter_actions().all(|action| match action {
                     Action::ResetTable(_) => false,
                     Action::DropField(drop) => {
-                        drop.field.committed().is_none_or(|id| !ids.contains(&id))
+                        drop.field().committed().is_none_or(|id| !ids.contains(&id))
                     }
                     _ => true,
                 }) =>
