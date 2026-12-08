@@ -96,6 +96,7 @@ ignore = [
     { id = "RUSTSEC-2026-0542", reason = "no fix: `humantime` 2.4.0 wraps unmaintained `chrono` and has no patched release; lance and object_store 0.13.2 depend on it" },
     { id = "RUSTSEC-2026-0649", reason = "expires 2026-12-10: serde_json 1.0.157 fixes this advisory but reaches the 48-hour dependency age floor on 2026-12-09 03:08:15 UTC; remove with #12087" },
     { id = "RUSTSEC-2026-0650", reason = "expires 2026-12-10: serde_json 1.0.157 fixes this advisory but reaches the 48-hour dependency age floor on 2026-12-09 03:08:15 UTC; remove with #12087" },
+    { id = "RUSTSEC-2026-0659", reason = "expires 2026-12-10: serde_json 1.0.157 fixes this advisory but reaches the 48-hour dependency age floor on 2026-12-09 03:08:15 UTC; remove with #12087" },
 ]
 # Fail when an ignored advisory no longer matches any crate, so an ignore is
 # removed along with the upgrade that fixed it.
