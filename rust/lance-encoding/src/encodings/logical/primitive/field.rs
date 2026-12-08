@@ -1952,6 +1952,20 @@ fn fixed_width_decoded_bytes(
     bytes.checked_add(validity).map(Some).ok_or_else(overflow)
 }
 
+/// Allow for Arrow's 64-byte allocation granularity for each materialized bitmap.
+fn fixed_width_bitmap_padding(data_type: &DataType, is_nullable: bool) -> Result<u64> {
+    if data_type == &DataType::Null {
+        return Ok(0);
+    }
+    let padding = 64 * (u64::from(is_nullable) + u64::from(data_type == &DataType::Boolean));
+    let DataType::FixedSizeList(child, _) = data_type else {
+        return Ok(padding);
+    };
+    fixed_width_bitmap_padding(child.data_type(), is_nullable || child.is_nullable())?
+        .checked_add(padding)
+        .ok_or_else(|| Error::not_supported("Fixed-width bitmap padding overflowed u64"))
+}
+
 fn has_view_type(data_type: &DataType) -> bool {
     match data_type {
         DataType::Utf8View | DataType::BinaryView => true,
@@ -2192,20 +2206,24 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         if num_rows == 0 {
             return Ok(estimate);
         }
-        if has_view_type(self.field.data_type())
-            || matches!(
-                self.field.data_type(),
-                DataType::FixedSizeList(..) | DataType::Struct(..) | DataType::Dictionary(..)
-            )
+        let data_type = self.field.data_type();
+        let is_fixed_size_list = matches!(data_type, DataType::FixedSizeList(..));
+        let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
+        if has_view_type(data_type)
+            || matches!(data_type, DataType::Struct(..) | DataType::Dictionary(..))
+            || (is_fixed_size_list
+                && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none())
         {
             return Err(Error::not_supported(format!(
-                "Repeated byte planning is unavailable for {:?}",
-                self.field.data_type()
+                "Repeated byte planning is unavailable for {data_type:?}"
             )));
         }
-        let bits_per_value = match self.field.data_type() {
+        let bits_per_value = match data_type {
             DataType::Boolean => Some(1),
             DataType::Null => Some(0),
+            // The page supplies stored allocations and a bound on FSL slots.
+            // Account for all child values and validity below using that bound.
+            DataType::FixedSizeList(..) => Some(0),
             data_type => data_type
                 .byte_width_opt()
                 .map(|width| {
@@ -2226,6 +2244,11 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if take != 0 && is_fixed_size_list && page.dictionary_len().is_some() {
+                return Err(Error::not_supported(format!(
+                    "Repeated dictionary byte planning is unavailable for {data_type:?} on page {page_num}"
+                )));
+            }
             let page = page.decoded_repeated_bytes(take, bits_per_value)?;
             estimate.bytes = estimate
                 .bytes
@@ -2243,14 +2266,31 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 num_rows - remaining,
             )));
         }
-        if self.field.data_type() != &DataType::Null
-            && (self.field.is_nullable() || self.has_nullable_ancestor)
-        {
-            estimate.bytes = estimate
-                .bytes
-                .checked_add(estimate.max_items.div_ceil(8))
-                .ok_or_else(|| Error::not_supported("Repeated field validity overflowed u64"))?;
-        }
+        let materialized_bytes = if is_fixed_size_list {
+            // Structural levels count FSL slots, including null placeholders,
+            // rather than scalar children. Keep max_items in that coordinate
+            // system for enclosing lists and scale only the materialized buffers.
+            let bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
+                .ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Repeated materialized buffers are unavailable for {data_type:?}"
+                    ))
+                })?;
+            // Each child bitmap can retain a separate 64-byte allocation even
+            // for a tiny selection. The page's 8-byte stored-buffer alignment
+            // does not cover this repeated allocation slack.
+            bytes
+                .checked_add(fixed_width_bitmap_padding(data_type, is_nullable)?)
+                .ok_or_else(|| Error::not_supported("Repeated FSL buffers overflowed u64"))?
+        } else if data_type != &DataType::Null && is_nullable {
+            estimate.max_items.div_ceil(8)
+        } else {
+            0
+        };
+        estimate.bytes = estimate
+            .bytes
+            .checked_add(materialized_bytes)
+            .ok_or_else(|| Error::not_supported("Repeated field buffers overflowed u64"))?;
         Ok(estimate)
     }
 
@@ -2297,9 +2337,9 @@ mod tests {
     use crate::compression::VariableWidthOffsets;
     use crate::data::{BlockInfo, DataBlock, DictionaryDataBlock, FixedWidthDataBlock};
     use crate::decoder::{
-        DecodePageTask, DecodedPage, FilterExpression, RequestBatch, SchedulerContext,
-        StructuralDecodeArrayTask, StructuralFieldDecoder, StructuralFieldScheduler,
-        VariablePageDecodePlan,
+        DecodePageTask, DecodedPage, FilterExpression, RepeatedSizeEstimate, RequestBatch,
+        SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
+        StructuralFieldScheduler, StructuralPageDecoder, VariablePageDecodePlan,
     };
     use crate::encodings::logical::primitive::fullzip_decode::tests::{
         variable_bridge_raw_task, variable_bridge_test_page,
@@ -3133,6 +3173,217 @@ mod tests {
         assert!(err.to_string().contains(&format!(
             "Repeated byte planning is unavailable for {data_type}"
         )));
+    }
+
+    #[derive(Debug)]
+    struct RepeatedEstimatePage {
+        estimate: RepeatedSizeEstimate,
+        dictionary_len: Option<u64>,
+    }
+
+    impl StructuralPageDecoder for RepeatedEstimatePage {
+        fn num_rows(&self) -> u64 {
+            2
+        }
+
+        fn dictionary_len(&self) -> Option<u64> {
+            self.dictionary_len
+        }
+
+        fn drain(&mut self, _: u64) -> Result<Box<dyn DecodePageTask>> {
+            Err(Error::not_supported("mock drain unused"))
+        }
+
+        fn decoded_repeated_bytes(
+            &self,
+            num_rows: u64,
+            bits_per_value: Option<u64>,
+        ) -> Result<RepeatedSizeEstimate> {
+            assert!(num_rows <= self.num_rows());
+            assert_eq!(bits_per_value, Some(0));
+            Ok(self.estimate)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::integer(DataType::Int32)]
+    fn test_decoded_repeated_bytes_fsl_item_count(
+        #[case] leaf_type: DataType,
+        #[values(false, true)] has_nullable_ancestor: bool,
+    ) {
+        let data_type = DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::FixedSizeList(Arc::new(ArrowField::new("value", leaf_type, false)), 3),
+                false,
+            )),
+            5,
+        );
+        let field = Arc::new(ArrowField::new(
+            "items",
+            data_type.clone(),
+            !has_nullable_ancestor,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true)
+            .with_nullable_ancestor(has_nullable_ancestor);
+        for _ in 0..2 {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 32,
+                        max_items: 7,
+                    },
+                    dictionary_len: None,
+                }));
+        }
+        let array = arrow_array::new_null_array(&data_type, 14);
+        let estimate = decoder.decoded_repeated_bytes(4).unwrap();
+        assert_eq!(estimate.max_items, 14);
+        assert!(estimate.bytes >= 64 + array.get_buffer_memory_size() as u64);
+        assert_eq!(decoder.decoded_repeated_bytes(4).unwrap(), estimate);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(5).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("queued pages cover only 4 of 5"));
+    }
+
+    #[rstest::rstest]
+    #[case::child_count(DataType::Boolean, 3, 1, 0, u64::MAX, 1)]
+    #[case::dimension_product(DataType::Boolean, i32::MAX, 3, 0, 2, 1)]
+    #[case::value_bytes(DataType::Int32, 1, 1, 0, u64::MAX, 1)]
+    #[case::bitmap_sum(DataType::Null, 1, 8, 0, u64::MAX, 1)]
+    #[case::field_bytes(DataType::Boolean, 1, 1, u64::MAX, 1, 1)]
+    #[case::page_bytes(DataType::Boolean, 1, 1, u64::MAX, 0, 2)]
+    #[case::item_count(DataType::Boolean, 1, 1, 0, u64::MAX, 2)]
+    fn test_decoded_repeated_bytes_fsl_overflow(
+        #[case] leaf_type: DataType,
+        #[case] dimension: i32,
+        #[case] depth: usize,
+        #[case] bytes: u64,
+        #[case] max_items: u64,
+        #[case] num_pages: u64,
+    ) {
+        let mut data_type = leaf_type;
+        for _ in 0..depth {
+            data_type = DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", data_type, true)),
+                dimension,
+            );
+        }
+        let field = Arc::new(ArrowField::new("items", data_type, true));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for _ in 0..num_pages {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate { bytes, max_items },
+                    dictionary_len: None,
+                }));
+        }
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(2 * num_pages).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("overflowed u64"));
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::negative(-1)]
+    fn test_decoded_repeated_bytes_fsl_invalid_dimension(#[case] dimension: i32) {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Boolean, true)),
+                dimension,
+            ),
+            true,
+        ));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains(&format!("dimension must be positive, got {dimension}"))
+        );
+    }
+
+    #[test]
+    fn test_decoded_repeated_bytes_fsl_dictionary_page_unsupported() {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3),
+            false,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for dictionary_len in [None, Some(1)] {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 8,
+                        max_items: 4,
+                    },
+                    dictionary_len,
+                }));
+        }
+        // Only selected pages affect whether an estimate is available.
+        let first = decoder.decoded_repeated_bytes(2).unwrap();
+        assert_eq!(
+            first,
+            RepeatedSizeEstimate {
+                bytes: 56,
+                max_items: 4
+            }
+        );
+        let err = decoder.decoded_repeated_bytes(3).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Repeated dictionary byte planning")
+        );
+        assert!(err.to_string().contains("on page 1"));
+        assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)))]
+    #[case::list(DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))))]
+    fn test_decoded_repeated_bytes_fsl_unsupported(
+        #[case] leaf_type: DataType,
+        #[values(1, 2)] depth: usize,
+    ) {
+        let mut data_type = leaf_type;
+        for _ in 0..depth {
+            data_type =
+                DataType::FixedSizeList(Arc::new(ArrowField::new("item", data_type, true)), 3);
+        }
+        let field = Arc::new(ArrowField::new("items", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+        assert!(err.to_string().contains(&format!("{data_type:?}")));
     }
 
     #[rstest::rstest]

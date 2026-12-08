@@ -4804,6 +4804,8 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// retain the chunk containing its unselected neighbors.
     /// `bits_per_value` supplies the fixed-width output size from the schema,
     /// including one bit for Boolean; variable-width fields pass `None`.
+    /// A fixed-size-list field passes zero and bounds its materialized buffers
+    /// separately using `max_items`, including child validity and null slots.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
