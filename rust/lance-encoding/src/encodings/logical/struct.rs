@@ -1472,6 +1472,10 @@ mod tests {
         let nulls = field
             .is_nullable()
             .then(|| NullBuffer::from_iter((0..rows).map(|i| i % 11 != 0)));
+        let has_dictionary = field
+            .metadata()
+            .get(DICT_DIVISOR_META_KEY)
+            .is_some_and(|value| value == "1");
         match field.data_type() {
             DataType::List(child) | DataType::LargeList(child) => {
                 let mut offsets = vec![0_i64];
@@ -1518,7 +1522,7 @@ mod tests {
                 fields.clone(),
                 fields
                     .iter()
-                    .map(|field| list_estimate_array(field, rows, false))
+                    .map(|field| list_estimate_array(field, rows, has_long_row))
                     .collect(),
                 nulls,
             )),
@@ -1527,6 +1531,13 @@ mod tests {
                     (!field.is_nullable() || i % 7 != 0).then_some(i as i32)
                 })))
             }
+            DataType::Int64 | DataType::Decimal128(_, _) => arrow_cast::cast(
+                &Int64Array::from_iter((0..rows).map(|i| {
+                    (!field.is_nullable() || i % 7 != 0).then_some((i % 4) as i64 * 1_000_003)
+                })),
+                field.data_type(),
+            )
+            .unwrap(),
             DataType::Boolean => {
                 Arc::new(BooleanArray::from_iter((0..rows).map(|i| {
                     (!field.is_nullable() || i % 7 != 0).then_some(i % 3 == 0)
@@ -1535,8 +1546,17 @@ mod tests {
             DataType::Null => arrow_array::new_null_array(&DataType::Null, rows),
             data_type => arrow_cast::cast(
                 &StringArray::from_iter((0..rows).map(|i| {
-                    (!field.is_nullable() || i % 7 != 0)
-                        .then(|| format!("{i:08x}").repeat(i % 4 + 1))
+                    (!field.is_nullable() || i % 7 != 0).then(|| {
+                        if has_dictionary {
+                            if i == 17 {
+                                "z".repeat(4097)
+                            } else {
+                                "x".repeat([0, 9, 31, 127][i % 4])
+                            }
+                        } else {
+                            format!("{i:08x}").repeat(i % 4 + 1)
+                        }
+                    })
                 })),
                 data_type,
             )
@@ -1545,8 +1565,13 @@ mod tests {
     }
 
     enum NestedEstimateCase {
-        List { has_continuations: bool },
-        FixedSizeList { has_page_estimates: bool },
+        List {
+            has_continuations: bool,
+            has_dictionary: bool,
+        },
+        FixedSizeList {
+            has_page_estimates: bool,
+        },
     }
 
     async fn check_nested_estimates(
@@ -1560,7 +1585,15 @@ mod tests {
         let has_continuations = matches!(
             case,
             NestedEstimateCase::List {
-                has_continuations: true
+                has_continuations: true,
+                ..
+            }
+        );
+        let has_dictionary = matches!(
+            case,
+            NestedEstimateCase::List {
+                has_dictionary: true,
+                ..
             }
         );
         let has_page_estimates = match case {
@@ -1591,7 +1624,7 @@ mod tests {
                 let compression = match &page.encoding {
                     PageEncoding::Structural(page) => match page.layout.as_ref().unwrap() {
                         metadata::page_layout::Layout::MiniBlockLayout(page) => {
-                            assert!(page.dictionary.is_none());
+                            assert_eq!(page.dictionary.is_some(), has_dictionary);
                             page.value_compression.as_ref().unwrap()
                         }
                         other => panic!("expected MiniBlock layout: {other:?}"),
@@ -1599,7 +1632,7 @@ mod tests {
                     PageEncoding::Planar(page) => {
                         match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
                             pb23::value_plane::Codec::Chunked(page) => {
-                                assert!(page.dictionary.is_none());
+                                assert_eq!(page.dictionary.is_some(), has_dictionary);
                                 page.compression.as_ref().unwrap()
                             }
                             other => panic!("expected chunked values: {other:?}"),
@@ -1758,6 +1791,143 @@ mod tests {
             &[0..2, 5..10, 14..20, 31..48],
             NestedEstimateCase::List {
                 has_continuations: false,
+                has_dictionary: false,
+            },
+        )
+        .await;
+    }
+
+    enum DictionaryListShape {
+        Ordinary,
+        Nested,
+        StructItems,
+        Continuation,
+        SingleRow,
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(DictionaryListShape::Ordinary)]
+    #[case::nested(DictionaryListShape::Nested)]
+    #[case::struct_items(DictionaryListShape::StructItems)]
+    #[case::continuation(DictionaryListShape::Continuation)]
+    #[case::single_row(DictionaryListShape::SingleRow)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_dictionary(
+        #[case] shape: DictionaryListShape,
+        #[values(
+            DataType::Int64,
+            DataType::Decimal128(20, 0),
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        leaf_type: DataType,
+        #[values(false, true)] is_large_outer: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let depth: usize = if matches!(shape, DictionaryListShape::Ordinary) {
+            1
+        } else {
+            2
+        };
+        let has_struct_items = matches!(shape, DictionaryListShape::StructItems);
+        let has_continuations = matches!(
+            shape,
+            DictionaryListShape::Continuation | DictionaryListShape::SingleRow
+        );
+        let is_single_row = matches!(shape, DictionaryListShape::SingleRow);
+        let mut field = list_estimate_field("value", leaf_type, is_nullable && !has_struct_items);
+        field
+            .metadata_mut()
+            .insert(DICT_DIVISOR_META_KEY.to_string(), "1".to_string());
+        if has_struct_items {
+            field = Field::new("item", DataType::Struct(vec![field].into()), is_nullable);
+        }
+        for level in 0..depth {
+            let child = Arc::new(field);
+            let is_large = is_large_outer ^ !(depth - level - 1).is_multiple_of(2);
+            field = Field::new(
+                "lists",
+                if is_large {
+                    DataType::LargeList(child)
+                } else {
+                    DataType::List(child)
+                },
+                is_nullable,
+            );
+        }
+        // Inherited parent validity also reaches a declared non-nullable list.
+        field = Field::new(
+            "parent",
+            DataType::Struct(vec![field.with_nullable(false)].into()),
+            is_nullable,
+        );
+        let array = list_estimate_array(&field, 128, has_continuations);
+        let (array, ranges) = if is_single_row {
+            (array.slice(7, 1), vec![0..1])
+        } else {
+            (array, vec![0..3, 6..10, 14..20, 31..128])
+        };
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &ranges,
+            NestedEstimateCase::List {
+                has_continuations,
+                has_dictionary: true,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::empty(&[0..1])]
+    #[case::values(&[1..2])]
+    #[case::both(&[0..2])]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_dictionary_empty_inner(
+        #[case] ranges: &[Range<u64>],
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut leaf = list_estimate_field("value", DataType::Utf8, true);
+        leaf.metadata_mut()
+            .insert(DICT_DIVISOR_META_KEY.to_string(), "1".to_string());
+        let mut offsets = vec![0_i64; 1001];
+        offsets.extend(1..=256);
+        let values = StringArray::from_iter((0..256).map(|i| {
+            (i % 7 != 0).then_some(if i % 2 == 0 {
+                "short"
+            } else {
+                "a much longer dictionary entry"
+            })
+        }));
+        let inner = LargeListArray::new(
+            Arc::new(leaf),
+            OffsetBuffer::new(offsets.into()),
+            Arc::new(values),
+            Some(NullBuffer::from_iter(
+                (0..1256).map(|i| i >= 1000 || i % 3 != 0),
+            )),
+        );
+        let outer = ListArray::new(
+            Arc::new(Field::new("items", inner.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0_i32, 1000, 1256].into()),
+            Arc::new(inner),
+            None,
+        );
+        check_nested_estimates(
+            Field::new("lists", outer.data_type().clone(), false),
+            Arc::new(outer),
+            encoding,
+            ranges,
+            NestedEstimateCase::List {
+                has_continuations: false,
+                has_dictionary: true,
             },
         )
         .await;
@@ -1789,6 +1959,7 @@ mod tests {
                 &[0..1],
                 NestedEstimateCase::List {
                     has_continuations: true,
+                    has_dictionary: false,
                 },
             )
             .await;
@@ -1800,6 +1971,7 @@ mod tests {
                 &[0..2, 6..10, 14..20, 31..48],
                 NestedEstimateCase::List {
                     has_continuations: true,
+                    has_dictionary: false,
                 },
             )
             .await;
@@ -1836,6 +2008,7 @@ mod tests {
             &[0..1],
             NestedEstimateCase::List {
                 has_continuations: false,
+                has_dictionary: false,
             },
         )
         .await;
