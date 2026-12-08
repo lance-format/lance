@@ -90,10 +90,11 @@ pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -
         .boxed()
 }
 
-/// Coalesce consecutive small batches (such as single-row constrained
-/// multivector scans) up to `budget` before writing a replay spill so the spill
-/// range table stays bounded by `O(bytes / budget)` rather than `O(rows)`.
-/// Batches already at least `budget / 2` pass through without copying.
+/// Coalesce consecutive small multivector batches (such as single-row
+/// constrained multivector scans) up to `budget` before writing a replay spill
+/// so the spill range table stays bounded by `O(bytes / budget)` rather than
+/// `O(rows)`. Non-multivector (`FixedSizeList`) batches and multivector batches
+/// already at least `budget / 2` pass through without copying.
 pub(super) fn coalesce_raw_input(input: BatchStream, column: &str, budget: usize) -> BatchStream {
     struct CoalescingRawInput {
         input: BatchStream,
@@ -162,6 +163,18 @@ pub(super) fn coalesce_raw_input(input: BatchStream, column: &str, budget: usize
 
         fn push_piece(&mut self, piece: RecordBatch) -> Result<()> {
             if piece.num_rows() == 0 {
+                return Ok(());
+            }
+            if !matches!(
+                get_column_from_batch(&piece, &self.column)?.data_type(),
+                DataType::List(_)
+            ) {
+                if self.has_pending()
+                    && let Some(flushed) = self.flush_pending()?
+                {
+                    self.ready.push_back(flushed);
+                }
+                self.ready.push_back(piece);
                 return Ok(());
             }
             let piece_bytes = raw_batch_logical_bytes(&piece, &self.column)?;

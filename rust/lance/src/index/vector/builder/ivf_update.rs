@@ -3,9 +3,7 @@
 
 //! Resolve final partitions and their row selections before quantization.
 
-use super::input::{
-    RawReplay, RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input,
-};
+use super::input::{RawReplay, RawVectorSource, RecordingInput, bound_raw_input};
 use super::*;
 
 mod join;
@@ -467,26 +465,32 @@ struct FlatVectorReservoir {
     limit: usize,
     bytes: arrow_buffer::MutableBuffer,
     nulls: Option<Vec<bool>>,
+    child_nulls: Option<Vec<bool>>,
 }
 
 impl FlatVectorReservoir {
-    fn try_from_initial(initial: &[ArrayRef], limit: usize) -> Option<Self> {
-        let first = initial.first()?.as_fixed_size_list_opt()?;
+    fn from_initial(initial: &[ArrayRef], limit: usize) -> Result<Self> {
+        let first = initial
+            .first()
+            .and_then(|arr| arr.as_fixed_size_list_opt())
+            .ok_or_else(|| Error::internal("IVF split sample must be a FixedSizeListArray"))?;
         let DataType::FixedSizeList(item_field, dim) = first.data_type() else {
-            return None;
+            return Err(Error::internal(
+                "IVF split sample must have FixedSizeList data type",
+            ));
         };
-        let dim = usize::try_from(*dim).ok()?;
+        let dim = usize::try_from(*dim)
+            .map_err(|_| Error::invalid_input(format!("invalid vector dimension {dim}")))?;
         let value_data_type = first.values().data_type().clone();
-        let elem_width = value_data_type.primitive_width()?;
-        let vector_bytes = dim.checked_mul(elem_width)?;
-        let total_bytes = limit.checked_mul(vector_bytes)?;
-        // Fall back to generic interleave if any child element carries nulls.
-        if initial
-            .iter()
-            .any(|part| part.as_fixed_size_list().values().null_count() > 0)
-        {
-            return None;
-        }
+        let elem_width = value_data_type.primitive_width().ok_or_else(|| {
+            Error::invalid_input(format!("unsupported vector element type {value_data_type}"))
+        })?;
+        let vector_bytes = dim
+            .checked_mul(elem_width)
+            .ok_or_else(|| Error::invalid_input("IVF split sample vector byte width overflow"))?;
+        let total_bytes = limit
+            .checked_mul(vector_bytes)
+            .ok_or_else(|| Error::invalid_input("IVF split sample buffer size overflow"))?;
         let mut reservoir = Self {
             item_field: item_field.clone(),
             value_data_type,
@@ -496,6 +500,7 @@ impl FlatVectorReservoir {
             limit,
             bytes: arrow_buffer::MutableBuffer::from_len_zeroed(total_bytes),
             nulls: None,
+            child_nulls: None,
         };
         let mut slot = 0usize;
         for part in initial {
@@ -506,7 +511,7 @@ impl FlatVectorReservoir {
             }
         }
         debug_assert_eq!(slot, limit);
-        Some(reservoir)
+        Ok(reservoir)
     }
 
     fn copy_vector(&mut self, slot: usize, src: &FixedSizeListArray, src_idx: usize) {
@@ -516,6 +521,9 @@ impl FlatVectorReservoir {
             let nulls = self.nulls.get_or_insert_with(|| vec![true; self.limit]);
             nulls[slot] = false;
             self.bytes.as_slice_mut()[dst_start..dst_end].fill(0);
+            if let Some(child_nulls) = &mut self.child_nulls {
+                child_nulls[slot * self.dim..(slot + 1) * self.dim].fill(true);
+            }
             return;
         }
         if let Some(nulls) = &mut self.nulls {
@@ -528,19 +536,41 @@ impl FlatVectorReservoir {
         let byte_start = elem_start * self.elem_width;
         self.bytes.as_slice_mut()[dst_start..dst_end]
             .copy_from_slice(&src_buf[byte_start..byte_start + self.vector_bytes]);
+        if values.null_count() > 0 {
+            let child_nulls = self
+                .child_nulls
+                .get_or_insert_with(|| vec![true; self.limit * self.dim]);
+            let src_elem_start = src_idx * self.dim;
+            let dst_elem_start = slot * self.dim;
+            for d in 0..self.dim {
+                child_nulls[dst_elem_start + d] = values.is_valid(src_elem_start + d);
+            }
+        } else if let Some(child_nulls) = &mut self.child_nulls {
+            child_nulls[slot * self.dim..(slot + 1) * self.dim].fill(true);
+        }
     }
 
     fn finish(self) -> Result<FixedSizeListArray> {
         let buffer: arrow_buffer::Buffer = self.bytes.into();
-        let values_data = arrow::array::ArrayData::builder(self.value_data_type)
+        let has_child_nulls = self.child_nulls.is_some();
+        let mut values_builder = arrow::array::ArrayData::builder(self.value_data_type)
             .len(self.limit * self.dim)
-            .null_count(0)
-            .add_buffer(buffer)
-            .build()?;
-        let values = arrow_array::make_array(values_data);
+            .add_buffer(buffer);
+        if let Some(child_nulls) = self.child_nulls {
+            values_builder =
+                values_builder.nulls(Some(arrow_buffer::NullBuffer::from(child_nulls)));
+        } else {
+            values_builder = values_builder.null_count(0);
+        }
+        let values = arrow_array::make_array(values_builder.build()?);
         let nulls = self.nulls.map(arrow_buffer::NullBuffer::from);
+        let item_field = if has_child_nulls && !self.item_field.is_nullable() {
+            Arc::new(self.item_field.as_ref().clone().with_nullable(true))
+        } else {
+            self.item_field
+        };
         Ok(FixedSizeListArray::try_new(
-            self.item_field,
+            item_field,
             self.dim as i32,
             values,
             nulls,
@@ -551,7 +581,6 @@ impl FlatVectorReservoir {
 enum ReservoirStorage {
     Initial(Vec<ArrayRef>),
     Flat(FlatVectorReservoir),
-    Generic(FixedSizeListArray),
 }
 
 struct BoundedVectorReservoir {
@@ -603,14 +632,8 @@ impl BoundedVectorReservoir {
             if take_initial > 0 {
                 initial.push(array.slice(0, take_initial));
             }
-            self.storage = match FlatVectorReservoir::try_from_initial(&initial, limit) {
-                Some(flat) => ReservoirStorage::Flat(flat),
-                None => {
-                    let refs = initial.iter().map(|part| part.as_ref()).collect::<Vec<_>>();
-                    let combined = arrow::compute::concat(&refs)?;
-                    ReservoirStorage::Generic(combined.as_fixed_size_list().clone())
-                }
-            };
+            self.storage =
+                ReservoirStorage::Flat(FlatVectorReservoir::from_initial(&initial, limit)?);
             self.seen = limit;
             array.slice(take_initial, array.len() - take_initial)
         } else {
@@ -621,53 +644,16 @@ impl BoundedVectorReservoir {
             return Ok(());
         }
 
-        // If an incoming batch unexpectedly carries child nulls, fall back to Generic.
-        if matches!(self.storage, ReservoirStorage::Flat(_))
-            && tail.as_fixed_size_list().values().null_count() > 0
-        {
-            let ReservoirStorage::Flat(flat) =
-                std::mem::replace(&mut self.storage, ReservoirStorage::Initial(Vec::new()))
-            else {
-                unreachable!()
-            };
-            self.storage = ReservoirStorage::Generic(flat.finish()?);
-        }
-
-        match &mut self.storage {
-            ReservoirStorage::Flat(flat) => {
-                let tail_fsl = tail.as_fixed_size_list();
-                for src_idx in 0..tail_fsl.len() {
-                    self.seen += 1;
-                    let slot = self.rng.random_range(0..self.seen);
-                    if slot < limit {
-                        flat.copy_vector(slot, tail_fsl, src_idx);
-                    }
-                }
+        let ReservoirStorage::Flat(flat) = &mut self.storage else {
+            unreachable!()
+        };
+        let tail_fsl = tail.as_fixed_size_list();
+        for src_idx in 0..tail_fsl.len() {
+            self.seen += 1;
+            let slot = self.rng.random_range(0..self.seen);
+            if slot < limit {
+                flat.copy_vector(slot, tail_fsl, src_idx);
             }
-            ReservoirStorage::Generic(current) => {
-                let mut replacements: HashMap<usize, usize> = HashMap::new();
-                for src_idx in 0..tail.len() {
-                    self.seen += 1;
-                    let slot = self.rng.random_range(0..self.seen);
-                    if slot < limit {
-                        replacements.insert(slot, src_idx);
-                    }
-                }
-                if !replacements.is_empty() {
-                    let indices = (0..limit)
-                        .map(|slot| match replacements.get(&slot) {
-                            Some(&src_idx) => (1, src_idx),
-                            None => (0, slot),
-                        })
-                        .collect::<Vec<_>>();
-                    let updated = arrow_select::interleave::interleave(
-                        &[current as &dyn Array, tail.as_ref()],
-                        &indices,
-                    )?;
-                    *current = updated.as_fixed_size_list().clone();
-                }
-            }
-            ReservoirStorage::Initial(_) => unreachable!(),
         }
         Ok(())
     }
@@ -675,7 +661,6 @@ impl BoundedVectorReservoir {
     fn finish(self) -> Result<Option<FixedSizeListArray>> {
         match self.storage {
             ReservoirStorage::Flat(flat) => Ok(Some(flat.finish()?)),
-            ReservoirStorage::Generic(generic) => Ok(Some(generic)),
             ReservoirStorage::Initial(initial) => {
                 if initial.is_empty() {
                     return Ok(None);
@@ -744,11 +729,7 @@ async fn sample_vectors(
         };
         let ids = ids.iter().collect::<Vec<_>>();
         let old = take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch).await?;
-        let mut old = coalesce_raw_input(
-            bound_raw_input(old.boxed(), column, batch_bytes),
-            column,
-            batch_bytes,
-        );
+        let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
             reservoir.push(utils::get_column_from_batch(&batch, column)?)?;
@@ -1291,6 +1272,79 @@ mod tests {
             }
         }
         assert!(valid_count > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_vector_reservoir_preserves_midstream_child_nulls_in_place() -> Result<()> {
+        // Initialize the reservoir with valid vectors, then push 1,000 single-vector
+        // batches where even indices carry a null in child component 2. The reservoir
+        // must remain strictly in-place (`Flat`) without falling back to full copies
+        // and preserve exact child-element validity.
+        const LIMIT: usize = 16;
+        const DIM: usize = 4;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, true));
+
+        let init_vals: Vec<Option<f32>> = (0..LIMIT * DIM)
+            .map(|i| Some(((i / DIM) as f32) * 10.0 + (i % DIM) as f32))
+            .collect();
+        let init_fsl = FixedSizeListArray::try_new(
+            item_field.clone(),
+            DIM as i32,
+            Arc::new(Float32Array::from(init_vals)),
+            None,
+        )?;
+
+        let mut reservoir = BoundedVectorReservoir::new(Some(LIMIT));
+        reservoir.push(Arc::new(init_fsl))?;
+
+        for i in 0..1_000usize {
+            let base = ((LIMIT + i) as f32) * 10.0;
+            let vals = Float32Array::from(vec![
+                Some(base),
+                Some(base + 1.0),
+                if i.is_multiple_of(2) {
+                    None
+                } else {
+                    Some(base + 2.0)
+                },
+                Some(base + 3.0),
+            ]);
+            let single =
+                FixedSizeListArray::try_new(item_field.clone(), DIM as i32, Arc::new(vals), None)?;
+            reservoir.push(Arc::new(single))?;
+        }
+
+        assert!(matches!(reservoir.storage, ReservoirStorage::Flat(_)));
+        let out = reservoir.finish()?.expect("expected non-empty reservoir");
+        assert_eq!(out.len(), LIMIT);
+
+        let child = out.values().as_primitive::<Float32Type>();
+        let mut saw_child_null = false;
+        let mut saw_valid_after = false;
+        for row in 0..LIMIT {
+            assert!(!out.is_null(row));
+            let base = child.value(row * DIM);
+            assert_eq!(base % 10.0, 0.0);
+            let seq = (base / 10.0) as usize;
+            assert!(child.is_valid(row * DIM));
+            assert!(child.is_valid(row * DIM + 1));
+            assert!(child.is_valid(row * DIM + 3));
+            assert_eq!(child.value(row * DIM + 1), base + 1.0);
+            assert_eq!(child.value(row * DIM + 3), base + 3.0);
+            if seq >= LIMIT && (seq - LIMIT).is_multiple_of(2) {
+                assert!(child.is_null(row * DIM + 2));
+                saw_child_null = true;
+            } else {
+                assert!(child.is_valid(row * DIM + 2));
+                assert_eq!(child.value(row * DIM + 2), base + 2.0);
+                if seq >= LIMIT {
+                    saw_valid_after = true;
+                }
+            }
+        }
+        assert!(saw_child_null, "expected mid-stream child null in sample");
+        assert!(saw_valid_after, "expected valid single-vector replacement");
         Ok(())
     }
 }
