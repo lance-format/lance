@@ -202,6 +202,11 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
             return Ok(None);
         }
+        // Preserve `resolve_row_ids`'s exclusive `next_row_id` upper-bound
+        // short-circuit before touching caches or validating fragments.
+        if row_ids.iter().all(|id| *id >= dataset.manifest.next_row_id) {
+            return Ok(Some(vec![None; row_ids.len()]));
+        }
     } else if row_ids.len() != 1 {
         return Ok(None);
     }
@@ -316,6 +321,7 @@ pub(super) async fn try_resolve_inline_take_row_ids(
         .iter()
         .copied()
         .enumerate()
+        .filter(|(_, id)| *id < dataset.manifest.next_row_id)
         .map(|(position, id)| (id, position))
         .collect();
     if sorted.is_empty() {
@@ -2970,7 +2976,17 @@ mod tests {
         Arc::make_mut(&mut ds.manifest).fragments = Arc::new(vec![f0.clone()]);
         Arc::make_mut(&mut ds.manifest).next_row_id = 500;
 
-        // Unknown base_id must still error even on a span-exterior miss.
+        // Out-of-bounds IDs (>= next_row_id) must short-circuit before fragment
+        // metadata validation, matching `resolve_row_ids`.
+        assert_eq!(
+            super::super::resolve_take_row_ids(&ds, &[500, 501], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![None, None]
+        );
+
+        // Unknown base_id must still error even on an in-bounds span-exterior miss.
         let err = super::super::resolve_take_row_ids(&ds, &[250], true)
             .await
             .unwrap_err();
@@ -3082,6 +3098,25 @@ mod tests {
         );
 
         assert_eq!(
+            super::super::resolve_take_row_ids(&view_a, &[0, 500, 1], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![None, None, Some(RowAddress::new_from_parts(0, 1))]
+        );
+        assert_eq!(
+            super::super::resolve_take_row_ids(&view_b, &[0, 500, 1], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 0)), None, None]
+        );
+
+        // Pre-warming full `RowIdIndex` on both views in the shared session must
+        // keep their `base_paths`-qualified deletion vectors isolated too.
+        let _ = get_row_id_index(&view_a).await.unwrap().unwrap();
+        let _ = get_row_id_index(&view_b).await.unwrap().unwrap();
+        assert_eq!(
             super::super::resolve_take_row_ids(&view_a, &[0, 1], true)
                 .await
                 .unwrap()
@@ -3094,6 +3129,61 @@ mod tests {
                 .unwrap()
                 .unwrap(),
             vec![Some(RowAddress::new_from_parts(0, 0)), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_ignore_deletions_uses_declared_bitmap_bounds_for_overlap() {
+        use prost::Message;
+        let base = super::super::cache::tests::dataset(false).await;
+        let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
+        // Fragment 0 declares RangeWithBitmap 10..13 with endpoint hole at 10 (contains 11, 12).
+        let seq0_bytes = lance_table::format::pb::RowIdSequence {
+            segments: vec![lance_table::format::pb::U64Segment {
+                segment: Some(
+                    lance_table::format::pb::u64_segment::Segment::RangeWithBitmap(
+                        lance_table::format::pb::u64_segment::RangeWithBitmap {
+                            start: 10,
+                            end: 13,
+                            bitmap: vec![0b0000_0110],
+                        },
+                    ),
+                ),
+            }],
+        }
+        .encode_to_vec();
+        let mut f0 = ds.manifest.fragments[0].clone();
+        f0.id = 0;
+        f0.row_id_meta = Some(RowIdMeta::Inline(seq0_bytes.into()));
+        f0.physical_rows = Some(2);
+        f0.deletion_file = Some(inline_deletion_file([0u32])); // deletes offset 0 (row_id 11)
+
+        let mut f1 = ds.manifest.fragments[0].clone();
+        f1.id = 1;
+        f1.row_id_meta = Some(RowIdMeta::Inline(
+            lance_table::rowids::write_row_ids(&RowIdSequence::from(10..11)).into(),
+        ));
+        f1.physical_rows = Some(1);
+        f1.deletion_file = None;
+
+        Arc::make_mut(&mut ds.manifest).fragments = Arc::new(vec![f0, f1]);
+        Arc::make_mut(&mut ds.manifest).next_row_id = 100;
+
+        // Declared bounds (10..=12 vs 10..=10) overlap at 10, so `with_deletions = false`
+        // must still filter deleted row_id 11 in fragment 0, matching `resolve_row_ids`.
+        assert_eq!(
+            super::super::resolve_take_row_ids(&ds, &[11], false)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![None]
+        );
+        assert_eq!(
+            super::super::resolve_take_row_ids(&ds, &[12], false)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 1))]
         );
     }
 

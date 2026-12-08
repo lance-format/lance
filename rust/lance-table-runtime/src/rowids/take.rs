@@ -10,7 +10,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_table::format::RowIdMeta;
-use lance_table::rowids::{InlineRowIdSpan, inspect_inline_row_id_span, lookup_inline_row_ids};
+use lance_table::rowids::{InlineRowIdSpan, inspect_inline_row_id_span};
 
 use super::get_row_id_index_with_cache;
 use crate::Table;
@@ -162,6 +162,12 @@ async fn lookup_inline_row_id(
     let Some(spans) = spans.as_ref() else {
         return Ok(None);
     };
+    // Preserve Table's single-ID error boundary: non-range inline fragments
+    // fall back to `get_row_id_index_with_cache` so missing deletion files on
+    // non-candidate fragments remain observable.
+    if spans.iter().any(|span| span.single_range_start.is_none()) {
+        return Ok(None);
+    }
     let lower = spans.partition_point(|span| span.prefix_end < row_id);
     let upper = spans.partition_point(|span| span.start <= row_id);
     let mut matching_indices = Vec::new();
@@ -178,17 +184,10 @@ async fn lookup_inline_row_id(
     for idx in matching_indices {
         let span = &spans[idx];
         let fragment = &table.manifest.fragments[span.slot];
-        let offset = if let Some(start) = span.single_range_start {
-            Some((row_id - start) as u32)
-        } else {
-            let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
-                return Ok(None);
-            };
-            let Some(offsets) = lookup_inline_row_ids(data, &[row_id], span.is_monotonic) else {
-                return Ok(None);
-            };
-            offsets[0]
+        let Some(start) = span.single_range_start else {
+            return Ok(None);
         };
+        let offset = Some((row_id - start) as u32);
         // The general ignore-deletions index also applies tombstones to a
         // fragment whose declared span overlaps another, even for its unique IDs.
         let overlaps = inline_span_overlaps(spans, idx);
@@ -385,10 +384,29 @@ mod tests {
             .load()
             .await
             .unwrap();
-        let fast = try_resolve_point_take_row_id(&table, 11, false)
+        let table_cache = table
+            .state
+            .session
+            .index_cache()
+            .with_key_prefix(table.uri());
+        let spans = cached_inline_row_id_spans(&table, &table_cache)
+            .await
+            .unwrap();
+        let spans = spans.as_ref().as_ref().expect("inline spans computed");
+        assert!(inline_span_overlaps(spans, 0));
+        assert!(inline_span_overlaps(spans, 1));
+        // Table's point-take fast path falls back on non-range bitmap fragments
+        // to preserve Table's missing-deletion-file error boundary.
+        assert_eq!(
+            try_resolve_point_take_row_id(&table, 11, false)
+                .await
+                .unwrap(),
+            None
+        );
+        let resolved = resolve_take_row_ids(&table, &[11], false)
             .await
             .unwrap()
-            .expect("inline wire path should handle this snapshot");
+            .unwrap();
         let fresh = TableBuilder::from_uri(dir.path().to_str().unwrap())
             .load()
             .await
@@ -404,8 +422,8 @@ mod tests {
             .unwrap()
             .get(11)
             .unwrap();
-        assert_eq!(fast, None);
-        assert_eq!(fast, oracle);
+        assert_eq!(resolved, vec![None]);
+        assert_eq!(resolved[0], oracle);
     }
 
     #[tokio::test]
@@ -475,5 +493,89 @@ mod tests {
         // Multi-ID `Table::resolve_take_row_ids` with `with_deletions = true`
         // must still load all deletion files and fail on frag1's missing file.
         assert!(resolve_take_row_ids(&table, &[0, 1], true).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn table_single_id_bitmap_take_preserves_missing_deletion_file_error_outside_candidates()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base = Path::from_absolute_path(dir.path()).unwrap();
+        let store = ObjectStore::local();
+        let version = ConcreteFileVersion::V2_1;
+
+        let f0_file = write_file(
+            &store,
+            &base,
+            "0.lance",
+            &record_batch!(("i", Int32, [0, 2, 3])).unwrap(),
+            version,
+        )
+        .await;
+        let f1_file = write_file(
+            &store,
+            &base,
+            "1.lance",
+            &record_batch!(("i", Int32, [100, 101, 102, 103])).unwrap(),
+            version,
+        )
+        .await;
+
+        use prost::Message;
+        let seq0_bytes = lance_table::format::pb::RowIdSequence {
+            segments: vec![lance_table::format::pb::U64Segment {
+                segment: Some(
+                    lance_table::format::pb::u64_segment::Segment::RangeWithBitmap(
+                        lance_table::format::pb::u64_segment::RangeWithBitmap {
+                            start: 0,
+                            end: 4,
+                            bitmap: vec![0b0000_1101], // IDs 0, 2, 3
+                        },
+                    ),
+                ),
+            }],
+        }
+        .encode_to_vec();
+
+        let frag0 = Fragment {
+            files: vec![f0_file],
+            physical_rows: Some(3),
+            row_id_meta: Some(RowIdMeta::Inline(seq0_bytes.into())),
+            ..Fragment::new(0)
+        };
+        let frag1 = Fragment {
+            files: vec![f1_file],
+            physical_rows: Some(4),
+            row_id_meta: Some(RowIdMeta::Inline(
+                write_row_ids(&RowIdSequence::from(100..104)).into(),
+            )),
+            deletion_file: Some(DeletionFile {
+                read_version: 1,
+                id: 999,
+                file_type: DeletionFileType::Bitmap,
+                num_deleted_rows: Some(1),
+                base_id: None,
+                path: None,
+                inline: None,
+            }),
+            ..Fragment::new(1)
+        };
+
+        let schema_batch = record_batch!(("i", Int32, [0])).unwrap();
+        let mut manifest = Manifest::new(
+            Schema::try_from(schema_batch.schema_ref().as_ref()).unwrap(),
+            Arc::new(vec![frag0, frag1]),
+            DataStorageFormat::new(version),
+            Default::default(),
+        );
+        manifest.next_row_id = 200;
+        publish_manifest(&store, &base, &mut manifest).await;
+
+        let table = TableBuilder::from_uri(dir.path().to_str().unwrap())
+            .load()
+            .await
+            .unwrap();
+        // Single-ID `Table::resolve_take_row_ids` over a bitmap fragment must
+        // fall back to full index load and surface frag1's missing deletion file.
+        assert!(resolve_take_row_ids(&table, &[0], true).await.is_err());
     }
 }

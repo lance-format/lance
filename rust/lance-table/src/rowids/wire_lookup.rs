@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Zero-allocation wire-level span inspection and direct lookup for compact,
-//! sorted, disjoint inline [`RowIdSequence`](super::RowIdSequence) buffers.
+//! Low-allocation wire-level span inspection and direct lookup for bounded
+//! disjoint inline [`RowIdSequence`](super::RowIdSequence) buffers
+//! (zero-allocation for monotonic sequences; bounded sweep vectors for
+//! non-monotonic sequences).
 //!
 //! Covers `Range`, `RangeWithHoles`, `RangeWithBitmap`, and `SortedArray`
 //! segments directly on the manifest's `InlineRowIds` bytes without decoding
