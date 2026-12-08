@@ -1285,7 +1285,11 @@ class LanceDataset(pa.dataset.Dataset):
             row_ids = row_ids.cast(pa.uint64())
         else:
             row_ids = pa.array(row_ids, type=pa.uint64())
-        return pa.array(self._ds.row_ids_to_row_addrs(row_ids))
+        dataset = self._ds
+        if dataset.has_stable_row_ids:
+            return pa.array(dataset.row_ids_to_row_addrs(row_ids))
+        # Physical IDs are addresses. Keep the result independent of the input.
+        return pa.concat_arrays([row_ids])
 
     @property
     def max_field_id(self) -> int:
