@@ -721,6 +721,7 @@ mod tests {
         use std::ops::Range;
         use std::sync::atomic::{AtomicUsize, Ordering};
 
+        use arrow_array::types::{UInt8Type, UInt64Type};
         use arrow_array::{ListArray, StructArray, UInt8Array, UInt64Array, make_array};
         use arrow_schema::Fields;
         use bytes::Bytes;
@@ -1122,7 +1123,7 @@ mod tests {
                 })),
             }),
         };
-        let fixed_io = CountingIo::new(fixed_buf);
+        let fixed_io = CountingIo::new(fixed_buf.clone());
         let fixed_page = PageInfo {
             num_rows: 3,
             priority: 0,
@@ -1160,6 +1161,59 @@ mod tests {
                 .downcast_ref::<StringArray>()
                 .unwrap(),
             &StringArray::from(vec!["blob_uuid_000001"])
+        );
+
+        // A visible null struct still occupies a full fixed-width frame.
+        let interleaved: Vec<u8> = [0, 1, 0]
+            .into_iter()
+            .zip(fixed_buf.chunks_exact(24))
+            .flat_map(|(definition, frame)| {
+                std::iter::once(definition).chain(frame.iter().copied())
+            })
+            .collect();
+        let dense_page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, interleaved.len() as u64)]),
+            encoding: PageEncoding::from(pb23::PlanarLayout {
+                structure: Some(pb23::StructuralPlane {
+                    codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                        layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
+                    })),
+                }),
+                values: Some(pb23::ValuePlane {
+                    codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                        compression: Some(fixed_comp),
+                        levels: Some(pb23::DenseZipLevels {
+                            bits_repetition: 0,
+                            bits_definition: 1,
+                        }),
+                        addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(192)),
+                        num_items: 3,
+                        num_visible_items: 3,
+                    })),
+                }),
+            }),
+        };
+        let dense = decode_page(
+            &struct_field,
+            dense_page,
+            CountingIo::new(interleaved),
+            1..3,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let dense = dense.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(dense.len(), 2);
+        assert!(dense.is_null(0));
+        assert!(dense.is_valid(1));
+        assert_eq!(dense.column(0).as_primitive::<UInt8Type>().value(1), 4);
+        assert_eq!(dense.column(1).as_primitive::<UInt64Type>().value(1), 102);
+        assert_eq!(
+            dense.column(2).as_string::<i32>().value(1),
+            "blob_uuid_000002"
         );
 
         // Case E: Sparse ZippedValues all-constant (B == 0) with 2 valid slots out of 4 rows.
