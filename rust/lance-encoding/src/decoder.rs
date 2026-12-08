@@ -2651,7 +2651,7 @@ impl StructuralBatchDecodeStream {
             .rev()
             .find_map(|(candidate, bytes)| {
                 let rows = u64::from(candidate).min(available_rows);
-                // Skip all-null pages. Leave room for offset and validity buffers
+                // Require a payload estimate. Leave room for offset and validity buffers
                 // and for the allocation used to combine decoded page slices.
                 let fits = bytes > rows.div_ceil(8)
                     && bytes <= I32_OFFSET_BYTE_BUDGET
@@ -4804,6 +4804,8 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// retain the chunk containing its unselected neighbors.
     /// `bits_per_value` supplies the fixed-width output size from the schema,
     /// including one bit for Boolean; variable-width fields pass `None`.
+    /// A fixed-size-list field passes zero and bounds its materialized buffers
+    /// separately using `max_items`, including child validity and null slots.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
@@ -4811,6 +4813,17 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     ) -> Result<RepeatedSizeEstimate> {
         Err(Error::not_supported(
             "Repeated byte planning is unavailable for this page decoder",
+        ))
+    }
+
+    /// Bounds retained dictionary keys and shared values for the next parent
+    /// rows without consuming them. Unlike expanded repeated estimates, keys
+    /// refer to one dictionary per page, even when a list repeats a large value.
+    /// Field decoders add key validity and cross-page concatenation buffers.
+    /// The item bound includes null slots and enclosing List/Struct layers.
+    fn decoded_repeated_dictionary_bytes(&self, _num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Retained dictionary repeated byte planning is unavailable for this page decoder",
         ))
     }
 }
@@ -4877,9 +4890,23 @@ pub trait StructuralFieldDecoder: std::fmt::Debug + Send {
     /// the uncompressed data.  In cases where this is not possible they should return
     /// a worst-case estimate.
     ///
-    /// The default implementation simply returns a "not supported" error though this
-    /// will hopefully be removed once implementation is complete.
-    fn plan_decoded_bytes(&self, _rows_remaining: u64) -> Result<[u64; 8]> {
+    /// Uses [`Self::decoded_bytes`] so nested decoders can request counts outside
+    /// the candidate set, such as three child rows for one fixed-size list.
+    fn plan_decoded_bytes(&self, rows_remaining: u64) -> Result<[u64; 8]> {
+        let mut estimates = [0; 8];
+        for (bytes, candidate) in estimates.iter_mut().zip(CANDIDATE_BATCH_SIZES) {
+            *bytes = self.decoded_bytes(u64::from(candidate).min(rows_remaining))?;
+        }
+        Ok(estimates)
+    }
+
+    /// Returns an exact size or conservative bound for the next `num_rows`
+    /// rows, including validity, without consuming rows. Counts are not limited
+    /// to [`CANDIDATE_BATCH_SIZES`]; for example, a fixed-size list of dimension
+    /// three requests twelve child rows when planning four parent rows.
+    /// Schema-based fixed-width estimates cover logical buffer sizes; slices
+    /// can retain larger backing allocations.
+    fn decoded_bytes(&self, _num_rows: u64) -> Result<u64> {
         Err(Error::not_supported(
             "decoded_bytes is not implemented for this field decoder".to_string(),
         ))
@@ -6287,37 +6314,44 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::long_values(false, 64 * 1024, vec![128; 4])]
+    #[case::all_null(true, 64 * 1024, vec![512])]
+    // 256 rows exceed this budget, so planning selects 64 until the last
+    // candidate is capped to the remaining 128 rows, which fit.
+    #[case::all_null_small_budget(true, 2 * 1024, vec![64, 64, 64, 64, 64, 64, 128])]
     #[tokio::test]
-    async fn test_byte_sized_batches_preserves_utf8_fallback_before_feedback() {
-        let long_value = "x".repeat(400);
-        let inputs = [
-            StringArray::from_iter_values((0..512).map(|_| long_value.as_str())),
-            StringArray::new_null(512),
-        ];
-        let target_bytes = 64 * 1024;
-        for values in inputs {
-            let input =
-                RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
-            let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
-                .await
-                .collect::<Vec<_>>()
-                .await;
-            // Drain all tasks before polling any decode future, so no feedback is visible.
-            assert_eq!(tasks.len(), 4);
-            for task in &tasks {
-                assert_eq!(task.num_rows, 128);
-            }
-            let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
-                .await
-                .unwrap();
-            assert!(
-                batches
-                    .iter()
-                    .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
-            );
-            let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
-            assert_eq!(output, input);
-        }
+    async fn test_byte_sized_batches_utf8_before_feedback(
+        #[case] is_all_null: bool,
+        #[case] target_bytes: u64,
+        #[case] expected_batch_rows: Vec<u32>,
+    ) {
+        let values = if is_all_null {
+            StringArray::new_null(512)
+        } else {
+            let long_value = "x".repeat(400);
+            StringArray::from_iter_values((0..512).map(|_| long_value.as_str()))
+        };
+        let input = RecordBatch::try_from_iter([("text", Arc::new(values) as ArrayRef)]).unwrap();
+        let tasks = byte_limited_decode_tasks(&input, 8192, Some(target_bytes))
+            .await
+            .collect::<Vec<_>>()
+            .await;
+        // Drain all tasks before polling any decode future, so no feedback is visible.
+        assert_eq!(
+            tasks.iter().map(|task| task.num_rows).collect::<Vec<_>>(),
+            expected_batch_rows
+        );
+        let batches = futures::future::try_join_all(tasks.into_iter().map(|task| task.task))
+            .await
+            .unwrap();
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.column(0).get_buffer_memory_size() <= target_bytes as usize)
+        );
+        let output = arrow_select::concat::concat_batches(&input.schema(), &batches).unwrap();
+        assert_eq!(output, input);
     }
 
     #[tokio::test]

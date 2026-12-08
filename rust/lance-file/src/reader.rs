@@ -2499,6 +2499,7 @@ impl DecodeEngine {
         batch_readahead: u32,
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
+        prefer_inline_decode: bool,
     ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
         let plan = self.resolve_plan(projection, true).await?;
         if plan.output_schema.is_none()
@@ -2510,9 +2511,16 @@ impl DecodeEngine {
             } else {
                 filter
             };
+            // The opt-in applies the existing inline scheduling check to the
+            // whole request. Each decode still uses the caller's batch size.
+            let direct_decode_rows = if prefer_inline_decode {
+                u32::try_from(requested_rows.num_rows()).unwrap_or(batch_size)
+            } else {
+                batch_size
+            };
             if scheduler.can_decode_direct(
                 &requested_rows,
-                batch_size,
+                direct_decode_rows,
                 self.options.batch_size_bytes,
             ) {
                 let batches = scheduler
@@ -2986,6 +2994,30 @@ impl FileReader {
             batch_readahead,
             Some(projection),
             filter,
+            false,
+        ))
+        .await
+    }
+
+    /// Prefer inline decode for a small structural read, even when it spans
+    /// multiple output batches. The regular batch limits and decoder options
+    /// still apply. Larger requests use the normal parallel decode path.
+    #[doc(hidden)]
+    pub async fn read_stream_projected_with_inline_decode(
+        &self,
+        params: ReadBatchParams,
+        batch_size: u32,
+        batch_readahead: u32,
+        projection: ReaderProjection,
+        filter: FilterExpression,
+    ) -> Result<Pin<Box<dyn RecordBatchStream>>> {
+        Box::pin(self.core.read_stream_for_projection(
+            params,
+            batch_size,
+            batch_readahead,
+            Some(projection),
+            filter,
+            true,
         ))
         .await
     }
@@ -3038,6 +3070,7 @@ impl FileReader {
             batch_readahead,
             None,
             filter,
+            false,
         ))
         .await
     }
@@ -7518,6 +7551,63 @@ mod tests {
         let error = reader.try_prepare_binary_value(1, 3).await.unwrap_err();
         assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
         assert!(error.to_string().contains("outside physical column"));
+    }
+
+    #[tokio::test]
+    async fn test_inline_projected_read_preserves_decode_batch_size() {
+        let fs = FsFixture::default();
+        let input = arrow_array::record_batch!(
+            ("value", Utf8, ["a", "bb", "ccc", "dddd", "e", "ff"]),
+            ("other", Int32, [0, 1, 2, 3, 4, 5])
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input.clone())], input.schema()),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let projection = versions::reader_projection_from_column_names(
+            reader.version(),
+            reader.schema(),
+            &["value"],
+        )
+        .unwrap();
+        let mut batches = reader
+            .read_stream_projected_with_inline_decode(
+                ReadBatchParams::Ranges(vec![0..2, 3..6].into()),
+                2,
+                2,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let expected = input.project(&[0]).unwrap();
+        for batch in [
+            expected.slice(0, 2),
+            expected.slice(3, 2),
+            expected.slice(5, 1),
+        ] {
+            assert_eq!(batches.try_next().await.unwrap(), Some(batch));
+        }
+        assert!(batches.try_next().await.unwrap().is_none());
+        assert!(batches.try_next().await.unwrap().is_none());
     }
 
     #[tokio::test]

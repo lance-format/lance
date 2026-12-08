@@ -94,7 +94,7 @@ impl Cosine for f16 {
 }
 
 lance_core::dispatch! {
-    static COSINE_F16: Dispatch<CosineKernel<f16>> = &[
+    pub(super) static COSINE_F16: Dispatch<CosineKernel<f16>> = &[
         #[cfg(all(kernel_support = "avx512_f16", target_arch = "x86_64"))]
         half_c::COSINE_F16_AVX512,
         #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
@@ -110,7 +110,7 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static COSINE_BF16: Dispatch<CosineKernel<bf16>> = &[
+    pub(super) static COSINE_BF16: Dispatch<CosineKernel<bf16>> = &[
         #[cfg(all(kernel_support = "avx512_bf16", target_arch = "x86_64"))]
         half_c::COSINE_BF16_AVX512,
         #[cfg(all(kernel_support = "half", target_arch = "x86_64"))]
@@ -128,7 +128,7 @@ lance_core::dispatch! {
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(COSINE_F16_SCALAR: CosineKernel<f16>)]
-    fn cosine_f16_scalar(x: &[f16], x_norm: f32, y: &[f16]) -> f32 {
+    pub(super) fn cosine_f16_scalar(x: &[f16], x_norm: f32, y: &[f16]) -> f32 {
         cosine_scalar(x, x_norm, y)
     }
 }
@@ -136,7 +136,7 @@ lance_core::target_kernel! {
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(COSINE_BF16_SCALAR: CosineKernel<bf16>)]
-    fn cosine_bf16_scalar(x: &[bf16], x_norm: f32, y: &[bf16]) -> f32 {
+    pub(super) fn cosine_bf16_scalar(x: &[bf16], x_norm: f32, y: &[bf16]) -> f32 {
         cosine_scalar(x, x_norm, y)
     }
 }
@@ -320,7 +320,7 @@ impl Cosine for f64 {
 }
 
 lance_core::dispatch! {
-    static COSINE_F32: Dispatch<CosineKernel<f32>> = {
+    pub(super) static COSINE_F32: Dispatch<CosineKernel<f32>> = {
         #[cfg(target_arch = "x86_64")]
         {
             &[
@@ -378,7 +378,7 @@ lance_core::dispatch! {
 }
 
 lance_core::dispatch! {
-    static COSINE_F64: Dispatch<CosineKernel<f64>> = {
+    pub(super) static COSINE_F64: Dispatch<CosineKernel<f64>> = {
         #[cfg(target_arch = "x86_64")]
         {
             &[
@@ -400,7 +400,7 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(COSINE_F32_PORTABLE: CosineKernel<f32>)]
     #[inline]
-    fn cosine_f32_portable(x: &[f32], x_norm: f32, y: &[f32]) -> f32 {
+    pub(super) fn cosine_f32_portable(x: &[f32], x_norm: f32, y: &[f32]) -> f32 {
         cosine_scalar(x, x_norm, y)
     }
 }
@@ -454,13 +454,13 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(COSINE_F64_PORTABLE: CosineKernel<f64>)]
     #[inline]
-    fn cosine_f64_portable(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
+    pub(super) fn cosine_f64_portable(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
         cosine_scalar(x, x_norm, y)
     }
 }
 
 #[cfg(target_arch = "x86_64")]
-mod x86 {
+pub(super) mod x86 {
     use std::arch::x86_64::*;
 
     use super::{CosineKernel, CosineWithNormsKernel, dot, norm_l2, norm_l2_impl};
@@ -615,7 +615,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F32_AVX512: CosineKernel<f32>)]
         /// 16-wide `__m512` xy/yy with `vfmadd231ps` per iteration.
         #[inline]
-        pub(super) fn cosine_f32_avx512(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
+        pub(in crate::distance) fn cosine_f32_avx512(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
             // Callers pass equal lengths; `min` keeps the unchecked loads in
             // bounds for any input, as a safe function must.
             let dim = x.len().min(other.len());
@@ -651,7 +651,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F32_AVX_FMA: CosineKernel<f32>)]
         /// Covers both AVX+FMA and AVX2 hosts (body uses no AVX2-specific intrinsics).
         #[inline]
-        pub(super) fn cosine_f32_avx_fma(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
+        pub(in crate::distance) fn cosine_f32_avx_fma(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
             // See `cosine_f32_avx512` for `min`.
             let dim = x.len().min(other.len());
             let unrolled_len = dim / 16 * 16;
@@ -701,7 +701,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F32_AVX: CosineKernel<f32>)]
         /// AVX-only path (no FMA) for Sandy/Ivy Bridge.
         #[inline]
-        pub(super) fn cosine_f32_avx(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
+        pub(in crate::distance) fn cosine_f32_avx(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
             // See `cosine_f32_avx512` for `min`.
             let dim = x.len().min(other.len());
             let aligned_len = dim / 8 * 8;
@@ -849,7 +849,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F64_AVX512: CosineKernel<f64>)]
         /// 8-wide `__m512d` xy/yy with `vfmadd231pd` per iteration.
         #[inline]
-        pub(super) fn cosine_f64_avx512(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
+        pub(in crate::distance) fn cosine_f64_avx512(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
             // See `cosine_f32_avx512` for `min`.
             let dim = x.len().min(y.len());
             let unrolled_len = dim / 8 * 8;
@@ -886,7 +886,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F64_AVX_FMA: CosineKernel<f64>)]
         /// Covers both AVX+FMA and AVX2 hosts (body uses no AVX2-specific intrinsics).
         #[inline]
-        pub(super) fn cosine_f64_avx_fma(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
+        pub(in crate::distance) fn cosine_f64_avx_fma(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
             // See `cosine_f32_avx512` for `min`.
             let dim = x.len().min(y.len());
             let unrolled_len = dim / 8 * 8;
@@ -935,7 +935,7 @@ mod x86 {
         #[candidate(pub(super) COSINE_F64_AVX: CosineKernel<f64>)]
         /// AVX-only path (no FMA) for Sandy/Ivy Bridge.
         #[inline]
-        pub(super) fn cosine_f64_avx(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
+        pub(in crate::distance) fn cosine_f64_avx(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
             // See `cosine_f32_avx512` for `min`.
             let dim = x.len().min(y.len());
             let aligned_len = dim / 4 * 4;
@@ -977,7 +977,7 @@ lance_core::target_kernel! {
     #[candidate(COSINE_F32_PORTABLE: CosineKernel<f32>)]
     /// `simd::f32` is backed by the baseline NEON or LSX on these architectures.
     #[inline]
-    fn cosine_f32_portable(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
+    pub(super) fn cosine_f32_portable(x: &[f32], x_norm: f32, other: &[f32]) -> f32 {
         // Callers pass equal lengths; `min` keeps the unchecked loads in
         // bounds for any input, as a safe function must.
         let dim = x.len().min(other.len());
@@ -1100,7 +1100,7 @@ lance_core::target_kernel! {
     #[candidate(COSINE_F64_PORTABLE: CosineKernel<f64>)]
     /// `simd::f64` is backed by the baseline NEON or LSX on these architectures.
     #[inline]
-    fn cosine_f64_portable(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
+    pub(super) fn cosine_f64_portable(x: &[f64], x_norm: f32, y: &[f64]) -> f32 {
         use crate::simd::f64::{f64x4, f64x8};
 
         // See `cosine_f32_portable` for `min`.
