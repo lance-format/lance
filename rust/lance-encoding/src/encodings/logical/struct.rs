@@ -1661,6 +1661,12 @@ mod tests {
                 }
             }
         }
+        // Primitive FSL item fields read back as nullable. Match the reader's
+        // stored schema when constructing the decoder and expected arrays.
+        let stored_schema = Arc::new(ArrowSchema::from(encoded.schema.as_ref()));
+        let expected_array =
+            arrow_cast::cast(batch.column(0), stored_schema.field(0).data_type()).unwrap();
+        let batch = RecordBatch::try_new(stored_schema, vec![expected_array]).unwrap();
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         let mut expected = Vec::new();
@@ -1789,6 +1795,160 @@ mod tests {
             array,
             encoding,
             &[0..2, 5..10, 14..20, 31..48],
+            NestedEstimateCase::List {
+                has_continuations: false,
+                has_dictionary: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(&[3], false)]
+    #[case::nested(&[3, 5], false)]
+    #[case::continuation(&[3], true)]
+    #[case::nested_continuation(&[3, 5], true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_fsl(
+        #[case] dimensions: &[i32],
+        #[case] has_continuations: bool,
+        #[values(DataType::Int32, DataType::Boolean)] leaf_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut field = list_estimate_field("value", leaf_type, is_nullable);
+        for &dimension in dimensions {
+            field = list_estimate_field(
+                "items",
+                DataType::FixedSizeList(Arc::new(field), dimension),
+                is_nullable,
+            );
+        }
+        // A nullable Struct supplies inherited validity to a non-nullable FSL.
+        field = list_estimate_field(
+            "item",
+            DataType::Struct(vec![field.with_nullable(false)].into()),
+            is_nullable,
+        );
+        field = list_estimate_field(
+            "lists",
+            if is_large {
+                DataType::LargeList(Arc::new(field))
+            } else {
+                DataType::List(Arc::new(field))
+            },
+            is_nullable,
+        );
+        let array = list_estimate_array(&field, 48, has_continuations);
+        let (array, ranges) = if has_continuations {
+            (array.slice(7, 1), vec![0..1])
+        } else {
+            (array, vec![0..2, 5..10, 14..20, 31..48])
+        };
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &ranges,
+            NestedEstimateCase::List {
+                has_continuations,
+                has_dictionary: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::null_items(&[0..1])]
+    #[case::empty_and_null_lists(&[1..3])]
+    #[case::all_rows(&[0..4])]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_fsl_null_selection(
+        #[case] ranges: &[Range<u64>],
+        #[values(DataType::Int32, DataType::Boolean)] leaf_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_child_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let items = Arc::new(list_estimate_field(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(list_estimate_field("value", leaf_type, is_child_nullable)),
+                3,
+            ),
+            true,
+        ));
+        let nulls = arrow_array::new_null_array(items.data_type(), 9);
+        let populated = list_estimate_array(&items, 23, false);
+        let values = arrow_select::concat::concat(&[nulls.as_ref(), populated.as_ref()]).unwrap();
+        let validity = Some(NullBuffer::from(vec![true, true, false, true]));
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                items,
+                OffsetBuffer::new(vec![0_i64, 9, 9, 16, 32].into()),
+                values,
+                validity,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                items,
+                OffsetBuffer::new(vec![0_i32, 9, 9, 16, 32].into()),
+                values,
+                validity,
+            ))
+        };
+        // The selected rows may be all null/empty, but the page must contain
+        // ordinary MiniBlock values rather than a separate all-null layout.
+        array.to_data().validate_full().unwrap();
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), true),
+            array,
+            encoding,
+            ranges,
+            NestedEstimateCase::List {
+                has_continuations: false,
+                has_dictionary: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_fsl_small_buffers(
+        #[values(1, 4, 8)] depth: usize,
+        #[values(DataType::Int32, DataType::Boolean)] leaf_type: DataType,
+        #[values(false, true)] is_large: bool,
+    ) {
+        let mut items = list_estimate_field("value", leaf_type, true);
+        for _ in 0..depth {
+            items = list_estimate_field("items", DataType::FixedSizeList(Arc::new(items), 1), true);
+        }
+        let values = list_estimate_array(&items, 3, false);
+        let items = Arc::new(items);
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                items,
+                OffsetBuffer::new(vec![0_i64, 3].into()),
+                values,
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                items,
+                OffsetBuffer::new(vec![0_i32, 3].into()),
+                values,
+                None,
+            ))
+        };
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), false),
+            array,
+            TestEncoding::StructuralSparse,
+            &[0..1],
             NestedEstimateCase::List {
                 has_continuations: false,
                 has_dictionary: false,
@@ -2524,8 +2684,14 @@ mod tests {
         #[case] is_nullable: bool,
         #[case] has_values: bool,
         #[case] layout: &str,
+        #[values(
+            DataType::Int32,
+            DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Int32, true)), 3),
+            DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Boolean, true)), 3)
+        )]
+        item_type: DataType,
     ) {
-        let child = Arc::new(list_estimate_field("item", DataType::Int32, true));
+        let child = Arc::new(list_estimate_field("item", item_type.clone(), true));
         let field =
             list_estimate_field("lists", DataType::List(child.clone()), is_nullable).with_metadata(
                 HashMap::from([(STRUCTURAL_ENCODING_META_KEY.to_string(), layout.to_string())]),
@@ -2536,7 +2702,7 @@ mod tests {
             Arc::new(ListArray::new(
                 child,
                 OffsetBuffer::new(vec![0_i32; 33].into()),
-                Arc::new(Int32Array::from(Vec::<i32>::new())),
+                arrow_array::new_empty_array(&item_type),
                 is_nullable.then(|| NullBuffer::new_null(32)),
             )) as ArrayRef
         };
