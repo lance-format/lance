@@ -4815,6 +4815,17 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
             "Repeated byte planning is unavailable for this page decoder",
         ))
     }
+
+    /// Bounds retained dictionary keys and shared values for the next parent
+    /// rows without consuming them. Unlike expanded repeated estimates, keys
+    /// refer to one dictionary per page, even when a list repeats a large value.
+    /// Field decoders add key validity and cross-page concatenation buffers.
+    /// The item bound includes null slots and enclosing List/Struct layers.
+    fn decoded_repeated_dictionary_bytes(&self, _num_rows: u64) -> Result<RepeatedSizeEstimate> {
+        Err(Error::not_supported(
+            "Retained dictionary repeated byte planning is unavailable for this page decoder",
+        ))
+    }
 }
 
 #[derive(Debug)]
