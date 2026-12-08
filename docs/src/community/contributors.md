@@ -1,5 +1,6 @@
 ---
 template: contributors.html
+sidenav: feature
 title: Contributor Roster
 description: A contributor card for everyone on the Lance record, from first-time contributors to maintainers and PMC members.
 ---
@@ -17,24 +18,6 @@ Cards are built from the public history of [lance-format/lance](https://github.c
 every subproject and incubating subproject listed on the [governance](./index.md#subprojects) page,
 and the Maintainer and PMC rosters, and are updated each time the site is published.
 <span data-lc-summary></span>
-
-## Titles
-
-Every card carries a title for the part of Lance its owner's changes land in most.
-
-| Title | Changes land mostly in |
-|-------|------------------------|
-| Format Smith | File and table format |
-| Index Ranger | Indexes and search |
-| Encoding Alchemist | Encodings |
-| Query Tactician | The query engine |
-| Storage Scout | Storage, namespaces and catalogs |
-| Polyglot Herald | Python, Java and C++, including the C and Go bindings |
-| Envoy | Integrations: Spark, Ray, DuckDB, Trino, Flink, Hugging Face and more |
-| Chronicler | Documentation |
-| Armorer | Build, tests and tooling |
-| Knight of the Round Table | Many parts of Lance, none above the rest |
-| Banner Bearer | Outside the codebase: maintainers and PMC members with no commits yet |
 
 ## Roster
 
@@ -70,6 +53,24 @@ Every card carries a title for the part of Lance its owner's changes land in mos
   Each column is a stack of pages, the way Lance stores data, and its height follows how many of their changes landed there.
 - **Back**: click a card to turn it over. The back shows the Lance Ladder (when they became a contributor, maintainer and PMC member),
   their first change, and a bar for every release they are in.
+
+### Titles
+
+Every card carries a title for the part of Lance its owner's changes land in most.
+
+| Title | Changes land mostly in |
+|-------|------------------------|
+| Format Smith | File and table format |
+| Index Ranger | Indexes and search |
+| Encoding Alchemist | Encodings |
+| Query Tactician | The query engine |
+| Storage Scout | Storage, namespaces and catalogs |
+| Polyglot Herald | Python, Java and C++, including the C and Go bindings |
+| Envoy | Integrations: Spark, Ray, DuckDB, Trino, Flink, Hugging Face and more |
+| Chronicler | Documentation |
+| Armorer | Build, tests and tooling |
+| Knight of the Round Table | Many parts of Lance, none above the rest |
+| Banner Bearer | Outside the codebase: maintainers and PMC members with no commits yet |
 
 ## Your Card
 
