@@ -214,11 +214,14 @@ impl Footprint {
         }
         self.add_rows(true);
         for fragment in fragments {
-            if let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta {
-                match read_row_ids(data) {
+            match &fragment.row_id_meta {
+                Some(RowIdMeta::Inline(data)) => match read_row_ids(data) {
                     Ok(sequence) => self.supply_row_ids(&sequence.to_treemap()),
                     Err(_) => self.mark_opaque(),
-                }
+                },
+                // The ids live in the data files, which a footprint does not read.
+                Some(RowIdMeta::Column) => self.mark_opaque(),
+                None => {}
             }
             for file in &fragment.files {
                 self.write_field_data(Ref::Local(0), field_refs(&file.fields), true);
