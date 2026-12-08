@@ -2358,12 +2358,15 @@ impl Scanner {
                     truncated_by_bytes = true;
                     break;
                 }
-                let est_remaining_rows = if delivered_rows > 0 {
-                    let avg = (cumulative_bytes / delivered_rows).max(1);
-                    budget.saturating_sub(cumulative_bytes).div_ceil(avg).max(1)
-                } else {
-                    chunk_cap
-                };
+                let est_remaining_rows = cumulative_bytes
+                    .checked_div(delivered_rows)
+                    .map(|avg| {
+                        budget
+                            .saturating_sub(cumulative_bytes)
+                            .div_ceil(avg.max(1))
+                            .max(1)
+                    })
+                    .unwrap_or(chunk_cap);
                 let chunk_len = (addrs.len() - offset)
                     .min(chunk_cap)
                     .min(est_remaining_rows)
