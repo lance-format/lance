@@ -1105,8 +1105,8 @@ mod tests {
             let lists = batch["vec"].as_list::<i32>();
             for i in 0..batch.num_rows() {
                 assert_eq!(ids.value(i), seen as u64);
-                let vals = lists
-                    .value(i)
+                let list_val = lists.value(i);
+                let vals = list_val
                     .as_fixed_size_list()
                     .values()
                     .as_primitive::<arrow_array::types::Float32Type>()
