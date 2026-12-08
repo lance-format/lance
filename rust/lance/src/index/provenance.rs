@@ -847,27 +847,19 @@ pub(crate) async fn normalize_staged_coverage(
     Ok(())
 }
 
-/// The optimize task opens committed segments with this snapshot's FRI remap.
-/// A matching listing can therefore retain the coverage that the remap supplies.
+/// Optimize opens registered sources in the planned snapshot. Its listing
+/// supplies their bounds, including FRI remapping and coverage whose build
+/// snapshot has been cleaned up. Other inputs need independent evidence.
 pub(super) async fn normalize_optimize_source_coverage(
     dataset: &Dataset,
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
-    let table = dataset.table_view().to_table();
-    let stored = table.load_index_metadata().await?;
     let listing = load_all_indices(dataset).await?;
-    for segment in segments {
-        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
-        if !unverified.is_empty()
-            && listing.contains(segment)
-            && let Some(projected) = &segment.fragment_bitmap
-            && let Some(physical) = stored
-                .iter()
-                .find(|index| index.uuid == segment.uuid)
-                .and_then(|index| index.fragment_bitmap.as_ref())
-        {
-            unverified -= projected - physical;
-        }
+    for segment in segments
+        .iter_mut()
+        .filter(|segment| !listing.contains(segment))
+    {
+        let unverified = unverified_staged_coverage(dataset, segment).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
