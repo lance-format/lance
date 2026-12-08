@@ -111,8 +111,9 @@ impl<'a> TransactionRebase<'a> {
     /// `latest` (see [`Footprint`]). A named operation is checked pair by
     /// pair, as [`Self::check_txn`] does, except against an action set: when
     /// what it touches can be stated, that pair is checked against the whole
-    /// window with only the action set's footprint, which holds what the
-    /// other commits changed against it too and so fails safe.
+    /// window with only the action set's footprint stated. That holds what
+    /// the other commits changed against it too, so it fails safe, at the
+    /// cost of conflicting on a part only a named commit changed.
     pub fn check_txns(
         &mut self,
         since: &Manifest,
@@ -120,12 +121,12 @@ impl<'a> TransactionRebase<'a> {
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            return self.check_window(since, latest, committed);
+            return self.check_window(since, latest, committed, |_| true);
         }
         let stated = !Footprint::of(&self.transaction, since).is_opaque();
-        for &(version, transaction) in committed {
+        for (index, &(version, transaction)) in committed.iter().enumerate() {
             if stated && matches!(transaction.operation, Operation::CompositeOperation(_)) {
-                self.check_window(since, latest, &[(version, transaction)])?;
+                self.check_window(since, latest, committed, |other| other == index)?;
                 self.record_row_changes(transaction, version);
             } else {
                 self.check_txn(transaction, version)?;
@@ -135,13 +136,15 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// Check this transaction against the change from `since` to `latest`,
-    /// holding it to what `committed`, the last of which landed at `latest`,
-    /// did.
+    /// holding it to what the commits in `committed` that `stated` picks
+    /// did. The rest count toward the window but state nothing, so a change
+    /// is never blamed on one commit while others could have made it.
     fn check_window(
         &self,
         since: &Manifest,
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
+        stated: impl Fn(usize) -> bool,
     ) -> Result<()> {
         let Some(&(latest_version, _)) = committed.last() else {
             return Ok(());
@@ -152,7 +155,14 @@ impl<'a> TransactionRebase<'a> {
         // was already checked against what came before.
         let footprints = committed
             .iter()
-            .map(|(_, transaction)| Footprint::of(transaction, since))
+            .enumerate()
+            .map(|(index, (_, transaction))| {
+                if stated(index) {
+                    Footprint::of(transaction, since)
+                } else {
+                    Footprint::default()
+                }
+            })
             .collect();
         let pending = Footprint::of(&self.transaction, since);
         match pending.check(&Window::new(since, latest, footprints)) {
