@@ -400,22 +400,63 @@ impl FullZipScheduler {
         }
     }
 
+    /// Validates that a repetition index endpoint pair is monotonic and within the page data buffer.
+    fn checked_rep_byte_range(
+        start_val: u64,
+        end_val: u64,
+        data_buf_position: u64,
+        data_buf_size: u64,
+    ) -> Result<Range<u64>> {
+        if start_val > end_val || end_val > data_buf_size {
+            return Err(Error::corrupt_file_named(
+                "full_zip_layout",
+                format!(
+                    "Full-zip repetition index range {start_val}..{end_val} is out of bounds for {data_buf_size}-byte data buffer"
+                ),
+            ));
+        }
+        let start = data_buf_position.checked_add(start_val).ok_or_else(|| {
+            Error::corrupt_file_named(
+                "full_zip_layout",
+                "Full-zip repetition index start offset overflows u64",
+            )
+        })?;
+        let end = data_buf_position.checked_add(end_val).ok_or_else(|| {
+            Error::corrupt_file_named(
+                "full_zip_layout",
+                "Full-zip repetition index end offset overflows u64",
+            )
+        })?;
+        Ok(start..end)
+    }
+
     /// Extracts byte ranges from a repetition index buffer
     /// The buffer contains pairs of (start, end) values for each range
     fn extract_byte_ranges_from_pairs(
         buffer: LanceBuffer,
         bytes_per_value: u64,
         data_buf_position: u64,
-    ) -> Vec<Range<u64>> {
+        data_buf_size: u64,
+    ) -> Result<Vec<Range<u64>>> {
         ByteUnpacker::new(buffer, bytes_per_value as usize)
             .chunks(2)
             .into_iter()
             .map(|mut c| {
-                let start = c.next().unwrap() + data_buf_position;
-                let end = c.next().unwrap() + data_buf_position;
-                start..end
+                let start_val = c.next().ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        "Full-zip repetition index pair missing start offset",
+                    )
+                })?;
+                let end_val = c.next().ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "full_zip_layout",
+                        "Full-zip repetition index pair missing end offset",
+                    )
+                })?;
+                Self::checked_rep_byte_range(start_val, end_val, data_buf_position, data_buf_size)
             })
-            .collect::<Vec<_>>()
+            .collect()
     }
 
     /// Extracts byte ranges from a cached repetition index buffer
@@ -425,7 +466,8 @@ impl FullZipScheduler {
         ranges: &[Range<u64>],
         bytes_per_value: u64,
         data_buf_position: u64,
-    ) -> Vec<Range<u64>> {
+        data_buf_size: u64,
+    ) -> Result<Vec<Range<u64>>> {
         ranges
             .iter()
             .map(|r| {
@@ -444,7 +486,7 @@ impl FullZipScheduler {
                         .next()
                         .unwrap();
 
-                (data_buf_position + start_val)..(data_buf_position + end_val)
+                Self::checked_rep_byte_range(start_val, end_val, data_buf_position, data_buf_size)
             })
             .collect()
     }
@@ -509,11 +551,10 @@ impl FullZipScheduler {
         io: &Arc<dyn EncodingsIo>,
         rep_index: FullZipRepIndexDetails,
     ) -> Result<Vec<PageLoadTask>> {
-        Ok(self
-            .load_groups(ranges)
+        self.load_groups(ranges)
             .iter()
             .map(|group| self.schedule_load_rep(group, io, rep_index))
-            .collect())
+            .collect()
     }
 
     /// Schedules one task that loads `ranges`
@@ -522,9 +563,10 @@ impl FullZipScheduler {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
         rep_index: FullZipRepIndexDetails,
-    ) -> PageLoadTask {
+    ) -> Result<PageLoadTask> {
         let num_rows = ranges.iter().map(|r| r.end - r.start).sum();
         let data_buf_position = self.data_buf_position;
+        let data_buf_size = self.data_buf_size;
         let priority = self.priority;
         let details = self.details.clone();
         let bits_per_offset = self.bits_per_offset;
@@ -543,10 +585,10 @@ impl FullZipScheduler {
                 Self::create_decoder(details, data, num_rows, bits_per_offset)
             }
             .boxed();
-            return PageLoadTask {
+            return Ok(PageLoadTask {
                 decoder_fut: load_task,
                 num_rows,
-            };
+            });
         }
 
         if let Some(cached_state) = &self.cached_state {
@@ -555,9 +597,15 @@ impl FullZipScheduler {
                 ranges,
                 rep_index.bytes_per_value,
                 data_buf_position,
-            );
+                data_buf_size,
+            )?;
             let io_future = io.submit_request(byte_ranges, priority);
-            return Self::create_page_load_task(io_future, num_rows, details, bits_per_offset);
+            return Ok(Self::create_page_load_task(
+                io_future,
+                num_rows,
+                details,
+                bits_per_offset,
+            ));
         }
 
         let rep_ranges = Self::compute_rep_index_ranges(ranges, &rep_index);
@@ -575,16 +623,17 @@ impl FullZipScheduler {
                 rep_buffer,
                 rep_index.bytes_per_value,
                 data_buf_position,
-            );
+                data_buf_size,
+            )?;
             let source = FullZipReadSource::Remote(io_clone);
             let data = source.fetch(&byte_ranges, priority).await?;
             Self::create_decoder(details, data, num_rows, bits_per_offset)
         }
         .boxed();
-        PageLoadTask {
+        Ok(PageLoadTask {
             decoder_fut: load_task,
             num_rows,
-        }
+        })
     }
 
     // In the simple case there is no repetition and we just have large fixed-width
@@ -616,6 +665,18 @@ impl FullZipScheduler {
         let bytes_per_value = bits_per_value / 8;
         let bytes_per_cw = self.details.bytes_per_word();
         let total_bytes_per_value = bytes_per_value + bytes_per_cw as u64;
+        if total_bytes_per_value == 0 {
+            let details = self.details.clone();
+            let bits_per_offset = self.bits_per_offset;
+            let decoder_fut = async move {
+                Self::create_decoder(details, VecDeque::new(), num_rows, bits_per_offset)
+            }
+            .boxed();
+            return Ok(vec![PageLoadTask {
+                decoder_fut,
+                num_rows,
+            }]);
+        }
         let byte_ranges = ranges
             .iter()
             .map(|r| {
@@ -722,8 +783,26 @@ impl StructuralPageScheduler for FullZipScheduler {
             Err(error) => return std::future::ready(Err(error)).boxed(),
         };
         if let Some(rep_index_buffer) = rep_index_buffer {
+            let rep_buf = LanceBuffer::from_bytes(rep_index_buffer, 1);
+            if let Some(rep_index) = self.rep_index {
+                let mut prev = 0_u64;
+                for offset in ByteUnpacker::new(rep_buf.clone(), rep_index.bytes_per_value as usize)
+                {
+                    if offset < prev || offset > self.data_buf_size {
+                        return std::future::ready(Err(Error::corrupt_file_named(
+                            "full_zip_layout",
+                            format!(
+                                "Full-zip repetition index offset {offset} is out of order (prev={prev}) or exceeds {}-byte data buffer",
+                                self.data_buf_size
+                            ),
+                        )))
+                        .boxed();
+                    }
+                    prev = offset;
+                }
+            }
             let state = Arc::new(FullZipCacheableState {
-                rep_index_buffer: LanceBuffer::from_bytes(rep_index_buffer, 1),
+                rep_index_buffer: rep_buf,
             });
             std::future::ready(Ok(state as Arc<dyn CachedPageData>)).boxed()
         } else {
@@ -2659,9 +2738,11 @@ pub(super) mod tests {
         let rows_in_page = 100_u64;
         let bytes_per_value = 4_u64;
         let rep_start = 1000_u64;
-        let rep_size = ((rows_in_page + 1) * bytes_per_value) as usize;
         let mut data = vec![0_u8; 16 * 1024];
-        data[rep_start as usize..rep_start as usize + rep_size].fill(7);
+        for i in 0..=rows_in_page {
+            let off = rep_start as usize + (i * bytes_per_value) as usize;
+            data[off..off + 4].copy_from_slice(&((i as u32) * 4).to_le_bytes());
+        }
         let io = Arc::new(RecordingScheduler::new(bytes::Bytes::from(data)));
 
         let mut scheduler = FullZipScheduler {

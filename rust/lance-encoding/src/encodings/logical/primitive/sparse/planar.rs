@@ -663,7 +663,7 @@ impl PlanarSparseScheduler {
         field: &Field,
         decompressors: &dyn DecompressionStrategy,
     ) -> Result<Self> {
-        let planar_decompressors = PlanarDecompressionStrategy::new(decompressors);
+        let planar_decompressors = PlanarDecompressionStrategy::with_field(decompressors, field);
         let decompressors = &planar_decompressors;
         super::super::planar::validate_page(page, layout, field, decompressors)?;
         let structure = layout
@@ -750,9 +750,11 @@ impl PlanarSparseScheduler {
                     ));
                 }
                 match v.addressing {
-                    Some(pb23::zipped_values::Addressing::BitsPerValue(bits))
-                        if bits > 0 && bits % 8 == 0 =>
-                    {
+                    Some(pb23::zipped_values::Addressing::BitsPerValue(bits)) if bits % 8 == 0 => {
+                        planar_decompressors.validate_fixed_zip_width(
+                            v.compression.as_ref().unwrap(),
+                            u64::from(bits),
+                        )?;
                         let expected_bytes = v
                             .num_items
                             .checked_mul(u64::from(bits / 8))

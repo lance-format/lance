@@ -1130,7 +1130,8 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                let decompressors =
+                    PlanarDecompressionStrategy::with_field(decompressors, target_field);
                 planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
