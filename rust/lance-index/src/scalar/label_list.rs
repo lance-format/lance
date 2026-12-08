@@ -25,17 +25,17 @@ use datafusion_physical_plan::{
     stream::RecordBatchStreamAdapter,
 };
 use futures::{StreamExt, TryStream, TryStreamExt, future::Either, stream::BoxStream};
-use lance_arrow::deepcopy::deep_copy_batch_sliced;
-use lance_arrow::list::ListArrayExt;
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
     KeyBuilder, LanceCache,
 };
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::error::LanceOptionExt;
+use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::exec::{
-    HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
+    LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
 };
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
 use roaring::RoaringBitmap;
@@ -407,20 +407,28 @@ impl LabelListIndex {
                 )));
             }
 
+            let memory_limit = cgroup_memory_limit_bytes();
             let new_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-            let new_data = unnest_labels(new_data, new_nulls.clone(), ROW_ADDR)?;
-            let new_value_type = new_data.schema().field(0).data_type().clone();
+            let (sorted, _sort_plan) =
+                sort_labels_by_value(new_data, new_nulls.clone(), None, memory_limit)?;
+            let new_value_type = sorted.schema().field(0).data_type().clone();
             if &new_value_type != value_type {
                 return Err(Error::invalid_input(format!(
                     "Cannot update a LabelList index with value type {value_type} \
                      from new data whose list items are {new_value_type}"
                 )));
             }
-            let (sorted, _sort_plan) = sort_labels_by_value(new_data, None)?;
-            write_label_list_index(dest_store, value_type, sorted, old_segments, || {
-                list_nulls |= &*new_nulls.lock().unwrap();
-                list_nulls
-            })
+            write_label_list_index(
+                dest_store,
+                value_type,
+                sorted,
+                old_segments,
+                memory_limit,
+                || {
+                    list_nulls |= &*new_nulls.lock().unwrap();
+                    list_nulls
+                },
+            )
             .await?
         } else {
             let entry_count =
@@ -554,29 +562,115 @@ impl ScalarIndex for LabelListIndex {
     }
 }
 
-fn expand_labels<O: OffsetSizeTrait>(
-    lists: &GenericListArray<O>,
-    rows: &UInt64Array,
-    list_nulls: &Mutex<RowAddrTreeMap>,
-) -> Vec<ArrayRef> {
-    let mut labels = lists.trimmed_values();
-    let mut identifiers = Vec::with_capacity(labels.len());
-    let mut nulls = RowAddrTreeMap::new();
-    for (i, len) in lists.offsets().lengths().enumerate() {
-        if lists.is_null(i) {
-            nulls.insert(rows.value(i));
+/// Return the largest prefix of this child window that fits the byte target.
+/// A single oversized label goes to the sorter for normal memory admission.
+fn labels_that_fit(labels: &dyn Array, max_bytes: usize) -> Result<usize> {
+    let fits = |len| -> Result<bool> {
+        let slice = labels.slice(0, len);
+        let view_bytes = match slice.data_type() {
+            DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
+            DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
+            _ => 0,
+        };
+        let bytes = slice.to_data().get_slice_memory_size()?;
+        Ok(bytes + view_bytes + len * size_of::<u64>() <= max_bytes)
+    };
+    let mut upper = labels.len();
+    if upper <= 1 || fits(upper)? {
+        return Ok(upper);
+    }
+    let mut lower = 1;
+    while upper - lower > 1 {
+        let middle = lower.midpoint(upper);
+        if fits(middle)? {
+            lower = middle;
         } else {
-            identifiers.extend(std::iter::repeat_n(rows.value(i), len));
+            upper = middle;
         }
     }
-    if !nulls.is_empty() {
-        *list_nulls.lock().unwrap() |= &nulls;
-        // Arrow permits null lists to contain child slots; those labels have no owner.
-        if identifiers.len() != labels.len() {
-            labels = lists.filter_garbage_nulls().trimmed_values();
+    Ok(lower)
+}
+
+fn expand_labels<O: OffsetSizeTrait>(
+    lists: GenericListArray<O>,
+    rows: UInt64Array,
+    list_nulls: Arc<Mutex<RowAddrTreeMap>>,
+    schema: Arc<Schema>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> impl Iterator<Item = datafusion_common::Result<RecordBatch>> {
+    let mut row = 0;
+    let mut child = lists.value_offsets()[0].as_usize();
+    std::iter::from_fn(move || {
+        let offsets = lists.value_offsets();
+        let mut nulls = list_nulls.lock().unwrap();
+        while row < lists.len() {
+            let end = offsets[row + 1].as_usize();
+            if lists.is_null(row) {
+                nulls.insert(rows.value(row));
+            } else if child < end {
+                break;
+            }
+            child = end;
+            row += 1;
         }
-    }
-    vec![labels, Arc::new(UInt64Array::from(identifiers))]
+        if row == lists.len() {
+            return None;
+        }
+
+        let start = child;
+        let available = offsets[lists.len()].as_usize() - start;
+        let window = lists.values().slice(start, max_rows.min(available));
+        let count = match labels_that_fit(window.as_ref(), max_bytes) {
+            Ok(count) => count,
+            Err(err) => {
+                row = lists.len();
+                return Some(Err(err.into()));
+            }
+        };
+        let limit = start + count;
+        let mut identifiers = Vec::with_capacity(count);
+        while child < limit {
+            let end = offsets[row + 1].as_usize();
+            if lists.is_null(row) {
+                // Masked children make this window noncontiguous. Skip them
+                // when starting the next window.
+                if child < end {
+                    break;
+                }
+                nulls.insert(rows.value(row));
+            } else {
+                let next = end.min(limit);
+                identifiers.extend(std::iter::repeat_n(rows.value(row), next - child));
+                child = next;
+            }
+            if child == end {
+                row += 1;
+            }
+        }
+        drop(nulls);
+
+        // Detach the output before the sorter can retain a whole scan batch.
+        let values = lists.values();
+        let labels: ArrayRef =
+            if start == 0 && child == values.len() && values.get_array_memory_size() <= max_bytes {
+                values.clone()
+            } else {
+                let labels = deep_copy_array_sliced(values.slice(start, child - start).as_ref());
+                match labels.data_type() {
+                    DataType::Utf8View => Arc::new(labels.as_string_view().gc()),
+                    DataType::BinaryView => Arc::new(labels.as_binary_view().gc()),
+                    _ => labels,
+                }
+            };
+        Some(
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![labels, Arc::new(UInt64Array::from(identifiers))],
+            )
+            .map_err(DataFusionError::from),
+        )
+    })
 }
 
 /// Expand each list into (label, identifier) pairs. A null list emits no labels,
@@ -584,8 +678,10 @@ fn expand_labels<O: OffsetSizeTrait>(
 fn unnest_labels(
     source: SendableRecordBatchStream,
     list_nulls: Arc<Mutex<RowAddrTreeMap>>,
-    row_column: &'static str,
+    max_rows: usize,
+    max_bytes: usize,
 ) -> Result<SendableRecordBatchStream> {
+    let row_column = ROW_ADDR;
     let schema = source.schema();
     let values = schema.field_with_name(VALUE_COLUMN_NAME)?;
     let (DataType::List(item) | DataType::LargeList(item)) = values.data_type() else {
@@ -610,25 +706,41 @@ fn unnest_labels(
         id.clone(),
     ]));
     let output_schema = output.clone();
-    let batches = source.map(move |batch| {
-        let batch = batch?;
-        let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
-        let rows = batch
-            .column_by_name(row_column)
-            .expect_ok()?
-            .as_primitive::<UInt64Type>();
-        if rows.null_count() != 0 {
-            return Err(DataFusionError::Execution(format!(
-                "LabelList {row_column} contains null identifiers"
-            )));
-        }
-        let columns = if let Some(lists) = values.as_list_opt::<i32>() {
-            expand_labels(lists, rows, &list_nulls)
-        } else {
-            expand_labels(values.as_list::<i64>(), rows, &list_nulls)
-        };
-        Ok(RecordBatch::try_new(output.clone(), columns)?)
-    });
+    let batches = source
+        .map(move |batch| {
+            let batch = batch?;
+            let values = batch.column_by_name(VALUE_COLUMN_NAME).expect_ok()?;
+            let rows = batch
+                .column_by_name(row_column)
+                .expect_ok()?
+                .as_primitive::<UInt64Type>();
+            if rows.null_count() != 0 {
+                return Err(DataFusionError::Execution(format!(
+                    "LabelList {row_column} contains null identifiers"
+                )));
+            }
+            let chunks = if let Some(lists) = values.as_list_opt::<i32>() {
+                Either::Left(futures::stream::iter(expand_labels(
+                    lists.clone(),
+                    rows.clone(),
+                    list_nulls.clone(),
+                    output.clone(),
+                    max_rows,
+                    max_bytes,
+                )))
+            } else {
+                Either::Right(futures::stream::iter(expand_labels(
+                    values.as_list::<i64>().clone(),
+                    rows.clone(),
+                    list_nulls.clone(),
+                    output.clone(),
+                    max_rows,
+                    max_bytes,
+                )))
+            };
+            Ok(chunks)
+        })
+        .try_flatten();
     Ok(Box::pin(RecordBatchStreamAdapter::new(
         output_schema,
         batches,
@@ -775,7 +887,7 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// Sort unnested `(label, row_addr)` pairs by label so that
 /// [`build_index_map`] can stream one label at a time.
 ///
-/// This is DataFusion's sort, so it spills under `LANCE_MEM_POOL_SIZE` to
+/// This is DataFusion's sort, so it spills under its memory budget to
 /// `LANCE_MAX_TEMP_DIRECTORY_SIZE` rather than through a mechanism belonging to
 /// this index. `JsonIndexPlugin::sort_stream_by_value` sorts its training
 /// stream the same way. Note this is a full blocking sort, which buffers or
@@ -790,8 +902,8 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// training scan produces.
 ///
 /// `mem_pool_size`, when set, overrides the session's memory pool for this
-/// sort instead of leaving it to `LANCE_MEM_POOL_SIZE`. Production callers
-/// pass `None`; the spilling-equivalence test passes an explicit size so it
+/// sort instead of leaving it to `LANCE_MEM_POOL_SIZE` or the cgroup-aware
+/// default. Production callers pass `None`; the spill test sets an explicit size so it
 /// can force a spill without mutating the process-wide environment variable
 /// that every other cached session shares.
 ///
@@ -801,14 +913,25 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// `_`; the spilling-equivalence test uses it to confirm a forced-spill build
 /// actually spilled, rather than trusting the pool-size math alone.
 fn sort_labels_by_value(
-    unnested: SendableRecordBatchStream,
+    data: SendableRecordBatchStream,
+    list_nulls: Arc<Mutex<RowAddrTreeMap>>,
     mem_pool_size: Option<u64>,
+    memory_limit: Option<u64>,
 ) -> Result<(SendableRecordBatchStream, Arc<dyn ExecutionPlan>)> {
     let mut options = LanceExecutionOptions {
         use_spilling: true,
         mem_pool_size,
         ..Default::default()
     };
+    if let Some(limit) = memory_limit
+        && mem_pool_size.is_none()
+        && !std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok())
+        && options.use_spilling()
+    {
+        // The DataFusion pool covers reservations for this sort alone. Leave
+        // room for the reader, bitmap writer, and memory outside reservations.
+        options.mem_pool_size = Some(options.mem_pool_size().min((limit / 4).max(1)));
+    }
 
     // Keep each input batch within one sorted output chunk. DataFusion's
     // in-memory merge reserves comparison keys as it reads each chunk;
@@ -816,25 +939,10 @@ fn sort_labels_by_value(
     let chunk_rows = new_session_config(&options).batch_size();
     // Pin the sort's chunk size to the split's, so the two cannot drift apart.
     options.batch_size = Some(chunk_rows);
-    let schema = unnested.schema();
-    let pieces = unnested
-        .map_ok(move |batch| {
-            let num_rows = batch.num_rows();
-            if num_rows <= chunk_rows {
-                return Either::Left(futures::stream::once(std::future::ready(Ok(batch))));
-            }
-            Either::Right(futures::stream::iter(
-                (0..num_rows).step_by(chunk_rows).map(move |offset| {
-                    // Copy the slice so memory accounting excludes the parent's
-                    // unused buffers.
-                    let piece = batch.slice(offset, chunk_rows.min(num_rows - offset));
-                    deep_copy_batch_sliced(&piece).map_err(DataFusionError::from)
-                }),
-            ))
-        })
-        .try_flatten();
-    let unnested: SendableRecordBatchStream =
-        Box::pin(RecordBatchStreamAdapter::new(schema, pieces));
+    // Leave room for sort and merge overhead. Apply the byte limit before
+    // copying labels, even when the row count is already within one chunk.
+    let max_batch_bytes = (options.mem_pool_size() / 6).max(1) as usize;
+    let unnested = unnest_labels(data, list_nulls, chunk_rows, max_batch_bytes)?;
 
     let input: Arc<dyn ExecutionPlan> = Arc::new(OneShotExec::new(unnested));
     // Resolved by name: `Column::evaluate` only bounds-checks the index it is
@@ -850,14 +958,7 @@ fn sort_labels_by_value(
         },
     };
 
-    // The row cap alone cannot bound bytes when label widths vary. DataFusion
-    // must reserve space for each incoming batch even with spilling enabled.
-    // Cap batches at a sixth of the pool to leave room for sort/merge overhead.
-    let max_batch_bytes = (options.mem_pool_size() / 6).max(1) as usize;
-    let capped: Arc<dyn ExecutionPlan> =
-        Arc::new(HardCapBatchSizeExec::new(input, max_batch_bytes));
-
-    let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), capped));
+    let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), input));
     let stream = execute_plan(sorted.clone(), options)?;
     Ok((stream, sorted))
 }
@@ -876,9 +977,27 @@ async fn write_label_list_index(
     value_type: &DataType,
     sorted_labels: SendableRecordBatchStream,
     old_segments: Vec<OldSegment<'_>>,
+    memory_limit: Option<u64>,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
+    // The sort is still streaming when postings start to accumulate. A flush
+    // also allocates the Arrow columns and overlaps the file encoder's cache.
+    let bitmap_buffer = memory_limit.map(|limit| (limit / 64).max(1));
+    // The lookup file has two columns with a default cache of 8 MiB each.
+    let bounded_store = if let Some(bytes) = bitmap_buffer.filter(|bytes| *bytes < (16 << 20)) {
+        match store.with_write_buffer_size(bytes) {
+            Ok(store) => Some(store),
+            Err(Error::NotSupported { .. }) => None,
+            Err(err) => return Err(err),
+        }
+    } else {
+        None
+    };
+    let store = bounded_store.as_deref().unwrap_or(store);
     let mut writer = new_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type).await?;
+    if let Some(bytes) = bitmap_buffer {
+        writer = writer.with_max_buffered_bytes(usize::try_from(bytes).unwrap_or(usize::MAX));
+    }
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     writer
         .add_global_buffer(
@@ -910,17 +1029,23 @@ async fn train_label_list_index_with_plan(
     progress: &dyn crate::progress::IndexBuildProgress,
 ) -> Result<(IndexFile, Arc<dyn ExecutionPlan>)> {
     let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-    let data = unnest_labels(data, list_nulls.clone(), ROW_ADDR)?;
-    let value_type = data.schema().field(0).data_type().clone();
-    let (sorted, sort_plan) = sort_labels_by_value(data, mem_pool_size)?;
+    let memory_limit = cgroup_memory_limit_bytes();
+    let (sorted, sort_plan) =
+        sort_labels_by_value(data, list_nulls.clone(), mem_pool_size, memory_limit)?;
+    let value_type = sorted.schema().field(0).data_type().clone();
     let sorted = crate::progress::stage_until_first_batch(progress, "sort_values", sorted).await?;
 
     progress
         .stage_start("write_label_list_index", None, "files")
         .await?;
-    let file = write_label_list_index(index_store, &value_type, sorted, Vec::new(), || {
-        list_nulls.lock().unwrap().clone()
-    })
+    let file = write_label_list_index(
+        index_store,
+        &value_type,
+        sorted,
+        Vec::new(),
+        memory_limit,
+        || list_nulls.lock().unwrap().clone(),
+    )
     .await?;
     progress.stage_complete("write_label_list_index").await?;
     Ok((file, sort_plan))
@@ -2512,6 +2637,131 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(read_index_contents(store.as_ref()).await, expected);
+    }
+
+    #[rstest]
+    #[case::list(ListBuilder::new(StringBuilder::new()))]
+    #[case::large_list(LargeListBuilder::new(StringBuilder::new()))]
+    #[tokio::test]
+    async fn test_unnest_splits_wide_labels_before_copying<O: OffsetSizeTrait>(
+        #[case] mut lists: GenericListBuilder<O, StringBuilder>,
+    ) {
+        const MAX_ROWS: usize = 64;
+        const MAX_BYTES: usize = 2_000;
+        const FIRST: u64 = 11;
+        const LAST: u64 = (1 << 32) + 7;
+        let wide_label = "x".repeat(512);
+
+        lists.values().append_value("outside the slice");
+        lists.append(true);
+        for _ in 0..10 {
+            lists.values().append_value(&wide_label);
+        }
+        lists.append(true);
+        lists.values().append_value("masked");
+        lists.append(false);
+        lists.values().append_null();
+        lists.values().append_value("tail");
+        lists.append(true);
+        let input = lists.finish().slice(1, 3);
+        lists.append(false);
+        lists.append(true);
+        let tail = lists.finish();
+
+        let batch = RecordBatch::try_from_iter([
+            (VALUE_COLUMN_NAME, Arc::new(input) as ArrayRef),
+            (ROW_ADDR, Arc::new(UInt64Array::from(vec![FIRST, 25, LAST]))),
+        ])
+        .unwrap();
+        let tail = RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::new(tail),
+                Arc::new(UInt64Array::from(vec![LAST + 2, LAST + 3])),
+            ],
+        )
+        .unwrap();
+        let input = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch), Ok(tail)]),
+        ));
+        let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let mut batches = unnest_labels(input, list_nulls.clone(), MAX_ROWS, MAX_BYTES).unwrap();
+        let mut pairs = Vec::new();
+        while let Some(batch) = batches.try_next().await.unwrap() {
+            if pairs.is_empty() {
+                assert_eq!(batch.num_rows(), 3);
+            }
+            let bytes: usize = batch
+                .columns()
+                .iter()
+                .map(|col| col.get_buffer_memory_size())
+                .sum();
+            assert!(bytes <= MAX_BYTES);
+            let values = batch[VALUE_COLUMN_NAME].as_string::<i32>();
+            let addresses = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+            pairs.extend(
+                values
+                    .iter()
+                    .zip(addresses.values())
+                    .map(|(value, address)| (value.map(str::to_owned), *address)),
+            );
+        }
+        let mut expected = vec![(Some(wide_label), FIRST); 10];
+        expected.extend([(None, LAST), (Some("tail".to_string()), LAST)]);
+        assert_eq!(pairs, expected);
+        assert_eq!(
+            *list_nulls.lock().unwrap(),
+            [25, LAST + 2].into_iter().collect::<RowAddrTreeMap>()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_bounded_writer_merges_new_postings_and_list_nulls() {
+        let (_source_dir, source) = build_label_list_segment(&[
+            (0, Some(vec![Some("a".into()), Some("c".into())])),
+            (1, None),
+        ])
+        .await;
+        let new_rows = [
+            (4, Some(vec![Some("a".into()), Some("b".into()), None])),
+            (5, None),
+        ];
+        let new_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
+        let (sorted, _) = sort_labels_by_value(
+            sample_rows_to_stream(&new_rows),
+            new_nulls.clone(),
+            None,
+            None,
+        )
+        .unwrap();
+        let (_dest_dir, dest) = test_util::index_store();
+        // A 64-byte staging target forces consecutive keys into separate batches.
+        write_label_list_index(
+            dest.as_ref(),
+            &DataType::Utf8,
+            sorted,
+            vec![OldSegment {
+                index: &source.values_index,
+                filter: None,
+            }],
+            Some(4096),
+            || source.list_nulls.as_ref().clone() | &*new_nulls.lock().unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            read_index_contents(dest.as_ref()).await,
+            IndexContents {
+                labels: vec![
+                    (None, vec![4]),
+                    (Some("a".into()), vec![0, 4]),
+                    (Some("b".into()), vec![4]),
+                    (Some("c".into()), vec![0]),
+                ],
+                list_nulls: vec![1, 5],
+            }
+        );
     }
 
     /// A null element has a posting, a null list is recorded in the list-null
