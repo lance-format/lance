@@ -77,12 +77,12 @@ pub(super) fn raw_vector_batch(batch: &RecordBatch, column: &str) -> Result<Reco
 
 /// Limit the decoded values passed to serialization and assignment. Slices can
 /// still retain the caller's original buffers until its batch is exhausted.
-pub(super) fn bound_raw_input(input: BatchStream, column: &str) -> BatchStream {
+pub(super) fn bound_raw_input(input: BatchStream, column: &str, budget: usize) -> BatchStream {
     let column = column.to_owned();
     input
         .map(move |batch| {
             let batch = raw_vector_batch(&batch?, &column)?;
-            bound_raw_batch(batch, &column, RAW_VECTOR_FETCH_BYTES)
+            bound_raw_batch(batch, &column, budget)
                 .map(|batches| stream::iter(batches.into_iter().map(Ok)))
         })
         .try_flatten()
@@ -200,9 +200,14 @@ impl RawVectorSource {
                             fragments.as_deref(),
                         )
                         .await?;
-                        RecordingInput::new(bound_raw_input(input, column))
-                            .finish(dataset.session().spill_store())
-                            .await
+                        RecordingInput::new(bound_raw_input(
+                            input,
+                            column,
+                            super::constrained_vector_batch_bytes()
+                                .unwrap_or(RAW_VECTOR_FETCH_BYTES),
+                        ))
+                        .finish(dataset.session().spill_store())
+                        .await
                     })
                     .await?
                     .open()

@@ -1627,6 +1627,14 @@ async fn scan_vector_fragments(
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(field_path)?;
         scanner.filter_expr(column_expr.is_not_null());
     }
+    if let Some(batch_bytes) = super::vector::builder::constrained_vector_batch_bytes() {
+        super::vector::builder::configure_constrained_vector_scan(
+            &mut scanner,
+            dataset,
+            field_path,
+            batch_bytes,
+        )?;
+    }
     scanner.try_into_stream().await
 }
 

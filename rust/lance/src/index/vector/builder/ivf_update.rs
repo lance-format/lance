@@ -173,13 +173,32 @@ pub(super) async fn update_ivf(
             }
         }
     }
+    let max_sample_vectors = constrained_split_sample_bytes()
+        .map(|budget| -> Result<usize> {
+            let field = dataset
+                .schema()
+                .field(column)
+                .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+            let single_vector_bytes = match field.data_type() {
+                DataType::List(_) => multivector_row_bytes(&field.data_type(), 1)?,
+                _ => {
+                    let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+                    dimension.saturating_mul(vector_field_element_width(&Field::from(field)))
+                }
+            };
+            Ok((budget / single_vector_bytes.max(1)).max(2))
+        })
+        .transpose()?;
     let samples = splits
         .iter()
         .zip(candidates)
         .map(|(split, ids)| {
-            let limit = SPLIT_SAMPLE_RATE
+            let mut limit = SPLIT_SAMPLE_RATE
                 .checked_mul(split.ways)
                 .ok_or_else(|| Error::invalid_input("IVF split sample size overflow"))?;
+            if let Some(max_vectors) = max_sample_vectors {
+                limit = limit.min(max_vectors);
+            }
             let step = (ids.len() / limit as u64).max(1) as usize;
             Ok(ids
                 .iter()
@@ -191,7 +210,9 @@ pub(super) async fn update_ivf(
     let new_samples = sample_new_vectors(dataset, input, &samples).await?;
     let mut applied = Vec::new();
     for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
-        let Some(vectors) = sample_vectors(dataset, column, ids, new_sample).await? else {
+        let Some(vectors) =
+            sample_vectors(dataset, column, ids, new_sample, max_sample_vectors).await?
+        else {
             continue;
         };
         let split = *split;
@@ -438,9 +459,31 @@ async fn sample_vectors(
     column: &str,
     mut ids: RoaringTreemap,
     new_sample: RawReplay,
+    max_sample_vectors: Option<usize>,
 ) -> Result<Option<FixedSizeListArray>> {
     let selected = ids.clone();
     let mut batches = Vec::new();
+    let mut retained_vectors = 0usize;
+    let mut push_bounded = |array: ArrayRef| -> bool {
+        if array.is_empty() {
+            return false;
+        }
+        if let Some(max_vectors) = max_sample_vectors {
+            let remaining = max_vectors.saturating_sub(retained_vectors);
+            if remaining == 0 {
+                return true;
+            }
+            if array.len() > remaining {
+                batches.push(array.slice(0, remaining));
+                retained_vectors = max_vectors;
+                return true;
+            }
+        }
+        retained_vectors += array.len();
+        batches.push(array);
+        max_sample_vectors.is_some_and(|max| retained_vectors >= max)
+    };
+    let mut budget_reached = false;
     let mut input = new_sample.open().await?;
     while let Some(batch) = input.try_next().await? {
         let batch_ids = row_ids(&batch)?;
@@ -451,26 +494,49 @@ async fn sample_vectors(
         let batch = arrow::compute::filter_record_batch(&batch, &keep)?;
         if batch.num_rows() > 0 {
             let batch = Flatten::new(column).transform(&batch)?;
-            batches.push(utils::get_column_from_batch(&batch, column)?);
+            if push_bounded(utils::get_column_from_batch(&batch, column)?) {
+                budget_reached = true;
+                break;
+            }
         }
     }
-    if !ids.is_empty() {
+    if !budget_reached && !ids.is_empty() {
         let field = dataset
             .schema()
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
-        let (rows_per_fetch, prefetch) = raw_vector_fetch_shape(
-            matches!(field.data_type(), DataType::List(_)),
-            utils::get_vector_dim(dataset.schema(), column)?,
-            &Field::from(field),
-            1024,
-        );
+        let constrained_bytes = constrained_vector_batch_bytes();
+        let batch_bytes = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        let is_multivector = matches!(field.data_type(), DataType::List(_));
+        let arrow_field = Field::from(field);
+        let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+        let max_rows = if constrained_bytes.is_some() {
+            if is_multivector {
+                1
+            } else {
+                let row_bytes = dimension
+                    .saturating_mul(vector_field_element_width(&arrow_field))
+                    .saturating_add(size_of::<u64>());
+                (batch_bytes / row_bytes.max(1)).clamp(1, 1024)
+            }
+        } else {
+            1024
+        };
+        let (rows_per_fetch, default_prefetch) =
+            raw_vector_fetch_shape(is_multivector, dimension, &arrow_field, max_rows);
+        let prefetch = if constrained_bytes.is_some() {
+            1
+        } else {
+            default_prefetch
+        };
         let ids = ids.iter().collect::<Vec<_>>();
         let old = take_vectors_stream(dataset, column, &ids, rows_per_fetch, prefetch).await?;
-        let mut old = bound_raw_input(old.boxed(), column);
+        let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
-            batches.push(utils::get_column_from_batch(&batch, column)?);
+            if push_bounded(utils::get_column_from_batch(&batch, column)?) {
+                break;
+            }
         }
     }
     if batches.is_empty() {
@@ -829,6 +895,51 @@ mod tests {
         .await?;
         assert!(matches!(result, IvfUpdate::Unchanged));
         assert_eq!(updated.centroids, model.centroids);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sample_vectors_bounds_flattened_multivector_sample_incrementally() -> Result<()> {
+        let fsl = FixedSizeListArray::try_new_from_values(
+            Float32Array::from((0..20).map(|i| i as f32).collect::<Vec<_>>()),
+            2,
+        )?;
+        // 2 rows of 5 vectors each = 10 flattened vectors total.
+        let list = arrow_array::ListArray::new(
+            Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::new(vec![0_i32, 5, 10].into()),
+            Arc::new(fsl),
+            None,
+        );
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            list.data_type().clone(),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(list)])?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            None,
+        )
+        .await?;
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let ids = rows[ROW_ID].as_primitive::<UInt64Type>();
+        let all_ids = RoaringTreemap::from_iter(ids.values().iter().copied());
+        let replay = RecordingInput::new(stream::iter([Ok(rows)]).boxed())
+            .finish(dataset.session().spill_store())
+            .await?;
+
+        let bounded = sample_vectors(&dataset, "vec", all_ids, replay, Some(4))
+            .await?
+            .expect("expected bounded sample");
+        assert_eq!(bounded.len(), 4);
+        let values = bounded
+            .values()
+            .as_primitive::<Float32Type>()
+            .values()
+            .to_vec();
+        assert_eq!(values, vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
         Ok(())
     }
 }

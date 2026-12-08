@@ -597,6 +597,8 @@ static OFFSETS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 });
 
 const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
+const MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES: usize = 1024 * 1024;
+const CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Maximum resident size of the preloaded offsets table.
 ///
@@ -606,8 +608,37 @@ const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const DEFAULT_MAX_PRELOADED_OFFSETS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRELOADED_OFFSETS_BYTES_ENV: &str = "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES";
 
+fn default_shuffle_batch_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match memory_limit {
+        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => (limit / 16).clamp(
+            MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES as u64,
+            DEFAULT_SHUFFLE_BATCH_BYTES as u64,
+        ) as usize,
+        _ => DEFAULT_SHUFFLE_BATCH_BYTES,
+    }
+}
+
+fn default_max_preloaded_offsets_bytes_for_limit(memory_limit: Option<u64>) -> usize {
+    match memory_limit {
+        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => {
+            (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize
+        }
+        _ => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
+    }
+}
+
 fn parse_max_preloaded_offsets_bytes(
     value: std::result::Result<String, VarError>,
+) -> Result<usize> {
+    parse_max_preloaded_offsets_bytes_for_limit(
+        value,
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+}
+
+fn parse_max_preloaded_offsets_bytes_for_limit(
+    value: std::result::Result<String, VarError>,
+    memory_limit: Option<u64>,
 ) -> Result<usize> {
     match value {
         Ok(value) => value.trim().parse::<usize>().map_err(|error| {
@@ -616,7 +647,9 @@ fn parse_max_preloaded_offsets_bytes(
                  (0 disables preloading), got {value:?}: {error}"
             ))
         }),
-        Err(VarError::NotPresent) => Ok(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES),
+        Err(VarError::NotPresent) => {
+            Ok(default_max_preloaded_offsets_bytes_for_limit(memory_limit))
+        }
         Err(VarError::NotUnicode(value)) => Err(Error::invalid_input(format!(
             "{MAX_PRELOADED_OFFSETS_BYTES_ENV} must contain a UTF-8 integer number of bytes, got {value:?}"
         ))),
@@ -635,16 +668,18 @@ const SHUFFLE_WRITE_CHUNK_ROWS: usize = 8 * 1024;
 ///
 /// This default is likely to be fine for most use cases.
 fn shuffle_batch_bytes() -> usize {
+    let default_bytes =
+        default_shuffle_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes());
     let batch_size = std::env::var("LANCE_SHUFFLE_BATCH_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_SHUFFLE_BATCH_BYTES);
+        .unwrap_or(default_bytes);
     if batch_size == 0 {
         log::warn!(
             "LANCE_SHUFFLE_BATCH_BYTES is 0, using default of {}",
-            DEFAULT_SHUFFLE_BATCH_BYTES
+            default_bytes
         );
-        DEFAULT_SHUFFLE_BATCH_BYTES
+        default_bytes
     } else {
         batch_size
     }
@@ -2703,6 +2738,46 @@ mod tests {
             .unwrap();
         let values: &Int32Array = partition["val"].as_primitive();
         assert_eq!(values.values(), &[20, 30]);
+    }
+
+    #[test]
+    fn test_shuffle_cgroup_defaults_and_env_precedence() {
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(256 * 1024 * 1024)),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(Some(2 * 1024 * 1024 * 1024)),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            default_shuffle_batch_bytes_for_limit(None),
+            DEFAULT_SHUFFLE_BATCH_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            8 * 1024 * 1024
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Err(VarError::NotPresent),
+                Some(2 * 1024 * 1024 * 1024)
+            )
+            .unwrap(),
+            DEFAULT_MAX_PRELOADED_OFFSETS_BYTES
+        );
+        assert_eq!(
+            parse_max_preloaded_offsets_bytes_for_limit(
+                Ok("12345".to_string()),
+                Some(256 * 1024 * 1024)
+            )
+            .unwrap(),
+            12345
+        );
     }
 
     #[rstest::rstest]
