@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::HashMap, str::FromStr, sync::Arc, time::Duration};
+use std::{collections::HashMap, str::FromStr, sync::Arc};
+
+#[cfg(test)]
+use std::time::Duration;
 
 use object_store::list::PaginatedListStore;
 use object_store::{
@@ -15,12 +18,11 @@ use reqsign_google::{Credential as ReqsignCredential, FileCredentialProvider};
 use tokio::sync::RwLock;
 
 use object_store::{
-    RetryConfig, StaticCredentialProvider,
+    StaticCredentialProvider,
     gcp::{GcpCredential, GoogleCloudStorage, GoogleCloudStorageBuilder, GoogleConfigKey},
 };
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, ObjectStore,
     ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
@@ -33,7 +35,7 @@ use crate::object_store::{
 use lance_core::error::{Error, Result};
 use lance_core::utils::parse::str_is_truthy;
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct GcsStoreProvider;
@@ -234,9 +236,8 @@ impl GcsStoreProvider {
 
         let operator = Operator::from_iter::<Gcs>(config_map)
             .map_err(|e| Error::invalid_input(format!("Failed to create GCS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        Ok(Arc::new(OpendalStore::new(operator)) as Arc<dyn OSObjectStore>)
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        Ok(Arc::new(store) as Arc<dyn OSObjectStore>)
     }
 
     async fn build_google_cloud_store(
@@ -251,11 +252,7 @@ impl GcsStoreProvider {
     ) -> Result<Arc<GoogleCloudStorage>> {
         // Use a low retry count since the AIMD throttle layer handles
         // throttle recovery with its own retry loop.
-        let retry_config = RetryConfig {
-            backoff: Default::default(),
-            max_retries: storage_options.client_max_retries(),
-            retry_timeout: Duration::from_secs(storage_options.client_retry_timeout()),
-        };
+        let retry_config = storage_options.client_retry_config()?;
 
         let client_options = gcs_client_options(storage_options)?;
 
@@ -361,13 +358,14 @@ impl ObjectStoreProvider for GcsStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: true,
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
             store_prefix: self
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             paginated_lister,
+            commit_handler_type: None,
         })
     }
 }

@@ -60,6 +60,32 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Whether a dataset this commit creates uses non-reusable field IDs: a
+    /// field added after another is dropped gets an ID above every ID the
+    /// dataset has used.
+    ///
+    /// This is only used for new datasets, which have no older writers that
+    /// could discard the high-water mark. Existing datasets keep their setting;
+    /// to enable it later, use [`Dataset::migrate_to_non_reusable_field_ids`].
+    /// A clone keeps its source's setting, so setting this on a clone is an
+    /// error.
+    /// Set this when committing a create staged with
+    /// [`super::InsertBuilder::execute_uncommitted`].
+    ///
+    /// **Default is false.**
+    ///
+    /// ```
+    /// use lance::dataset::CommitBuilder;
+    ///
+    /// let _builder = CommitBuilder::new("memory://dataset").use_non_reusable_field_ids(true);
+    /// ```
+    pub fn use_non_reusable_field_ids(mut self, use_non_reusable_field_ids: bool) -> Self {
+        self.inner = self
+            .inner
+            .use_non_reusable_field_ids(use_non_reusable_field_ids);
+        self
+    }
+
     /// Pass the storage format to use for the dataset.
     ///
     /// On creation, this sets the default storage version. If omitted, the version
@@ -847,25 +873,16 @@ mod tests {
             .as_ref()
             .io_stats_incremental();
 
-        // If there is a conflict with two transaction, the retry should require io requests:
-        // * 1 list version
-        // * num_other_txns read manifests (cache-able)
-        // * num_other_txns read txn files (cache-able)
-        // * 1 write txn file
-        // * 1 write manifest
-        // For total of 3 + 2 * num_other_txns io requests. If we have caching enabled, we can skip 2 * num_other_txns
-        // of those. We should be able to read in 5 hops.
+        // List the intervening versions and write the new transaction and
+        // manifest. Cache hits avoid reading the intervening manifests.
         if use_cache {
             assert_io_eq!(io_stats, read_iops, 1); // Just list versions
             assert_io_eq!(io_stats, num_stages, 3);
         } else {
-            // We need to read the other manifests and transactions.
-
+            // These manifests contain inline transactions, so each version
+            // needs one read for both records.
             use lance_io::assert_io_lt;
-            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns * 2);
-            // It's possible to read the txns for some versions before we
-            // finish reading later versions and so the entire "read versions
-            // and txs" may appear as 1 hop instead of 2.
+            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns);
             assert_io_lt!(io_stats, num_stages, 6);
         }
         assert_io_eq!(io_stats, write_iops, 2); // txn + manifest

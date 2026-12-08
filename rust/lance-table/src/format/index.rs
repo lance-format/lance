@@ -150,6 +150,18 @@ pub enum IndexDetailsType {
 }
 
 impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
     /// Recognize the complete case-insensitive protobuf name, including
     /// explicitly supported historical spellings.
     pub fn from_url(type_url: &str) -> Option<Self> {
@@ -203,7 +215,11 @@ impl IndexDetailsType {
             ZoneMap | BloomFilter | Fm | ListElement => Some(0),
             BTree | Bitmap | NGram | RTree | MinHashLsh | Json => Some(1),
             LabelList => Some(2),
-            Inverted | Vector => None,
+            // Inverted's versions 1-3 are posting-list format capability
+            // bumps unrelated to domain; see
+            // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+            Inverted => Some(4),
+            Vector => None,
         }
     }
 }
@@ -317,6 +333,23 @@ impl IndexMetadata {
             .unwrap_or_default()
     }
 
+    /// Returns a map of relative file paths to their persisted Lance file
+    /// metadata tail size hints (bytes from schema/global-buffers start to EOF).
+    pub fn file_metadata_size_map(&self) -> HashMap<String, u64> {
+        self.files
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        f.file_metadata_size_bytes
+                            .map(|meta_size| (f.path.clone(), meta_size.get()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the total size of all files in this index segment in bytes.
     /// Returns None if file information is not available.
     pub fn total_size_bytes(&self) -> Option<u64> {
@@ -341,7 +374,7 @@ impl IndexMetadata {
     /// Such an index cannot follow its data through a rewrite the way a row-id-domain
     /// index can: the addresses it stores name fragments and offsets, which a rewrite
     /// invalidates. A type whose index supports remap (BTree) can still be rewritten in
-    /// place; a type that cannot (ZoneMap, BloomFilter, FM) instead loses coverage of the
+    /// place; a type that cannot (e.g. ZoneMap or BloomFilter) instead loses coverage of the
     /// rewritten fragments until it is rebuilt, or is kept in step through the fragment
     /// reuse index's read-time translation.
     ///
@@ -381,10 +414,9 @@ impl IndexMetadata {
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
-    /// Of the address-domain types, BTree, Bitmap, LabelList, ListElement, NGram,
-    /// RTree and MinHash LSH's indexes support this today
-    /// (`ScalarIndexPlugin::can_remap`); ZoneMap, BloomFilter and FM cannot remap. This gate recognizes the
-    /// supported built-in address-domain formats without opening index files.
+    /// BTree, Bitmap, FMIndex, LabelList, ListElement, NGram, RTree, MinHash LSH,
+    /// and Inverted support eager remapping in their address-domain formats.
+    /// This gate recognizes those formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
             let kind = IndexDetailsType::from_url(&details.type_url);
@@ -393,11 +425,13 @@ impl IndexMetadata {
                 Some(
                     IndexDetailsType::BTree
                         | IndexDetailsType::Bitmap
+                        | IndexDetailsType::Fm
                         | IndexDetailsType::LabelList
                         | IndexDetailsType::ListElement
                         | IndexDetailsType::NGram
                         | IndexDetailsType::RTree
                         | IndexDetailsType::MinHashLsh
+                        | IndexDetailsType::Inverted
                 )
             ) && kind
                 .and_then(IndexDetailsType::row_address_version)
@@ -1528,7 +1562,6 @@ mod tests {
     #[case::bitmap_alias("type.googleapis.com/LANCE.INDEX.PB.BITMAPINDEXDETAILS", false, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", false, true)]
     #[case::ngram("type.googleapis.com/lance.table.NGramIndexDetails", false, true)]
-    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", false, true)]
     #[case::vector("type.googleapis.com/lance.index.pb.VectorIndexDetails", false, true)]
     #[case::vector_legacy("type.googleapis.com/lance.index.VectorIndexDetails", false, true)]
     #[case::json_without_target(
@@ -1572,6 +1605,7 @@ mod tests {
     #[case::minhash_lsh("type.googleapis.com/lance.index.pb.MinHashLshIndexDetails", 1, true)]
     #[case::bitmap("type.googleapis.com/lance.table.BitmapIndexDetails", 1, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", 2, true)]
+    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", 4, true)]
     fn test_results_are_row_addrs_is_version_gated(
         #[case] type_url: &str,
         #[case] addr_domain_version: i32,

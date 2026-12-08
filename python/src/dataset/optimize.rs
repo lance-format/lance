@@ -15,9 +15,10 @@
 use lance::dataset::{
     index::DatasetIndexRemapperOptions,
     optimize::{
-        CompactionMetrics, CompactionMode, CompactionOptions, CompactionPlan, CompactionScope,
-        CompactionTask, CompactionTaskKind, RewriteResult, SourceBudgetMode, commit_compaction,
-        compact_files, plan_compaction,
+        CompactionCommitError, CompactionMetrics, CompactionMode, CompactionOptions,
+        CompactionPhaseOutcome, CompactionPlan, CompactionPlanner, CompactionScope, CompactionTask,
+        CompactionTaskKind, DefaultCompactionPlanner, RewriteResult, SourceBudgetMode,
+        commit_compaction_with_outcome, compact_files, compact_files_with_planner, plan_compaction,
     },
 };
 use pyo3::{exceptions::PyNotImplementedError, pyclass::CompareOp, types::PyTuple};
@@ -27,51 +28,52 @@ use super::*;
 fn parse_compaction_options(
     options: &Bound<'_, PyDict>,
     config: &std::collections::HashMap<String, String>,
-) -> PyResult<CompactionOptions> {
+) -> PyResult<(CompactionOptions, bool)> {
     let mut opts = CompactionOptions::from_dataset_config(config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut reclaim_dead_columns = false;
 
     for (key, value) in options.into_iter() {
         let key: String = key.extract()?;
 
         match key.as_str() {
             "target_rows_per_fragment" => {
-                opts.target_rows_per_fragment = value.extract()?;
+                opts.target_rows_per_fragment = extract_in_range(&key, &value)?;
             }
             "max_rows_per_group" => {
-                opts.max_rows_per_group = value.extract()?;
+                opts.max_rows_per_group = extract_in_range(&key, &value)?;
             }
             "max_bytes_per_file" => {
-                opts.max_bytes_per_file = value.extract()?;
+                opts.max_bytes_per_file = extract_in_range(&key, &value)?;
             }
             "min_bytes_per_file" => {
-                if let Some(bytes) = value.extract::<Option<usize>>()? {
+                if let Some(bytes) = extract_in_range::<Option<usize>>(&key, &value)? {
                     opts.min_bytes_per_file = Some(bytes);
                 }
             }
             "materialize_deletions" => {
-                opts.materialize_deletions = value.extract()?;
+                opts.materialize_deletions = extract_in_range(&key, &value)?;
             }
             "materialize_deletions_threshold" => {
-                opts.materialize_deletions_threshold = value.extract()?;
+                opts.materialize_deletions_threshold = extract_in_range(&key, &value)?;
             }
             "defer_index_remap" => {
-                opts.defer_index_remap = value.extract()?;
+                opts.defer_index_remap = extract_in_range(&key, &value)?;
             }
             "num_threads" => {
-                opts.num_threads = value.extract()?;
+                opts.num_threads = extract_in_range(&key, &value)?;
             }
             "batch_size" => {
-                opts.batch_size = value.extract()?;
+                opts.batch_size = extract_in_range(&key, &value)?;
             }
             "data_cache_bytes" => {
-                opts.data_cache_bytes = value.extract()?;
+                opts.data_cache_bytes = extract_in_range(&key, &value)?;
             }
             "io_buffer_size" => {
-                opts.io_buffer_size = value.extract()?;
+                opts.io_buffer_size = extract_in_range(&key, &value)?;
             }
             "compaction_mode" => {
-                let mode_str: Option<String> = value.extract()?;
+                let mode_str: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(mode_str) = mode_str {
                     opts.compaction_mode = Some(
                         CompactionMode::try_from(mode_str.as_str())
@@ -80,19 +82,19 @@ fn parse_compaction_options(
                 }
             }
             "binary_copy_read_batch_bytes" => {
-                opts.binary_copy_read_batch_bytes = value.extract()?;
+                opts.binary_copy_read_batch_bytes = extract_in_range(&key, &value)?;
             }
             "max_source_fragments" => {
-                opts.max_source_fragments = value.extract()?;
+                opts.max_source_fragments = extract_in_range(&key, &value)?;
             }
             "max_source_rows" => {
-                opts.max_source_rows = value.extract()?;
+                opts.max_source_rows = extract_in_range(&key, &value)?;
             }
             "max_source_bytes" => {
-                opts.max_source_bytes = value.extract()?;
+                opts.max_source_bytes = extract_in_range(&key, &value)?;
             }
             "source_budget_mode" => {
-                let mode_str: Option<String> = value.extract()?;
+                let mode_str: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(mode_str) = mode_str {
                     opts.source_budget_mode = SourceBudgetMode::try_from(mode_str.as_str())
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -100,19 +102,22 @@ fn parse_compaction_options(
             }
             "excluded_fragment_ids" => {
                 opts.excluded_fragment_ids =
-                    value.extract::<Option<Vec<u32>>>()?.unwrap_or_default();
+                    extract_in_range::<Option<Vec<u32>>>(&key, &value)?.unwrap_or_default();
             }
             "data_storage_version" => {
-                let version: Option<String> = value.extract()?;
+                let version: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(version) = version {
                     opts.data_storage_version = Some(version.parse().infer_error()?);
                 }
             }
             "max_data_files_per_fragment" => {
-                opts.max_data_files_per_fragment = value.extract()?;
+                opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
+            }
+            "reclaim_dead_columns" => {
+                reclaim_dead_columns = extract_in_range(&key, &value)?;
             }
             "scope" => {
-                let scope: Option<String> = value.extract()?;
+                let scope: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(scope) = scope {
                     opts.scope = CompactionScope::try_from(scope.as_str())
                         .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -127,7 +132,7 @@ fn parse_compaction_options(
         }
     }
 
-    Ok(opts)
+    Ok((opts, reclaim_dead_columns))
 }
 
 pub(crate) fn unwrap_dataset(dataset: Bound<PyAny>) -> PyResult<Bound<Dataset>> {
@@ -161,6 +166,30 @@ pub struct PyCompactionMetrics {
 
 #[pymethods]
 impl PyCompactionMetrics {
+    #[new]
+    fn new(
+        fragments_removed: usize,
+        fragments_added: usize,
+        files_removed: usize,
+        files_added: usize,
+    ) -> Self {
+        Self {
+            fragments_removed,
+            fragments_added,
+            files_removed,
+            files_added,
+        }
+    }
+
+    fn __getnewargs__(&self) -> (usize, usize, usize, usize) {
+        (
+            self.fragments_removed,
+            self.fragments_added,
+            self.files_removed,
+            self.files_added,
+        )
+    }
+
     fn __repr__(&self) -> PyResult<String> {
         Ok(format!(
             "CompactionMetrics(fragments_removed={}, fragments_added={}, files_removed={}, files_added={})",
@@ -178,6 +207,30 @@ impl From<CompactionMetrics> for PyCompactionMetrics {
             files_added: metrics.files_added,
         }
     }
+}
+
+fn compaction_commit_error(py: Python<'_>, error: CompactionCommitError) -> PyResult<PyErr> {
+    let module = py.import("lance.optimize")?;
+    let outcome = module.getattr("CompactionPhaseOutcome")?;
+    let phase = |value| {
+        let fields = match value {
+            CompactionPhaseOutcome::NotPublished => ("not_published", None, None),
+            CompactionPhaseOutcome::Unknown => ("unknown", None, None),
+            CompactionPhaseOutcome::Published { version, metrics } => (
+                "published",
+                Some(version),
+                Some(PyCompactionMetrics::from(metrics)),
+            ),
+        };
+        outcome.call1(fields)
+    };
+    let cause = crate::error::io_or_commit_conflict(error.source);
+    let exception = module.getattr("CompactionCommitError")?.call1((
+        cause.value(py),
+        phase(error.rewrite)?,
+        phase(error.repack)?,
+    ))?;
+    Ok(PyErr::from_value(exception))
 }
 
 /// A plan to compact small dataset fragments into larger ones.
@@ -572,10 +625,20 @@ impl PyCompaction {
         // aren't holding the GIL while blocking the thread on the operation.
         let options = options.cast::<PyDict>()?;
         let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
+        let (opts, reclaim_dead_columns) = parse_compaction_options(options, &config)?;
         let mut new_ds = dataset.ds.as_ref().clone();
-        let fut = compact_files(&mut new_ds, opts, None);
-        let result = rt().block_on(None, fut);
+        let result = if reclaim_dead_columns {
+            let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+            let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts)
+                .infer_error()?
+                .with_index_remapper(remapper.as_ref());
+            rt().block_on(
+                None,
+                compact_files_with_planner(&mut new_ds, Some(remapper), &planner),
+            )
+        } else {
+            rt().block_on(None, compact_files(&mut new_ds, opts, None))
+        };
         // A run that rewrites and repacks commits them separately. If the
         // repack commit fails or is interrupted, `new_ds` is at the rewrite's
         // version, which has landed.
@@ -610,10 +673,18 @@ impl PyCompaction {
         // aren't holding the GIL while blocking the thread on the operation.
         let options = options.cast::<PyDict>()?;
         let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
+        let (opts, reclaim_dead_columns) = parse_compaction_options(options, &config)?;
+        let planner = reclaim_dead_columns
+            .then(|| DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts.clone()))
+            .transpose()
+            .infer_error()?;
         let plan = rt()
             .block_on(None, async move {
-                plan_compaction(dataset.ds.as_ref(), &opts).await
+                if let Some(planner) = planner {
+                    planner.plan(dataset.ds.as_ref()).await
+                } else {
+                    plan_compaction(dataset.ds.as_ref(), &opts).await
+                }
             })?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
         Ok(PyCompactionPlan(plan))
@@ -644,6 +715,13 @@ impl PyCompaction {
     /// Returns
     /// -------
     /// CompactionMetrics
+    ///
+    /// Raises
+    /// ------
+    /// lance.optimize.CompactionCommitError
+    ///     Inspect the ``rewrite`` and ``repack`` outcomes to see which phases
+    ///     published. Only confirmed phases carry metrics and a version.
+    ///     For example, ``error.rewrite.version`` may be set after a repack fails.
     #[staticmethod]
     #[pyo3(signature = (dataset, rewrites, options = None))]
     pub fn commit(
@@ -655,12 +733,12 @@ impl PyCompaction {
         let dataset = dataset_ref.borrow().clone();
         let config = dataset.ds.manifest.config.clone();
         let opts = match options {
-            Some(ref dict) => parse_compaction_options(dict, &config)?,
+            Some(ref dict) => parse_compaction_options(dict, &config)?.0,
             None => CompactionOptions::default(),
         };
         let rewrites: Vec<RewriteResult> = rewrites.into_iter().map(|r| r.0).collect();
         let mut new_ds = dataset.ds.as_ref().clone();
-        let fut = commit_compaction(
+        let fut = commit_compaction_with_outcome(
             &mut new_ds,
             rewrites,
             Arc::new(DatasetIndexRemapperOptions::default()),
@@ -671,7 +749,9 @@ impl PyCompaction {
         if new_ds.manifest.version != dataset.ds.manifest.version {
             set_committed_dataset(&dataset_ref, Arc::new(new_ds));
         }
-        let metrics = result?.map_err(|err| PyIOError::new_err(err.to_string()))?;
-        Ok(metrics.into())
+        match result? {
+            Ok(metrics) => Ok(metrics.into()),
+            Err(error) => Err(compaction_commit_error(dataset_ref.py(), *error)?),
+        }
     }
 }

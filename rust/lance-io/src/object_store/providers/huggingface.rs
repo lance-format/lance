@@ -19,7 +19,7 @@ use crate::object_store::{
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_huggingface_operator;
+use super::opendal::finish_huggingface_store;
 
 /// Hugging Face object store provider backed by OpenDAL.
 #[derive(Default, Debug)]
@@ -197,9 +197,7 @@ fn build_hf_store_inner(
     let operator = Operator::new(builder).map_err(|e| {
         Error::invalid_input(format!("Failed to create Huggingface operator: {:?}", e))
     })?;
-    let operator = finish_huggingface_operator(operator, max_retries);
-
-    Ok(OpendalStore::new_huggingface(operator))
+    Ok(finish_huggingface_store(operator, max_retries))
 }
 
 /// Repository identity used by the store prefix.
@@ -322,7 +320,7 @@ impl HuggingfaceStoreProvider {
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,
             use_constant_size_upload_parts: params.use_constant_size_upload_parts,
             list_is_lexically_ordered: params.list_is_lexically_ordered.unwrap_or(true),
-            io_parallelism: DEFAULT_CLOUD_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_CLOUD_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
@@ -330,6 +328,7 @@ impl HuggingfaceStoreProvider {
                 .calculate_object_store_prefix(&base_path, params.storage_options())?,
             // Listed in full: no paginated lister covers OpenDAL yet.
             paginated_lister: None,
+            commit_handler_type: None,
         })
     }
 
@@ -956,6 +955,48 @@ mod tests {
             .unwrap()
     }
 
+    #[rstest]
+    #[case::same_oid("\"abcdef\"", true)]
+    #[case::different_oid("\"fedcba\"", false)]
+    #[tokio::test]
+    async fn snapshot_huggingface_normalizes_listing_and_download_etags(
+        #[case] header: &str,
+        #[case] is_same_generation: bool,
+    ) {
+        use futures::TryStreamExt as _;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/datasets/acme/repo/tree/main"))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(
+                r#"[{"type":"file","oid":"abcdef","size":8,"path":"data.manifest"}]"#,
+                "application/json",
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/datasets/acme/repo/resolve/main/data.manifest"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("etag", header)
+                    .set_body_bytes(b"manifest".to_vec()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        let store = hf_store(&server, &[("download_mode", "http")]).await;
+        let listed = store.inner.list(None).try_next().await.unwrap().unwrap();
+        let (downloaded, _, _) = store
+            .read_snapshot_stream(&listed.location, Default::default())
+            .await
+            .unwrap();
+        assert_eq!(listed.e_tag.as_deref(), Some("abcdef"));
+        assert_eq!(listed.e_tag == downloaded.e_tag, is_same_generation);
+    }
+
     #[tokio::test]
     async fn hf_store_honors_retry_after_before_first_retry() {
         use std::sync::Mutex;
@@ -1192,7 +1233,7 @@ mod tests {
         let store = hf_store_with_terminal_rate_limit(&server).await;
         let reader = store.open(&Path::from("frames.lance")).await.unwrap();
 
-        let err = reader.get_range(0..4).await.unwrap_err();
+        let err = reader.get_range_u64(0..4).await.unwrap_err();
         assert!(
             err.to_string().contains("exceeds the 300s retry bound"),
             "unexpected error: {err}"

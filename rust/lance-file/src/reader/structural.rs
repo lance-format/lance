@@ -1,22 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
 
 use arrow_schema::DataType;
 use async_trait::async_trait;
-use bytes::Bytes;
 use lance_core::{
     Error, Result,
     cache::LanceCache,
-    datatypes::{Field, Schema},
+    datatypes::{
+        BLOB_DESC_TYPE, BlobV2Layout, Field, NullabilityComparison, Schema, SchemaCompareOptions,
+    },
 };
 use lance_encoding::{
     EncodingsIo,
     decoder::{ColumnInfo, PageEncoding, PageInfo},
     format::{pb, pb21},
 };
-use prost::{Message, Name};
+use prost::Name;
 
 use crate::{
     format::pbfile,
@@ -27,19 +28,100 @@ use crate::{
     writer::PAGE_BUFFER_ALIGNMENT,
 };
 
+/// Zero-copy decode of a `google.protobuf.Any` wire envelope into `(type_url, value)`.
+///
+/// Avoids cloning `encoding.encoding: Vec<u8>`, allocating `type_url: String`, and
+/// allocating `value: Vec<u8>` on every page and column during file open.
+fn decode_any_envelope<'a>(
+    mut buf: &'a [u8],
+) -> std::result::Result<(&'a str, &'a [u8]), Cow<'static, str>> {
+    use prost::encoding::{WireType, decode_key, decode_varint, skip_field};
+
+    let mut type_url: &'a str = "";
+    let mut value: &'a [u8] = &[];
+    while !buf.is_empty() {
+        let (tag, wire_type) = decode_key(&mut buf).map_err(|e| Cow::Owned(e.to_string()))?;
+        match tag {
+            1 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(Cow::Borrowed("invalid wire type for Any.type_url"));
+                }
+                let len = decode_varint(&mut buf).map_err(|e| Cow::Owned(e.to_string()))?;
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|&len| len <= buf.len())
+                    .ok_or(Cow::Borrowed("buffer underflow in Any.type_url"))?;
+                let (slice, rest) = buf.split_at(len);
+                type_url = std::str::from_utf8(slice)
+                    .map_err(|_| Cow::Borrowed("invalid UTF-8 in Any.type_url"))?;
+                buf = rest;
+            }
+            2 => {
+                if wire_type != WireType::LengthDelimited {
+                    return Err(Cow::Borrowed("invalid wire type for Any.value"));
+                }
+                let len = decode_varint(&mut buf).map_err(|e| Cow::Owned(e.to_string()))?;
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|&len| len <= buf.len())
+                    .ok_or(Cow::Borrowed("buffer underflow in Any.value"))?;
+                let (slice, rest) = buf.split_at(len);
+                value = slice;
+                buf = rest;
+            }
+            _ => {
+                skip_field(
+                    wire_type,
+                    tag,
+                    &mut buf,
+                    prost::encoding::DecodeContext::default(),
+                )
+                .map_err(|e| Cow::Owned(e.to_string()))?;
+            }
+        }
+    }
+    Ok((type_url, value))
+}
+
+/// Match `prost_types::Any::to_msg` type URL semantics: require a `/` separator
+/// and compare only the full message name following the last `/`, accepting
+/// both `/pkg.Msg` and `type.googleapis.com/pkg.Msg`.
+fn type_url_matches<M: Name>(type_url: &str) -> bool {
+    let Some((_, actual_full_name)) = type_url.rsplit_once('/') else {
+        return false;
+    };
+    if M::PACKAGE.is_empty() {
+        actual_full_name == M::NAME
+    } else {
+        actual_full_name
+            .strip_prefix(M::PACKAGE)
+            .and_then(|rest| rest.strip_prefix('.'))
+            == Some(M::NAME)
+    }
+}
+
 pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) -> Result<M> {
     match &encoding.location {
         Some(pbfile::encoding::Location::Indirect(_)) => Err(Error::invalid_input_source(
             "Indirect file encodings are not supported".into(),
         )),
         Some(pbfile::encoding::Location::Direct(encoding)) => {
-            let envelope = prost_types::Any::decode(Bytes::from(encoding.encoding.clone()))
-                .map_err(|error| {
-                    Error::invalid_input_source(
-                        format!("Invalid direct {} encoding envelope: {error}", M::NAME).into(),
+            let (type_url, value) = decode_any_envelope(&encoding.encoding).map_err(|error| {
+                Error::invalid_input_source(
+                    format!("Invalid direct {} encoding envelope: {error}", M::NAME).into(),
+                )
+            })?;
+            if !type_url_matches::<M>(type_url) {
+                return Err(Error::invalid_input_source(
+                    format!(
+                        "Invalid direct {} encoding: expected type URL ending with `/{}`, got `{type_url}`",
+                        M::NAME,
+                        M::full_name()
                     )
-                })?;
-            envelope.to_msg::<M>().map_err(|error| {
+                    .into(),
+                ));
+            }
+            M::decode(value).map_err(|error| {
                 Error::invalid_input_source(
                     format!("Invalid direct {} encoding: {error}", M::NAME).into(),
                 )
@@ -51,6 +133,26 @@ pub fn fetch_encoding<M: Default + Name + Sized>(encoding: &pbfile::Encoding) ->
         None => Err(Error::invalid_input_source(
             format!("Missing {} encoding location", M::NAME).into(),
         )),
+    }
+}
+
+/// Validate the leaf grammar shared by the stable structural formats.
+pub fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
+    use pb21::compressive_encoding::Compression;
+    loop {
+        match list
+            .values
+            .as_deref()
+            .and_then(|values| values.compression.as_ref())
+        {
+            Some(Compression::FixedSizeList(inner)) => list = inner,
+            Some(Compression::Flat(_) | Compression::Constant(_)) => return Ok(()),
+            _ => {
+                return Err(Error::invalid_input(
+                    "Stable fixed-size list values require a Flat or Constant leaf",
+                ));
+            }
+        }
     }
 }
 
@@ -209,6 +311,122 @@ pub fn data_file_columns(schema: &Schema) -> (Vec<i32>, Vec<i32>) {
     (field_ids, column_indices)
 }
 
+fn is_partial_blob_descriptor(field: &Field) -> bool {
+    field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
+}
+
+fn blob_descriptor_child_matches(child: &Field, stored: &Field) -> bool {
+    stored
+        .child(&child.name)
+        .is_some_and(|source| source.data_type() == child.data_type())
+}
+
+fn has_blob_v2_descriptor_layout(field: &Field) -> bool {
+    matches!(
+        field.data_type(),
+        DataType::Struct(children) if BlobV2Layout::classify(&children) == Some(BlobV2Layout::Descriptor)
+    )
+}
+
+fn packed_children_match(projected: &[Field], stored: &[Field]) -> bool {
+    let options = SchemaCompareOptions {
+        compare_nullability: NullabilityComparison::OneWay,
+        ..Default::default()
+    };
+    // The decoder reconstructs children by position from the page encoding.
+    // Output metadata and wider nullability do not affect the layout. Compare
+    // all children because logical schema comparison can omit Blob v2 children.
+    projected.len() == stored.len()
+        && projected.iter().zip(stored).all(|(projected, stored)| {
+            projected.name == stored.name
+                && projected.logical_type == stored.logical_type
+                && Field::compare_nullability(projected.nullable, stored.nullable, &options)
+                && packed_children_match(&projected.children, &stored.children)
+        })
+}
+
+fn matches_stored_opaque_field(projected: &Field, stored: &Field) -> bool {
+    if projected.is_blob() {
+        if !stored.is_blob() {
+            return false;
+        }
+        if stored.is_blob_v2() {
+            if !(stored.is_packed_struct()
+                && projected.is_packed_struct()
+                && projected.logical_type == stored.logical_type
+                && has_blob_v2_descriptor_layout(stored))
+            {
+                return false;
+            }
+            return if is_partial_blob_descriptor(projected) {
+                projected
+                    .children
+                    .iter()
+                    .all(|child| blob_descriptor_child_matches(child, stored))
+            } else {
+                has_blob_v2_descriptor_layout(projected)
+            };
+        }
+        let projected_type = projected.data_type();
+        return stored.data_type() == DataType::LargeBinary
+            && !projected.is_packed_struct()
+            && (projected_type == DataType::LargeBinary || projected_type == *BLOB_DESC_TYPE);
+    }
+
+    stored.is_packed_struct()
+        && !stored.is_blob()
+        && stored.logical_type.is_struct()
+        && projected.logical_type == stored.logical_type
+        && packed_children_match(&projected.children, &stored.children)
+}
+
+fn validate_indexed_opaque_fields(
+    projection: &ReaderProjection,
+    metadata_index: &FileMetadataIndex,
+) -> Result<()> {
+    if !projection.has_opaque_fields() {
+        return Ok(());
+    }
+    if !metadata_index.has_stored_schema {
+        return Err(Error::not_supported(
+            "lazy column metadata for blob and packed-struct fields requires the stored file schema",
+        ));
+    }
+
+    // A conforming file descriptor lists the physical leaves in column order.
+    // Resolve slots from that order even when table fields have changed.
+    let mut stored_fields = Vec::with_capacity(metadata_index.num_columns as usize);
+    visit_physical_fields(&metadata_index.file_schema.fields, &mut |field| {
+        stored_fields.push(field);
+    });
+    if stored_fields.len() != metadata_index.num_columns as usize {
+        // Older writers could persist a packed flag while storing separate
+        // children. When the stored schema cannot resolve the physical slots,
+        // the dataset reader can still use its manifest map with full metadata.
+        return Err(Error::not_supported(format!(
+            "stored schema describes {} physical columns but the metadata index has {}",
+            stored_fields.len(),
+            metadata_index.num_columns
+        )));
+    }
+
+    let mut projected_fields = Vec::with_capacity(projection.column_indices.len());
+    visit_physical_fields(&projection.schema.fields, &mut |field| {
+        projected_fields.push(field);
+    });
+    for (field, &index) in projected_fields.into_iter().zip(&projection.column_indices) {
+        if (field.is_blob() || field.is_packed_struct())
+            && !matches_stored_opaque_field(field, stored_fields[index as usize])
+        {
+            return Err(Error::not_supported(format!(
+                "projected opaque field '{}' does not match the stored layout of physical column {index}",
+                field.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl ReaderProjection {
     /// A packed Blob descriptor occupies one physical column. Its decoder consumes
     /// children in physical order, even when only a subset is requested by name.
@@ -217,10 +435,11 @@ impl ReaderProjection {
         &mut self,
         file_schema: &Schema,
     ) -> Result<Option<Arc<arrow_schema::Schema>>> {
-        fn is_partial_descriptor(field: &Field) -> bool {
-            field.is_packed_struct() && field.is_blob() && !field.is_blob_v2()
-        }
-        if !self.schema.fields_pre_order().any(is_partial_descriptor) {
+        if !self
+            .schema
+            .fields_pre_order()
+            .any(is_partial_blob_descriptor)
+        {
             return Ok(None);
         }
 
@@ -243,7 +462,7 @@ impl ReaderProjection {
                         field.name
                     ))
                 })?;
-                if is_partial_descriptor(field) {
+                if is_partial_blob_descriptor(field) {
                     let stored = stored_fields
                         .get(*index as usize)
                         .filter(|f| f.is_blob_v2() && f.is_packed_struct())
@@ -254,10 +473,7 @@ impl ReaderProjection {
                             ))
                         })?;
                     for child in &field.children {
-                        if !stored
-                            .child(&child.name)
-                            .is_some_and(|source| source.data_type() == child.data_type())
-                        {
+                        if !blob_descriptor_child_matches(child, stored) {
                             return Err(Error::invalid_input(format!(
                                 "Unknown or incompatible Blob descriptor child '{}' in physical column {index}",
                                 child.name
@@ -299,14 +515,46 @@ pub fn projection_from_field_ids(
     schema: &Schema,
     field_id_to_column_index: &BTreeMap<u32, u32>,
 ) -> ReaderProjection {
-    let mut column_indices = Vec::new();
-    visit_physical_fields(&schema.fields, &mut |field| {
-        if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
-            column_indices.push(index);
+    fn append_physical_columns(
+        fields: &mut [Field],
+        field_id_to_column_index: &BTreeMap<u32, u32>,
+        column_indices: &mut Vec<u32>,
+    ) {
+        for field in fields {
+            if field.logical_type.is_struct()
+                && !field.is_blob()
+                && field.is_packed_struct()
+                && !field_id_to_column_index.contains_key(&(field.id as u32))
+            {
+                // v11 only packed literal `true`. A struct without its own
+                // physical column must decode its children, even if its metadata
+                // now requests packing. Adapt only this decoder's schema copy.
+                for key in ["packed", "lance-encoding:packed"] {
+                    field.metadata.remove(key);
+                }
+            }
+            let (_, recurse) = field_column_shape(field);
+            if recurse {
+                append_physical_columns(
+                    &mut field.children,
+                    field_id_to_column_index,
+                    column_indices,
+                );
+            } else if let Some(&index) = field_id_to_column_index.get(&(field.id as u32)) {
+                column_indices.push(index);
+            }
         }
-    });
+    }
+
+    let mut schema = schema.clone();
+    let mut column_indices = Vec::new();
+    append_physical_columns(
+        &mut schema.fields,
+        field_id_to_column_index,
+        &mut column_indices,
+    );
     ReaderProjection {
-        schema: Arc::new(schema.clone()),
+        schema: Arc::new(schema),
         column_indices,
     }
 }
@@ -448,14 +696,17 @@ impl ReadProjection for StructuralReadProjection {
         metadata_index: &FileMetadataIndex,
     ) -> Result<()> {
         FileMetadataProvider::validate_indexed_projection_structure(projection, metadata_index)?;
-        if FileMetadataProvider::projection_matches_indexed_metadata(projection) {
-            Ok(())
-        } else {
-            Err(FileMetadataProvider::indexed_projection_error(
+        if !FileMetadataProvider::projection_matches_indexed_metadata(projection) {
+            return Err(FileMetadataProvider::indexed_projection_error(
                 projection,
                 metadata_index,
-            ))
+            ));
         }
+        validate_indexed_opaque_fields(projection, metadata_index)
+    }
+
+    fn indexed_column_decoder(&self) -> Option<DecodeColumn> {
+        Some(self.decode_column)
     }
 
     fn read_length(&self, prepared: &PreparedProjection) -> Result<u64> {
@@ -472,16 +723,34 @@ impl ReadProjection for StructuralReadProjection {
         let prepared = match metadata_provider {
             FileMetadataProvider::Full(metadata) => {
                 FileReader::validate_projection(projection, metadata)?;
-                PreparedProjection {
-                    column_infos: metadata.column_infos.clone(),
-                    decoder_projection: projection.clone(),
+                if projection.column_indices.len() < metadata.column_infos.len()
+                    && FileMetadataProvider::projection_matches_indexed_metadata(projection)
+                    && !projection.has_opaque_fields()
+                {
+                    let column_infos = projection
+                        .column_indices
+                        .iter()
+                        .map(|&idx| metadata.column_infos[idx as usize].clone())
+                        .collect();
+                    PreparedProjection {
+                        column_infos,
+                        decoder_projection: ReaderProjection {
+                            schema: projection.schema.clone(),
+                            column_indices: (0..projection.column_indices.len() as u32).collect(),
+                        },
+                    }
+                } else {
+                    PreparedProjection {
+                        column_infos: metadata.column_infos.clone(),
+                        decoder_projection: projection.clone(),
+                    }
                 }
             }
             FileMetadataProvider::Indexed(metadata_index) => {
                 self.validate_indexed(projection, metadata_index)?;
                 let column_infos = FileMetadataProvider::load_indexed_column_infos(
                     metadata_index,
-                    io,
+                    io.as_ref(),
                     cache,
                     &projection.column_indices,
                     self.decode_column,
@@ -518,4 +787,104 @@ pub fn test_projection_length(
             })
             .and_then(|rows| super::normalize_dense_page_rows(rows, row_scale))
     })
+}
+
+#[cfg(test)]
+mod any_envelope_tests {
+    use prost::Message;
+
+    use super::*;
+
+    #[test]
+    fn test_fetch_encoding_accepts_googleapis_and_short_type_urls() {
+        let layout = pb21::PageLayout {
+            layout: Some(pb21::page_layout::Layout::ConstantLayout(
+                pb21::ConstantLayout {
+                    inline_value: Some(vec![1, 2, 3, 4].into()),
+                    ..Default::default()
+                },
+            )),
+        };
+        let encoded_layout = layout.encode_to_vec();
+
+        for type_url in [
+            "/lance.encodings21.PageLayout",
+            "type.googleapis.com/lance.encodings21.PageLayout",
+            "https://example.com/prefix/lance.encodings21.PageLayout",
+        ] {
+            let any = prost_types::Any {
+                type_url: type_url.to_string(),
+                value: encoded_layout.clone(),
+            };
+            let enc = pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: any.encode_to_vec(),
+                })),
+            };
+            let decoded: pb21::PageLayout = fetch_encoding(&enc).unwrap();
+            assert_eq!(decoded, layout, "failed for type_url={type_url}");
+        }
+
+        for invalid_url in [
+            "",
+            "lance.encodings21.PageLayout",
+            "/lance.encodings21.OtherLayout",
+            "type.googleapis.com/other.pkg.PageLayout",
+        ] {
+            let any = prost_types::Any {
+                type_url: invalid_url.to_string(),
+                value: encoded_layout.clone(),
+            };
+            let enc = pbfile::Encoding {
+                location: Some(pbfile::encoding::Location::Direct(pbfile::DirectEncoding {
+                    encoding: any.encode_to_vec(),
+                })),
+            };
+            assert!(
+                fetch_encoding::<pb21::PageLayout>(&enc).is_err(),
+                "expected error for type_url={invalid_url}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_decode_any_envelope_matches_prost() {
+        let valid = prost_types::Any {
+            type_url: "type.googleapis.com/lance.encodings21.PageLayout".to_string(),
+            value: vec![0x0a, 0x01, 0x02],
+        }
+        .encode_to_vec();
+        let (url, val) = decode_any_envelope(&valid).unwrap();
+        let prost_any = prost_types::Any::decode(valid.as_slice()).unwrap();
+        assert_eq!(url, prost_any.type_url);
+        assert_eq!(val, prost_any.value.as_slice());
+
+        // Valid tag 1 followed by duplicate tag 1 with wrong wire type (varint = 0):
+        // prost rejects this and decode_any_envelope must reject it too.
+        let mut wrong_wire_tag1 = valid.clone();
+        wrong_wire_tag1.extend_from_slice(&[0x08, 0x01]); // tag 1, varint
+        assert!(prost_types::Any::decode(wrong_wire_tag1.as_slice()).is_err());
+        assert!(decode_any_envelope(&wrong_wire_tag1).is_err());
+
+        // Tag 2 with wrong wire type (varint = 0).
+        let mut wrong_wire_tag2 = valid.clone();
+        wrong_wire_tag2.extend_from_slice(&[0x10, 0x05]); // tag 2, varint
+        assert!(prost_types::Any::decode(wrong_wire_tag2.as_slice()).is_err());
+        assert!(decode_any_envelope(&wrong_wire_tag2).is_err());
+
+        // Unknown tag 3 (varint) must be skipped just like prost.
+        let mut unknown_tag = valid.clone();
+        unknown_tag.extend_from_slice(&[0x18, 0x2a]); // tag 3, varint 42
+        let prost_unknown = prost_types::Any::decode(unknown_tag.as_slice()).unwrap();
+        let (url, val) = decode_any_envelope(&unknown_tag).unwrap();
+        assert_eq!(url, prost_unknown.type_url);
+        assert_eq!(val, prost_unknown.value.as_slice());
+
+        // Huge length varint (u64::MAX) must fail cleanly without truncation.
+        let huge_len = [
+            0x12, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01,
+        ];
+        assert!(prost_types::Any::decode(huge_len.as_slice()).is_err());
+        assert!(decode_any_envelope(&huge_len).is_err());
+    }
 }

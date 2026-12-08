@@ -50,6 +50,47 @@ fn select_impact_scorer(
     Arc::clone(prepared_scorer)
 }
 
+pub(in crate::scalar::inverted) fn expand_fuzzy_vocabulary<'a>(
+    indices: impl ExactSizeIterator<Item = &'a InvertedIndex> + Clone,
+    tokens: &Tokens,
+    params: &FtsSearchParams,
+    operator: Operator,
+    flat: Option<&BTreeMap<u32, BTreeSet<String>>>,
+) -> Result<Tokens> {
+    super::super::select_fuzzy_terms(
+        tokens,
+        operator,
+        params.phrase_slop.is_some(),
+        params.max_expansions,
+        |group, term| {
+            flat.and_then(|groups| groups.get(&group))
+                .is_some_and(|terms| terms.contains(term))
+                || indices
+                    .clone()
+                    .any(|index| index.partitions.iter().any(|p| p.map(term).is_some()))
+        },
+        |group, sources, limit| {
+            let mut candidates = BTreeSet::new();
+            if let Some(flat_terms) = flat.and_then(|groups| groups.get(&group)) {
+                candidates.extend(flat_terms.iter().take(limit).cloned());
+            }
+            if indices.len() != 0 {
+                for source in sources {
+                    let automaton = FuzzyAutomaton::new(source, tokens.token_type(), params)?;
+                    for index in indices.clone() {
+                        index.collect_fuzzy_candidates_with_automaton(
+                            &automaton,
+                            limit,
+                            &mut candidates,
+                        )?;
+                    }
+                }
+            }
+            Ok(candidates)
+        },
+    )
+}
+
 impl InvertedIndex {
     /// Add this segment's lexicographically smallest fuzzy candidates for one
     /// compiled query-token automaton to a caller-owned cross-segment merge
@@ -110,7 +151,6 @@ impl InvertedIndex {
         tokens: &Tokens,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<MemBM25Scorer> {
-        let (total_tokens, num_docs) = self.aggregate_corpus_stats().await?;
         let mut terms: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
         for token in tokens {
@@ -118,11 +158,13 @@ impl InvertedIndex {
                 terms.push(token.to_string());
             }
         }
-        let mut token_docs = HashMap::with_capacity(terms.len());
-        for term in &terms {
-            let df = self.df_for_term(term, metrics).await?;
-            token_docs.insert(term.clone(), df);
-        }
+        let (total_tokens, num_docs, dfs) =
+            if let Some(loaded) = self.bm25_stats_for_terms_if_loaded(&terms)? {
+                loaded.stats
+            } else {
+                self.bm25_stats_for_terms(&terms, metrics).await?
+            };
+        let token_docs = terms.into_iter().zip(dfs).collect();
         Ok(MemBM25Scorer::new(total_tokens, num_docs, token_docs))
     }
 
@@ -136,9 +178,45 @@ impl InvertedIndex {
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
         let (total_tokens, num_docs) = self.aggregate_corpus_stats().await?;
-        let token_docs =
-            futures::future::try_join_all(terms.iter().map(|term| self.df_for_term(term, metrics)))
-                .await?;
+        if terms.is_empty() {
+            return Ok((total_tokens, num_docs, Vec::new()));
+        }
+        let io_parallelism = self.store.io_parallelism();
+        let futures = self
+            .partitions
+            .iter()
+            .map(|part| {
+                let part = part.clone();
+                async move {
+                    let mut present_positions = Vec::new();
+                    let mut token_ids = Vec::new();
+                    for (term_idx, term) in terms.iter().enumerate() {
+                        if let Some(token_id) = part.tokens.get(term) {
+                            present_positions.push(term_idx);
+                            token_ids.push(token_id);
+                        }
+                    }
+                    if token_ids.is_empty() {
+                        return Result::Ok(Vec::new());
+                    }
+                    let lens = part
+                        .inverted_list
+                        .posting_lens_for_tokens(&token_ids, metrics)
+                        .await?;
+                    Result::Ok(present_positions.into_iter().zip(lens).collect::<Vec<_>>())
+                }
+            })
+            .collect::<Vec<_>>();
+        let per_partition: Vec<Vec<(usize, usize)>> = stream::iter(futures)
+            .buffer_unordered(io_parallelism)
+            .try_collect()
+            .await?;
+        let mut token_docs = vec![0usize; terms.len()];
+        for entries in per_partition {
+            for (term_idx, df) in entries {
+                token_docs[term_idx] += df;
+            }
+        }
         Ok((total_tokens, num_docs, token_docs))
     }
 
@@ -378,39 +456,6 @@ impl InvertedIndex {
             .copied()
     }
 
-    /// Sum the posting-list length for `term` across this index's partitions
-    /// via single-row reads, with partition lookups bounded by the store's
-    /// `io_parallelism()`.
-    async fn df_for_term(
-        &self,
-        term: &str,
-        metrics: Option<&dyn MetricsCollector>,
-    ) -> Result<usize> {
-        let io_parallelism = self.store.io_parallelism();
-        let futures = self
-            .partitions
-            .iter()
-            .map(|part| {
-                let part = part.clone();
-                async move {
-                    match part.tokens.get(term) {
-                        Some(token_id) => {
-                            part.inverted_list
-                                .posting_len_for_token(token_id, metrics)
-                                .await
-                        }
-                        None => Ok(0),
-                    }
-                }
-            })
-            .collect::<Vec<_>>();
-        let dfs: Vec<usize> = stream::iter(futures)
-            .buffer_unordered(io_parallelism)
-            .try_collect()
-            .await?;
-        Ok(dfs.into_iter().sum())
-    }
-
     /// Expand fuzzy query tokens against all partitions in this segment.
     ///
     /// `params.max_expansions` caps the whole query's expansion, not any
@@ -421,58 +466,7 @@ impl InvertedIndex {
     /// order or splitting the same corpus into more partitions cannot change
     /// which terms a fuzzy query matches.
     pub fn expand_fuzzy_tokens(&self, tokens: &Tokens, params: &FtsSearchParams) -> Result<Tokens> {
-        let initial_capacity = tokens.len().min(params.max_expansions);
-        let mut expanded_tokens = Vec::with_capacity(initial_capacity);
-        let mut expanded_positions = Vec::with_capacity(initial_capacity);
-        let mut expanded_groups = Vec::with_capacity(initial_capacity);
-        let mut seen = HashSet::new();
-        let mut source_terms_by_group = BTreeMap::<u32, (u32, Vec<&str>)>::new();
-        for token_idx in 0..tokens.len() {
-            source_terms_by_group
-                .entry(tokens.position_for_query(token_idx, params.phrase_slop.is_some()))
-                .or_insert_with(|| (tokens.position(token_idx), Vec::new()))
-                .1
-                .push(tokens.get_token(token_idx));
-        }
-        for (group, (position, source_terms)) in source_terms_by_group {
-            let remaining = params.max_expansions.saturating_sub(expanded_tokens.len());
-            if remaining == 0 {
-                break;
-            }
-            // Each partition contributes at most its `remaining`
-            // lexicographically smallest candidates, so the global
-            // lex-smallest `remaining` selection below is unaffected by the
-            // per-partition truncation.
-            let mut candidates = BTreeSet::new();
-            let mut seen_source_terms = HashSet::new();
-            for source_term in source_terms {
-                if !seen_source_terms.insert(source_term) {
-                    continue;
-                }
-                let automaton = FuzzyAutomaton::new(source_term, tokens.token_type(), params)?;
-                self.collect_fuzzy_candidates_with_automaton(
-                    &automaton,
-                    remaining,
-                    &mut candidates,
-                )?;
-            }
-            for candidate in candidates {
-                if expanded_tokens.len() >= params.max_expansions {
-                    break;
-                }
-                if seen.insert((candidate.clone(), group)) {
-                    expanded_tokens.push(candidate);
-                    expanded_positions.push(position);
-                    expanded_groups.push(group);
-                }
-            }
-        }
-        Ok(Tokens::with_positions(
-            expanded_tokens,
-            expanded_positions,
-            tokens.token_type().clone(),
-        )
-        .with_term_groups(expanded_groups))
+        expand_fuzzy_vocabulary(std::iter::once(self), tokens, params, Operator::Or, None)
     }
 
     /// Search documents that match the query and return row ids sorted by BM25 score.
@@ -588,7 +582,13 @@ impl InvertedIndex {
         // final token list, so the matched terms cannot depend on how the
         // corpus happens to be partitioned.
         let tokens = if uses_fuzzy_expansion(params.fuzziness) {
-            let expanded = Arc::new(self.expand_fuzzy_tokens(tokens.as_ref(), params.as_ref())?);
+            let expanded = Arc::new(expand_fuzzy_vocabulary(
+                std::iter::once(self),
+                tokens.as_ref(),
+                params.as_ref(),
+                operator,
+                None,
+            )?);
             if operator == Operator::And || params.phrase_slop.is_some() {
                 // AND/phrase semantics require every original token position
                 // to keep at least one expansion; a position that expands to
@@ -930,7 +930,7 @@ impl InvertedIndex {
         Ok(ranked
             .into_sorted_vec()
             .into_iter()
-            .map(|Reverse(doc)| (doc.row_id, doc.score.0))
+            .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0))
             .unzip())
     }
 
@@ -1005,35 +1005,10 @@ impl InvertedIndex {
         if self.corpus_stats.get().is_none() {
             self.aggregate_corpus_stats().await?;
         }
-        // For new-format indexes, aggregate_corpus_stats reads corpus stats from
-        // persisted schema metadata (O(1)) without loading doc lengths as a side
-        // effect. Pre-load lengths in parallel now only for partitions whose
-        // dictionaries can satisfy the query leaf, so required-token misses avoid
-        // reading the full length column. The scoring phase then gets cache hits
-        // instead of issuing sequential per-partition IO.
-        let io_parallelism = self.store.io_parallelism();
-        let uncached_lengths = self
-            .partitions
-            .iter()
-            .filter_map(|part| {
-                let docs = part.docs.modern()?.clone();
-                if docs.cached_lengths().is_some() {
-                    return None;
-                }
-                part.may_match_tokens(
-                    request.tokens.as_ref(),
-                    request.operator,
-                    request.params.phrase_slop.is_some(),
-                )
-                .then_some(async move { docs.lengths().await.map(|_| ()) })
-            })
-            .collect::<Vec<_>>();
-        if !uncached_lengths.is_empty() {
-            stream::iter(uncached_lengths)
-                .buffer_unordered(io_parallelism)
-                .try_collect::<Vec<_>>()
-                .await?;
-        }
+        // Document lengths are fetched concurrently with postings inside
+        // `bm25_search_modern_candidates` after visibility checks, avoiding an
+        // extra sequential RTT and skipping length reads on filtered-out
+        // partitions.
         let ranked = self.bm25_search_modern_candidates(request).await?;
         self.resolve_deferred_modern_candidates(ranked).await
     }
@@ -1063,9 +1038,6 @@ impl InvertedIndex {
             initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
         ));
         let shared_norm_addends = SharedNormAddends::default();
-        let search_guard = super::scheduling::MODERN_SEARCHES.enter();
-        let workers = get_num_compute_intensive_cpus().min(32);
-        let io_parallelism = self.store.io_parallelism();
         let is_phrase_query = params.phrase_slop.is_some();
         // With dictionary lookups already resolved, drop partitions that
         // cannot satisfy the leaf before building any per-partition state.
@@ -1087,6 +1059,12 @@ impl InvertedIndex {
                 )
             })
             .collect::<Vec<_>>();
+        if searched_partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let search_guard = super::scheduling::MODERN_SEARCHES.enter();
+        let workers = get_num_compute_intensive_cpus().min(32);
+        let io_parallelism = self.store.io_parallelism();
         let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
         let buffered_chunks = super::scheduling::buffered_search_chunks(
             searched_partitions.len(),
@@ -1143,22 +1121,24 @@ impl InvertedIndex {
                             if !visibility.may_match().await? {
                                 return Result::Ok(None);
                             }
-                            let Some(postings) = part
-                                .fetch_posting_lists(
+                            let (postings, lengths) = tokio::try_join!(
+                                part.fetch_posting_lists(
                                     tokens.as_ref(),
                                     params.as_ref(),
                                     operator,
                                     metrics.as_ref(),
                                     PostingLoadOptions::cache_aware_exact(),
                                     partition_term_ids,
-                                )
-                                .await?
-                            else {
+                                ),
+                                async {
+                                    match documents.cached_lengths() {
+                                        Some(lengths) => Ok(lengths),
+                                        None => documents.lengths().await,
+                                    }
+                                }
+                            )?;
+                            let Some(postings) = postings else {
                                 return Result::Ok(None);
-                            };
-                            let lengths = match documents.cached_lengths() {
-                                Some(lengths) => lengths,
-                                None => documents.lengths().await?,
                             };
                             Result::Ok(Some((
                                 partition_ordinal,
@@ -1173,13 +1153,13 @@ impl InvertedIndex {
                         .buffer_unordered(io_parallelism)
                         .try_filter_map(|loaded| async move { Ok(loaded) });
 
-                    // Iterators are built here rather than during the load so
-                    // their decode buffers are allocated and freed by the same
-                    // thread that runs WAND.
+                    // A single partition can still require a full phrase scan.
+                    // Build iterators and score on the CPU pool, where their
+                    // decode buffers are allocated and freed on the same thread.
                     let results = super::scheduling::score_ready_partitions(
                         loads,
                         chunk_size,
-                        |(_, _, _, _, postings)| postings.retained_bytes(),
+                        |(_, _, _, _, postings)| postings.approx_retained_bytes(),
                         move |loaded| {
                             let mut results = Vec::with_capacity(loaded.len());
                             for (partition_ordinal, part, lengths, visibility, postings) in loaded {

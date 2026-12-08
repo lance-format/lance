@@ -3,29 +3,30 @@
 
 use std::{collections::HashMap, sync::Arc};
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-util"))]
 use crate::object_store::LocalDirOperations;
 use crate::object_store::{
-    DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM, DEFAULT_MAX_IOP_SIZE, MutationBackend,
-    ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
+    CommitHandlerType, DEFAULT_LOCAL_BLOCK_SIZE, DEFAULT_LOCAL_IO_PARALLELISM,
+    DEFAULT_MAX_IOP_SIZE, DIRECT_IO_MIN_IOP_SIZE, MutationBackend, ObjectStore, ObjectStoreParams,
+    ObjectStoreProvider, StorageOptions,
 };
 use lance_core::Error;
 use lance_core::error::Result;
 use object_store::{local::LocalFileSystem, path::Path};
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-util"))]
 use std::io::ErrorKind;
 use url::Url;
 
 #[derive(Default, Debug)]
 pub struct FileStoreProvider;
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-util"))]
 #[derive(Debug)]
 struct FileSystemDirOperations {
     local_file_system: LocalFileSystem,
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, test, feature = "test-util"))]
 #[async_trait::async_trait]
 impl LocalDirOperations for FileSystemDirOperations {
     fn directory_to_filesystem(&self, path: &Path) -> Result<std::path::PathBuf> {
@@ -58,6 +59,30 @@ impl LocalDirOperations for FileSystemDirOperations {
         let local_path = self.local_file_system.path_to_filesystem(path)?;
         crate::object_store::canonicalize_local_io_result(tokio::fs::canonicalize(local_path).await)
     }
+}
+
+/// Build a test backend using the same rooted path mapping as UNC storage.
+#[doc(hidden)]
+#[cfg(any(test, feature = "test-util"))]
+pub fn rooted_local_store_for_test(
+    root: &std::path::Path,
+    store_prefix: String,
+) -> Result<ObjectStore> {
+    let local_file_system = LocalFileSystem::new_with_prefix(root)?;
+    let mut store = ObjectStore::local();
+    store.local_dir_operations = Some(Arc::new(FileSystemDirOperations {
+        local_file_system: local_file_system.clone(),
+    }));
+    store.inner = Arc::new(local_file_system);
+    store.mutation_backend = Some((
+        MutationBackend::Local {
+            external_tag_coordination: false,
+        },
+        Arc::downgrade(&store.inner),
+    ));
+    store.commit_handler_type = Some((CommitHandlerType::Rename, Arc::downgrade(&store.inner)));
+    store.store_prefix = store_prefix;
+    Ok(store)
 }
 
 #[cfg(windows)]
@@ -148,6 +173,11 @@ impl ObjectStoreProvider for FileStoreProvider {
         let local_dir_operations = None;
 
         let inner: Arc<dyn object_store::ObjectStore> = Arc::new(inner);
+        let max_iop_size = if base_path.scheme() == "file+direct" {
+            (*DEFAULT_MAX_IOP_SIZE).max(DIRECT_IO_MIN_IOP_SIZE)
+        } else {
+            *DEFAULT_MAX_IOP_SIZE
+        };
         Ok(ObjectStore {
             mutation_backend: Some((
                 MutationBackend::Local {
@@ -155,6 +185,8 @@ impl ObjectStoreProvider for FileStoreProvider {
                 },
                 Arc::downgrade(&inner),
             )),
+            commit_handler_type: cfg!(windows)
+                .then(|| (CommitHandlerType::Rename, Arc::downgrade(&inner))),
             inner,
             external_blob_inner: None,
             _external_blob_origin: None,
@@ -162,10 +194,10 @@ impl ObjectStoreProvider for FileStoreProvider {
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
+            max_iop_size,
             use_constant_size_upload_parts: false,
             list_is_lexically_ordered: false,
-            io_parallelism: DEFAULT_LOCAL_IO_PARALLELISM,
+            io_parallelism: params.resolved_io_parallelism(DEFAULT_LOCAL_IO_PARALLELISM)?,
             download_retry_count,
             scheduler_error_mode: Default::default(),
             io_tracker: Default::default(),
@@ -293,35 +325,7 @@ mod tests {
     }
 
     fn rooted_local_store(root: &StdPath) -> ObjectStore {
-        let inner = LocalFileSystem::new_with_prefix(root).unwrap();
-        let local_dir_operations = Arc::new(FileSystemDirOperations {
-            local_file_system: inner.clone(),
-        });
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(inner);
-        ObjectStore {
-            mutation_backend: Some((
-                MutationBackend::Local {
-                    external_tag_coordination: false,
-                },
-                Arc::downgrade(&inner),
-            )),
-            inner,
-            external_blob_inner: None,
-            _external_blob_origin: None,
-            local_dir_operations: Some(local_dir_operations),
-            local_fsync: false,
-            scheme: "file".to_owned(),
-            block_size: DEFAULT_LOCAL_BLOCK_SIZE,
-            max_iop_size: *DEFAULT_MAX_IOP_SIZE,
-            use_constant_size_upload_parts: false,
-            list_is_lexically_ordered: false,
-            io_parallelism: DEFAULT_LOCAL_IO_PARALLELISM,
-            download_retry_count: 0,
-            scheduler_error_mode: Default::default(),
-            io_tracker: Default::default(),
-            store_prefix: "file$rooted-test".to_owned(),
-            paginated_lister: None,
-        }
+        rooted_local_store_for_test(root, "file$rooted-test".to_owned()).unwrap()
     }
 
     #[tokio::test]

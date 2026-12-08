@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::VecDeque;
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Debug;
-use std::ops::Range;
-use std::sync::Arc;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+use std::ops::{Deref, Range};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 use std::vec;
 
 use arrow_array::{Array, cast::AsArray, make_array};
@@ -16,28 +19,30 @@ use futures::{FutureExt, TryStreamExt};
 use itertools::Itertools;
 use lance_arrow::{DataTypeExt, r#struct::StructArrayExt};
 use lance_core::Result;
-use lance_core::cache::LanceCache;
+use lance_core::cache::{CacheKey, CacheKeySchema, DeepSizeOf, KeyBuilder, LanceCache};
 use lance_core::datatypes::Field;
 use lance_core::error::{Error, LanceOptionExt};
 use log::{debug, trace};
 
 use crate::EncodingsIo;
 use crate::buffer::LanceBuffer;
-use crate::compression::{DecompressionStrategy, VariableWidthOffsets};
+use crate::compression::{
+    DecompressionStrategy, PlanarDecompressionStrategy, VariableWidthOffsets,
+};
 use crate::data::{
     BlockInfo, DataBlock, VariableWidthBlock, concat_decoded_arrays, dictionary_batch_limit,
 };
 use crate::decoder::{
-    ColumnInfo, DecodePageTask, DecodedArray, DrainLimit, FilterExpression, IO_REQUEST_BATCH_BYTES,
-    ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo, RequestBatch,
-    ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
-    StructuralFieldScheduler, StructuralPageDecoder, StructuralSchedulingJob, UnloadedPageShard,
-    VariablePageDecodePlan,
+    ColumnInfo, DecodePageTask, DecodedArray, DecodedPage, DrainLimit, FilterExpression,
+    IO_REQUEST_BATCH_BYTES, ListReadMode, LoadedPageShard, MessageType, PageEncoding, PageInfo,
+    RequestBatch, ScheduledScanLine, SchedulerContext, StructuralDecodeArrayTask,
+    StructuralFieldDecoder, StructuralFieldScheduler, StructuralPageDecoder,
+    StructuralSchedulingJob, UnloadedPageShard, VariablePageDecodePlan,
 };
 use crate::encodings::logical::primitive::blob::{BlobDescriptionPageScheduler, BlobPageScheduler};
 use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
-use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation};
+use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
 use super::structure::StructuralProjection;
 use super::{
@@ -58,7 +63,7 @@ impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
         scheduler: &'a StructuralPrimitiveFieldScheduler,
         ranges: Vec<Range<u64>>,
     ) -> Result<Self> {
-        let mappings = map_ranges_to_pages(&scheduler.page_row_ends, &ranges)?.into_iter();
+        let mappings = map_ranges_to_pages(scheduler.page_row_ends_slice(), &ranges)?.into_iter();
         Ok(Self {
             scheduler,
             mappings,
@@ -71,12 +76,71 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
         let Some(first_mapping) = self.mappings.next() else {
             return Ok(Vec::new());
         };
+        let cur_path = context.current_path();
+
+        // Fast path: when only a single page is touched (the common case for
+        // point takes and single-page reads), schedule directly into
+        // `context.io()` (which is already a `RequestBatch`) without allocating
+        // an extra per-column nested `RequestBatch`.
+        if self.mappings.len() == 0 {
+            let cur_page = self.scheduler.built_page(first_mapping.page_idx)?;
+            trace!(
+                "Scheduling {} rows across {} ranges from page with {} rows (column_index={}, page_index={})",
+                first_mapping
+                    .ranges_in_page
+                    .iter()
+                    .map(|r| r.end - r.start)
+                    .sum::<u64>(),
+                first_mapping.ranges_in_page.len(),
+                cur_page.row_range.end - cur_page.row_range.start,
+                self.scheduler.column_index,
+                cur_page.page_index,
+            );
+            let page_decoders = cur_page
+                .scheduler
+                .schedule_ranges(&first_mapping.ranges_in_page, context.io())?;
+            let mut scan_lines = Vec::with_capacity(page_decoders.len());
+            if page_decoders.len() == 1 {
+                let page_load_task = page_decoders.into_iter().next().unwrap();
+                let page_decoder = page_load_task.decoder_fut;
+                let unloaded_page = async move {
+                    let page_decoder = page_decoder.await?;
+                    Ok(LoadedPageShard {
+                        decoder: page_decoder,
+                        path: cur_path,
+                    })
+                }
+                .boxed();
+                scan_lines.push(ScheduledScanLine {
+                    decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(unloaded_page))],
+                    rows_scheduled: page_load_task.num_rows,
+                });
+            } else {
+                for page_load_task in page_decoders {
+                    let cur_path = cur_path.clone();
+                    let page_decoder = page_load_task.decoder_fut;
+                    let unloaded_page = async move {
+                        let page_decoder = page_decoder.await?;
+                        Ok(LoadedPageShard {
+                            decoder: page_decoder,
+                            path: cur_path,
+                        })
+                    }
+                    .boxed();
+                    scan_lines.push(ScheduledScanLine {
+                        decoders: vec![MessageType::UnloadedPage(UnloadedPageShard(unloaded_page))],
+                        rows_scheduled: page_load_task.num_rows,
+                    });
+                }
+            }
+            return Ok(scan_lines);
+        }
+
         // Pages are scheduled in row order until their reads add up to a
         // batch, then submitted together so the I/O scheduler can coalesce
         // neighbouring pages.
         let batch = Arc::new(RequestBatch::new(context.io().clone()));
         let batch_io: Arc<dyn EncodingsIo> = batch.clone();
-        let cur_path = context.current_path();
         let mut scan_lines = Vec::new();
         let mut mapping = Some(first_mapping);
         while let Some(cur_mapping) = mapping.take() {
@@ -132,6 +196,489 @@ struct PageInfoAndScheduler {
     scheduler: Box<dyn StructuralPageScheduler>,
 }
 
+enum PageRef<'a> {
+    Borrowed(&'a PageInfoAndScheduler),
+    Owned(Arc<PageInfoAndScheduler>),
+}
+
+impl Deref for PageRef<'_> {
+    type Target = PageInfoAndScheduler;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(page) => page,
+            Self::Owned(page) => page,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CachedPageScheduler {
+    #[allow(dead_code)]
+    page: Arc<PageInfoAndScheduler>,
+    deep_size_bytes: usize,
+}
+
+impl DeepSizeOf for CachedPageScheduler {
+    fn deep_size_of_children(&self, _context: &mut lance_core::cache::Context) -> usize {
+        self.deep_size_bytes
+    }
+}
+
+/// A retention slot in the file's cache namespace. Each pool schedules through
+/// its own weak page handles, so cache entries only manage ownership and weight.
+#[derive(Debug, Clone)]
+struct PooledPageSchedulerCacheKey {
+    column_index: u32,
+    page_index: u32,
+    cache_repetition_index: bool,
+    list_read_mode: Option<ListReadMode>,
+    target_data_type_hash: u64,
+}
+
+impl PooledPageSchedulerCacheKey {
+    fn list_read_mode_tag(&self) -> u8 {
+        match self.list_read_mode {
+            None => 0,
+            Some(ListReadMode::Length) => 1,
+            Some(ListReadMode::NonEmpty) => 2,
+        }
+    }
+}
+
+impl CacheKey for PooledPageSchedulerCacheKey {
+    type ValueType = CachedPageScheduler;
+
+    fn key(&self) -> std::borrow::Cow<'_, str> {
+        format!(
+            "pooled_page_sched/{}/{}/{}/{}/{:016x}",
+            self.column_index,
+            self.page_index,
+            u8::from(self.cache_repetition_index),
+            self.list_read_mode_tag(),
+            self.target_data_type_hash
+        )
+        .into()
+    }
+
+    fn type_name() -> &'static str {
+        "PooledPageScheduler"
+    }
+
+    fn schema() -> CacheKeySchema {
+        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 3)
+    }
+
+    fn write_key(&self, builder: &mut KeyBuilder) {
+        builder.write_u32(self.column_index);
+        builder.write_u32(self.page_index);
+        builder.write_u8(u8::from(self.cache_repetition_index));
+        builder.write_u8(self.list_read_mode_tag());
+        builder.write_u64(self.target_data_type_hash);
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PageSchedulerPoolKey {
+    column_index: u32,
+    target_data_type: DataType,
+    list_read_mode: Option<ListReadMode>,
+    cache_repetition_index: bool,
+}
+
+/// Shared, lazily initialized per-page scheduler storage for one column.
+///
+/// Strong ownership of idle initialized page schedulers lives inside the
+/// pool's [`LanceCache`] (subject to its byte capacity and eviction policy).
+/// This table stores only [`Weak`] fast-path handles so hot cached reads
+/// upgrade in O(1) without touching the cache, while evicted entries (or
+/// `LanceCache::no_cache()`) release heavy page state as soon as active reads
+/// finish scheduling.
+#[derive(Debug)]
+struct SharedColumnPages {
+    page_row_ends: Arc<[u64]>,
+    pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
+    init_lock: tokio::sync::Mutex<()>,
+    cache: Arc<LanceCache>,
+    page_source: PageSchedulerSource,
+    column_index: u32,
+    target_data_type_tag: Arc<str>,
+    target_data_type_hash: u64,
+    #[cfg(test)]
+    page_inits: Arc<AtomicU64>,
+}
+
+impl SharedColumnPages {
+    fn try_new(
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+        cache: Arc<LanceCache>,
+        #[cfg(test)] page_inits: Arc<AtomicU64>,
+    ) -> Result<Self> {
+        let page_row_ends = StructuralPrimitiveFieldScheduler::page_row_ends(&column_info)?;
+        let num_pages = page_row_ends.len();
+        let mut pages = Vec::with_capacity(num_pages);
+        pages.resize_with(num_pages, || RwLock::new(Weak::new()));
+        let target_data_type = target_field.data_type();
+        // Arrow's hash orders child field metadata consistently across reopens.
+        let target_data_type_hash =
+            BuildHasherDefault::<DefaultHasher>::default().hash_one(&target_data_type);
+        let mut target_data_type_tag = format!("{target_data_type:?}");
+        if list_read_mode.is_some() {
+            target_data_type_tag.push_str(":structure");
+        }
+        let column_index = column_info.index;
+        Ok(Self {
+            page_row_ends: page_row_ends.into(),
+            pages: pages.into_boxed_slice(),
+            init_lock: tokio::sync::Mutex::new(()),
+            cache,
+            page_source: PageSchedulerSource {
+                column_info,
+                decompressors,
+                cache_repetition_index,
+                target_field: target_field.clone(),
+                list_read_mode,
+            },
+            column_index,
+            target_data_type_tag: target_data_type_tag.into(),
+            target_data_type_hash,
+            #[cfg(test)]
+            page_inits,
+        })
+    }
+
+    fn page_row_range(&self, page_index: usize) -> Range<u64> {
+        let start = match page_index.checked_sub(1) {
+            Some(previous) => self.page_row_ends[previous],
+            None => 0,
+        };
+        start..self.page_row_ends[page_index]
+    }
+
+    fn upgrade_page(&self, page_index: usize) -> Option<Arc<PageInfoAndScheduler>> {
+        self.pages
+            .get(page_index)
+            .and_then(|slot| slot.read().unwrap().upgrade())
+    }
+
+    fn built_page(&self, page_index: usize) -> Result<Arc<PageInfoAndScheduler>> {
+        self.upgrade_page(page_index).ok_or_else(|| {
+            Error::internal(format!(
+                "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
+                self.column_index
+            ))
+        })
+    }
+
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        let start_len = pinned.len();
+        match requested_ranges {
+            None => {
+                for idx in 0..self.pages.len() {
+                    if let Some(page) = self.upgrade_page(idx) {
+                        pinned.push(page as Arc<dyn Any + Send + Sync>);
+                    } else {
+                        pinned.truncate(start_len);
+                        return false;
+                    }
+                }
+                true
+            }
+            Some(ranges) => {
+                let mut all_ready = true;
+                let mut last_page_idx = None;
+                let ok = for_each_page_range(&self.page_row_ends, ranges, |page_idx, _| {
+                    if !all_ready || last_page_idx == Some(page_idx) {
+                        return;
+                    }
+                    last_page_idx = Some(page_idx);
+                    if let Some(page) = self.upgrade_page(page_idx) {
+                        pinned.push(page as Arc<dyn Any + Send + Sync>);
+                    } else {
+                        all_ready = false;
+                    }
+                });
+                if ok.is_ok() && all_ready {
+                    true
+                } else {
+                    pinned.truncate(start_len);
+                    false
+                }
+            }
+        }
+    }
+
+    async fn initialize_and_pin(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        context: &SchedulerContext,
+    ) -> Result<crate::decoder::PinnedPages> {
+        let page_indices = match requested_ranges {
+            None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
+            Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
+        };
+        let mut pinned = crate::decoder::PinnedPages::with_capacity(page_indices.len());
+        let mut all_ready = true;
+        for &idx in &page_indices {
+            if let Some(page) = self.upgrade_page(idx) {
+                pinned.push(page as Arc<dyn Any + Send + Sync>);
+            } else {
+                all_ready = false;
+                break;
+            }
+        }
+        if all_ready {
+            return Ok(pinned);
+        }
+
+        let _guard = self.init_lock.lock().await;
+        pinned.clear();
+        let mut missing_indices = Vec::new();
+        for &idx in &page_indices {
+            if let Some(page) = self.upgrade_page(idx) {
+                pinned.push(page as Arc<dyn Any + Send + Sync>);
+            } else {
+                missing_indices.push(idx);
+            }
+        }
+        if missing_indices.is_empty() {
+            return Ok(pinned);
+        }
+
+        let mut built_pages = Vec::with_capacity(missing_indices.len());
+        for page_index in missing_indices {
+            let page_info = self
+                .page_source
+                .column_info
+                .page_infos
+                .get(page_index)
+                .ok_or_else(|| {
+                    Error::internal(format!(
+                        "Page {page_index} is out of bounds for column {} with {} pages",
+                        self.column_index,
+                        self.page_source.column_info.page_infos.len()
+                    ))
+                })?;
+            built_pages.push(StructuralPrimitiveFieldScheduler::page_info_to_scheduler(
+                page_info,
+                page_index,
+                self.page_row_range(page_index),
+                self.page_source.decompressors.as_ref(),
+                self.page_source.cache_repetition_index,
+                &self.page_source.target_field,
+                self.page_source.list_read_mode,
+            )?);
+        }
+
+        let num_built = built_pages.len();
+        let mut page_cached_sizes = vec![0usize; num_built];
+        let misses = find_cache_misses_in_slice(
+            &mut built_pages,
+            0..num_built,
+            self.column_index,
+            &self.target_data_type_tag,
+            &self.cache,
+            Some(&mut page_cached_sizes),
+        )
+        .await?;
+        if !misses.is_empty() {
+            let all_ranges = StructuralPrimitiveFieldScheduler::initialization_ranges(&misses);
+            let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
+            let miss_sizes = initialize_cache_misses_in_slice(
+                &mut built_pages,
+                misses,
+                buffers,
+                self.cache.clone(),
+                context.io(),
+            )
+            .await?;
+            for (slot_idx, size) in miss_sizes {
+                page_cached_sizes[slot_idx] = size;
+            }
+        }
+
+        let cache_enabled = self.cache.capacity_bytes().is_none_or(|cap| cap > 0);
+        #[cfg(test)]
+        self.page_inits
+            .fetch_add(built_pages.len() as u64, Ordering::Relaxed);
+        for (page, cached_size_bytes) in built_pages.into_iter().zip(page_cached_sizes) {
+            let page_index = page.page_index;
+            let deep_size_bytes = std::mem::size_of::<PageInfoAndScheduler>()
+                .saturating_add(page.scheduler.estimated_size_bytes())
+                .saturating_add(cached_size_bytes);
+            let arc = Arc::new(page);
+            if cache_enabled && let Ok(page_index_u32) = u32::try_from(page_index) {
+                let cache_key = PooledPageSchedulerCacheKey {
+                    column_index: self.column_index,
+                    page_index: page_index_u32,
+                    cache_repetition_index: self.page_source.cache_repetition_index,
+                    list_read_mode: self.page_source.list_read_mode,
+                    target_data_type_hash: self.target_data_type_hash,
+                };
+                self.cache
+                    .insert_with_key(
+                        &cache_key,
+                        Arc::new(CachedPageScheduler {
+                            page: arc.clone(),
+                            deep_size_bytes,
+                        }),
+                    )
+                    .await;
+            }
+            // Write the weak pointer only while holding `init_lock` and after
+            // confirming no active read already holds an Arc for this page.
+            *self.pages[page_index].write().unwrap() = Arc::downgrade(&arc);
+            pinned.push(arc as Arc<dyn Any + Send + Sync>);
+        }
+        Ok(pinned)
+    }
+
+    #[cfg(test)]
+    fn live_page_count(&self) -> usize {
+        self.pages
+            .iter()
+            .filter(|slot| slot.read().unwrap().upgrade().is_some())
+            .count()
+    }
+}
+
+/// File-scoped pool of lazily initialized per-column page schedulers backed by
+/// a fixed [`LanceCache`].
+///
+/// Sharing initialized page schedulers across projections and repeated reads on
+/// the same file avoids rebuilding page schedulers and re-fetching page metadata
+/// (chunk indices, dictionaries, repetition indices) on every read, while
+/// keeping idle page memory strictly bounded by the pool's `LanceCache` and
+/// releasing column metadata as soon as no cached projection references it.
+#[derive(Debug)]
+pub struct PageSchedulerPool {
+    cache: Arc<LanceCache>,
+    columns: RwLock<HashMap<PageSchedulerPoolKey, Weak<SharedColumnPages>>>,
+    next_prune_at: AtomicUsize,
+    #[cfg(test)]
+    page_inits: Arc<AtomicU64>,
+}
+
+impl PageSchedulerPool {
+    const INITIAL_PRUNE_THRESHOLD: usize = 64;
+
+    /// Create a pool backed by `cache`, automatically isolating all cache keys
+    /// (both pooled page schedulers and per-page metadata) under a unique pool
+    /// prefix so callers passing a shared un-prefixed `LanceCache` across
+    /// multiple files cannot collide.
+    pub fn new(cache: Arc<LanceCache>) -> Self {
+        static NEXT_POOL_ID: AtomicU64 = AtomicU64::new(1);
+        let pool_id = NEXT_POOL_ID.fetch_add(1, Ordering::Relaxed);
+        let pool_cache = cache
+            .with_key_prefix("page_pool")
+            .with_key_prefix(&pool_id.to_string());
+        Self::new_with_file_scoped_cache(Arc::new(pool_cache))
+    }
+
+    /// Create a pool backed by a `LanceCache` namespace for one file identity.
+    /// Reopens in the same namespace reuse portable page metadata. Each pool
+    /// initializes its own page schedulers and replaces the previous retention
+    /// slot for that page. Active reads keep their own pins across replacements.
+    pub fn new_with_file_scoped_cache(file_scoped_cache: Arc<LanceCache>) -> Self {
+        Self {
+            cache: file_scoped_cache,
+            columns: RwLock::new(HashMap::new()),
+            next_prune_at: AtomicUsize::new(Self::INITIAL_PRUNE_THRESHOLD),
+            #[cfg(test)]
+            page_inits: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    pub fn cache(&self) -> &Arc<LanceCache> {
+        &self.cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_page_count(&self) -> usize {
+        self.columns
+            .read()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .map(|col| col.live_page_count())
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_column_count(&self) -> usize {
+        self.columns
+            .read()
+            .unwrap()
+            .values()
+            .filter(|col| col.strong_count() > 0)
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_init_count(&self) -> u64 {
+        self.page_inits.load(Ordering::Acquire)
+    }
+
+    fn get_or_try_init(
+        &self,
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+    ) -> Result<Arc<SharedColumnPages>> {
+        let key = PageSchedulerPoolKey {
+            column_index: column_info.index,
+            target_data_type: target_field.data_type(),
+            list_read_mode,
+            cache_repetition_index,
+        };
+        if let Some(existing) = self
+            .columns
+            .read()
+            .unwrap()
+            .get(&key)
+            .and_then(Weak::upgrade)
+        {
+            return Ok(existing);
+        }
+        let created = Arc::new(SharedColumnPages::try_new(
+            column_info,
+            decompressors,
+            cache_repetition_index,
+            target_field,
+            list_read_mode,
+            self.cache.clone(),
+            #[cfg(test)]
+            self.page_inits.clone(),
+        )?);
+        let mut guard = self.columns.write().unwrap();
+        if guard.len() >= self.next_prune_at.load(Ordering::Relaxed) {
+            guard.retain(|_, weak| weak.strong_count() > 0);
+            self.next_prune_at.store(
+                guard
+                    .len()
+                    .saturating_mul(2)
+                    .max(Self::INITIAL_PRUNE_THRESHOLD),
+                Ordering::Relaxed,
+            );
+        }
+        if let Some(existing) = guard.get(&key).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        guard.insert(key, Arc::downgrade(&created));
+        Ok(created)
+    }
+}
+
 /// Everything needed to build a page scheduler from its `PageInfo` on demand.
 ///
 /// Building a page scheduler clones buffer tables and instantiates
@@ -158,11 +705,15 @@ pub struct StructuralPrimitiveFieldScheduler {
     page_row_ends: Vec<u64>,
     /// Page schedulers built so far, ordered by `page_index`. After
     /// `initialize` this holds exactly the pages the requested ranges touch,
-    /// or every page when no ranges were given.
+    /// or every page when no ranges were given. Unused when `shared_pages` is
+    /// `Some`.
     page_schedulers: Vec<PageInfoAndScheduler>,
     /// Metadata to build pages that are not in `page_schedulers` yet. `None`
-    /// once every page has been built.
+    /// once every page has been built or when `shared_pages` is `Some`.
     page_source: Option<PageSchedulerSource>,
+    /// Shared lock-free per-page storage when constructed from a
+    /// [`PageSchedulerPool`] for reusable scheduling across reads.
+    shared_pages: Option<Arc<SharedColumnPages>>,
     column_index: u32,
     target_data_type_tag: Arc<str>,
 }
@@ -206,6 +757,7 @@ impl StructuralPrimitiveFieldScheduler {
             page_row_ends,
             page_schedulers,
             page_source: None,
+            shared_pages: None,
             column_index: column_info.index,
             target_data_type_tag: format!("{:?}", target_field.data_type()).into(),
         })
@@ -235,10 +787,40 @@ impl StructuralPrimitiveFieldScheduler {
                 target_field: target_field.clone(),
                 list_read_mode: None,
             }),
+            shared_pages: None,
+        })
+    }
+
+    /// Creates a reusable scheduler backed by a file-scoped [`PageSchedulerPool`].
+    pub(crate) fn try_new_pooled(
+        column_info: Arc<ColumnInfo>,
+        decompressors: Arc<dyn DecompressionStrategy>,
+        cache_repetition_index: bool,
+        target_field: &Field,
+        list_read_mode: Option<ListReadMode>,
+        pool: &PageSchedulerPool,
+    ) -> Result<Self> {
+        let shared = pool.get_or_try_init(
+            column_info,
+            decompressors,
+            cache_repetition_index,
+            target_field,
+            list_read_mode,
+        )?;
+        let column_index = shared.column_index;
+        let target_data_type_tag = shared.target_data_type_tag.clone();
+        Ok(Self {
+            page_row_ends: Vec::new(),
+            page_schedulers: Vec::new(),
+            page_source: None,
+            shared_pages: Some(shared),
+            column_index,
+            target_data_type_tag,
         })
     }
 
     pub(crate) fn with_optional_list_read_mode(mut self, mode: Option<ListReadMode>) -> Self {
+        debug_assert!(self.shared_pages.is_none());
         if let Some(source) = &mut self.page_source {
             source.list_read_mode = mode;
         }
@@ -246,6 +828,13 @@ impl StructuralPrimitiveFieldScheduler {
             self.target_data_type_tag = format!("{}:structure", self.target_data_type_tag).into();
         }
         self
+    }
+
+    fn page_row_ends_slice(&self) -> &[u64] {
+        match &self.shared_pages {
+            Some(shared) => &shared.page_row_ends,
+            None => &self.page_row_ends,
+        }
     }
 
     /// Exclusive end row of every page of `column_info`, in page order.
@@ -282,6 +871,7 @@ impl StructuralPrimitiveFieldScheduler {
                 .collect(),
             page_schedulers,
             page_source: None,
+            shared_pages: None,
             column_index,
             target_data_type_tag,
         }
@@ -302,14 +892,17 @@ impl StructuralPrimitiveFieldScheduler {
             .ok()
     }
 
-    fn built_page(&self, page_index: usize) -> Result<&PageInfoAndScheduler> {
+    fn built_page(&self, page_index: usize) -> Result<PageRef<'_>> {
+        if let Some(shared) = &self.shared_pages {
+            return shared.built_page(page_index).map(PageRef::Owned);
+        }
         let position = self.built_page_position(page_index).ok_or_else(|| {
             Error::internal(format!(
                 "Page {page_index} of column {} was scheduled but not initialized; the scheduled ranges must be covered by the ranges passed to initialize",
                 self.column_index
             ))
         })?;
-        Ok(&self.page_schedulers[position])
+        Ok(PageRef::Borrowed(&self.page_schedulers[position]))
     }
 
     /// Builds the schedulers for `page_indices` (ascending) that do not exist
@@ -372,14 +965,19 @@ impl StructuralPrimitiveFieldScheduler {
         cache_repetition_index: bool,
         target_field: &Field,
         list_read_mode: Option<ListReadMode>,
+        allow_simple_sharding: bool,
     ) -> Result<Box<dyn StructuralPageScheduler>> {
         use metadata::page_layout::Layout;
         Ok(match page_layout.layout.as_ref().expect_ok()? {
             Layout::MiniBlockLayout(mini_block) => {
+                // Only a 2.3 dense Planar page declares the top-level row count that
+                // its repetition index must cover; stable pages keep their mapping.
+                let planar_page_rows = matches!(&page_info.encoding, PageEncoding::Planar(_))
+                    .then_some(page_info.num_rows);
                 let mut scheduler = MiniBlockScheduler::try_new(
                     &page_info.buffer_offsets_and_sizes,
                     page_info.priority,
-                    mini_block.num_items,
+                    planar_page_rows,
                     mini_block,
                     decompressors,
                 )?;
@@ -398,6 +996,7 @@ impl StructuralPrimitiveFieldScheduler {
                     decompressors,
                 )?;
                 scheduler.enable_cache = cache_repetition_index;
+                scheduler.allow_simple_sharding = allow_simple_sharding;
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
                     data_type: target_field.data_type(),
@@ -476,6 +1075,7 @@ impl StructuralPrimitiveFieldScheduler {
                     cache_repetition_index,
                     target_field,
                     None,
+                    false,
                 )?;
                 let def_meaning = blob
                     .layers
@@ -533,14 +1133,16 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                planar::validate_page(page_info, layout, target_field, decompressors)?;
+                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
                     &layout.dense_execution_layout()?,
-                    decompressors,
+                    &decompressors,
                     cache_repetition_index,
                     target_field,
                     list_read_mode,
+                    true,
                 )?
             };
             return Ok(PageInfoAndScheduler {
@@ -557,6 +1159,7 @@ impl StructuralPrimitiveFieldScheduler {
             cache_repetition_index,
             target_field,
             list_read_mode,
+            true,
         )?;
         Ok(PageInfoAndScheduler {
             page_index,
@@ -695,7 +1298,10 @@ async fn read_page_initialization_buffers(
     let sorted_buffers = if sorted_requests.is_empty() {
         Vec::new()
     } else {
-        io.submit_request(sorted_requests, 0).await?
+        match io.submit_request_or_sync(sorted_requests, 0) {
+            crate::SubmittedIoRequest::Ready(sync_res, _guard) => sync_res?,
+            crate::SubmittedIoRequest::Pending(fut) => fut.await?,
+        }
     };
     if sorted_buffers.len() != expected_buffer_count {
         return Err(Error::invalid_input_source(
@@ -736,57 +1342,131 @@ async fn cache_initialized_page(
     }
 }
 
-impl StructuralPrimitiveFieldScheduler {
-    /// Checks the built pages at `positions` (ascending indices into
-    /// `page_schedulers`) against the cache and returns those still needing
-    /// initialization I/O.
-    async fn find_cache_misses(
-        &mut self,
-        positions: impl ExactSizeIterator<Item = usize>,
-        cache: &Arc<LanceCache>,
-    ) -> Result<Vec<PageCacheMiss>> {
-        // Serve cache hits in place; the rest are misses we must read.
-        let mut misses = Vec::with_capacity(positions.len());
-        for page_idx in positions {
-            self.page_schedulers[page_idx]
+async fn find_cache_misses_in_slice(
+    page_schedulers: &mut [PageInfoAndScheduler],
+    positions: impl ExactSizeIterator<Item = usize>,
+    column_index: u32,
+    target_data_type_tag: &Arc<str>,
+    cache: &Arc<LanceCache>,
+    mut cached_sizes: Option<&mut [usize]>,
+) -> Result<Vec<PageCacheMiss>> {
+    // Serve cache hits in place; the rest are misses we must read.
+    let mut misses = Vec::with_capacity(positions.len());
+    for page_idx in positions {
+        page_schedulers[page_idx].scheduler.set_cache(cache);
+        let page = &page_schedulers[page_idx];
+        if !page.scheduler.needs_initialization() {
+            continue;
+        }
+        let page_index = u32::try_from(page.page_index).map_err(|_| {
+            Error::invalid_input_source(
+                format!("Page index does not fit u32: {}", page.page_index).into(),
+            )
+        })?;
+        let cache_key = PageDataCacheKey {
+            column_index,
+            page_index,
+            view: page.scheduler.cache_view(),
+            target_data_type_tag: target_data_type_tag.clone(),
+        };
+        if let Some(cached_page) = cache.get_with_key(&cache_key).await {
+            match page_schedulers[page_idx]
                 .scheduler
-                .set_cache(cache.clone());
-            let page = &self.page_schedulers[page_idx];
-            if !page.scheduler.needs_initialization() {
-                continue;
-            }
-            let page_index = u32::try_from(page.page_index).map_err(|_| {
-                Error::invalid_input_source(
-                    format!("Page index does not fit u32: {}", page.page_index).into(),
-                )
-            })?;
-            let cache_key = PageDataCacheKey {
-                column_index: self.column_index,
-                page_index,
-                view: page.scheduler.cache_view(),
-                target_data_type_tag: self.target_data_type_tag.clone(),
-            };
-            if let Some(cached_page) = cache.get_with_key(&cache_key).await {
-                match self.page_schedulers[page_idx]
-                    .scheduler
-                    .try_load(&cached_page.data)
-                {
-                    Ok(()) => continue,
-                    Err(error) => {
-                        debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
+                .try_load(&cached_page.data)
+            {
+                Ok(()) => {
+                    if let Some(sizes) = cached_sizes.as_deref_mut() {
+                        sizes[page_idx] = cached_page.data.deep_size_of();
                     }
+                    continue;
+                }
+                Err(error) => {
+                    debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
                 }
             }
-            let initialization = self.page_schedulers[page_idx].scheduler.init_layout()?;
-            misses.push(PageCacheMiss {
-                page_idx,
-                cache_key,
-                initialization,
-            });
         }
-        Ok(misses)
+        let initialization = page_schedulers[page_idx].scheduler.init_layout()?;
+        misses.push(PageCacheMiss {
+            page_idx,
+            cache_key,
+            initialization,
+        });
+    }
+    Ok(misses)
+}
+
+async fn initialize_cache_misses_in_slice(
+    page_schedulers: &mut [PageInfoAndScheduler],
+    misses: Vec<PageCacheMiss>,
+    buffers: Vec<Bytes>,
+    cache: Arc<LanceCache>,
+    io: &Arc<dyn EncodingsIo>,
+) -> Result<Vec<(usize, usize)>> {
+    let mut buffers = buffers.into_iter();
+
+    // Initialize each missing page from its slice of the buffers, in file
+    // order. `init_from_buffers` can perform further I/O (e.g. loading blob
+    // descriptions), so run pages concurrently; peel disjoint `&mut` page
+    // borrows off the slice to satisfy the borrow checker without a lookup
+    // table.
+    let mut tail = page_schedulers;
+    let mut next_page = 0;
+    let mut page_inits = FuturesOrdered::new();
+    for miss in misses {
+        let PageCacheMiss {
+            page_idx,
+            cache_key,
+            initialization,
+        } = miss;
+        let relative_idx = page_idx
+            .checked_sub(next_page)
+            .ok_or_else(|| Error::internal("Page initialization indices are not ordered"))?;
+        if relative_idx >= tail.len() {
+            return Err(Error::internal(format!(
+                "Page initialization index {page_idx} is out of bounds"
+            )));
+        }
+        let (_, rest) = tail.split_at_mut(relative_idx);
+        let (page, rest) = rest.split_first_mut().ok_or_else(|| {
+            Error::internal(format!(
+                "Page initialization index {page_idx} is out of bounds"
+            ))
+        })?;
+        tail = rest;
+        next_page = page_idx + 1;
+
+        let count = initialization.num_required_ranges();
+        let page_buffers = buffers.by_ref().take(count).collect::<Vec<_>>();
+        if page_buffers.len() != count {
+            return Err(Error::invalid_input_source(
+                format!(
+                    "Page {page_idx} received {} initialization buffers, expected {count}",
+                    page_buffers.len()
+                )
+                .into(),
+            ));
+        }
+        let page_buffers = initialization.with_buffers(page_buffers)?;
+        let cache = cache.clone();
+        let scheduler = &mut page.scheduler;
+        page_inits.push_back(async move {
+            let cached = scheduler.init_from_buffers(page_buffers, io).await?;
+            scheduler.try_load(&cached)?;
+            let cached_size = cached.deep_size_of();
+            cache_initialized_page(cache, cache_key, cached).await;
+            Ok::<(usize, usize), Error>((page_idx, cached_size))
+        });
+    }
+    if buffers.next().is_some() {
+        return Err(Error::invalid_input_source(
+            "Page initialization returned unassigned buffers".into(),
+        ));
     }
 
+    page_inits.try_collect::<Vec<(usize, usize)>>().await
+}
+
+impl StructuralPrimitiveFieldScheduler {
     fn initialization_ranges(misses: &[PageCacheMiss]) -> Vec<Range<u64>> {
         let num_ranges = misses
             .iter()
@@ -799,91 +1479,30 @@ impl StructuralPrimitiveFieldScheduler {
         all_ranges
     }
 
-    async fn initialize_cache_misses(
-        &mut self,
-        misses: Vec<PageCacheMiss>,
-        buffers: Vec<Bytes>,
-        cache: Arc<LanceCache>,
-        io: &Arc<dyn EncodingsIo>,
-    ) -> Result<()> {
-        let mut buffers = buffers.into_iter();
-
-        // Initialize each missing page from its slice of the buffers, in file
-        // order. `init_from_buffers` can perform further I/O (e.g. loading blob
-        // descriptions), so run pages concurrently; peel disjoint `&mut` page
-        // borrows off the slice to satisfy the borrow checker without a lookup
-        // table.
-        let mut tail = self.page_schedulers.as_mut_slice();
-        let mut next_page = 0;
-        let mut page_inits = FuturesOrdered::new();
-        for miss in misses {
-            let PageCacheMiss {
-                page_idx,
-                cache_key,
-                initialization,
-            } = miss;
-            let relative_idx = page_idx
-                .checked_sub(next_page)
-                .ok_or_else(|| Error::internal("Page initialization indices are not ordered"))?;
-            if relative_idx >= tail.len() {
-                return Err(Error::internal(format!(
-                    "Page initialization index {page_idx} is out of bounds"
-                )));
-            }
-            let (_, rest) = tail.split_at_mut(relative_idx);
-            let (page, rest) = rest.split_first_mut().ok_or_else(|| {
-                Error::internal(format!(
-                    "Page initialization index {page_idx} is out of bounds"
-                ))
-            })?;
-            tail = rest;
-            next_page = page_idx + 1;
-
-            let count = initialization.num_required_ranges();
-            let page_buffers = buffers.by_ref().take(count).collect::<Vec<_>>();
-            if page_buffers.len() != count {
-                return Err(Error::invalid_input_source(
-                    format!(
-                        "Page {page_idx} received {} initialization buffers, expected {count}",
-                        page_buffers.len()
-                    )
-                    .into(),
-                ));
-            }
-            let page_buffers = initialization.with_buffers(page_buffers)?;
-            let cache = cache.clone();
-            let scheduler = &mut page.scheduler;
-            page_inits.push_back(async move {
-                let cached = scheduler.init_from_buffers(page_buffers, io).await?;
-                scheduler.try_load(&cached)?;
-                cache_initialized_page(cache, cache_key, cached).await;
-                Ok::<(), Error>(())
-            });
-        }
-        if buffers.next().is_some() {
-            return Err(Error::invalid_input_source(
-                "Page initialization returned unassigned buffers".into(),
-            ));
-        }
-
-        page_inits.try_collect::<Vec<()>>().await?;
-        Ok(())
-    }
-
     async fn initialize_pages(
         &mut self,
         requested_ranges: Option<&[Range<u64>]>,
         context: &SchedulerContext,
     ) -> Result<()> {
+        if let Some(shared) = &self.shared_pages {
+            let _ = shared.initialize_and_pin(requested_ranges, context).await?;
+            return Ok(());
+        }
         let cache = context.cache().clone();
         let page_indices = match requested_ranges {
             None => (0..self.page_row_ends.len()).collect::<Vec<_>>(),
             Some(ranges) => pages_overlapping_ranges(&self.page_row_ends, ranges)?,
         };
         let positions = self.build_pages(&page_indices)?;
-        let misses = self
-            .find_cache_misses(positions.into_iter(), &cache)
-            .await?;
+        let misses = find_cache_misses_in_slice(
+            &mut self.page_schedulers,
+            positions.into_iter(),
+            self.column_index,
+            &self.target_data_type_tag,
+            &cache,
+            None,
+        )
+        .await?;
 
         if misses.is_empty() {
             return Ok(());
@@ -893,8 +1512,15 @@ impl StructuralPrimitiveFieldScheduler {
         // ranges coalesce into shared GETs instead of one request per page.
         let all_ranges = Self::initialization_ranges(&misses);
         let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
-        self.initialize_cache_misses(misses, buffers, cache, context.io())
-            .await
+        initialize_cache_misses_in_slice(
+            &mut self.page_schedulers,
+            misses,
+            buffers,
+            cache,
+            context.io(),
+        )
+        .await?;
+        Ok(())
     }
 }
 
@@ -920,6 +1546,37 @@ impl StructuralFieldScheduler for StructuralPrimitiveFieldScheduler {
     }
 }
 
+impl crate::decoder::ReusableFieldScheduler for StructuralPrimitiveFieldScheduler {
+    fn try_pin_initialized(
+        &self,
+        requested_ranges: Option<&[Range<u64>]>,
+        pinned: &mut crate::decoder::PinnedPages,
+    ) -> bool {
+        match &self.shared_pages {
+            Some(shared) => shared.try_pin_initialized(requested_ranges, pinned),
+            None => false,
+        }
+    }
+
+    fn initialize_and_pin<'a>(
+        &'a self,
+        requested_ranges: Option<&'a [Range<u64>]>,
+        _filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<crate::decoder::PinnedPages>> {
+        match &self.shared_pages {
+            Some(shared) => shared.initialize_and_pin(requested_ranges, context).boxed(),
+            None => futures::future::ready(Err(Error::internal(
+                "initialize_and_pin called on a non-pooled StructuralPrimitiveFieldScheduler"
+                    .to_string(),
+            )))
+            .boxed(),
+        }
+    }
+}
+
+type VariableBatchDecodePlan = (VariablePageDecodePlan, Vec<(u64, u64)>);
+
 /// Takes the output from several pages decoders and
 /// concatenates them.
 #[derive(Debug)]
@@ -930,20 +1587,34 @@ pub struct StructuralCompositeDecodeArrayTask {
 }
 
 impl StructuralCompositeDecodeArrayTask {
-    fn variable_decode_plan(&self) -> Option<(VariablePageDecodePlan, Vec<(u64, u64)>)> {
+    fn variable_offset_width(&self) -> Option<u8> {
         if self.tasks.len() <= 1 {
             return None;
         }
-        let bits_per_offset = match self.data_type {
-            DataType::Utf8 | DataType::Binary => 32,
-            DataType::LargeUtf8 | DataType::LargeBinary => 64,
-            _ => return None,
-        };
+        match self.data_type {
+            DataType::Utf8 | DataType::Binary => Some(32),
+            DataType::LargeUtf8 | DataType::LargeBinary => Some(64),
+            _ => None,
+        }
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariableBatchDecodePlan> {
+        let bits_per_offset = self.variable_offset_width()?;
+        Self::combine_variable_plans(
+            bits_per_offset,
+            self.tasks.iter().map(|task| task.variable_decode_plan()),
+        )
+    }
+
+    fn combine_variable_plans(
+        bits_per_offset: u8,
+        plans: impl ExactSizeIterator<Item = Option<VariablePageDecodePlan>>,
+    ) -> Option<VariableBatchDecodePlan> {
         let mut num_values = 0u64;
         let mut decompressed_bytes = 0u64;
-        let mut page_plans = Vec::with_capacity(self.tasks.len());
-        for task in &self.tasks {
-            let plan = task.variable_decode_plan()?;
+        let mut page_plans = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let plan = plan?;
             if plan.bits_per_offset != bits_per_offset {
                 return None;
             }
@@ -962,6 +1633,41 @@ impl StructuralCompositeDecodeArrayTask {
                 bits_per_offset,
             },
             page_plans,
+        ))
+    }
+
+    fn prepare_dictionary_pages(
+        &mut self,
+        bits_per_offset: u8,
+    ) -> Result<Option<VariableBatchDecodePlan>> {
+        // A dictionary's selected keys are available after page decode, but its
+        // payload has not been expanded yet. Keep the decoded page for fallback
+        // as well, so keys and definition levels are never decoded twice.
+        let mut tasks = std::mem::take(&mut self.tasks).into_iter();
+        self.tasks.reserve(tasks.len());
+        let mut plans = Vec::with_capacity(tasks.len());
+        for task in tasks.by_ref() {
+            let (task, plan) = if let Some(plan) = task.variable_decode_plan() {
+                (task, Some(plan))
+            } else {
+                let page = task.decode()?;
+                let plan = match &page.data {
+                    DataBlock::Dictionary(dict) => dict.variable_decode_plan(),
+                    _ => None,
+                };
+                let task: Box<dyn DecodePageTask> = Box::new(PreparedVariablePage { page, plan });
+                (task, plan)
+            };
+            self.tasks.push(task);
+            plans.push(plan);
+            if plan.is_none_or(|plan| plan.bits_per_offset != bits_per_offset) {
+                self.tasks.extend(tasks);
+                return Ok(None);
+            }
+        }
+        Ok(Self::combine_variable_plans(
+            bits_per_offset,
+            plans.into_iter(),
         ))
     }
 
@@ -990,6 +1696,11 @@ impl StructuralCompositeDecodeArrayTask {
             }
         }
 
+        trace!(
+            "Bridging {} variable-width pages with {} payload bytes",
+            page_plans.len(),
+            plan.decompressed_bytes
+        );
         let mut data = reserve(plan.decompressed_bytes)?;
         let num_offsets = plan.num_values.checked_add(1).ok_or_else(|| {
             Error::invalid_input(format!(
@@ -1015,13 +1726,13 @@ impl StructuralCompositeDecodeArrayTask {
             unravelers.push(task.decode_variable_into(&mut data, &mut offsets)?);
             let produced_bytes = data.len().checked_sub(data_start).ok_or_else(|| {
                 Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!("page {page_idx} shortened the shared data buffer"),
                 )
             })? as u64;
             if produced_bytes != expected_bytes {
                 return Err(Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!(
                         "page {page_idx} produced {produced_bytes} bytes, expected {expected_bytes}"
                     ),
@@ -1031,13 +1742,13 @@ impl StructuralCompositeDecodeArrayTask {
                 .checked_sub(offsets_start)
                 .ok_or_else(|| {
                     Error::corrupt_file_named(
-                        "variable_full_zip",
+                        "variable_page_bridge",
                         format!("page {page_idx} shortened the shared offsets buffer"),
                     )
                 })? as u64;
             if produced_offsets != expected_values {
                 return Err(Error::corrupt_file_named(
-                    "variable_full_zip",
+                    "variable_page_bridge",
                     format!(
                         "page {page_idx} produced {produced_offsets} offsets, expected {expected_values}"
                     ),
@@ -1114,10 +1825,60 @@ impl StructuralCompositeDecodeArrayTask {
     }
 }
 
+#[derive(Debug)]
+struct PreparedVariablePage {
+    page: DecodedPage,
+    plan: Option<VariablePageDecodePlan>,
+}
+
+impl DecodePageTask for PreparedVariablePage {
+    fn decode(self: Box<Self>) -> Result<DecodedPage> {
+        Ok(self.page)
+    }
+
+    fn variable_decode_plan(&self) -> Option<VariablePageDecodePlan> {
+        self.plan
+    }
+
+    fn decode_variable_into(
+        self: Box<Self>,
+        out_data: &mut Vec<u8>,
+        out_offsets: &mut VariableWidthOffsets,
+    ) -> Result<RepDefUnraveler> {
+        let DataBlock::Dictionary(dict) = &self.page.data else {
+            return Err(Error::internal("Expected a prepared dictionary page"));
+        };
+        dict.append_planned_variable(out_data, out_offsets)?;
+        Ok(self.page.repdef)
+    }
+}
+
 impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
-    fn decode(self: Box<Self>) -> Result<DecodedArray> {
+    fn decode(mut self: Box<Self>) -> Result<DecodedArray> {
         if let Some((plan, page_plans)) = self.variable_decode_plan() {
             return self.decode_variable(plan, page_plans);
+        }
+        if let Some(bits_per_offset) = self.variable_offset_width()
+            && let Some((plan, page_plans)) = self.prepare_dictionary_pages(bits_per_offset)?
+        {
+            return self.decode_variable(plan, page_plans);
+        }
+        if self.tasks.len() == 1 {
+            let task = self.tasks.pop().unwrap();
+            let decoded = task.decode()?;
+            let data_size = decoded.data.data_size();
+            let array = make_array(
+                decoded
+                    .data
+                    .into_arrow(self.data_type, self.should_validate)?,
+            );
+            let mut repdef = CompositeRepDefUnraveler::new(vec![decoded.repdef]);
+            let array = Self::restore_validity(array, &mut repdef)?;
+            return Ok(DecodedArray {
+                array,
+                repdef,
+                data_size,
+            });
         }
         let mut arrays = Vec::with_capacity(self.tasks.len());
         let mut unravelers = Vec::with_capacity(self.tasks.len());
@@ -1149,29 +1910,110 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
     }
 }
 
-/// Returns the total bytes consumed by validity bitmaps of nested child fields
-/// for `rows` logical rows of `data_type`.
-///
-/// Only `FixedSizeList` types have nested children that contribute additional
-/// bitmaps; all other fixed-width leaf types return 0.
-fn fsl_child_bitmap_bytes(data_type: &arrow_schema::DataType, rows: u64) -> u64 {
-    match data_type {
-        arrow_schema::DataType::FixedSizeList(child_field, dimension) => {
-            let child_rows = rows * *dimension as u64;
-            let own = if child_field.is_nullable() {
-                child_rows.div_ceil(8)
-            } else {
-                0
+/// Returns schema-based data and validity bytes, or `None` for variable layouts.
+fn fixed_width_decoded_bytes(
+    data_type: &DataType,
+    rows: u64,
+    is_nullable: bool,
+) -> Result<Option<u64>> {
+    let overflow = || {
+        Error::not_supported(format!(
+            "Fixed-width decoded byte count overflowed u64 for {rows} rows of {data_type}"
+        ))
+    };
+    let bytes = match data_type {
+        DataType::Null => return Ok(Some(0)),
+        DataType::Boolean => rows.div_ceil(8),
+        DataType::FixedSizeList(child_field, dimension) => {
+            let dimension = u64::try_from(*dimension)
+                .ok()
+                .filter(|&dimension| dimension > 0)
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FixedSizeList dimension must be positive, got {dimension}"
+                    ))
+                })?;
+            let child_rows = rows.checked_mul(dimension).ok_or_else(overflow)?;
+            // All-null materialization creates child bitmaps even for fields
+            // declared non-nullable when a list or ancestor supplies the nulls.
+            let Some(child_bytes) = fixed_width_decoded_bytes(
+                child_field.data_type(),
+                child_rows,
+                is_nullable || child_field.is_nullable(),
+            )?
+            else {
+                return Ok(None);
             };
-            own + fsl_child_bitmap_bytes(child_field.data_type(), child_rows)
+            child_bytes
         }
-        _ => 0,
+        _ => {
+            let Some(width) = data_type.byte_width_opt() else {
+                return Ok(None);
+            };
+            rows.checked_mul(width as u64).ok_or_else(overflow)?
+        }
+    };
+    let validity = if is_nullable { rows.div_ceil(8) } else { 0 };
+    bytes.checked_add(validity).map(Some).ok_or_else(overflow)
+}
+
+/// Allow for Arrow's 64-byte allocation granularity for each materialized bitmap.
+fn fixed_width_bitmap_padding(data_type: &DataType, is_nullable: bool) -> Result<u64> {
+    if data_type == &DataType::Null {
+        return Ok(0);
     }
+    let padding = 64 * (u64::from(is_nullable) + u64::from(data_type == &DataType::Boolean));
+    let DataType::FixedSizeList(child, _) = data_type else {
+        return Ok(padding);
+    };
+    fixed_width_bitmap_padding(child.data_type(), is_nullable || child.is_nullable())?
+        .checked_add(padding)
+        .ok_or_else(|| Error::not_supported("Fixed-width bitmap padding overflowed u64"))
+}
+
+fn has_view_type(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::FixedSizeList(child, _)
+        | DataType::List(child)
+        | DataType::LargeList(child)
+        | DataType::Map(child, _) => has_view_type(child.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| has_view_type(field.data_type())),
+        DataType::Dictionary(_, value_type) => has_view_type(value_type),
+        _ => false,
+    }
+}
+
+// Dictionary concatenation may introduce validity for values that were all-valid
+// on their original page, including children of fixed-size lists.
+fn dictionary_concat_validity_bytes(data_type: &DataType, num_values: u64) -> Result<u64> {
+    let validity = num_values.div_ceil(8);
+    let DataType::FixedSizeList(child, dimension) = data_type else {
+        return Ok(validity);
+    };
+    let dimension = u64::try_from(*dimension)
+        .ok()
+        .filter(|&dimension| dimension > 0)
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "FixedSizeList dimension must be positive, got {dimension}"
+            ))
+        })?;
+    let overflow = || {
+        Error::not_supported(format!(
+            "Dictionary concatenation validity overflowed u64 for {num_values} values of {data_type}"
+        ))
+    };
+    let child_values = num_values.checked_mul(dimension).ok_or_else(overflow)?;
+    dictionary_concat_validity_bytes(child.data_type(), child_values)?
+        .checked_add(validity)
+        .ok_or_else(overflow)
 }
 
 #[derive(Debug)]
 pub struct StructuralPrimitiveFieldDecoder {
     field: Arc<ArrowField>,
+    has_nullable_ancestor: bool,
     page_decoders: VecDeque<Box<dyn StructuralPageDecoder>>,
     should_validate: bool,
     rows_drained_in_current: u64,
@@ -1181,15 +2023,50 @@ impl StructuralPrimitiveFieldDecoder {
     pub fn new(field: &Arc<ArrowField>, should_validate: bool) -> Self {
         Self {
             field: field.clone(),
+            has_nullable_ancestor: false,
             page_decoders: VecDeque::new(),
             should_validate,
             rows_drained_in_current: 0,
         }
     }
 
+    pub(crate) fn with_nullable_ancestor(mut self, has_nullable_ancestor: bool) -> Self {
+        self.has_nullable_ancestor = has_nullable_ancestor;
+        self
+    }
+
     fn decoded_bytes_for_rows(&self, rows: u64) -> lance_core::Result<u64> {
+        // Page bounds describe offset/value buffers, not Arrow view descriptors
+        // or retained buffers. Primitive fields can also wrap views in FSLs.
+        if rows != 0 && has_view_type(self.field.data_type()) {
+            return Err(Error::not_supported(format!(
+                "Cannot bound view descriptors and buffers for {rows} rows of field '{}' ({})",
+                self.field.name(),
+                self.field.data_type()
+            )));
+        }
+        // Variable-width list payloads do not bound all materialized child
+        // buffers, including offsets on all-null pages.
+        if rows != 0 && matches!(self.field.data_type(), DataType::FixedSizeList(..)) {
+            return Err(Error::not_supported(format!(
+                "Cannot bound materialized buffers for {rows} rows of field '{}' ({})",
+                self.field.name(),
+                self.field.data_type()
+            )));
+        }
         let mut remaining = rows;
         let mut total = 0u64;
+        let offset_width = match self.field.data_type() {
+            DataType::Utf8 | DataType::Binary => Some(4),
+            DataType::LargeUtf8 | DataType::LargeBinary => Some(8),
+            _ => None,
+        };
+        let dictionary_value_type = match self.field.data_type() {
+            DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
+            _ => None,
+        };
+        let mut dictionary_pages = 0_usize;
+        let mut dictionary_validity_bytes = 0_u64;
         for (page_num, page) in self.page_decoders.iter().enumerate() {
             if remaining == 0 {
                 break;
@@ -1200,13 +2077,52 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            total = total
-                .checked_add(page.decoded_bytes(take)?)
-                .ok_or_else(|| {
-                    lance_core::Error::not_supported(
-                        "plan_decoded_bytes: decoded byte count overflowed u64".to_string(),
-                    )
+            if take == 0 {
+                continue;
+            }
+            // Retained dictionary pages bound both keys and shared values.
+            // Other layouts, including all-null pages, may materialize buffers
+            // that their page estimate omits. Only inspect selected pages.
+            let page_bytes = if let Some(value_type) = dictionary_value_type {
+                let estimate = page.decoded_dictionary_bytes(take).map_err(|error| match error {
+                    Error::NotSupported { .. } => Error::not_supported(format!(
+                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num}: {error}",
+                        self.field.name(),
+                        self.field.data_type()
+                    )),
+                    other => other,
                 })?;
+                let validity =
+                    dictionary_concat_validity_bytes(value_type, estimate.dictionary_items)?;
+                dictionary_validity_bytes = dictionary_validity_bytes
+                    .checked_add(validity)
+                    .ok_or_else(|| {
+                        Error::not_supported("Dictionary concatenation validity overflowed u64")
+                    })?;
+                dictionary_pages += 1;
+                estimate.bytes
+            } else if let Some(offset_width) = offset_width {
+                let page_bytes = page.decoded_expanded_bytes(take)?;
+                let offset_bytes = take
+                    .checked_add(1)
+                    .and_then(|offsets| offsets.checked_mul(offset_width))
+                    .ok_or_else(|| {
+                        Error::not_supported(format!(
+                            "Variable-width offsets overflowed u64 for {take} rows of {:?}",
+                            self.field.data_type()
+                        ))
+                    })?;
+                // All-null pages have no stored values, but Arrow still
+                // materializes offsets. Other page estimates include them.
+                page_bytes.max(offset_bytes)
+            } else {
+                page.decoded_bytes(take)?
+            };
+            total = total.checked_add(page_bytes).ok_or_else(|| {
+                lance_core::Error::not_supported(
+                    "plan_decoded_bytes: decoded byte count overflowed u64".to_string(),
+                )
+            })?;
             remaining -= take;
         }
         if remaining > 0 {
@@ -1215,6 +2131,13 @@ impl StructuralPrimitiveFieldDecoder {
                 rows - remaining,
                 rows,
             )));
+        }
+        if dictionary_pages > 1 {
+            total = total
+                .checked_add(dictionary_validity_bytes)
+                .ok_or_else(|| {
+                    Error::not_supported("Concatenated dictionary byte count overflowed u64")
+                })?;
         }
         Ok(total)
     }
@@ -1283,53 +2206,183 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         self.field.data_type()
     }
 
-    fn plan_decoded_bytes(&self, rows_remaining: u64) -> lance_core::Result<[u64; 8]> {
-        use crate::decoder::CANDIDATE_BATCH_SIZES;
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
+        let mut estimate = crate::decoder::RepeatedSizeEstimate::default();
+        if num_rows == 0 {
+            return Ok(estimate);
+        }
         let data_type = self.field.data_type();
-        let is_nullable = self.field.is_nullable();
-
-        // Fixed-width: exact from type metadata, no page inspection needed.
-        if let Some(byte_width) = data_type.byte_width_opt() {
-            let mut out = [0u64; 8];
-            for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-                let rows = (c as u64).min(rows_remaining);
-                out[i] = rows * byte_width as u64;
-                if is_nullable {
-                    out[i] += rows.div_ceil(8);
-                }
-                out[i] += fsl_child_bitmap_bytes(data_type, rows);
+        let is_fixed_size_list = matches!(data_type, DataType::FixedSizeList(..));
+        let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
+        let dictionary_value_type = match data_type {
+            DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
+            _ => None,
+        };
+        if has_view_type(data_type)
+            || matches!(data_type, DataType::Struct(..))
+            || dictionary_value_type.is_some_and(|value_type| {
+                matches!(value_type, DataType::FixedSizeList(..))
+                    || value_type.byte_width_opt().is_none()
+                        && !matches!(
+                            value_type,
+                            DataType::Boolean
+                                | DataType::Utf8
+                                | DataType::Binary
+                                | DataType::LargeUtf8
+                                | DataType::LargeBinary
+                        )
+            })
+            || (is_fixed_size_list
+                && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none())
+        {
+            return Err(Error::not_supported(format!(
+                "Repeated byte planning is unavailable for {data_type:?}"
+            )));
+        }
+        let bits_per_value = match data_type {
+            DataType::Boolean => Some(1),
+            DataType::Null => Some(0),
+            // The page supplies stored allocations and a bound on FSL slots.
+            // Account for all child values and validity below using that bound.
+            DataType::FixedSizeList(..) => Some(0),
+            data_type => data_type
+                .byte_width_opt()
+                .map(|width| {
+                    (width as u64).checked_mul(8).ok_or_else(|| {
+                        Error::not_supported(format!("Repeated value width {width} overflowed u64"))
+                    })
+                })
+                .transpose()?,
+        };
+        let mut remaining = num_rows;
+        let mut dictionary_pages = 0_usize;
+        let mut dictionary_validity_bytes = 0_u64;
+        for (page_num, page) in self.page_decoders.iter().enumerate() {
+            if remaining == 0 {
+                break;
             }
-            return Ok(out);
-        }
-
-        // Boolean: bit-packed, 1 bit per value.
-        if matches!(data_type, DataType::Boolean) {
-            let mut out = [0u64; 8];
-            for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-                let rows = (c as u64).min(rows_remaining);
-                out[i] = rows.div_ceil(8);
-                if is_nullable {
-                    out[i] += rows.div_ceil(8);
-                }
+            let available = if page_num == 0 {
+                page.num_rows().saturating_sub(self.rows_drained_in_current)
+            } else {
+                page.num_rows()
+            };
+            let take = available.min(remaining);
+            if take != 0 && is_fixed_size_list && page.dictionary_len().is_some() {
+                return Err(Error::not_supported(format!(
+                    "Repeated dictionary byte planning is unavailable for {data_type:?} on page {page_num}"
+                )));
             }
-            return Ok(out);
+            let page = if take != 0
+                && let Some(value_type) = dictionary_value_type
+            {
+                let dictionary_len = page.dictionary_len().ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num} without a retained dictionary",
+                        self.field.name(),
+                    ))
+                })?;
+                dictionary_validity_bytes = dictionary_validity_bytes
+                    .checked_add(dictionary_concat_validity_bytes(
+                        value_type,
+                        dictionary_len,
+                    )?)
+                    .ok_or_else(|| {
+                        Error::not_supported(
+                            "Repeated dictionary concatenation validity overflowed u64",
+                        )
+                    })?;
+                dictionary_pages += 1;
+                page.decoded_repeated_dictionary_bytes(take)?
+            } else {
+                page.decoded_repeated_bytes(take, bits_per_value)?
+            };
+            estimate.bytes = estimate
+                .bytes
+                .checked_add(page.bytes)
+                .ok_or_else(|| Error::not_supported("Repeated page bytes overflowed u64"))?;
+            estimate.max_items = estimate
+                .max_items
+                .checked_add(page.max_items)
+                .ok_or_else(|| Error::not_supported("Repeated page item count overflowed u64"))?;
+            remaining -= take;
         }
+        if remaining > 0 {
+            return Err(Error::not_supported(format!(
+                "Repeated byte planning: queued pages cover only {} of {num_rows} requested rows",
+                num_rows - remaining,
+            )));
+        }
+        if dictionary_pages > 1 {
+            estimate.bytes = estimate
+                .bytes
+                .checked_add(dictionary_validity_bytes)
+                .ok_or_else(|| {
+                    Error::not_supported("Repeated concatenated dictionary bytes overflowed u64")
+                })?;
+        }
+        let materialized_bytes = if is_fixed_size_list {
+            // Structural levels count FSL slots, including null placeholders,
+            // rather than scalar children. Keep max_items in that coordinate
+            // system for enclosing lists and scale only the materialized buffers.
+            let bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
+                .ok_or_else(|| {
+                    Error::not_supported(format!(
+                        "Repeated materialized buffers are unavailable for {data_type:?}"
+                    ))
+                })?;
+            // Each child bitmap can retain a separate 64-byte allocation even
+            // for a tiny selection. The page's 8-byte stored-buffer alignment
+            // does not cover this repeated allocation slack.
+            bytes
+                .checked_add(fixed_width_bitmap_padding(data_type, is_nullable)?)
+                .ok_or_else(|| Error::not_supported("Repeated FSL buffers overflowed u64"))?
+        } else if let Some(value_type) = dictionary_value_type {
+            // Concatenation can create key and value validity, and Boolean
+            // dictionary values use another bitmap. Each can retain a separate
+            // 64-byte allocation even for a single selected key.
+            let bitmap_padding = 64 * (2 + u64::from(value_type == &DataType::Boolean));
+            estimate
+                .max_items
+                .div_ceil(8)
+                .checked_add(bitmap_padding)
+                .ok_or_else(|| {
+                    Error::not_supported("Repeated dictionary bitmap buffers overflowed u64")
+                })?
+        } else if data_type != &DataType::Null && is_nullable {
+            estimate.max_items.div_ceil(8)
+        } else {
+            0
+        };
+        estimate.bytes = estimate
+            .bytes
+            .checked_add(materialized_bytes)
+            .ok_or_else(|| Error::not_supported("Repeated field buffers overflowed u64"))?;
+        Ok(estimate)
+    }
 
-        // Null type: no data bytes.
-        if matches!(data_type, DataType::Null) {
-            return Ok([0u64; 8]);
-        }
+    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
+        let data_type = self.field.data_type();
+        // Struct encoding pushes parent nulls into children without changing
+        // their schema, so a non-nullable field can still restore a bitmap.
+        let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
 
-        // Variable-width: walk page decoders for exact counts or conservative bounds.
-        let mut out = [0u64; 8];
-        for (i, &c) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
-            let rows = (c as u64).min(rows_remaining);
-            out[i] = self.decoded_bytes_for_rows(rows)?;
-            if is_nullable {
-                out[i] += rows.div_ceil(8);
-            }
+        if let Some(bytes) = fixed_width_decoded_bytes(data_type, num_rows, is_nullable)? {
+            return Ok(bytes);
         }
-        Ok(out)
+        let mut bytes = self.decoded_bytes_for_rows(num_rows)?;
+        if is_nullable {
+            let validity_bytes = num_rows.div_ceil(8);
+            bytes = bytes.checked_add(validity_bytes).ok_or_else(|| {
+                Error::not_supported(format!(
+                    "plan_decoded_bytes: {bytes} data bytes plus {validity_bytes} validity bytes overflowed u64 for field '{}'",
+                    self.field.name()
+                ))
+            })?;
+        }
+        Ok(bytes)
     }
 }
 
@@ -1338,10 +2391,12 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
 mod tests {
     use std::ops::Range;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[cfg(any(feature = "zstd", feature = "lz4"))]
-    use arrow_array::StringArray;
-    use arrow_array::{Array, ArrayRef, Int32Array, StructArray, cast::AsArray};
+    use arrow_array::{
+        Array, ArrayRef, BooleanArray, FixedSizeListArray, Int32Array, StringArray, StructArray,
+        cast::AsArray,
+    };
     use arrow_schema::{DataType, Field as ArrowField};
     use bytes::Bytes;
     use lance_core::{Error, Result};
@@ -1349,10 +2404,11 @@ mod tests {
     use crate::EncodingsIo;
     use crate::buffer::LanceBuffer;
     use crate::compression::VariableWidthOffsets;
+    use crate::data::{BlockInfo, DataBlock, DictionaryDataBlock, FixedWidthDataBlock};
     use crate::decoder::{
-        DecodePageTask, DecodedPage, FilterExpression, RequestBatch, SchedulerContext,
-        StructuralDecodeArrayTask, StructuralFieldDecoder, StructuralFieldScheduler,
-        VariablePageDecodePlan,
+        DecodePageTask, DecodedPage, FilterExpression, RepeatedSizeEstimate, RequestBatch,
+        SchedulerContext, StructuralDecodeArrayTask, StructuralFieldDecoder,
+        StructuralFieldScheduler, StructuralPageDecoder, VariablePageDecodePlan,
     };
     use crate::encodings::logical::primitive::fullzip_decode::tests::{
         variable_bridge_raw_task, variable_bridge_test_page,
@@ -1361,9 +2417,9 @@ mod tests {
         CachedPage, CachedPageData, PageCacheView, PageDataCacheKey, SimpleAllNullScheduler,
         StructuralPageScheduler,
     };
-    use crate::encodings::physical::block::{
-        CompressedBufferEncoder, CompressionConfig, CompressionScheme,
-    };
+    use crate::encodings::physical::binary::VariableDecoder;
+    #[cfg(any(feature = "zstd", feature = "lz4"))]
+    use crate::encodings::physical::block::CompressionScheme;
     use crate::format::metadata;
     use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
     use crate::testing::SimulatedScheduler;
@@ -1433,6 +2489,77 @@ mod tests {
             should_validate: true,
             data_type,
         }
+    }
+
+    #[derive(Debug)]
+    struct CountingPageTask {
+        page: DecodedPage,
+        decode_calls: Arc<AtomicUsize>,
+    }
+
+    impl DecodePageTask for CountingPageTask {
+        fn decode(self: Box<Self>) -> Result<DecodedPage> {
+            self.decode_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.page)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::bridge(true)]
+    #[case::fallback(false)]
+    fn test_dictionary_bridge_reuses_decoded_keys(#[case] can_bridge: bool) {
+        fn string_block(items: Vec<&str>) -> DataBlock {
+            DataBlock::from_decoded_array(Arc::new(StringArray::from(items)))
+        }
+
+        fn dictionary(items: Vec<&str>) -> DataBlock {
+            DataBlock::Dictionary(DictionaryDataBlock::from_parts(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(vec![1_u8, 0, 1]),
+                    bits_per_value: 8,
+                    num_values: 3,
+                    block_info: BlockInfo::new(),
+                },
+                string_block(items),
+            ))
+        }
+
+        let first_calls = Arc::new(AtomicUsize::new(0));
+        let second_calls = Arc::new(AtomicUsize::new(0));
+        let make_task = |data: DataBlock, decode_calls| {
+            let repdef = RepDefUnraveler::new(
+                None,
+                None,
+                vec![DefinitionInterpretation::AllValidItem].into(),
+                data.num_values(),
+            );
+            Box::new(CountingPageTask {
+                page: DecodedPage { data, repdef },
+                decode_calls,
+            })
+        };
+        let second = if can_bridge {
+            dictionary(vec!["much longer", ""])
+        } else {
+            string_block(vec!["", "much longer", ""])
+        };
+        let mut composite = mock_variable_composite(
+            DataType::Utf8,
+            vec![
+                make_task(dictionary(vec!["a", "beta"]), first_calls.clone()),
+                make_task(second, second_calls.clone()),
+            ],
+        );
+
+        assert_eq!(
+            composite.prepare_dictionary_pages(32).unwrap().is_some(),
+            can_bridge
+        );
+        let actual = Box::new(composite).decode().unwrap();
+        let expected = StringArray::from(vec!["beta", "a", "beta", "", "much longer", ""]);
+        assert_eq!(actual.array.as_ref(), &expected as &dyn Array);
+        assert_eq!(first_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(second_calls.load(Ordering::Relaxed), 1);
     }
 
     #[rstest::rstest]
@@ -1509,17 +2636,14 @@ mod tests {
 
     #[test]
     fn test_variable_fullzip_plan_rejects_bad_offsets_and_nonzero_start() {
-        let none_encoder = Arc::new(
-            CompressedBufferEncoder::try_new(CompressionConfig::new(CompressionScheme::None, None))
-                .unwrap(),
-        );
+        let raw_decoder = Arc::new(VariableDecoder::default());
         for offsets in [
             vec![0_u32, 3],
             vec![0_u32, 3, 3, 3, 3],
             vec![1_u32, 3, 3, 3],
         ] {
             let task = variable_bridge_raw_task(
-                none_encoder.clone(),
+                raw_decoder.clone(),
                 b"abc".to_vec(),
                 LanceBuffer::reinterpret_vec(offsets),
                 32,
@@ -1531,9 +2655,9 @@ mod tests {
 
         let composite = StructuralCompositeDecodeArrayTask {
             tasks: vec![
-                variable_bridge_test_page("left", 32, Some(CompressionScheme::None)),
+                variable_bridge_test_page("left", 32, None),
                 variable_bridge_raw_task(
-                    none_encoder,
+                    raw_decoder,
                     b"xxright".to_vec(),
                     LanceBuffer::reinterpret_vec(vec![2_u32, 7, 7, 7]),
                     32,
@@ -1563,15 +2687,21 @@ mod tests {
             should_validate: true,
             data_type: data_type.clone(),
         });
-        let plan = task.variable_decode_plan().map(|(plan, _)| plan);
-        assert_eq!(plan.is_some(), compress_second_page);
-        if let Some(plan) = plan {
-            assert_eq!(plan.num_values, 6);
-            assert_eq!(plan.decompressed_bytes, 6);
-            assert_eq!(plan.bits_per_offset, bits_per_offset);
-        }
+        let (plan, page_plans) = task
+            .variable_decode_plan()
+            .expect("valid FullZip pages should bridge");
+        assert_eq!(
+            plan,
+            VariablePageDecodePlan {
+                num_values: 6,
+                decompressed_bytes: 6,
+                bits_per_offset,
+            }
+        );
+        assert_eq!(page_plans, [(3, 4), (3, 2)]);
 
-        let result = task.decode().unwrap().array;
+        let result = task.decode().unwrap();
+        assert_eq!(result.data_size, 6 + 7 * u64::from(bits_per_offset / 8));
         let expected = StringArray::from(vec![
             Some("left"),
             None,
@@ -1581,7 +2711,12 @@ mod tests {
             Some(""),
         ]);
         let expected = arrow_cast::cast(&expected, &data_type).unwrap();
-        assert_eq!(result.as_ref(), expected.as_ref());
+        assert_eq!(result.array.as_ref(), expected.as_ref());
+        assert_eq!(
+            result.array.to_data().buffers()[0],
+            expected.to_data().buffers()[0],
+            "rebased offsets"
+        );
     }
 
     #[cfg(feature = "zstd")]
@@ -1626,6 +2761,7 @@ mod tests {
         #[case::binary(DataType::Binary, 32, true)]
         #[case::large_binary(DataType::LargeBinary, 64, true)]
         #[case::mixed_compression(DataType::Utf8, 32, false)]
+        #[case::mixed_large_binary(DataType::LargeBinary, 64, false)]
         fn test_variable_fullzip_page_bridging(
             #[case] data_type: DataType,
             #[case] bits_per_offset: u8,
@@ -1842,6 +2978,7 @@ mod tests {
         #[case::binary(DataType::Binary, 32, true)]
         #[case::large_binary(DataType::LargeBinary, 64, true)]
         #[case::mixed_compression(DataType::Utf8, 32, false)]
+        #[case::mixed_large_binary(DataType::LargeBinary, 64, false)]
         fn test_variable_fullzip_page_bridging(
             #[case] data_type: DataType,
             #[case] bits_per_offset: u8,
@@ -1964,6 +3101,487 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::integer(DataType::Int32)]
+    #[case::decimal(DataType::Decimal128(12, 4))]
+    #[case::empty_binary(DataType::FixedSizeBinary(0))]
+    #[case::null(DataType::Null)]
+    fn test_decoded_bytes_fsl_all_null_buffers(
+        #[case] leaf_type: DataType,
+        #[values(false, true)] is_child_nullable: bool,
+        #[values(false, true)] has_nullable_ancestor: bool,
+        #[values(1, 2)] depth: usize,
+        #[values(0, 1, 7, 8, 9, 128)] rows: usize,
+    ) {
+        let mut data_type = leaf_type;
+        for dimension in [5, 3].into_iter().take(depth) {
+            data_type = DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", data_type, is_child_nullable)),
+                dimension,
+            );
+        }
+        let field = Arc::new(ArrowField::new(
+            "value",
+            data_type.clone(),
+            !has_nullable_ancestor,
+        ));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true)
+            .with_nullable_ancestor(has_nullable_ancestor);
+        // Arrow materializes all-null children even when only an ancestor is nullable.
+        // This also covers schemas the writer cannot currently encode as all-null pages.
+        let array = arrow_array::new_null_array(&data_type, rows);
+        let actual = array.to_data().get_slice_memory_size().unwrap() as u64;
+        let planned = decoder.decoded_bytes(rows as u64).unwrap();
+        assert_eq!(planned, actual, "{rows} rows of {data_type}");
+        assert_eq!(decoder.decoded_bytes(rows as u64).unwrap(), planned);
+        assert_eq!(decoder.plan_decoded_bytes(rows as u64).unwrap()[7], planned);
+    }
+
+    #[rstest::rstest]
+    fn test_decoded_bytes_fsl_non_nullable_boolean(#[values(1, 2)] depth: usize) {
+        let rows = 7;
+        let dimensions = &[5, 3][..depth];
+        let leaf_rows = rows * dimensions.iter().product::<i32>() as usize;
+        let mut array: ArrayRef = Arc::new(BooleanArray::from(vec![true; leaf_rows]));
+        for &dimension in dimensions {
+            array = Arc::new(FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", array.data_type().clone(), false)),
+                dimension,
+                array,
+                None,
+            ));
+        }
+        assert_eq!(array.len(), rows);
+        let field = Arc::new(ArrowField::new("value", array.data_type().clone(), false));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let actual = array.to_data().get_slice_memory_size().unwrap() as u64;
+        assert_eq!(actual, leaf_rows.div_ceil(8) as u64);
+        assert_eq!(decoder.decoded_bytes(rows as u64).unwrap(), actual);
+    }
+
+    #[rstest::rstest]
+    fn test_decoded_bytes_fsl_dictionary_unsupported(#[values(1, 2)] depth: usize) {
+        let mut data_type =
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+        for _ in 0..depth {
+            data_type =
+                DataType::FixedSizeList(Arc::new(ArrowField::new("item", data_type, true)), 3);
+        }
+        let field = Arc::new(ArrowField::new("value", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        // The writer does not support this layout; exercise the decoder directly.
+        assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        for rows in [1, 128] {
+            for err in [
+                decoder.decoded_bytes(rows).unwrap_err(),
+                decoder.plan_decoded_bytes(rows).unwrap_err(),
+            ] {
+                assert!(matches!(err, Error::NotSupported { .. }));
+                assert!(err.to_string().contains("materialized buffers"));
+                assert!(err.to_string().contains(&data_type.to_string()));
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::child_rows(DataType::Boolean, 3, u64::MAX, 1)]
+    #[case::value_bytes(DataType::Int32, 1, u64::MAX, 1)]
+    #[case::bitmap_sum(DataType::Null, 1, u64::MAX, 8)]
+    fn test_decoded_bytes_fsl_overflow(
+        #[case] leaf_type: DataType,
+        #[case] dimension: i32,
+        #[case] rows: u64,
+        #[case] depth: usize,
+    ) {
+        let mut data_type = leaf_type;
+        for _ in 0..depth {
+            data_type = DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", data_type, true)),
+                dimension,
+            );
+        }
+        let field = Arc::new(ArrowField::new("value", data_type, true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        assert_eq!(decoder.decoded_bytes(0).unwrap(), 0);
+        let err = decoder.decoded_bytes(rows).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("overflowed u64"));
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::negative(-1)]
+    fn test_decoded_bytes_fsl_invalid_dimension(#[case] dimension: i32) {
+        let data_type = DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::Boolean, true)),
+            dimension,
+        );
+        let field = Arc::new(ArrowField::new("value", data_type, true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let err = decoder.decoded_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains(&format!("dimension must be positive, got {dimension}"))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    fn test_decoded_repeated_bytes_view_unsupported(#[case] data_type: DataType) {
+        let field = Arc::new(ArrowField::new("value", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let empty = decoder.decoded_repeated_bytes(0).unwrap();
+        assert_eq!(empty.bytes, 0);
+        assert_eq!(empty.max_items, 0);
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains(&format!(
+            "Repeated byte planning is unavailable for {data_type}"
+        )));
+    }
+
+    #[derive(Debug)]
+    struct RepeatedEstimatePage {
+        estimate: RepeatedSizeEstimate,
+        dictionary_len: Option<u64>,
+    }
+
+    impl StructuralPageDecoder for RepeatedEstimatePage {
+        fn num_rows(&self) -> u64 {
+            2
+        }
+
+        fn dictionary_len(&self) -> Option<u64> {
+            self.dictionary_len
+        }
+
+        fn drain(&mut self, _: u64) -> Result<Box<dyn DecodePageTask>> {
+            Err(Error::not_supported("mock drain unused"))
+        }
+
+        fn decoded_repeated_bytes(
+            &self,
+            num_rows: u64,
+            bits_per_value: Option<u64>,
+        ) -> Result<RepeatedSizeEstimate> {
+            assert!(num_rows <= self.num_rows());
+            assert_eq!(bits_per_value, Some(0));
+            Ok(self.estimate)
+        }
+
+        fn decoded_repeated_dictionary_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
+            assert!(num_rows <= self.num_rows());
+            assert!(self.dictionary_len.is_some());
+            Ok(self.estimate)
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::fsl(DataType::FixedSizeList(
+        Arc::new(ArrowField::new("item", DataType::Int32, true)),
+        3
+    ))]
+    #[case::list(DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))))]
+    #[case::struct_type(DataType::Struct(vec![ArrowField::new("item", DataType::Int32, true)].into()))]
+    #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)))]
+    #[case::view(DataType::Utf8View)]
+    #[case::null(DataType::Null)]
+    fn test_decoded_repeated_bytes_retained_dictionary_unsupported(#[case] value_type: DataType) {
+        let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type));
+        let field = Arc::new(ArrowField::new("items", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+        assert!(error.to_string().contains(&format!("{data_type:?}")));
+    }
+
+    #[rstest::rstest]
+    #[case::page_bytes(u64::MAX, 1, 1)]
+    #[case::item_count(0, u64::MAX, 1)]
+    #[case::concat_validity(u64::MAX / 2, 1, 8)]
+    fn test_decoded_repeated_bytes_retained_dictionary_overflow(
+        #[case] bytes: u64,
+        #[case] max_items: u64,
+        #[case] dictionary_len: u64,
+    ) {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::Dictionary(Box::new(DataType::UInt64), Box::new(DataType::Utf8)),
+            true,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for _ in 0..2 {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate { bytes, max_items },
+                    dictionary_len: Some(dictionary_len),
+                }));
+        }
+        let error = decoder.decoded_repeated_bytes(4).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"), "{error}");
+    }
+
+    #[test]
+    fn test_decoded_repeated_bytes_retained_dictionary_selected_pages() {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            false,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for dictionary_len in [Some(17), Some(25), None] {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 100,
+                        max_items: 32,
+                    },
+                    dictionary_len,
+                }));
+        }
+        let first = decoder.decoded_repeated_bytes(2).unwrap();
+        let both = decoder.decoded_repeated_bytes(4).unwrap();
+        assert_eq!(first.max_items, 32);
+        assert_eq!(both.max_items, 64);
+        assert!(first.bytes >= 100 + 4);
+        assert!(both.bytes >= 200 + 8 + 3 + 4);
+        let error = decoder.decoded_repeated_bytes(5).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("on page 2 without a retained dictionary")
+        );
+        assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
+    }
+
+    #[rstest::rstest]
+    #[case::boolean(DataType::Boolean)]
+    #[case::integer(DataType::Int32)]
+    fn test_decoded_repeated_bytes_fsl_item_count(
+        #[case] leaf_type: DataType,
+        #[values(false, true)] has_nullable_ancestor: bool,
+    ) {
+        let data_type = DataType::FixedSizeList(
+            Arc::new(ArrowField::new(
+                "item",
+                DataType::FixedSizeList(Arc::new(ArrowField::new("value", leaf_type, false)), 3),
+                false,
+            )),
+            5,
+        );
+        let field = Arc::new(ArrowField::new(
+            "items",
+            data_type.clone(),
+            !has_nullable_ancestor,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true)
+            .with_nullable_ancestor(has_nullable_ancestor);
+        for _ in 0..2 {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 32,
+                        max_items: 7,
+                    },
+                    dictionary_len: None,
+                }));
+        }
+        let array = arrow_array::new_null_array(&data_type, 14);
+        let estimate = decoder.decoded_repeated_bytes(4).unwrap();
+        assert_eq!(estimate.max_items, 14);
+        assert!(estimate.bytes >= 64 + array.get_buffer_memory_size() as u64);
+        assert_eq!(decoder.decoded_repeated_bytes(4).unwrap(), estimate);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(5).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("queued pages cover only 4 of 5"));
+    }
+
+    #[rstest::rstest]
+    #[case::child_count(DataType::Boolean, 3, 1, 0, u64::MAX, 1)]
+    #[case::dimension_product(DataType::Boolean, i32::MAX, 3, 0, 2, 1)]
+    #[case::value_bytes(DataType::Int32, 1, 1, 0, u64::MAX, 1)]
+    #[case::bitmap_sum(DataType::Null, 1, 8, 0, u64::MAX, 1)]
+    #[case::field_bytes(DataType::Boolean, 1, 1, u64::MAX, 1, 1)]
+    #[case::page_bytes(DataType::Boolean, 1, 1, u64::MAX, 0, 2)]
+    #[case::item_count(DataType::Boolean, 1, 1, 0, u64::MAX, 2)]
+    fn test_decoded_repeated_bytes_fsl_overflow(
+        #[case] leaf_type: DataType,
+        #[case] dimension: i32,
+        #[case] depth: usize,
+        #[case] bytes: u64,
+        #[case] max_items: u64,
+        #[case] num_pages: u64,
+    ) {
+        let mut data_type = leaf_type;
+        for _ in 0..depth {
+            data_type = DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", data_type, true)),
+                dimension,
+            );
+        }
+        let field = Arc::new(ArrowField::new("items", data_type, true));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for _ in 0..num_pages {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate { bytes, max_items },
+                    dictionary_len: None,
+                }));
+        }
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(2 * num_pages).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(err.to_string().contains("overflowed u64"));
+    }
+
+    #[rstest::rstest]
+    #[case::zero(0)]
+    #[case::negative(-1)]
+    fn test_decoded_repeated_bytes_fsl_invalid_dimension(#[case] dimension: i32) {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::FixedSizeList(
+                Arc::new(ArrowField::new("item", DataType::Boolean, true)),
+                dimension,
+            ),
+            true,
+        ));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(
+            err.to_string()
+                .contains(&format!("dimension must be positive, got {dimension}"))
+        );
+    }
+
+    #[test]
+    fn test_decoded_repeated_bytes_fsl_dictionary_page_unsupported() {
+        let field = Arc::new(ArrowField::new(
+            "items",
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3),
+            false,
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for dictionary_len in [None, Some(1)] {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 8,
+                        max_items: 4,
+                    },
+                    dictionary_len,
+                }));
+        }
+        // Only selected pages affect whether an estimate is available.
+        let first = decoder.decoded_repeated_bytes(2).unwrap();
+        assert_eq!(
+            first,
+            RepeatedSizeEstimate {
+                bytes: 56,
+                max_items: 4
+            }
+        );
+        let err = decoder.decoded_repeated_bytes(3).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Repeated dictionary byte planning")
+        );
+        assert!(err.to_string().contains("on page 1"));
+        assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
+    }
+
+    #[rstest::rstest]
+    #[case::utf8(DataType::Utf8)]
+    #[case::binary(DataType::Binary)]
+    #[case::large_utf8(DataType::LargeUtf8)]
+    #[case::large_binary(DataType::LargeBinary)]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)))]
+    #[case::list(DataType::List(Arc::new(ArrowField::new("item", DataType::Int32, true))))]
+    fn test_decoded_repeated_bytes_fsl_unsupported(
+        #[case] leaf_type: DataType,
+        #[values(1, 2)] depth: usize,
+    ) {
+        let mut data_type = leaf_type;
+        for _ in 0..depth {
+            data_type =
+                DataType::FixedSizeList(Arc::new(ArrowField::new("item", data_type, true)), 3);
+        }
+        let field = Arc::new(ArrowField::new("items", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let err = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+        assert!(err.to_string().contains(&format!("{data_type:?}")));
+    }
+
+    #[rstest::rstest]
+    #[case::offset_count(DataType::Utf8, u64::MAX)]
+    #[case::offset_bytes(DataType::Utf8, u64::MAX / 4)]
+    #[case::large_offset_count(DataType::LargeBinary, u64::MAX)]
+    #[case::large_offset_bytes(DataType::LargeBinary, u64::MAX / 8)]
+    #[tokio::test]
+    async fn test_decoded_bytes_all_null_offset_overflow(
+        #[case] data_type: DataType,
+        #[case] num_rows: u64,
+    ) {
+        let field = Arc::new(ArrowField::new("value", data_type, true));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let io: Arc<dyn crate::EncodingsIo> = Arc::new(SimulatedScheduler::new(Bytes::new()));
+        let page = SimpleAllNullScheduler::default()
+            .schedule_ranges(&[0..num_rows], &io)
+            .unwrap()
+            .pop()
+            .unwrap()
+            .decoder_fut
+            .await
+            .unwrap();
+        decoder.page_decoders.push_back(page);
+        let err = decoder.decoded_bytes(num_rows).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }));
+        assert!(
+            err.to_string()
+                .contains("Variable-width offsets overflowed u64")
+        );
+    }
+
     #[test]
     fn test_plan_decoded_bytes_i32() {
         use crate::decoder::CANDIDATE_BATCH_SIZES;
@@ -2061,14 +3679,14 @@ mod tests {
         let rows_remaining = 100u64;
         let bytes = decoder.plan_decoded_bytes(rows_remaining).unwrap();
 
-        // Each FSL row is DIMENSION f32 values = DIMENSION * 4 bytes, plus
-        // 1 bit of validity bitmap (the field is nullable).
+        // An all-null list also materializes child validity despite the
+        // non-nullable item field, so reserve that bitmap as well.
         let bytes_per_row = DIMENSION as u64 * 4;
         for (i, &candidate) in CANDIDATE_BATCH_SIZES.iter().enumerate() {
             let rows = (candidate as u64).min(rows_remaining);
             assert_eq!(
                 bytes[i],
-                rows * bytes_per_row + rows.div_ceil(8),
+                rows * bytes_per_row + rows.div_ceil(8) + (rows * DIMENSION as u64).div_ceil(8),
                 "candidate batch size {candidate}"
             );
         }
@@ -2409,7 +4027,7 @@ mod tests {
             .map(|page_index| PageInfo {
                 num_rows: ROWS_PER_PAGE,
                 priority: page_index * ROWS_PER_PAGE,
-                encoding: PageEncoding::Structural(metadata::PageLayout {
+                encoding: PageEncoding::from(metadata::PageLayout {
                     layout: Some(metadata::page_layout::Layout::ConstantLayout(
                         metadata::ConstantLayout {
                             layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],

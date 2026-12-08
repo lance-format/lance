@@ -478,24 +478,138 @@ impl InlineBitpacking {
     ) -> Result<DataBlock> {
         let (bit_width_value, chunk_words) = Self::parse_chunk::<T>(&data, num_values)?;
         let mut decompressed = Vec::with_capacity(ELEMS_PER_CHUNK as usize);
-        // SAFETY: `parse_chunk` checked that the width is at most the width of `T` and that
-        // exactly `1024 * width / T` words follow the header word. The output is the first 1024
-        // slots of the capacity reserved above, and the kernel initializes all of them before
-        // `set_len` exposes them.
-        unsafe {
-            BitPackingUninit::unchecked_unpack_uninit(
-                bit_width_value,
-                &chunk_words[1..],
-                &mut decompressed.spare_capacity_mut()[..ELEMS_PER_CHUNK as usize],
-            );
-            decompressed.set_len(ELEMS_PER_CHUNK as usize);
-        }
-
+        Self::unpack_chunk_into(bit_width_value, &chunk_words[1..], &mut decompressed);
         decompressed.truncate(num_values as usize);
         Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
             data: LanceBuffer::reinterpret_vec(decompressed),
             bits_per_value: (std::mem::size_of::<T>() * 8) as u64,
             num_values,
+            block_info: BlockInfo::new(),
+        }))
+    }
+
+    fn unpack_chunk_into<T: BitPackingUninit>(width: usize, packed: &[T], output: &mut Vec<T>) {
+        let start = output.len();
+        // SAFETY: the caller validates the width and packed length before calling this
+        // method and reserves space for the full 1024 values initialized by the kernel.
+        unsafe {
+            BitPackingUninit::unchecked_unpack_uninit(
+                width,
+                packed,
+                &mut output.spare_capacity_mut()[..ELEMS_PER_CHUNK as usize],
+            );
+            output.set_len(start + ELEMS_PER_CHUNK as usize);
+        }
+    }
+
+    /// Select items from the consecutive segments of an unstable 2.3 FSL leaf.
+    /// The list decoder validates the requested range before calling this method.
+    #[cfg(feature = "bitpacking")]
+    pub(crate) fn decompress_fsl_leaf_range(
+        &self,
+        data: LanceBuffer,
+        num_values: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        match self.uncompressed_bit_width {
+            8 => Self::unchunk_segments::<u8>(&data, num_values, range),
+            16 => Self::unchunk_segments::<u16>(&data, num_values, range),
+            32 => Self::unchunk_segments::<u32>(&data, num_values, range),
+            64 => Self::unchunk_segments::<u64>(&data, num_values, range),
+            bits => Err(Error::invalid_input(format!(
+                "Invalid FSL inline bitpacking width {bits}"
+            ))),
+        }
+    }
+
+    #[cfg(feature = "bitpacking")]
+    fn unchunk_segments<T: ArrowNativeType + BitPackingUninit + Pod>(
+        mut data: &[u8],
+        num_values: u64,
+        range: Range<u64>,
+    ) -> Result<DataBlock> {
+        const BYTES_PER_PACKED_BIT: usize = ELEMS_PER_CHUNK as usize / 8;
+        let word_bytes = std::mem::size_of::<T>();
+        let num_segments = num_values.div_ceil(ELEMS_PER_CHUNK);
+        if num_segments > (data.len() / word_bytes) as u64 {
+            return Err(Error::corrupt_file_named(
+                "inline_bitpacking",
+                format!(
+                    "FSL buffer has {} bytes for {num_segments} segment headers",
+                    data.len()
+                ),
+            ));
+        }
+        let selected = range.end - range.start;
+        let mut decoded = try_vec_with_capacity::<T>(selected, "FSL inline bitpacking output")?;
+        let mut scratch = Vec::new();
+        for segment in 0..num_segments {
+            let header = data.get(..word_bytes).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "inline_bitpacking",
+                    format!("Missing FSL segment {segment} header"),
+                )
+            })?;
+            let mut width_bytes = [0; 8];
+            width_bytes[..word_bytes].copy_from_slice(header);
+            let width = u64::from_le_bytes(width_bytes);
+            let width = usize::try_from(width)
+                .ok()
+                .filter(|&width| width <= word_bytes * 8)
+                .ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "inline_bitpacking",
+                        format!("Invalid width {width:?} in FSL bitpacking segment {segment}"),
+                    )
+                })?;
+            let end = word_bytes + width * BYTES_PER_PACKED_BIT;
+            let (frame, remaining) = data.split_at_checked(end).ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "inline_bitpacking",
+                    format!(
+                        "FSL bitpacking segment {segment} needs {end} bytes, has {}",
+                        data.len()
+                    ),
+                )
+            })?;
+            data = remaining;
+            let segment_start = segment * ELEMS_PER_CHUNK;
+            let start = range.start.saturating_sub(segment_start);
+            let end = range.end.saturating_sub(segment_start).min(ELEMS_PER_CHUNK);
+            // Check the framing of skipped segments as well, including the final tail.
+            if start >= end {
+                continue;
+            }
+            let packed = &frame[word_bytes..];
+            let words = match bytemuck::try_cast_slice::<u8, T>(packed) {
+                Ok(words) => Cow::Borrowed(words),
+                Err(_) => Cow::Owned(bytemuck::pod_collect_to_vec::<u8, T>(packed)),
+            };
+            if end - start == ELEMS_PER_CHUNK {
+                Self::unpack_chunk_into(width, &words, &mut decoded);
+            } else if end - start <= Self::SPARSE_UNPACK_THRESHOLD {
+                for index in start as usize..end as usize {
+                    // SAFETY: the segment's width and packed length were checked above,
+                    // and the index is within this 1024-item segment.
+                    decoded.push(unsafe { T::unchecked_unpack_single(width, &words, index) });
+                }
+            } else {
+                scratch.clear();
+                scratch.reserve(ELEMS_PER_CHUNK as usize);
+                Self::unpack_chunk_into(width, &words, &mut scratch);
+                decoded.extend_from_slice(&scratch[start as usize..end as usize]);
+            }
+        }
+        if !data.is_empty() {
+            return Err(Error::corrupt_file_named(
+                "inline_bitpacking",
+                format!("FSL bitpacking buffer has {} trailing bytes", data.len()),
+            ));
+        }
+        Ok(DataBlock::FixedWidth(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(decoded),
+            bits_per_value: (word_bytes * 8) as u64,
+            num_values: selected,
             block_info: BlockInfo::new(),
         }))
     }
@@ -826,6 +940,51 @@ impl MiniBlockDecompressor for InlineBitpacking {
         (self.uncompressed_bit_width != 128).then_some(self.uncompressed_bit_width)
     }
 
+    fn decompress_single_fixed(
+        &self,
+        buffers: &[&[u8]],
+        num_values: u64,
+        row_idx: u64,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if buffers.len() != 1 || num_values == 0 || row_idx >= num_values {
+            return None;
+        }
+        let data = buffers[0];
+        let idx = row_idx as usize;
+        match (self.uncompressed_bit_width, out.len()) {
+            (8, 1) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u8>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 8 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u8::unchecked_unpack_single(width, &words[1..], idx) };
+                out[0] = val;
+                Ok(())
+            })()),
+            (16, 2) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u16>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 16 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u16::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (32, 4) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u32>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 32 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u32::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            (64, 8) => Some((|| {
+                let (width, words) = Self::parse_chunk::<u64>(data, num_values)?;
+                // SAFETY: parse_chunk validated width <= 64 and exact packed input length, and idx < num_values <= 1024.
+                let val = unsafe { u64::unchecked_unpack_single(width, &words[1..], idx) };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Ok(())
+            })()),
+            _ => None,
+        }
+    }
+
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let [data] = <[LanceBuffer; 1]>::try_from(data).map_err(|data| {
             Error::invalid_input(format!(
@@ -893,6 +1052,19 @@ impl MiniBlockDecompressor for InlineBitpacking {
 }
 
 impl BlockDecompressor for InlineBitpacking {
+    fn decompress_single_fixed(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if num_values == 0 || num_values > ELEMS_PER_CHUNK || (index as u64) >= num_values {
+            return None;
+        }
+        MiniBlockDecompressor::decompress_single_fixed(self, &[data], num_values, index as u64, out)
+    }
+
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
         let data = require_block_payload(data, "Inline bitpacking")?;
         if num_values == 0 {
@@ -1490,16 +1662,43 @@ pub(crate) fn unpack_out_of_line<T: ArrowNativeType + BitPackingUninit>(
     };
     let mut decompressed: Vec<T> =
         try_vec_with_capacity(capacity, "Out-of-line bitpacking output")?;
+    unpack_out_of_line_into(
+        &compressed_words,
+        num_values,
+        compressed_bits_per_value,
+        &mut decompressed,
+    );
+
+    Ok(FixedWidthDataBlock {
+        data: LanceBuffer::reinterpret_vec(decompressed),
+        bits_per_value: data.bits_per_value,
+        num_values: num_values as u64,
+        block_info: BlockInfo::new(),
+    })
+}
+
+fn unpack_out_of_line_into<T: BitPackingUninit>(
+    compressed_words: &[T],
+    num_values: usize,
+    compressed_bits_per_value: usize,
+    decompressed: &mut Vec<T>,
+) {
+    let words_per_chunk =
+        (ELEMS_PER_CHUNK as usize * compressed_bits_per_value) / (std::mem::size_of::<T>() * 8);
+    let num_whole_chunks = num_values / ELEMS_PER_CHUNK as usize;
+    let tail_values = num_values % ELEMS_PER_CHUNK as usize;
+    let expected_full_words = num_whole_chunks * words_per_chunk;
+    let tail_is_raw =
+        tail_values > 0 && compressed_words.len() == expected_full_words + tail_values;
+    let initial_len = decompressed.len();
 
     for chunk_idx in 0..num_whole_chunks {
         let input_start = chunk_idx * words_per_chunk;
         let input_end = input_start + words_per_chunk;
         let output_start = decompressed.len();
-        // SAFETY: the assert above makes `words_per_chunk` exactly `1024 * width / T` for any
-        // width the kernel accepts (it panics on a width above `T` before touching memory). The
-        // input is one packed chunk of that many words, the output the next 1024 slots of the
-        // capacity reserved for `num_values` plus one chunk, and the kernel initializes all of them
-        // before `set_len` exposes them.
+        // SAFETY: the caller has checked the width and packed length for T and reserved space
+        // for all values plus padding. The kernel initializes the next 1024 output slots before
+        // set_len exposes them.
         unsafe {
             BitPackingUninit::unchecked_unpack_uninit(
                 compressed_bits_per_value,
@@ -1533,14 +1732,7 @@ pub(crate) fn unpack_out_of_line<T: ArrowNativeType + BitPackingUninit>(
         }
     }
 
-    debug_assert_eq!(decompressed.len(), num_values);
-
-    Ok(FixedWidthDataBlock {
-        data: LanceBuffer::reinterpret_vec(decompressed),
-        bits_per_value: data.bits_per_value,
-        num_values: num_values as u64,
-        block_info: BlockInfo::new(),
-    })
+    debug_assert_eq!(decompressed.len() - initial_len, num_values);
 }
 
 /// A transparent compressor that bit packs data
@@ -1581,6 +1773,115 @@ impl OutOfLineBitpacking {
             uncompressed_bit_width,
         }
     }
+
+    pub(crate) fn from_description(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
+        Ok(Self::new(
+            description.packed_width()?,
+            description.uncompressed_bits_per_value,
+        ))
+    }
+
+    pub(crate) fn from_fsl(description: &metadata::OutOfLineBitpacking) -> Result<Self> {
+        let width = description.uncompressed_bits_per_value;
+        if !matches!(width, 8 | 16 | 32 | 64) {
+            return Err(Error::invalid_input(format!(
+                "FSL out-of-line bitpacking requires an 8, 16, 32, or 64-bit word, got {width}"
+            )));
+        }
+        let packed = description.packed_width()?;
+        out_of_line_payload_byte_lengths(0, width, packed)?;
+        Ok(Self::new(packed, width))
+    }
+
+    pub(crate) fn decoded_bits_per_item(&self) -> u64 {
+        self.uncompressed_bit_width
+    }
+
+    pub(crate) fn packed_row_bytes(&self, num_items: u64) -> Result<u64> {
+        let [raw, padded] = out_of_line_payload_byte_lengths(
+            num_items,
+            self.uncompressed_bit_width,
+            self.compressed_bit_width,
+        )?;
+        Ok(raw.min(padded))
+    }
+
+    pub(crate) fn decompress_rows<'a>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a [u8]>,
+        items_per_row: u64,
+    ) -> Result<FixedWidthDataBlock> {
+        match self.uncompressed_bit_width {
+            8 => self.decompress_typed_rows::<u8>(rows, items_per_row),
+            16 => self.decompress_typed_rows::<u16>(rows, items_per_row),
+            32 => self.decompress_typed_rows::<u32>(rows, items_per_row),
+            64 => self.decompress_typed_rows::<u64>(rows, items_per_row),
+            bits => Err(Error::invalid_input(format!(
+                "Invalid FSL out-of-line bitpacking width {bits}"
+            ))),
+        }
+    }
+
+    fn decompress_typed_rows<'a, T: ArrowNativeType + BitPackingUninit + Pod>(
+        &self,
+        rows: impl ExactSizeIterator<Item = &'a [u8]>,
+        items_per_row: u64,
+    ) -> Result<FixedWidthDataBlock> {
+        let num_items = (rows.len() as u64)
+            .checked_mul(items_per_row)
+            .ok_or_else(|| Error::invalid_input("FSL bitpacking decoded item count overflows"))?;
+        let [raw, padded] = out_of_line_payload_byte_lengths(
+            items_per_row,
+            self.uncompressed_bit_width,
+            self.compressed_bit_width,
+        )?;
+        let expected_row_bytes = raw.min(padded);
+        let padding = if padded < raw && num_items > 0 {
+            ELEMS_PER_CHUNK - items_per_row % ELEMS_PER_CHUNK
+        } else {
+            0
+        };
+        let capacity = num_items
+            .checked_add(padding)
+            .ok_or_else(|| Error::invalid_input("FSL bitpacking decoded capacity overflows"))?;
+        let items_per_row = usize::try_from(items_per_row)
+            .map_err(|_| Error::invalid_input("FSL row item count exceeds usize"))?;
+        let mut decoded =
+            try_vec_with_capacity::<T>(capacity, "FSL out-of-line bitpacking output")?;
+        let mut aligned_words = Vec::new();
+        for row in rows {
+            if row.len() as u64 != expected_row_bytes {
+                return Err(Error::corrupt_file_named(
+                    "out_of_line_bitpacking",
+                    format!(
+                        "FSL row has {} leaf bytes, expected {expected_row_bytes}",
+                        row.len()
+                    ),
+                ));
+            }
+            let words = if let Ok(words) = bytemuck::try_cast_slice::<u8, T>(row) {
+                words
+            } else {
+                // Per-row validity may leave the leaf at an unaligned byte offset.
+                // Reuse one aligned scratch buffer instead of allocating for each row.
+                aligned_words.resize(row.len() / std::mem::size_of::<T>(), T::zeroed());
+                bytemuck::cast_slice_mut(&mut aligned_words).copy_from_slice(row);
+                &aligned_words
+            };
+            unpack_out_of_line_into(
+                words,
+                items_per_row,
+                self.compressed_bit_width as usize,
+                &mut decoded,
+            );
+        }
+        Ok(FixedWidthDataBlock {
+            data: LanceBuffer::reinterpret_vec(decoded),
+            bits_per_value: self.uncompressed_bit_width,
+            num_values: num_items,
+            block_info: BlockInfo::new(),
+        })
+    }
 }
 
 impl BlockCompressor for OutOfLineBitpacking {
@@ -1618,7 +1919,7 @@ impl BlockCompressor for OutOfLineBitpacking {
             Some(compressed),
             EncodingUtils::out_of_line_bitpacking(
                 self.uncompressed_bit_width,
-                EncodingUtils::flat(self.compressed_bit_width, None),
+                self.compressed_bit_width,
             ),
         ))
     }
@@ -1697,6 +1998,151 @@ impl BlockDecompressor for OutOfLineBitpacking {
                 ),
             )
         })
+    }
+
+    fn decompress_single_fixed(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+        out: &mut [u8],
+    ) -> Option<Result<()>> {
+        if self.compressed_bit_width > self.uncompressed_bit_width || (index as u64) >= num_values {
+            return None;
+        }
+        let num_values_usize = usize::try_from(num_values).ok()?;
+        let [raw_tail_bytes, padded_tail_bytes] = out_of_line_payload_byte_lengths(
+            num_values,
+            self.uncompressed_bit_width,
+            self.compressed_bit_width,
+        )
+        .ok()?;
+        if data.len() as u64 != raw_tail_bytes && data.len() as u64 != padded_tail_bytes {
+            return None;
+        }
+        let bit_width = self.compressed_bit_width as usize;
+        let num_whole_chunks = num_values_usize / ELEMS_PER_CHUNK as usize;
+        let tail_values = num_values_usize % ELEMS_PER_CHUNK as usize;
+        let chunk_idx = index / ELEMS_PER_CHUNK as usize;
+        let in_chunk = index % ELEMS_PER_CHUNK as usize;
+
+        macro_rules! unpack_ool {
+            ($ty:ty, $bits:expr) => {{
+                let words: std::borrow::Cow<'_, [$ty]> =
+                    match bytemuck::try_cast_slice::<u8, $ty>(data) {
+                        Ok(slice) => std::borrow::Cow::Borrowed(slice),
+                        Err(_) => std::borrow::Cow::Owned(
+                            data.chunks_exact(std::mem::size_of::<$ty>())
+                                .map(|c| <$ty>::from_le_bytes(c.try_into().unwrap()))
+                                .collect(),
+                        ),
+                    };
+                let words_per_chunk = (ELEMS_PER_CHUNK as usize * bit_width).div_ceil($bits);
+                let expected_full_words = num_whole_chunks * words_per_chunk;
+                let tail_is_raw =
+                    tail_values > 0 && words.len() == expected_full_words + tail_values;
+                let val = if chunk_idx == num_whole_chunks && tail_is_raw {
+                    words[expected_full_words + in_chunk]
+                } else if bit_width == 0 {
+                    0 as $ty
+                } else {
+                    let chunk_start = chunk_idx * words_per_chunk;
+                    // SAFETY: payload length validated against out_of_line_payload_byte_lengths,
+                    // bit_width <= $bits, and in_chunk < ELEMS_PER_CHUNK (1024).
+                    unsafe {
+                        <$ty>::unchecked_unpack_single(
+                            bit_width,
+                            &words[chunk_start..chunk_start + words_per_chunk],
+                            in_chunk,
+                        )
+                    }
+                };
+                out.copy_from_slice(&val.to_ne_bytes());
+                Some(Ok(()))
+            }};
+        }
+
+        match (self.uncompressed_bit_width, out.len()) {
+            (8, 1) => unpack_ool!(u8, 8),
+            (16, 2) => unpack_ool!(u16, 16),
+            (32, 4) => unpack_ool!(u32, 32),
+            (64, 8) => unpack_ool!(u64, 64),
+            _ => None,
+        }
+    }
+
+    fn decompress_single_u16(
+        &self,
+        data: &[u8],
+        num_values: u64,
+        index: usize,
+    ) -> Option<Result<u16>> {
+        if self.uncompressed_bit_width != 16 || self.compressed_bit_width > 16 {
+            return None;
+        }
+        let Ok(num_values_usize) = usize::try_from(num_values) else {
+            return Some(Err(Error::invalid_input(
+                "Out-of-line bitpacking cardinality does not fit usize",
+            )));
+        };
+        if index >= num_values_usize {
+            return Some(Err(Error::corrupt_file_named(
+                "out-of-line bitpacking",
+                format!("index {index} out of bounds for {num_values} values"),
+            )));
+        }
+        let [raw_tail_bytes, padded_tail_bytes] = match out_of_line_payload_byte_lengths(
+            num_values,
+            self.uncompressed_bit_width,
+            self.compressed_bit_width,
+        ) {
+            Ok(lengths) => lengths,
+            Err(err) => return Some(Err(err)),
+        };
+        if data.len() as u64 != raw_tail_bytes && data.len() as u64 != padded_tail_bytes {
+            return Some(Err(Error::corrupt_file_named(
+                "out-of-line bitpacking",
+                format!(
+                    "payload has {} bytes, expected {raw_tail_bytes} bytes (raw tail) or \
+                     {padded_tail_bytes} bytes (padded tail) for {num_values} values",
+                    data.len()
+                ),
+            )));
+        }
+        let bit_width = self.compressed_bit_width as usize;
+        let words: std::borrow::Cow<'_, [u16]> = match bytemuck::try_cast_slice::<u8, u16>(data) {
+            Ok(slice) => std::borrow::Cow::Borrowed(slice),
+            Err(_) => std::borrow::Cow::Owned(
+                data.as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| u16::from_le_bytes(*c))
+                    .collect(),
+            ),
+        };
+        let words_per_chunk = (ELEMS_PER_CHUNK as usize * bit_width).div_ceil(16);
+        let num_whole_chunks = num_values_usize / ELEMS_PER_CHUNK as usize;
+        let tail_values = num_values_usize % ELEMS_PER_CHUNK as usize;
+        let expected_full_words = num_whole_chunks * words_per_chunk;
+        let tail_is_raw = tail_values > 0 && words.len() == expected_full_words + tail_values;
+        let chunk_idx = index / ELEMS_PER_CHUNK as usize;
+        let in_chunk = index % ELEMS_PER_CHUNK as usize;
+        if chunk_idx == num_whole_chunks && tail_is_raw {
+            Some(Ok(words[expected_full_words + in_chunk]))
+        } else if bit_width == 0 {
+            Some(Ok(0))
+        } else {
+            let chunk_start = chunk_idx * words_per_chunk;
+            // SAFETY: payload length was validated against out_of_line_payload_byte_lengths,
+            // bit_width <= 16, and in_chunk < ELEMS_PER_CHUNK (1024).
+            Some(Ok(unsafe {
+                u16::unchecked_unpack_single(
+                    bit_width,
+                    &words[chunk_start..chunk_start + words_per_chunk],
+                    in_chunk,
+                )
+            }))
+        }
     }
 
     fn decompress(&self, data: Option<LanceBuffer>, num_values: u64) -> Result<DataBlock> {
@@ -2236,6 +2682,100 @@ mod test {
         ]);
 
         check_round_trip_encoding_of_data(arrays, &test_cases, metadata).await;
+    }
+
+    /// Builds a `Decimal32` or `Decimal64` array of `data_type` from unscaled values.
+    fn decimal_array(data_type: &DataType, values: Vec<Option<i64>>) -> Arc<dyn Array> {
+        use arrow_array::{Decimal32Array, Decimal64Array};
+
+        match data_type {
+            DataType::Decimal32(precision, scale) => Arc::new(
+                Decimal32Array::from_iter(values.into_iter().map(|v| v.map(|v| v as i32)))
+                    .with_precision_and_scale(*precision, *scale)
+                    .unwrap(),
+            ),
+            DataType::Decimal64(precision, scale) => Arc::new(
+                Decimal64Array::from_iter(values)
+                    .with_precision_and_scale(*precision, *scale)
+                    .unwrap(),
+            ),
+            other => panic!("not a Decimal32 or Decimal64 type: {other}"),
+        }
+    }
+
+    /// Decimal32 and Decimal64 are fixed-width 32 and 64-bit values, which only 2.3 accepts.
+    /// The values mix signs, nulls and the largest magnitude the precision allows.
+    #[rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2), 999_999_999)]
+    #[case::decimal64(DataType::Decimal64(18, 3), 999_999_999_999_999_999)]
+    #[test_log::test(tokio::test)]
+    async fn test_decimal32_and_decimal64_round_trip_on_2_3(
+        #[case] data_type: DataType,
+        #[case] max_unscaled: i64,
+    ) {
+        use crate::testing::TestEncoding;
+
+        // The ranges and indices start, end, or cross the 1024-value chunk boundary.
+        let test_cases = TestCases::default()
+            .with_range(0..500)
+            .with_range(1000..1100)
+            .with_range(1500..2048)
+            .with_indices(vec![0])
+            .with_indices(vec![1023, 1024])
+            .with_indices(vec![5, 1500, 2047])
+            .with_encodings([TestEncoding::StructuralSparse]);
+        let values = (0..2048_i64)
+            .map(|i| match i % 7 {
+                0 => None,
+                1 => Some(max_unscaled),
+                2 => Some(-max_unscaled),
+                _ if i % 2 == 0 => Some(i),
+                _ => Some(-i),
+            })
+            .collect();
+
+        check_round_trip_encoding_of_data(
+            vec![decimal_array(&data_type, values)],
+            &test_cases,
+            HashMap::new(),
+        )
+        .await;
+    }
+
+    /// Small non-negative values reach the existing 32 and 64-bit inline bitpacking.
+    #[rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2))]
+    #[case::decimal64(DataType::Decimal64(18, 2))]
+    #[test_log::test(tokio::test)]
+    async fn test_small_decimal32_and_decimal64_values_are_bitpacked_on_2_3(
+        #[case] data_type: DataType,
+        #[values(false, true)] with_nulls: bool,
+    ) {
+        use crate::testing::TestEncoding;
+
+        let test_cases = TestCases::default()
+            .with_range(1000..1100)
+            .with_indices(vec![1023, 1024])
+            .with_expected_encoding("inline_bitpacking")
+            .with_encodings([TestEncoding::StructuralSparse]);
+        // Every value is distinct so the page is not dictionary encoded.
+        let values = (0..2048_i64)
+            .map(|i| (!with_nulls || i % 7 != 0).then_some((1 << 20) | i))
+            .collect();
+        let metadata = HashMap::from([
+            ("lance-encoding:bss".to_string(), "off".to_string()),
+            (
+                "lance-encoding:dict-divisor".to_string(),
+                "100000".to_string(),
+            ),
+        ]);
+
+        check_round_trip_encoding_of_data(
+            vec![decimal_array(&data_type, values)],
+            &test_cases,
+            metadata,
+        )
+        .await;
     }
 
     /// `FixedSizeBinary(16)` reaches the same 128-bit selector as `Decimal128`.
@@ -3271,5 +3811,116 @@ mod test {
             .unwrap_err();
         assert!(matches!(error, lance_core::Error::CorruptFile { .. }));
         assert!(error.to_string().contains("expected 64 bytes"), "{error}");
+    }
+
+    #[test]
+    fn test_out_of_line_bitpack_decompress_single_fixed() {
+        // Test full chunk + tail (both packed tail and raw tail) across 8/16/32/64-bit
+        // and bit_width == 0.
+        for &(uncompressed_bits, bit_width, num_values) in &[
+            (8u64, 0u64, 1500usize),
+            (8, 3, 1500),
+            (16, 7, 1050),
+            (32, 11, 2100),
+            (32, 20, 1030),
+            (64, 19, 1300),
+        ] {
+            let width = (uncompressed_bits / 8) as usize;
+            let mask: u64 = if bit_width == 0 {
+                0
+            } else {
+                (1u64 << bit_width) - 1
+            };
+            let mut raw_bytes = Vec::with_capacity(num_values * width);
+            for i in 0..num_values {
+                let v = ((i as u64).wrapping_mul(37).wrapping_add(13)) & mask;
+                raw_bytes.extend_from_slice(&v.to_le_bytes()[..width]);
+            }
+            let input = DataBlock::FixedWidth(FixedWidthDataBlock {
+                data: LanceBuffer::from(raw_bytes.clone()),
+                bits_per_value: uncompressed_bits,
+                num_values: num_values as u64,
+                block_info: BlockInfo::new(),
+            });
+            let codec = OutOfLineBitpacking::new(bit_width, uncompressed_bits);
+            let (compressed, _) = codec.compress(input).unwrap();
+            let compressed_bytes = compressed.as_deref().map_or(&[][..], |b| b);
+
+            for idx in [0, 1, 511, 1023, 1024, num_values - 1] {
+                let mut out = [0u8; 8];
+                codec
+                    .decompress_single_fixed(
+                        compressed_bytes,
+                        num_values as u64,
+                        idx,
+                        &mut out[..width],
+                    )
+                    .expect("supported bit width")
+                    .unwrap();
+                assert_eq!(
+                    &out[..width],
+                    &raw_bytes[idx * width..(idx + 1) * width],
+                    "mismatch for ({uncompressed_bits}, {bit_width}, {num_values}) at idx={idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_out_of_line_bitpacking_zero_bit_width_raw_tail_matches_full_decompress() {
+        // Construct a bit_width = 0 payload with 1 full chunk (0 packed bytes)
+        // plus a 5-element raw tail containing non-zero values.
+        let num_values = ELEMS_PER_CHUNK + 5;
+
+        // u16 (also exercises definition-level decompress_single_u16)
+        let tail_u16: [u16; 5] = [1, 0, 2, 7, 13];
+        let payload_u16: Vec<u8> = tail_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let codec_u16 = OutOfLineBitpacking::new(0, 16);
+        let full_u16 = codec_u16
+            .decompress(Some(LanceBuffer::from(payload_u16.clone())), num_values)
+            .unwrap()
+            .as_fixed_width()
+            .unwrap();
+        let full_u16_slice = bytemuck::cast_slice::<u8, u16>(full_u16.data.as_ref());
+        for idx in [0usize, 511, 1023, 1024, 1025, 1026, 1027, 1028] {
+            let single_u16 = codec_u16
+                .decompress_single_u16(&payload_u16, num_values, idx)
+                .unwrap()
+                .unwrap();
+            assert_eq!(single_u16, full_u16_slice[idx], "u16 mismatch at idx={idx}");
+            let mut out = [0u8; 2];
+            codec_u16
+                .decompress_single_fixed(&payload_u16, num_values, idx, &mut out)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                u16::from_le_bytes(out),
+                full_u16_slice[idx],
+                "fixed u16 mismatch at idx={idx}"
+            );
+        }
+
+        // u32
+        let tail_u32: [u32; 5] = [10, 20, 30, 40, 50];
+        let payload_u32: Vec<u8> = tail_u32.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let codec_u32 = OutOfLineBitpacking::new(0, 32);
+        let full_u32 = codec_u32
+            .decompress(Some(LanceBuffer::from(payload_u32.clone())), num_values)
+            .unwrap()
+            .as_fixed_width()
+            .unwrap();
+        let full_u32_slice = bytemuck::cast_slice::<u8, u32>(full_u32.data.as_ref());
+        for idx in [0usize, 1023, 1024, 1026, 1028] {
+            let mut out = [0u8; 4];
+            codec_u32
+                .decompress_single_fixed(&payload_u32, num_values, idx, &mut out)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                u32::from_le_bytes(out),
+                full_u32_slice[idx],
+                "fixed u32 mismatch at idx={idx}"
+            );
+        }
     }
 }

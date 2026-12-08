@@ -61,6 +61,27 @@ impl QuantizedRefinementResult {
             vec![Arc::new(distances), Arc::new(row_ids)],
         )?))
     }
+    /// Wrap a freshly constructed, compact, independently owned result batch
+    /// without re-copying its buffers. Callers must only pass newly allocated
+    /// `VECTOR_RESULT_SCHEMA` batches backed by exact-length owned buffers
+    /// (never slices referencing a larger partition or resident column store).
+    pub fn from_owned(batch: RecordBatch) -> Self {
+        debug_assert_eq!(batch.num_columns(), 2);
+        debug_assert_eq!(batch.schema().as_ref(), VECTOR_RESULT_SCHEMA.as_ref());
+        debug_assert_eq!(batch.column(0).null_count(), 0);
+        debug_assert_eq!(batch.column(1).null_count(), 0);
+        debug_assert_eq!(batch.column(0).offset(), 0);
+        debug_assert_eq!(batch.column(1).offset(), 0);
+        debug_assert_eq!(
+            batch.column(0).to_data().buffers()[0].len(),
+            batch.num_rows() * std::mem::size_of::<f32>()
+        );
+        debug_assert_eq!(
+            batch.column(1).to_data().buffers()[0].len(),
+            batch.num_rows() * std::mem::size_of::<u64>()
+        );
+        Self(batch)
+    }
 }
 
 impl DeepSizeOf for QuantizedRefinementResult {

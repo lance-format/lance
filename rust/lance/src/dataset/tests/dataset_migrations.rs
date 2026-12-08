@@ -2,15 +2,18 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::sync::Arc;
 use std::vec;
 
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{ColumnAlteration, CommitBuilder, InsertBuilder, NewColumnTransform};
 use crate::index::DatasetIndexExt;
 use crate::utils::test::copy_test_data_to_tmp;
 use crate::{Dataset, Error, Result};
+use lance_arrow::RecordBatchExt;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::{IndexCriteria, IndexType, scalar::ScalarIndexParams};
@@ -20,6 +23,7 @@ use lance_table::rowids::read_row_ids;
 
 use crate::dataset::write::{WriteMode, WriteParams};
 use arrow::compute::concat_batches;
+use arrow::ipc::reader::FileReader;
 use arrow_array::types::{Float32Type, Int64Type, UInt64Type};
 use arrow_array::{
     Array, ArrayRef, Float32Array, Int32Array, Int64Array, ListArray, RecordBatchIterator,
@@ -826,6 +830,113 @@ async fn test_v10_0_0_dictionary_merged_past_key_type() {
     let expected = (0..200)
         .map(|i| (i % 100 % 25 != 3).then(|| format!("v{i:03}")))
         .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
+/// The v11 writer only packed literal `true`. Truthy aliases in these stable
+/// files must still read their separate child columns, including after appends.
+#[rstest]
+#[case::scan(None)]
+#[case::narrow(Some(vec!["s.b"]))]
+#[case::reorder(Some(vec!["s.b", "s.a"]))]
+#[case::true_packed(Some(vec!["canonical.b"]))]
+#[case::project(Some(vec!["s.b", "alias.b", "nested.s.b", "canonical.b", "items", "id"]))]
+#[tokio::test]
+async fn test_v11_0_0_packed_struct_metadata(
+    #[values("2.1", "2.2")] version: &str,
+    #[values(false, true)] append: bool,
+    #[case] columns: Option<Vec<&str>>,
+) {
+    let dir = copy_test_data_to_tmp("v11.0.0/packed_struct_metadata").unwrap();
+    let mut expected = FileReader::try_new(
+        File::open(dir.std_path().join("expected.arrow")).unwrap(),
+        None,
+    )
+    .unwrap()
+    .next()
+    .unwrap()
+    .unwrap();
+    let uri = format!("{}/v{version}.lance", dir.path_str());
+    let dataset = Dataset::open(&uri).await.unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    if append {
+        Dataset::write(
+            RecordBatchIterator::new(vec![Ok(expected.clone())], expected.schema()),
+            &uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
+    }
+    let check_packed_fallback = !append && matches!(columns.as_deref(), Some(["canonical.b"]));
+    let dataset = if check_packed_fallback {
+        // Keep the tail inside the footer and offset tables to distinguish an
+        // eager fallback from an indexed read of the canonical packed column.
+        DatasetBuilder::from_uri(&uri)
+            .with_block_size(64)
+            .load()
+            .await
+            .unwrap()
+    } else {
+        Dataset::open(&uri).await.unwrap()
+    };
+    let projection = columns
+        .map(|columns| dataset.schema().project(&columns).unwrap())
+        .unwrap_or_else(|| dataset.schema().clone());
+    let mut scan = dataset.scan();
+    scan.project_with_schema(&projection).unwrap();
+    let expected = expected
+        .project_by_schema(&scan.schema().await.unwrap())
+        .unwrap();
+    let actual = scan.try_into_batch().await.unwrap();
+    assert_eq!(actual, expected);
+    if check_packed_fallback {
+        let data_file = &dataset.manifest.fragments[0].files[0];
+        assert!(
+            data_file
+                .column_indices
+                .iter()
+                .filter(|&&index| index >= 0)
+                .count()
+                > 4
+        );
+        let file_bytes = std::fs::read(
+            std::path::Path::new(&uri)
+                .join("data")
+                .join(&data_file.path),
+        )
+        .unwrap();
+        let region = super::dataset_common::column_metadata_region(&file_bytes);
+        let data_file_path = dataset.data_dir().join(data_file.path.as_str());
+        let stats = dataset.table_state.object_store.io_stats_incremental();
+        assert!(
+            stats.requests.iter().any(|request| {
+                request.path == data_file_path
+                    && request
+                        .range
+                        .as_ref()
+                        .is_some_and(|range| range.start <= region.start && range.end >= region.end)
+            }),
+            "expected full column metadata for the v11 file, got {:?}",
+            stats.requests
+        );
+    }
+
+    let indices = if append {
+        vec![7, 3, 4, 0, 1, 5]
+    } else {
+        vec![3, 0, 1]
+    };
+    let actual = dataset.take(&indices, Arc::new(projection)).await.unwrap();
+    let expected = expected
+        .take(&UInt32Array::from(
+            indices.iter().map(|&i| i as u32).collect::<Vec<_>>(),
+        ))
+        .unwrap();
     assert_eq!(actual, expected);
 }
 

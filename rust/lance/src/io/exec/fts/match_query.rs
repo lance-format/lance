@@ -3,6 +3,7 @@
 
 //! Single-field Match execution node.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
@@ -22,7 +23,7 @@ use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_in_domain};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
@@ -39,7 +40,10 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    open_fts_segments, search_prepared_segments, segments_the_prefilter_may_match,
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_needs_row_addr_translation,
+    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain,
+    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -74,6 +78,12 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 ///         exec.prefilter_source().clone(), exec.document_granularity(),
 ///     )
 /// }.with_external_mask(exec.external_mask().cloned());
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
+/// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
 /// }
@@ -151,6 +161,44 @@ impl DisplayAs for MatchQueryExec {
 }
 
 impl MatchQueryExec {
+    /// Pin the logical FTS index without changing the explicit segment scope.
+    ///
+    /// UUID selections are checked against this name when the stream is polled.
+    /// Pre-resolved metadata must agree with the name but remains caller-trusted.
+    /// See [`Self`] for a reconstruction example.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_index_name(index_name.into())?;
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for the existing selection rules.
+    /// Preserve it when reconstructing this node; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.segment_selection.index_name()
+    }
+
+    /// Restrict execution of specific selected segments to explicit physical
+    /// postings-partition IDs.
+    ///
+    /// Segments omitted from `scopes` are searched whole. Passing an empty map
+    /// clears any partition scope. Requires an explicit segment selection
+    /// (`new_with_segments*` or `new_with_segment_uuids*`). Duplicate partition
+    /// IDs are deduplicated and sorted ascending.
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// Explicit per-segment postings-partition scopes, or `None` when every
+    /// selected segment is searched whole.
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
+    }
+
     /// Merge the fuzzy fields from `query` into `params` so that the stored
     /// params reflect what BM25 stat collection and search will actually use.
     pub(super) fn effective_params(query: &MatchQuery, params: FtsSearchParams) -> FtsSearchParams {
@@ -203,7 +251,7 @@ impl MatchQueryExec {
             base_scorer: None,
             prepared_query: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::AllCommitted,
+            segment_selection: FtsSegmentSelection::all_committed(),
             overlay_block: None,
             document_granularity,
             schema,
@@ -269,7 +317,7 @@ impl MatchQueryExec {
             base_scorer: None,
             prepared_query: None,
             shared_scorer: None,
-            segment_selection: FtsSegmentSelection::ExactResolved(Arc::from(segments)),
+            segment_selection: FtsSegmentSelection::exact_resolved(Arc::from(segments)),
             overlay_block: None,
             document_granularity,
             schema,
@@ -284,8 +332,10 @@ impl MatchQueryExec {
     ///
     /// The UUIDs are resolved from this exec's dataset snapshot when the output
     /// stream is polled. Duplicate UUIDs are removed while preserving their
-    /// first-occurrence order. Resolution fails if the list is empty or any UUID
-    /// is not committed for the query column.
+    /// first-occurrence order. Resolution searches all logical indices, not only
+    /// the unnamed query's default index. The selection must be nonempty and
+    /// belong to one committed FTS index with compatible query column, document
+    /// granularity, and index settings. It never falls back to another index.
     pub fn new_with_segment_uuids(
         dataset: Arc<Dataset>,
         query: MatchQuery,
@@ -661,17 +711,23 @@ impl ExecutionPlan for MatchQueryExec {
                 && (preset_base_scorer.is_some() || shared_scorer.is_some());
             let scorer_override_covers_all = if scorer_only_fuzzy {
                 segment_selection
-                    .covers_all_committed(&ds, &column, document_granularity, &segments)
+                    .covers_all_committed(&ds, &segments)
                     .await?
             } else {
                 true
             };
-            let address_domain = !ds.manifest.uses_stable_row_ids();
+            let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
             let ds_for_scope = ds.clone();
-            let indices =
-                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &ds,
+                &column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
 
-            let mut pre_filter = build_prefilter(
+            let mut pre_filter = build_prefilter_in_domain(
                 context.clone(),
                 partition,
                 &prefilter_source,
@@ -682,7 +738,9 @@ impl ExecutionPlan for MatchQueryExec {
                     external_mask,
                 },
                 &metrics_set,
-            )?;
+                address_domain,
+            )
+            .await?;
             let deleted_fragments =
                 indices
                     .iter()
@@ -729,7 +787,7 @@ impl ExecutionPlan for MatchQueryExec {
                 } else {
                     if base_scorer.is_some() && scorer_only_fuzzy && !scorer_override_covers_all {
                         return Err(DataFusionError::Execution(
-                            "fuzzy MatchQuery cannot use a scorer-only override; prepare the canonical vocabulary with prepare_bm25_query and pass it with with_prepared_query"
+                            "fuzzy MatchQuery cannot use a scorer-only override; prepare the canonical vocabulary with prepare_bm25_query_with_operator and pass it with with_prepared_query"
                                 .to_string(),
                         ));
                     }
@@ -763,21 +821,87 @@ impl ExecutionPlan for MatchQueryExec {
                 &metrics,
             )
             .await;
+            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
+            // Selection ranks ties by stored row address, so any tie at the
+            // cutoff has to survive translation intact before `_rowid` order is
+            // restored; see `finalize_row_ids_and_scores`.
+            let requested_limit = prepared.params.limit;
+            let prepared = match widen_limit_for_tie_rerank(requested_limit, translating) {
+                widened if widened != requested_limit => {
+                    let mut widened_params = prepared.params.as_ref().clone();
+                    widened_params.limit = widened;
+                    Arc::new(PreparedMatch {
+                        query: prepared.query.clone(),
+                        params: Arc::new(widened_params),
+                        operator: prepared.operator,
+                    })
+                }
+                _ => prepared,
+            };
             let mut documents = search_prepared_segments(
                 &indices,
-                prepared,
-                pre_filter,
+                prepared.clone(),
+                pre_filter.clone(),
                 metrics.clone(),
                 None,
                 unordered_results,
             )
             .await?;
+            // A tie larger than the widened cap cannot be ordered from what came
+            // back, so complete it exactly rather than cutting it at an
+            // arbitrary address.
+            //
+            // Gated on the count-only half of the test first: an unbounded
+            // search has no cutoff to tie at, and is also where the match set
+            // is largest, so it must not pay to materialize scores it cannot
+            // use. Inside the gate the scores are sorted rather than taken in
+            // search order, because `unordered_results` lets a leaf skip its
+            // final sort when nothing downstream needs the order, and
+            // `cutoff_tie_unresolved` reads them positionally.
+            // (`scored_documents_batch` sorts the surviving documents itself
+            // whenever it translates, which is exactly when this runs.)
+            if cutoff_may_be_tied(documents.len(), requested_limit, prepared.params.limit) {
+                let mut scores = documents
+                    .iter()
+                    .map(|document| document.score.0 * query.boost)
+                    .collect::<Vec<_>>();
+                scores.sort_unstable_by(|left, right| right.total_cmp(left));
+                if cutoff_tie_unresolved(&scores, requested_limit, prepared.params.limit) {
+                    let mut exact_params = prepared.params.as_ref().clone();
+                    exact_params.limit = None;
+                    let exact = Arc::new(PreparedMatch {
+                        query: prepared.query.clone(),
+                        params: Arc::new(exact_params),
+                        operator: prepared.operator,
+                    });
+                    documents = search_prepared_segments(
+                        &indices,
+                        exact,
+                        pre_filter,
+                        metrics.clone(),
+                        None,
+                        unordered_results,
+                    )
+                    .await?;
+                }
+            }
             documents.iter_mut().for_each(|document| {
                 document.score.0 *= query.boost;
             });
             metrics.baseline_metrics.record_output(documents.len());
 
-            let batch = scored_documents_batch(schema, documents)?;
+            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                &ds_for_scope,
+                address_domain,
+                documents.iter().map(|document| document.row_id),
+            )
+            .await?;
+            let batch = scored_documents_batch(
+                schema,
+                documents,
+                row_addr_to_row_id.as_deref(),
+                requested_limit,
+            )?;
             Ok::<_, DataFusionError>(batch)
         });
 
@@ -805,19 +929,30 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
+    use arrow_array::builder::{ListBuilder, StringBuilder};
+    use arrow_array::types::Float32Type;
+    use arrow_array::{ArrayRef, RecordBatch, RecordBatchIterator};
     use datafusion::execution::TaskContext;
     use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
     use datafusion::physical_plan::{ChildrenPropertiesMode, ReplaceChildrenOptions};
+    use lance_index::IndexType;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::{FtsSearchParams, MatchQuery};
+    use lance_index::scalar::{InvertedIndexParams, ScalarIndexParams};
+    use lance_linalg::distance::DistanceType;
+    use rstest::rstest;
     use uuid::Uuid;
 
+    use crate::dataset::WriteParams;
+    use crate::index::DatasetIndexExt;
+    use crate::index::vector::VectorIndexParams;
     use crate::io::exec::PreFilterSource;
     use crate::io::exec::fts::FTS_SEGMENT_BIND_DURATION_METRIC;
     use crate::io::exec::fts::tests::{
         assert_execution_error, create_segment_selection_fixture, execute_results, execute_row_ids,
         expected_row_ids, metric_value, segment_uuid_for_fragment,
     };
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
     #[tokio::test]
     async fn test_match_query_exec_segment_selection() {
@@ -1017,7 +1152,259 @@ mod tests {
         .unwrap();
         assert_execution_error(
             execute_row_ids(&wrong_column).await.unwrap_err(),
-            "no Inverted index found",
+            "does not index column other",
         );
+    }
+
+    #[tokio::test]
+    async fn test_match_query_exec_accepts_covered_fts_uuid() {
+        let (snapshot, _, fragment_ids) = create_segment_selection_fixture().await;
+        let mut dataset = snapshot.as_ref().clone();
+        let mut segment = dataset
+            .create_index_builder(
+                &["text"],
+                IndexType::Inverted,
+                &InvertedIndexParams::default().with_position(true),
+            )
+            .name("covered_fts".into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let other_field_id = dataset.schema().field("other").unwrap().id;
+        // Carried columns are part of the persisted declaration, not FTS inputs.
+        segment.fields.push(other_field_id);
+        segment.covering_fields.push(other_field_id);
+        let uuid = segment.uuid;
+        dataset
+            .commit_existing_index_segments("covered_fts", "text", vec![segment])
+            .await
+            .unwrap();
+        let plan = MatchQueryExec::new_with_segment_uuids(
+            Arc::new(dataset),
+            MatchQuery::new("quick".into())
+                .with_column(Some("text".into()))
+                .with_document_granularity(DocumentGranularity::Row),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![uuid],
+        )
+        .unwrap();
+        assert_eq!(
+            execute_row_ids(&plan).await.unwrap(),
+            expected_row_ids(&fragment_ids)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_match_query_exec_rejects_mixed_index_names() {
+        let (first_snapshot, first_segments, _) = create_segment_selection_fixture().await;
+        let mut dataset = first_snapshot.as_ref().clone();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("second_fts".into()),
+                &InvertedIndexParams::default().with_position(true),
+                false,
+            )
+            .await
+            .unwrap();
+        let second_segments = dataset.load_indices_by_name("second_fts").await.unwrap();
+        let plan = MatchQueryExec::new_with_segment_uuids(
+            Arc::new(dataset),
+            MatchQuery::new("quick".into())
+                .with_column(Some("text".into()))
+                .with_document_granularity(DocumentGranularity::Row),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![first_segments[0].uuid, second_segments[0].uuid],
+        )
+        .unwrap();
+        let error = execute_row_ids(&plan).await.unwrap_err();
+        let message = error.to_string();
+        for name in ["segment_selection_fts", "second_fts"] {
+            assert!(message.contains(name), "{message}");
+        }
+        assert_execution_error(error, "must belong to a single logical index");
+    }
+
+    #[tokio::test]
+    async fn test_match_query_exec_rejects_uuid_from_later_snapshot() {
+        let (first_snapshot, first_segments, fragment_ids) =
+            create_segment_selection_fixture().await;
+        let mut latest = first_snapshot.as_ref().clone();
+        latest
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("second_fts".into()),
+                &InvertedIndexParams::default().with_position(true),
+                false,
+            )
+            .await
+            .unwrap();
+        let second = latest.load_indices_by_name("second_fts").await.unwrap();
+        let query = MatchQuery::new("quick".into())
+            .with_column(Some("text".into()))
+            .with_document_granularity(DocumentGranularity::Row);
+        let plan = MatchQueryExec::new_with_segment_uuids(
+            first_snapshot.clone(),
+            query.clone(),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![second[0].uuid],
+        )
+        .unwrap();
+        let error = execute_row_ids(&plan).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&second[0].uuid.to_string()), "{message}");
+        assert_execution_error(
+            error,
+            &format!(
+                "not committed in dataset version {}",
+                first_snapshot.version_id()
+            ),
+        );
+
+        let control = MatchQueryExec::new_with_segment_uuids(
+            first_snapshot,
+            query,
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            first_segments.iter().map(|segment| segment.uuid).collect(),
+        )
+        .unwrap();
+        assert_eq!(
+            execute_row_ids(&control).await.unwrap(),
+            expected_row_ids(&fragment_ids)
+        );
+    }
+
+    #[rstest]
+    #[case::ngram(IndexType::NGram)]
+    #[case::vector(IndexType::Vector)]
+    #[tokio::test]
+    async fn test_match_query_exec_rejects_non_fts_uuid(#[case] index_type: IndexType) {
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "text",
+                lance_datagen::array::cycle_utf8_literals(&["quick brown"]),
+            )
+            .col(
+                "vector",
+                lance_datagen::array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(2)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(1))
+            .await
+            .unwrap();
+        let column = match index_type {
+            IndexType::NGram => "text",
+            IndexType::Vector => "vector",
+            _ => unreachable!(),
+        };
+        let segment = match index_type {
+            IndexType::NGram => dataset
+                .create_index_builder(&[column], index_type, &ScalarIndexParams::default())
+                .name("not_fts".into())
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+            IndexType::Vector => dataset
+                .create_index_builder(
+                    &[column],
+                    index_type,
+                    &VectorIndexParams::ivf_flat(1, DistanceType::L2),
+                )
+                .name("not_fts".into())
+                .train(false)
+                .execute_uncommitted()
+                .await
+                .unwrap(),
+            _ => unreachable!(),
+        };
+        let uuid = segment.uuid;
+        dataset
+            .commit_existing_index_segments("not_fts", column, vec![segment])
+            .await
+            .unwrap();
+        let plan = MatchQueryExec::new_with_segment_uuids(
+            Arc::new(dataset),
+            MatchQuery::new("quick".into())
+                .with_column(Some("text".into()))
+                .with_document_granularity(DocumentGranularity::Row),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![uuid],
+        )
+        .unwrap();
+        let error = execute_row_ids(&plan).await.unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains(&uuid.to_string()), "{message}");
+        assert!(message.contains("not_fts"), "{message}");
+        assert_execution_error(error, "is not an Inverted index");
+    }
+
+    #[rstest]
+    #[case::row(DocumentGranularity::Row, DocumentGranularity::ListElement)]
+    #[case::list_element(DocumentGranularity::ListElement, DocumentGranularity::Row)]
+    #[tokio::test]
+    async fn test_match_query_exec_rejects_incompatible_uuid_granularity(
+        #[case] indexed: DocumentGranularity,
+        #[case] requested: DocumentGranularity,
+    ) {
+        let mut tags = ListBuilder::new(StringBuilder::new());
+        tags.values().append_value("quick");
+        tags.values().append_null();
+        tags.append(true);
+        tags.append(true);
+        tags.append(false);
+        tags.values().append_null();
+        tags.append(true);
+        let batch =
+            RecordBatch::try_from_iter([("tags", Arc::new(tags.finish()) as ArrayRef)]).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["tags"],
+                IndexType::Inverted,
+                Some("tags_fts".into()),
+                &InvertedIndexParams::default().document_granularity(indexed),
+                false,
+            )
+            .await
+            .unwrap();
+        let segments = dataset.load_indices_by_name("tags_fts").await.unwrap();
+        let dataset = Arc::new(dataset);
+        let query = MatchQuery::new("quick".into()).with_column(Some("tags".into()));
+        let invalid = MatchQueryExec::new_with_segment_uuids(
+            dataset.clone(),
+            query.clone().with_document_granularity(requested),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![segments[0].uuid],
+        )
+        .unwrap();
+        assert_execution_error(
+            execute_row_ids(&invalid).await.unwrap_err(),
+            &format!("use {indexed:?} document granularity"),
+        );
+        let control = MatchQueryExec::new_with_segment_uuids(
+            dataset,
+            query.with_document_granularity(indexed),
+            FtsSearchParams::default(),
+            PreFilterSource::None,
+            vec![segments[0].uuid],
+        )
+        .unwrap();
+        assert_eq!(execute_row_ids(&control).await.unwrap(), vec![0]);
     }
 }
