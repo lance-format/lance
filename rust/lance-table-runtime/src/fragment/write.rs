@@ -222,8 +222,18 @@ impl<'a> FragmentCreateBuilder<'a> {
         let break_limit = (128 * 1024).min(params.max_rows_per_file);
 
         let mut broken_stream = break_stream(stream, break_limit);
+        let mut any_batch_written = false;
         while let Some(batch) = broken_stream.next().await {
             writer.write(&[batch?]).await?;
+            any_batch_written = true;
+        }
+
+        // With zero batches the writer has not uploaded anything, so dropping
+        // it leaves nothing behind; finalizing would persist an empty data
+        // file that no manifest references. Mirrors the V1 path's `is_empty`
+        // check, which also precedes `finish`.
+        if !any_batch_written {
+            return Err(Error::invalid_input("Input data was empty."));
         }
 
         let (num_rows, data_file) = writer.finish().await?;
@@ -448,5 +458,67 @@ impl<'a> FragmentCreateBuilder<'a> {
                     blob_write_comparison_schemas(&actual_lance, expected, version)?;
                 actual.check_compatible(&expected, &Default::default())
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    /// Recursively collect every `.lance` file under `dir`.
+    fn lance_files(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(current) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "lance") {
+                    files.push(path);
+                }
+            }
+        }
+        files
+    }
+
+    #[tokio::test]
+    async fn empty_input_persists_no_data_file() {
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            DataType::Int32,
+            false,
+        )]));
+        let tmp = tempfile::TempDir::new().unwrap();
+        let empty_reader = RecordBatchIterator::new(
+            vec![] as Vec<std::result::Result<RecordBatch, _>>,
+            arrow_schema,
+        );
+
+        let error = FragmentCreateBuilder::new(tmp.path().to_str().unwrap())
+            .write(
+                Box::new(empty_reader) as Box<dyn RecordBatchReader + Send>,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(&error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains("Input data was empty."),
+            "{error}"
+        );
+
+        let leaked = lance_files(tmp.path());
+        assert!(
+            leaked.is_empty(),
+            "empty input must not persist data files, found: {leaked:?}"
+        );
     }
 }
