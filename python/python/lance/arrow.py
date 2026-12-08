@@ -234,7 +234,9 @@ class ImageURIArray(ImageArray):
         if isinstance(uris, (pa.StringArray, pa.LargeStringArray)):
             storage = uris
         elif isinstance(uris, Iterable):
-            storage = pa.array((str(uri) for uri in uris), type=pa.string())
+            storage = pa.array(
+                (None if uri is None else str(uri) for uri in uris), type=pa.string()
+            )
         else:
             raise TypeError("Cannot build a ImageURIArray from {}".format(type(uris)))
 
@@ -286,13 +288,16 @@ class ImageURIArray(ImageArray):
                     )
 
         images = []
-        for uri in self.storage:
-            parsed_uri = urlparse(uri.as_py())
+        for uri in self.storage.to_pylist():
+            if uri is None:
+                images.append(None)
+                continue
+            parsed_uri = urlparse(uri)
             if parsed_uri.scheme in ("http", "https"):
                 images.append(download(uri))
             else:
                 filesystem, path = fs.FileSystem.from_uri(  # pyright: ignore[reportPrivateImportUsage]
-                    uri.as_py()
+                    uri
                 )
                 with filesystem.open_input_stream(path) as f:
                     images.append(f.read())
@@ -514,6 +519,8 @@ class FixedShapeImageTensorArray(ImageArray):
 
 class ImageScalar(pa.ExtensionScalar):
     def as_py(self, **kwargs):
+        if self.value is None:
+            return None
         return self.value.as_py(**kwargs)
 
 
