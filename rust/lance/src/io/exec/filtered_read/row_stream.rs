@@ -618,9 +618,7 @@ impl RowStreamRead {
         while start < all_indices.len() {
             let mut end = start;
             let mut sum_flat_bytes = 0u64;
-            for acc in &mut list_acc {
-                *acc = (0, 0, 0);
-            }
+            list_acc.fill((0, 0, 0));
             let mut chunk_est = base_bytes;
             while end < all_indices.len() {
                 let u = all_indices[end] as usize;
