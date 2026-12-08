@@ -1657,6 +1657,51 @@ fn test_an_uncertain_commit_is_not_named(#[case] committed: Vec<Operation>) {
     assert_eq!(found.committed, None);
 }
 
+/// An opaque transaction conflicts as a whole from its first opaque step, and
+/// a lone commit is named.
+#[test]
+fn test_an_opaque_transaction_names_its_first_opaque_step() {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new("import", vec![new_fragment_with_row_ids(RowIdMeta::Column)]),
+        UserStep::new(
+            "import again",
+            vec![new_fragment_with_row_ids(RowIdMeta::Column)],
+        ),
+    ]));
+
+    let found = conflict(&ours, &[steps_writing(&["x"])]);
+
+    assert_eq!(found.steps, vec![1]);
+    assert_eq!(found.cause, ConflictCause::Unstated);
+    assert_eq!(found.committed, Some(0));
+}
+
+/// A reset conflicts with the whole transaction and names the commit that
+/// reset.
+#[test]
+fn test_a_reset_names_the_resetting_commit() {
+    let found = conflict(&steps_writing(&["a"]), &[steps_writing(&["x"]), reset()]);
+
+    assert!(found.steps.is_empty());
+    assert_eq!(found.cause, ConflictCause::TableReset);
+    assert_eq!(found.committed, Some(1));
+}
+
+/// An opaque commit explains a conflict only when nothing the window shows
+/// does, and then it is named.
+#[test]
+fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
+    let found = conflict(
+        &steps_writing(&["a"]),
+        &[steps_writing(&["x"]), named_config("u")],
+    );
+
+    assert!(found.steps.is_empty());
+    assert_eq!(found.cause, ConflictCause::CommittedUnstated);
+    assert_eq!(found.committed, Some(1));
+}
+
 /// Up to three conflicting steps are named, the lowest first, and the rest
 /// are counted.
 #[test]
