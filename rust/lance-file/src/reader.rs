@@ -1869,6 +1869,7 @@ impl FileReader {
                 self.take_rows_blocking(indices, batch_size, projection, filter)
             }
             ReadBatchParams::Range(range) => {
+                verify_range_order(&params, range.start as u64, range.end as u64)?;
                 verify_bound(&params, range.end as u64, false)?;
                 self.read_range_blocking(
                     range.start as u64..range.end as u64,
@@ -1880,6 +1881,7 @@ impl FileReader {
             ReadBatchParams::Ranges(ranges) => {
                 let mut ranges_u64 = Vec::with_capacity(ranges.len());
                 for range in ranges.as_ref() {
+                    verify_range_order(&params, range.start, range.end)?;
                     verify_bound(&params, range.end, false)?;
                     ranges_u64.push(range.start..range.end);
                 }
@@ -2162,6 +2164,17 @@ impl std::iter::Sum for ReadEstimate {
     }
 }
 
+/// Rejects a range whose start is past its end. The decoder computes row counts as
+/// `end - start`, so a reversed range would underflow.
+fn verify_range_order(params: &ReadBatchParams, start: u64, end: u64) -> Result<()> {
+    if start > end {
+        return Err(Error::invalid_input(format!(
+            "cannot read {params:?}: reversed range {start}..{end}"
+        )));
+    }
+    Ok(())
+}
+
 fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<RequestedRows> {
     let verify_bound = |params: &ReadBatchParams, bound: u64, inclusive: bool| {
         if bound > read_len || (bound == read_len && inclusive) {
@@ -2188,6 +2201,7 @@ fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<R
             Ok(RequestedRows::Indices(indices))
         }
         ReadBatchParams::Range(range) => {
+            verify_range_order(params, range.start as u64, range.end as u64)?;
             verify_bound(params, range.end as u64, false)?;
             Ok(RequestedRows::Ranges(vec![
                 range.start as u64..range.end as u64,
@@ -2196,6 +2210,7 @@ fn params_to_requested_rows(params: &ReadBatchParams, read_len: u64) -> Result<R
         ReadBatchParams::Ranges(ranges) => {
             let mut ranges_u64 = Vec::with_capacity(ranges.len());
             for range in ranges.as_ref() {
+                verify_range_order(params, range.start, range.end)?;
                 verify_bound(params, range.end, false)?;
                 ranges_u64.push(range.start..range.end);
             }
@@ -2701,6 +2716,7 @@ impl DecodeEngine {
                 self.take_rows(indices, batch_size, prepared).await
             }
             ReadBatchParams::Range(range) => {
+                verify_range_order(&params, range.start as u64, range.end as u64)?;
                 verify_bound(&params, range.end as u64, false)?;
                 self.read_range(
                     range.start as u64..range.end as u64,
@@ -2713,6 +2729,7 @@ impl DecodeEngine {
             ReadBatchParams::Ranges(ranges) => {
                 let mut ranges_u64 = Vec::with_capacity(ranges.len());
                 for range in ranges.as_ref() {
+                    verify_range_order(&params, range.start, range.end)?;
                     verify_bound(&params, range.end, false)?;
                     ranges_u64.push(range.start..range.end);
                 }
@@ -8194,6 +8211,63 @@ mod tests {
             2,
             "{messages:?}"
         );
+    }
+
+    #[rstest]
+    #[case::v2_0(ConcreteFileVersion::V2_0)]
+    #[case::v2_1(ConcreteFileVersion::V2_1)]
+    #[case::v2_2(ConcreteFileVersion::V2_2)]
+    #[tokio::test]
+    async fn test_read_reversed_range(#[case] version: ConcreteFileVersion) {
+        let fs = FsFixture::default();
+        create_some_file(&fs, version).await;
+        let file_reader = Arc::new(
+            FileReader::try_open(
+                fs.scheduler
+                    .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                    .await
+                    .unwrap(),
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &test_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+
+        for params in [
+            ReadBatchParams::Range(7..3),
+            ReadBatchParams::Ranges(Arc::new([0..2, 7..3])),
+        ] {
+            let async_error = file_reader
+                .read_stream(params.clone(), 1024, 16, FilterExpression::no_filter())
+                .await
+                .map(drop)
+                .unwrap_err();
+            let file_reader = file_reader.clone();
+            let blocking_params = params.clone();
+            let blocking_error = tokio::task::spawn_blocking(move || {
+                file_reader
+                    .read_stream_projected_blocking(
+                        blocking_params,
+                        1024,
+                        None,
+                        FilterExpression::no_filter(),
+                    )
+                    .map(drop)
+                    .unwrap_err()
+            })
+            .await
+            .unwrap();
+            for error in [async_error, blocking_error] {
+                assert!(
+                    matches!(error, lance_core::Error::InvalidInput { .. }),
+                    "{params:?}: {error}"
+                );
+                assert!(error.to_string().contains("reversed range"), "{error}");
+            }
+        }
     }
 
     #[rstest]
