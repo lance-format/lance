@@ -109,6 +109,35 @@ fn hangul_list_separator(text: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Find the first delimiter in `text[start..end]` in one forward pass: a
+/// simple-tokenizer delimiter when `split_on_non_alphanumeric` is set, or a
+/// Hangul list separator. Returns the byte offset and length of the delimiter.
+///
+/// Each token reads only its own characters and one character past them, so
+/// streaming a long `보고서ㆍ기획안ㆍ...` segment stays linear.
+fn next_delimiter(
+    text: &str,
+    start: usize,
+    end: usize,
+    split_on_non_alphanumeric: bool,
+) -> Option<(usize, usize)> {
+    let mut chars = text[start..end].char_indices().peekable();
+    let mut previous = None;
+    while let Some((relative, c)) = chars.next() {
+        let is_delimiter = (split_on_non_alphanumeric && !c.is_alphanumeric())
+            || (HANGUL_LIST_SEPARATORS.contains(&c)
+                && previous.is_some_and(is_hangul_syllable)
+                && chars
+                    .peek()
+                    .is_some_and(|&(_, next)| is_hangul_syllable(next)));
+        if is_delimiter {
+            return Some((start + relative, c.len_utf8()));
+        }
+        previous = Some(c);
+    }
+    None
+}
+
 fn push_segment(
     tokens: &mut Vec<Token>,
     text: &str,
@@ -245,18 +274,14 @@ impl TokenStream for IcuStreamingTokenStream<'_> {
             let start = self.offset;
             let mut end = self.segment_end;
             self.offset = self.segment_end;
-            if self.split_on_non_alphanumeric {
-                for (relative, character) in self.text[start..end].char_indices() {
-                    if !character.is_alphanumeric() {
-                        end = start + relative;
-                        self.offset = end + character.len_utf8();
-                        break;
-                    }
-                }
-            }
-            if let Some((separator, length)) = hangul_list_separator(&self.text[start..end]) {
-                end = start + separator;
-                self.offset = end + length;
+            if let Some((delimiter, length)) = next_delimiter(
+                self.text,
+                start,
+                end,
+                self.split_on_non_alphanumeric,
+            ) {
+                end = delimiter;
+                self.offset = delimiter + length;
             }
             if start == end || !self.text[start..end].chars().any(char::is_alphanumeric) {
                 continue;
@@ -325,6 +350,9 @@ mod tests {
     #[case::punctuation(" !🙂__---\n", true)]
     #[case::korean_list("보고서·기획안ㆍ품의서 col·lecció", false)]
     #[case::korean_list_split("보고서·기획안ㆍ품의서_회의록", true)]
+    #[case::korean_list_mixed("보고서_기획안ㆍ품의서-회의록·결과", true)]
+    #[case::korean_list_edges("ㆍ보고서ㆍㆍ기획안ㆍ a·b 가·b", true)]
+    #[case::korean_list_edges_no_split("ㆍ보고서ㆍㆍ기획안ㆍ a·b 가·b", false)]
     fn test_streaming_icu_matches_owned(#[case] text: &str, #[case] split: bool) {
         let expected = collect_tokens_with_split(text, split);
         let tokenizer = if split {
