@@ -1541,7 +1541,7 @@ mod tests {
         assert!(
             classified
                 .to_string()
-                .contains("\"drop column 'b'\" no longer applies"),
+                .contains("in step \"drop column 'b'\":"),
             "{classified}"
         );
     }

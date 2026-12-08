@@ -63,8 +63,8 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
 
     assert_eq!(
         message,
-        "Commit conflict: step \"add column 'embedding'\" conflicts with a concurrent Delete \
-         (version 7): field 'b' no longer exists. Retry the operation."
+        "Commit conflict with a concurrent Delete (version 7) in step \"add column 'embedding'\": \
+         field 'b' no longer exists. Retry the operation."
     );
 }
 
@@ -86,9 +86,8 @@ fn test_a_window_conflict_names_a_concurrent_step() {
 
     assert_eq!(
         message,
-        "Commit conflict: step \"compact\" conflicts with a concurrent step \"delete duplicates\" \
-         (version 7): rows were removed from fragment 12, which this step writes. Retry the \
-         operation."
+        "Commit conflict with a concurrent step \"delete duplicates\" (version 7) in step \
+         \"compact\": the deletion file of fragment 12 changed. Retry the operation."
     );
 }
 
@@ -115,9 +114,8 @@ fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
 
     assert_eq!(
         message,
-        "Commit conflict: steps \"add column 'a'\", an unnamed step (2 of 6), \"add column 'b'\" \
-         and 2 more conflict with concurrent commits in versions 6–8: config key 'owner' was \
-         changed. Retry the operation."
+        "Commit conflict with concurrent commits (versions 6–8) in step \"add column 'a'\", step \
+         2, step \"add column 'b'\" and 2 more: config key 'owner' changed. Retry the operation."
     );
 }
 
@@ -142,9 +140,9 @@ fn test_a_replay_conflict_lists_a_few_of_the_commits() {
 
     assert_eq!(
         message,
-        "Commit conflict: step \"add column 'embedding'\" no longer applies after concurrent \
-         commits (version 6 Delete, version 7 \"add column 'b'\", version 8 Delete and 2 more): \
-         field 'b' no longer exists. Retry the operation."
+        "Commit conflict with concurrent commits (version 6 Delete, version 7 step \"add column \
+         'b'\", version 8 Delete and 2 more) in step \"add column 'embedding'\": field 'b' no \
+         longer exists. Retry the operation."
     );
 }
 
@@ -157,8 +155,8 @@ fn test_a_named_operation_names_the_concurrent_step() {
 
     assert_eq!(
         message,
-        "Commit conflict: this Delete conflicts with a concurrent step \"add column 'b'\" \
-         (version 7). Retry the operation."
+        "Commit conflict with a concurrent step \"add column 'b'\" (version 7) in this Delete. \
+         Retry the operation."
     );
 }
 
@@ -175,8 +173,8 @@ fn test_a_named_operation_counts_the_steps_of_a_concurrent_action_set() {
 
     assert_eq!(
         message,
-        "Commit conflict: this Delete conflicts with a concurrent operation of 4 steps \
-         (version 7). Retry the operation."
+        "Commit conflict with a concurrent operation of 4 steps (version 7) in this Delete. Retry \
+         the operation."
     );
 }
 
@@ -200,8 +198,8 @@ fn test_a_whole_operation_conflict_names_no_steps() {
 
     assert_eq!(
         message,
-        "Commit conflict: this operation conflicts with a concurrent Delete (version 7): the \
-         table was overwritten. Retry the operation."
+        "Commit conflict with a concurrent Delete (version 7) in this operation: the table was \
+         overwritten. Retry the operation."
     );
 }
 
@@ -219,7 +217,7 @@ fn test_a_replay_conflict_without_a_step_names_the_operation() {
 
     assert_eq!(
         message,
-        "Commit conflict: this operation no longer applies after concurrent commits (version 6 \
-         Delete): the primary key no longer holds. Retry the operation."
+        "Commit conflict with concurrent commits (version 6 Delete) in this operation: the \
+         primary key no longer holds. Retry the operation."
     );
 }

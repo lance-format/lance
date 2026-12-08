@@ -1240,7 +1240,7 @@ async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
     assert!(
         error
             .to_string()
-            .contains("no longer applies after concurrent commits (version 2 \"step\")"),
+            .contains("with concurrent commits (version 2 step \"step\")"),
         "{error}"
     );
 }
@@ -1295,9 +1295,9 @@ async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits(
         "{error:?}"
     );
     assert!(
-        error.to_string().contains(
-            "no longer applies after concurrent commits (version 2 \"step\", version 3 \"step\")"
-        ),
+        error
+            .to_string()
+            .contains("with concurrent commits (version 2 step \"step\", version 3 step \"step\")"),
         "{error}"
     );
 }
@@ -1352,9 +1352,8 @@ async fn standalone_window_conflict_names_the_step_and_the_commit() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict: step \"delete rows where a = 1\" conflicts with a concurrent Delete \
-         (version 2): rows were removed from fragment 0, which this step writes. Retry the \
-         operation."
+        "Commit conflict with a concurrent Delete (version 2) in step \"delete rows where a = \
+         1\": the deletion file of fragment 0 changed. Retry the operation."
     );
 }
 
@@ -1397,9 +1396,9 @@ async fn standalone_replay_conflict_names_the_step_and_the_commits() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict: step 2 of 2 no longer applies after concurrent commits (version 2 \
-         \"add column 'c'\"): AddField names a field \"c\", but field 2 already has that name \
-         at the same level; field names are unique among siblings. Retry the operation."
+        "Commit conflict with concurrent commits (version 2 step \"add column 'c'\") in step 2: \
+         AddField names a field \"c\", but field 2 already has that name at the same level; field \
+         names are unique among siblings. Retry the operation."
     );
 }
 
@@ -1432,13 +1431,13 @@ async fn standalone_conflict_on_a_large_step_names_the_step_not_its_actions() {
     let message = conflict_message(&error);
     assert!(
         message.starts_with(
-            "Commit conflict: step \"restore settings\" conflicts with a concurrent step \
-             \"import settings\" (version 2): config key 'key-"
+            "Commit conflict with a concurrent step \"import settings\" (version 2) in step \
+             \"restore settings\": config key 'key-"
         ),
         "{message}"
     );
     assert!(
-        message.ends_with(" was changed. Retry the operation."),
+        message.ends_with(" changed. Retry the operation."),
         "{message}"
     );
     assert!(!message.contains("ConfigUpdate"), "{message}");
@@ -1473,8 +1472,8 @@ async fn standalone_conflict_counts_the_steps_it_does_not_name() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict: steps \"set a\", \"set b\", \"set c\" and 2 more conflict with a \
-         concurrent step \"step\" (version 2): config key 'a' was changed. Retry the operation."
+        "Commit conflict with a concurrent step \"step\" (version 2) in step \"set a\", step \
+         \"set b\", step \"set c\" and 2 more: config key 'a' changed. Retry the operation."
     );
 }
 
@@ -1507,8 +1506,8 @@ async fn standalone_named_operation_conflict_names_the_concurrent_step() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict: this Delete conflicts with a concurrent step \"add column 'c'\" \
-         (version 2). Retry the operation."
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Delete. \
+         Retry the operation."
     );
 }
 
