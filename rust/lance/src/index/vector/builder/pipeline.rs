@@ -598,11 +598,38 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         },
     );
     let build_stream = if existing_sources.is_empty() {
+        let limits = fresh_partition_build_limits(S::name() == HNSW::name());
+        let stream_oversized_flat: Option<OversizedPartitionStreamFn> =
+            if S::name() == lance_index::vector::flat::index::FlatIndex::name() {
+                let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+                storage_fields.extend(quantizer.extra_fields());
+                let stream_config = streaming::FreshFlatStreamConfig {
+                    store: options.store.clone(),
+                    storage_path: options.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
+                    format_version: options.format_version,
+                    transpose_codes: options.transpose_codes,
+                    column: options.column.clone(),
+                    quantizer: quantizer.clone(),
+                    storage_schema: Arc::new(arrow_schema::Schema::new(storage_fields)),
+                    frag_reuse_index: options.frag_reuse_index.clone(),
+                    memory_budget_bytes: limits.decoded_budget_bytes,
+                };
+                Some(Arc::new(move |reader, partition_id| {
+                    streaming::make_fresh_flat_stream_writer(
+                        reader,
+                        partition_id,
+                        stream_config.clone(),
+                    )
+                }))
+            } else {
+                None
+            };
         build_fresh_partitions_windowed(
             reader.clone(),
             ivf.num_partitions(),
             build_partition,
-            fresh_partition_build_limits(S::name() == HNSW::name()),
+            limits,
+            stream_oversized_flat,
         )?
     } else {
         let sources = Arc::new(existing_sources);
@@ -655,10 +682,10 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                         Vec::new()
                     };
                     spawn_cpu(move || {
-                        Ok(Budgeted::untracked(PartitionBuildResult {
-                            partition_id: partition,
-                            built: build_partition(partition, batches, loss, graphs)?,
-                        }))
+                        Ok(Budgeted::untracked(PartitionBuildResult::built(
+                            partition,
+                            build_partition(partition, batches, loss, graphs)?,
+                        )))
                     })
                     .await
                 }
