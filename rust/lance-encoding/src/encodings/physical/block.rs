@@ -2137,6 +2137,36 @@ mod tests {
             assert_eq!(input_data, decompressed_data.as_slice());
         }
 
+        /// Lance compressed LZ4 buffers with the C liblz4 before it used `lz4_flex`,
+        /// and those buffers must still decode.
+        #[test]
+        fn test_lz4_decompress_liblz4_output() {
+            let mut expected = b"lance ".repeat(16);
+            expected.extend(0..64_u8);
+            expected.extend([7_u8; 1000]);
+            // `lz4::block::compress(&expected, None, true)` with liblz4 1.10.0
+            let compressed: &[u8] = &[
+                136, 4, 0, 0, 111, 108, 97, 110, 99, 101, 32, 6, 0, 71, 255, 50, 0, 1, 2, 3, 4, 5,
+                6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+                28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48,
+                49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 7, 1, 0, 255, 255, 255,
+                210, 80, 7, 7, 7, 7, 7,
+            ];
+            let compressor = Lz4BufferCompressor::default();
+
+            let mut decompressed = Vec::new();
+            compressor
+                .decompress(compressed, &mut decompressed)
+                .unwrap();
+            assert_eq!(decompressed, expected);
+
+            let mut decompressed = Vec::new();
+            compressor
+                .decompress_exact(compressed, &mut decompressed, expected.len())
+                .unwrap();
+            assert_eq!(decompressed, expected);
+        }
+
         #[test]
         fn test_lz4_exact_output_rejects_declared_length() {
             let compressor = Lz4BufferCompressor::default();
