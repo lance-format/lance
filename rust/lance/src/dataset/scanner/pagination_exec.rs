@@ -588,9 +588,13 @@ fn ensure_deterministic_expr(expr: &Expr) -> std::result::Result<(), MetadataExe
     let unsupported_node = expr
         .exists(|node| {
             Ok(match node {
-                Expr::ScalarFunction(f) => f.func.signature().volatility != Volatility::Immutable,
+                Expr::ScalarFunction(f) => {
+                    f.func.signature().volatility != Volatility::Immutable
+                        || !lance_datafusion::udf::is_builtin_scalar_udf(f.func.as_ref())
+                }
                 Expr::HigherOrderFunction(f) => {
                     f.func.signature().volatility != Volatility::Immutable
+                        || !lance_datafusion::udf::is_builtin_higher_order_udf(f.func.as_ref())
                 }
                 Expr::ScalarVariable(..)
                 | Expr::Exists(_)
@@ -604,7 +608,7 @@ fn ensure_deterministic_expr(expr: &Expr) -> std::result::Result<(), MetadataExe
         .map_err(Error::from)?;
     if unsupported_node {
         return Err(unsupported(
-            "cursor pagination requires a deterministic row-level predicate without volatile functions or subqueries",
+            "cursor pagination requires a deterministic row-level predicate using built-in immutable functions without volatile functions, custom UDFs, or subqueries",
         ));
     }
     Ok(())
@@ -727,6 +731,99 @@ fn eval_projection_batch(
         &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
     .map_err(Error::from)
+}
+
+/// Non-failing lower bound for row `row` in `phys_batch` under `final_projection`.
+/// Sums exact byte sizes of direct `Column` passthrough outputs and fixed widths of
+/// non-nullable primitive outputs without evaluating fallible expressions.
+fn min_projected_row_bytes(
+    phys_batch: &RecordBatch,
+    row: usize,
+    exprs: &[(Arc<dyn PhysicalExpr>, String)],
+    schema: &SchemaRef,
+) -> usize {
+    let mut total = 0usize;
+    for ((expr, _), field) in exprs.iter().zip(schema.fields()) {
+        if let Some(col_expr) = expr.downcast_ref::<expressions::Column>() {
+            total = total.saturating_add(approx_array_value_bytes(
+                phys_batch.column(col_expr.index()).as_ref(),
+                row,
+            ));
+        } else if !field.is_nullable()
+            && let Some(width) = field.data_type().primitive_width()
+        {
+            total = total.saturating_add(width);
+        }
+    }
+    total
+}
+
+enum SingleRowEval {
+    Batch { batch: RecordBatch, bytes: usize },
+    ExceedsBudget,
+}
+
+/// Evaluate `final_projection` on a 1-row physical batch with budget-aware error
+/// isolation: when `allow_truncate` is true (`delivered_rows > 0`), checks direct
+/// non-failing column lower bounds first and evaluates remaining expressions so an
+/// excluded row whose non-failing output columns already exceed `remaining_budget`
+/// truncates the current page instead of failing it.
+fn eval_single_row_with_budget(
+    single_phys: &RecordBatch,
+    exprs: &[(Arc<dyn PhysicalExpr>, String)],
+    schema: &SchemaRef,
+    allow_truncate: bool,
+    remaining_budget: usize,
+) -> Result<SingleRowEval> {
+    if allow_truncate {
+        let min_bytes = min_projected_row_bytes(single_phys, 0, exprs, schema);
+        if min_bytes > remaining_budget {
+            return Ok(SingleRowEval::ExceedsBudget);
+        }
+    }
+    let mut arrays: Vec<Option<ArrayRef>> = Vec::with_capacity(exprs.len());
+    let mut known_bytes = 0usize;
+    let mut first_err: Option<Error> = None;
+    for (expr, _) in exprs {
+        match expr
+            .evaluate(single_phys)
+            .and_then(|v| v.into_array(single_phys.num_rows()))
+        {
+            Ok(arr) => {
+                known_bytes = known_bytes.saturating_add(approx_array_value_bytes(arr.as_ref(), 0));
+                if allow_truncate && known_bytes > remaining_budget {
+                    return Ok(SingleRowEval::ExceedsBudget);
+                }
+                arrays.push(Some(arr));
+            }
+            Err(e) => {
+                if !allow_truncate {
+                    return Err(Error::from(e));
+                }
+                if first_err.is_none() {
+                    first_err = Some(Error::from(e));
+                }
+                arrays.push(None);
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    let final_arrays: Vec<ArrayRef> = arrays
+        .into_iter()
+        .map(|a| a.expect("all expressions succeeded"))
+        .collect();
+    let batch = RecordBatch::try_new_with_options(
+        schema.clone(),
+        final_arrays,
+        &RecordBatchOptions::new().with_row_count(Some(single_phys.num_rows())),
+    )
+    .map_err(Error::from)?;
+    Ok(SingleRowEval::Batch {
+        batch,
+        bytes: known_bytes,
+    })
 }
 
 /// Estimate the hydrated byte size of a single row `row` from a batch taken with
@@ -2311,26 +2408,62 @@ impl Scanner {
                     truncated_by_bytes = true;
                     break;
                 }
-                let (row_batches, schema) = self
-                    .hydrate_addr_slice(&[addr], options.clone(), context.clone())
-                    .await?;
+                let addr_schema = Arc::new(ArrowSchema::new(vec![ROW_ADDR_FIELD.clone()]));
+                let addr_batch = RecordBatch::try_new(
+                    addr_schema,
+                    vec![Arc::new(UInt64Array::from(vec![addr])) as ArrayRef],
+                )?;
+                let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
+                let mut take_plan =
+                    self.take(source, self.projection_plan.physical_projection.clone())?;
+                if self.projection_plan.must_add_row_offset {
+                    take_plan =
+                        Arc::new(AddRowOffsetExec::try_new(take_plan, self.dataset.clone()).await?);
+                }
+                let final_projection =
+                    self.calculate_final_projection(take_plan.schema().as_ref())?;
+                let row_schema =
+                    DFProjectionExec::try_new(final_projection.clone(), take_plan.clone())?
+                        .schema();
                 if resolved_schema.is_none() {
-                    resolved_schema = Some(schema);
+                    resolved_schema = Some(row_schema.clone());
                 }
-                let row_bytes: usize = row_batches
-                    .iter()
-                    .flat_map(|b| (0..b.num_rows()).map(move |r| approx_row_bytes(b, r)))
-                    .fold(0usize, usize::saturating_add);
-                if idx > 0 && cumulative_bytes.saturating_add(row_bytes) > budget {
-                    truncated_by_bytes = true;
-                    break;
-                }
-                cumulative_bytes = cumulative_bytes.saturating_add(row_bytes);
-                for b in row_batches {
-                    if b.num_rows() > 0 {
-                        delivered_rows += b.num_rows();
-                        batches.push(b);
+                let mut take_stream =
+                    execute_plan_with_context(take_plan, options.clone(), context.clone())?;
+                let mut row_truncated = false;
+                while let Some(phys_batch) = take_stream.try_next().await? {
+                    for r in 0..phys_batch.num_rows() {
+                        let single_phys = phys_batch.slice(r, 1);
+                        let allow_truncate = delivered_rows > 0;
+                        let remaining_budget = budget.saturating_sub(cumulative_bytes);
+                        match eval_single_row_with_budget(
+                            &single_phys,
+                            &final_projection,
+                            &row_schema,
+                            allow_truncate,
+                            remaining_budget,
+                        )? {
+                            SingleRowEval::ExceedsBudget => {
+                                truncated_by_bytes = true;
+                                row_truncated = true;
+                                break;
+                            }
+                            SingleRowEval::Batch {
+                                batch: row_batch,
+                                bytes: row_bytes,
+                            } => {
+                                cumulative_bytes = cumulative_bytes.saturating_add(row_bytes);
+                                delivered_rows += row_batch.num_rows();
+                                batches.push(row_batch);
+                            }
+                        }
                     }
+                    if row_truncated {
+                        break;
+                    }
+                }
+                if row_truncated {
+                    break;
                 }
             }
             out_schema = match resolved_schema {
@@ -2338,10 +2471,10 @@ impl Scanner {
                 None => self.paginated_output_schema(base_scanner).await?,
             };
         } else if let Some(budget) = max_page_bytes {
-            // Stream physical `Take` chunks adaptively and evaluate final projection
-            // batch-by-batch (with per-row error isolation if a later row beyond `budget`
-            // fails projection in a multi-row batch), stopping as soon as `budget` is reached
-            // without eagerly materializing wide columns of later rows.
+            // Stream physical `Take` in adaptive bounded chunks and evaluate final projection
+            // batch-by-batch, falling back to budget-aware per-row evaluation on error so an
+            // excluded row whose non-failing output columns already exceed the remaining budget
+            // cleanly truncates the current page instead of failing it.
             let max_batch = self.get_batch_size().max(1);
             let mut offset = 0usize;
             let mut chunk_cap = if self.has_materialized_blob_projection() {
@@ -2360,12 +2493,7 @@ impl Scanner {
                 }
                 let est_remaining_rows = cumulative_bytes
                     .checked_div(delivered_rows)
-                    .map(|avg| {
-                        budget
-                            .saturating_sub(cumulative_bytes)
-                            .div_ceil(avg.max(1))
-                            .max(1)
-                    })
+                    .map(|avg| (budget.saturating_sub(cumulative_bytes) / avg.max(1)).max(1))
                     .unwrap_or(chunk_cap);
                 let chunk_len = (addrs.len() - offset)
                     .min(chunk_cap)
@@ -2446,10 +2574,7 @@ impl Scanner {
                                 break;
                             }
                         }
-                        Err(err) => {
-                            if phys_batch.num_rows() <= 1 {
-                                return Err(err);
-                            }
+                        Err(_) => {
                             for r in 0..phys_batch.num_rows() {
                                 if delivered_rows > 0 && cumulative_bytes >= budget {
                                     truncated_by_bytes = true;
@@ -2457,26 +2582,35 @@ impl Scanner {
                                     break;
                                 }
                                 let single_phys = phys_batch.slice(r, 1);
-                                let row_batch = eval_projection_batch(
+                                let allow_truncate = delivered_rows > 0;
+                                let remaining_budget = budget.saturating_sub(cumulative_bytes);
+                                match eval_single_row_with_budget(
                                     &single_phys,
                                     &final_projection,
                                     &chunk_schema,
-                                )?;
-                                let rb = approx_row_bytes(&row_batch, 0);
-                                if delivered_rows > 0
-                                    && cumulative_bytes.saturating_add(rb) > budget
-                                {
-                                    truncated_by_bytes = true;
-                                    chunk_truncated = true;
-                                    break;
-                                }
-                                batches.push(row_batch);
-                                delivered_rows += 1;
-                                cumulative_bytes = cumulative_bytes.saturating_add(rb);
-                                if cumulative_bytes >= budget && delivered_rows < addrs.len() {
-                                    truncated_by_bytes = true;
-                                    chunk_truncated = true;
-                                    break;
+                                    allow_truncate,
+                                    remaining_budget,
+                                )? {
+                                    SingleRowEval::ExceedsBudget => {
+                                        truncated_by_bytes = true;
+                                        chunk_truncated = true;
+                                        break;
+                                    }
+                                    SingleRowEval::Batch {
+                                        batch: row_batch,
+                                        bytes: rb,
+                                    } => {
+                                        batches.push(row_batch);
+                                        delivered_rows += 1;
+                                        cumulative_bytes = cumulative_bytes.saturating_add(rb);
+                                        if cumulative_bytes >= budget
+                                            && delivered_rows < addrs.len()
+                                        {
+                                            truncated_by_bytes = true;
+                                            chunk_truncated = true;
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                             if chunk_truncated {
@@ -4635,5 +4769,190 @@ mod tests {
             vec![Some(10), Some(20)]
         );
         assert!(r_cast3.metadata().unwrap().next_page_token.is_some());
+    }
+
+    #[tokio::test]
+    async fn gate2_r4_custom_udf_rejection_and_partial_budget_cast_isolation() {
+        use datafusion::logical_expr::{ColumnarValue, col, create_udf};
+
+        init_test_clock();
+        let dir = tempfile::tempdir().unwrap();
+
+        // R4 #1: 3-row non-Blob dataset with `max_page_bytes = 64` where Row 0 (12 B) +
+        // Row 1 (51 B) = 63 B (1 byte remaining) and Row 2 has `pad = "c"` (5 B > 1 B left)
+        // + failing `CAST("not_an_int" AS INT)`. Across normal column order, reversed column
+        // order, and computed wide expression (`concat(pad, 'x')`), Page 1 must return
+        // `[10, 20]` + token and Page 2 must surface Row 2's CAST error.
+        let cast_uri = dir
+            .path()
+            .join("r4_partial_budget_cast_ds")
+            .to_string_lossy()
+            .to_string();
+        let cast_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("pad", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let cast_batch = RecordBatch::try_new(
+            cast_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0, 1, 2])),
+                Arc::new(StringArray::from(vec![
+                    "aaaa".to_owned(), // 4+4=8 B + Int32 4 B = 12 B
+                    "b".repeat(43),    // 43+4=47 B + Int32 4 B = 51 B -> total 63 B (1 B left)
+                    "c".to_owned(),    // 1+4=5 B > 1 B remaining
+                ])),
+                Arc::new(StringArray::from(vec!["10", "20", "not_an_int"])),
+            ],
+        )
+        .unwrap();
+        let cast_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(cast_batch)], cast_schema),
+                &cast_uri,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let cases: [(&[(&str, &str)], usize); 3] = [
+            (&[("pad", "pad"), ("parsed", "CAST(text AS INT)")], 64), // 12 + 51 = 63 B (1 B left)
+            (&[("parsed", "CAST(text AS INT)"), ("pad", "pad")], 64), // 12 + 51 = 63 B (1 B left)
+            (
+                &[
+                    ("parsed", "CAST(text AS INT)"),
+                    ("wide", "concat(pad, 'x')"),
+                ],
+                66, // 13 + 52 = 65 B (1 B left); row 2 wide = "cx" (6 B > 1 B)
+            ),
+        ];
+        for (proj, budget) in cases {
+            let mut s1 = cast_ds.scan();
+            s1.project_with_transform(proj).unwrap().paginate(
+                PageRequest::new(NonZeroUsize::new(3).unwrap()).with_max_page_bytes(budget),
+            );
+            let mut r1 = s1
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("page 1 for projection {proj:?} must not fail on excluded row 2: {e}")
+                });
+            let b1: Vec<RecordBatch> = (&mut r1).try_collect().await.unwrap();
+            assert_eq!(extract_i32_col(&b1, "parsed"), vec![Some(10), Some(20)]);
+            let tok = r1
+                .metadata()
+                .unwrap()
+                .next_page_token
+                .clone()
+                .expect("page 1 must emit next_page_token");
+
+            let mut s2 = cast_ds.scan();
+            s2.project_with_transform(proj).unwrap().paginate(
+                PageRequest::new(NonZeroUsize::new(3).unwrap())
+                    .with_page_token(&tok)
+                    .with_max_page_bytes(budget),
+            );
+            assert!(
+                s2.try_into_stream_with_metadata(MetadataRequest::new())
+                    .await
+                    .is_err(),
+                "page 2 for projection {proj:?} must surface row 2's CAST error"
+            );
+        }
+
+        // R4 #2: Custom immutable Rust `ScalarUDF`s (including two distinct implementations
+        // sharing the name `"eligible"` or spoofing a built-in name `"lower"`) must be rejected
+        // with `PaginationError::Unsupported`, while built-in DataFusion/Lance SQL functions
+        // (`lower(...)`) continue to paginate cleanly.
+        let udf_uri = dir
+            .path()
+            .join("r4_custom_udf_ds")
+            .to_string_lossy()
+            .to_string();
+        let udf_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, false),
+        ]));
+        let udf_batch = RecordBatch::try_new(
+            udf_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["Alice", "Bob", "alice", "Carol"])),
+            ],
+        )
+        .unwrap();
+        let udf_ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(udf_batch)], udf_schema),
+                &udf_uri,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+
+        let even_udf = create_udf(
+            "eligible",
+            vec![DataType::Int32],
+            DataType::Boolean,
+            Volatility::Immutable,
+            Arc::new(|args: &[ColumnarValue]| {
+                let arr = args[0].clone().into_array(1)?;
+                let ints = arr.as_primitive::<Int32Type>();
+                let mask: BooleanArray = ints.iter().map(|v| v.map(|x| x % 2 == 0)).collect();
+                Ok(ColumnarValue::Array(Arc::new(mask)))
+            }),
+        );
+        let spoof_lower_udf = create_udf(
+            "lower",
+            vec![DataType::Utf8],
+            DataType::Utf8,
+            Volatility::Immutable,
+            Arc::new(|args: &[ColumnarValue]| Ok(args[0].clone())),
+        );
+
+        for custom_expr in [
+            even_udf.call(vec![col("id")]),
+            spoof_lower_udf
+                .call(vec![col("name")])
+                .eq(datafusion::logical_expr::lit("alice")),
+        ] {
+            let mut s = udf_ds.scan();
+            s.filter_expr(custom_expr)
+                .project(&["id"])
+                .unwrap()
+                .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()));
+            assert!(
+                matches!(
+                    s.try_into_stream_with_metadata(MetadataRequest::new())
+                        .await,
+                    Err(MetadataExecutionError::Pagination(
+                        PaginationError::Unsupported { .. }
+                    ))
+                ),
+                "custom immutable ScalarUDF must be rejected as PaginationError::Unsupported"
+            );
+        }
+
+        // Built-in immutable DataFusion SQL function (`lower`) still paginates cleanly.
+        let (paged_builtin, builtin_pages) = collect_all_pages(
+            &udf_ds,
+            1,
+            |s| {
+                s.filter("lower(name) = 'alice'")
+                    .unwrap()
+                    .project(&["id"])
+                    .unwrap();
+            },
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(builtin_pages, 2);
+        assert_eq!(
+            extract_i32_col(&paged_builtin, "id"),
+            vec![Some(1), Some(3)]
+        );
     }
 }
