@@ -3,6 +3,7 @@
 
 //! Single-field Match execution node.
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
 use arrow_schema::SchemaRef;
@@ -42,7 +43,8 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    fts_row_addr_to_row_id, fts_segments_are_address_domain, matching_segments, open_fts_segments,
+    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
+    fts_segments_are_address_domain, matching_segments, open_fts_segments_with_partitions,
     search_prepared_segments, segments_the_prefilter_may_match,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
@@ -80,6 +82,9 @@ use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 /// }.with_external_mask(exec.external_mask().cloned());
 /// if let Some(index_name) = exec.index_name() {
 ///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// if let Some(scopes) = exec.segment_partition_scopes() {
+///     rebuilt = rebuilt.with_segment_partition_scopes(scopes.clone())?;
 /// }
 /// if let Some(mask) = exec.overlay_block() {
 ///     rebuilt = rebuilt.with_overlay_block(mask.clone());
@@ -187,6 +192,27 @@ impl MatchQueryExec {
     /// Preserve it when reconstructing this node; see [`Self`].
     pub fn index_name(&self) -> Option<&str> {
         self.segment_selection.index_name()
+    }
+
+    /// Restrict execution of specific selected segments to explicit physical
+    /// postings-partition IDs.
+    ///
+    /// Segments omitted from `scopes` are searched whole. Passing an empty map
+    /// clears any partition scope. Requires an explicit segment selection
+    /// (`new_with_segments*` or `new_with_segment_uuids*`). Duplicate partition
+    /// IDs are deduplicated and sorted ascending.
+    pub fn with_segment_partition_scopes(
+        mut self,
+        scopes: BTreeMap<Uuid, Vec<u64>>,
+    ) -> DataFusionResult<Self> {
+        self.segment_selection = self.segment_selection.with_partition_scopes(scopes)?;
+        Ok(self)
+    }
+
+    /// Explicit per-segment postings-partition scopes, or `None` when every
+    /// selected segment is searched whole.
+    pub fn segment_partition_scopes(&self) -> Option<&BTreeMap<Uuid, Vec<u64>>> {
+        self.segment_selection.partition_scopes()
     }
 
     /// Merge the fuzzy fields from `query` into `params` so that the stored
@@ -708,8 +734,14 @@ impl ExecutionPlan for MatchQueryExec {
             };
             let address_domain = fts_segments_are_address_domain(&ds, &segments)?;
             let ds_for_scope = ds.clone();
-            let indices =
-                open_fts_segments(&ds, &column, &segments, &metrics.index_metrics).await?;
+            let indices = open_fts_segments_with_partitions(
+                &ds,
+                &column,
+                &segments,
+                segment_selection.partition_scopes(),
+                &metrics.index_metrics,
+            )
+            .await?;
 
             let mut pre_filter = build_prefilter_in_domain(
                 context.clone(),
@@ -796,9 +828,8 @@ impl ExecutionPlan for MatchQueryExec {
             };
 
             pre_filter.wait_for_ready().await?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&ds_for_scope, address_domain).await?;
             let requested_limit = prepared.params.limit;
-            let translating = row_addr_to_row_id.is_some();
+            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
             let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
                 let positions = matching_segments(
                     &ds_for_scope,
@@ -813,6 +844,7 @@ impl ExecutionPlan for MatchQueryExec {
                 let hits = search_with_tie_completion(
                     prepared,
                     translating,
+                    query.boost,
                     |prepared| {
                         search_with_locations(
                             &indices,
@@ -825,6 +857,12 @@ impl ExecutionPlan for MatchQueryExec {
                         )
                     },
                     |hit| &hit.document,
+                )
+                .await?;
+                let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                    &ds_for_scope,
+                    address_domain,
+                    hits.iter().map(|hit| hit.document.row_id),
                 )
                 .await?;
                 located_documents_batch(
@@ -846,6 +884,7 @@ impl ExecutionPlan for MatchQueryExec {
                 let mut documents = search_with_tie_completion(
                     prepared,
                     translating,
+                    query.boost,
                     |prepared| {
                         search_prepared_segments(
                             &indices,
@@ -862,6 +901,12 @@ impl ExecutionPlan for MatchQueryExec {
                 for document in &mut documents {
                     document.score.0 *= query.boost;
                 }
+                let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                    &ds_for_scope,
+                    address_domain,
+                    documents.iter().map(|doc| doc.row_id),
+                )
+                .await?;
                 scored_documents_batch(
                     schema,
                     documents,

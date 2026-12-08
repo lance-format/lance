@@ -360,7 +360,11 @@ public class MergeInsertTest {
         UncommittedMergeInsertResult first = prepareMerge(target, params, 0, "First");
         UncommittedMergeInsertResult disjoint = prepareMerge(target, params, 1, "Disjoint");
         UncommittedMergeInsertResult overlapping = prepareMerge(target, params, 1, "Overlapping")) {
-      Assertions.assertEquals(2, target.getFragments().size());
+      List<Fragment> fragments = target.getFragments();
+      Assertions.assertEquals(2, fragments.size());
+      FragmentMetadata originalFragment = fragments.get(0).metadata();
+      Long metadataSize = originalFragment.getFiles().get(0).getFileMetadataSizeBytes();
+      Assertions.assertNotNull(metadataSize);
       Assertions.assertEquals(1, first.stats().numUpdatedRows());
       Assertions.assertEquals(1, disjoint.stats().numUpdatedRows());
       Assertions.assertEquals(1, overlapping.stats().numUpdatedRows());
@@ -379,6 +383,14 @@ public class MergeInsertTest {
 
         try (Dataset reopened = Dataset.open(path, allocator)) {
           Assertions.assertEquals(committedDisjoint.version(), reopened.version());
+          Assertions.assertEquals(
+              metadataSize,
+              reopened
+                  .getFragment(originalFragment.getId())
+                  .metadata()
+                  .getFiles()
+                  .get(0)
+                  .getFileMetadataSizeBytes());
           Assertions.assertEquals(5, reopened.countRows());
           Assertions.assertEquals(
               Map.of(0, "First", 1, "Disjoint", 2, "Person 2", 3, "Person 3", 4, "Person 4"),

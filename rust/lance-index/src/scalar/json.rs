@@ -189,10 +189,8 @@ impl JsonIndex {
     ///
     /// Prefers what the details already recorded, so a variant this build does
     /// not recognize survives. Falls back to asking the target index, which
-    /// upgrades an index built before the field existed: total on the `update`
-    /// path, which already requires the target to report its training type, and
-    /// BTree-only on the `remap` path, where an index that cannot answer is left
-    /// no worse off than before.
+    /// can recover the type for an index built before the field existed.
+    /// If the target cannot report its type, the value remains unspecified.
     ///
     /// Deliberately infallible: a type with no representation here is recorded
     /// as `Unspecified`, leaving details exactly as lossy as they already were,
@@ -416,9 +414,9 @@ impl ScalarIndex for JsonIndex {
         old_data_filter: Option<super::OldIndexDataFilter>,
     ) -> Result<CreatedIndex> {
         let target_criteria = self.target_index.update_criteria().data_criteria;
-        let target_type = self.target_index.training_data_type().ok_or_else(|| {
+        let target_type = self.resolve_target_data_type()?.map(DataType::from).ok_or_else(|| {
             Error::not_supported(format!(
-                "JSON index updates for path '{}' require target index {} to report its training data type",
+                "JSON index updates for path '{}' cannot recover the training data type of target index {}",
                 self.path,
                 self.target_index.index_type()
             ))
@@ -477,7 +475,6 @@ pub struct JsonIndexParameters {
 /// (the `params` field of the `ScalarIndexParams` that `JsonIndex::derive_index_params`
 /// returns -- not the target's own params). `None` if `params_json` doesn't parse as
 /// [`JsonIndexParameters`].
-#[deprecated(note = "no longer used by Lance; parse `JsonIndexParameters` directly")]
 pub fn json_wrapped_target_type(params_json: &str) -> Option<String> {
     serde_json::from_str::<JsonIndexParameters>(params_json)
         .ok()
@@ -2916,7 +2913,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(deprecated)]
     fn test_json_wrapped_target_type() {
         assert_eq!(
             json_wrapped_target_type(r#"{"target_index_type":"btree","path":"x"}"#),
@@ -4213,7 +4209,7 @@ mod tests {
     /// Before `target_index_version` was recorded, `JsonIndexPlugin::load_index`
     /// passed the target plugin's current max version unconditionally, so a
     /// freshly trained JSON-wrapped Bitmap/BTree target -- whose postings are
-    /// always address-valued (see `BitmapTrainingRequest`'s and the BTree
+    /// always address-valued (see `bitmap_training_criteria` and the BTree
     /// trainer's own criteria) -- would load as address-domain even though
     /// those builds only ever stored row ids through this wrapper. Details
     /// missing `target_index_version` (the legacy case `load_index`'s fallback

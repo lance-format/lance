@@ -6,7 +6,7 @@ use super::assign_action::{
 };
 use super::inserted_rows::{KeyExistenceFilter, KeyExistenceFilterBuilder};
 
-use super::merger::Merger;
+use super::merger::{Merger, MergerCondition};
 use super::{
     DeduplicatingSourcePartitionStream, INDEXED_JOIN_BATCH_ROWS, MERGE_ACTION_COLUMN,
     MERGE_SOURCE_SENTINEL, MergeInsertAnalysis, MergeInsertBudget, MergeInsertJob,
@@ -72,7 +72,7 @@ use lance_core::datatypes::NullabilityComparison;
 use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result,
-    datatypes::{OnMissing, SchemaCompareOptions},
+    datatypes::{OnMissing, SchemaCompareOptions, format_field_path},
     utils::tokio::get_num_compute_intensive_cpus,
 };
 use lance_datafusion::{
@@ -90,6 +90,7 @@ use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::{Fragment, IndexMetadata, RowIdMeta};
 use lance_table::io::deletion::deletion_file_path;
 use lance_table_runtime::write::representation::TableRepresentation;
+use lance_table_runtime::write::{blob_write_comparison_schemas, writes_blob_v2};
 use log::info;
 use roaring::RoaringTreemap;
 use std::{
@@ -187,17 +188,17 @@ impl MergeInsertJob {
         options.ignore_field_order = true;
 
         // Try full schema match first.
-        if check_source_schema(&lance_schema, target_schema, &options).is_ok() {
+        if check_source_schema(&lance_schema, target_schema, &options, version).is_ok() {
             return Ok(SchemaComparison::FullCompatible);
         }
 
         // If full match fails, try subschema match.
         options.allow_subschema = true;
 
-        check_source_schema(&lance_schema, target_schema, &options)?;
+        check_source_schema(&lance_schema, target_schema, &options, version)?;
         options.allow_subschema = false;
-        let lance_schema = super::super::promote_legacy_blob_schema(&lance_schema)?;
-        let target_schema = super::super::promote_legacy_blob_schema(target_schema)?;
+        let (lance_schema, target_schema) =
+            blob_write_comparison_schemas(&lance_schema, target_schema, version)?;
         for source_field in &lance_schema.fields {
             if let Some(target_field) = target_schema.field(&source_field.name) {
                 check_complete_list_fields(
@@ -284,6 +285,7 @@ impl MergeInsertJob {
         source_mode: SourceProviderMode,
         indexed_keys: Vec<(String, IndexMetadata)>,
         source_projection: Option<Arc<Schema>>,
+        condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
         // This relies on a few non-standard physical operators and so we cannot use the
         // datafusion dataframe API and need to construct the plan manually :'(
@@ -414,11 +416,18 @@ impl MergeInsertJob {
             .await?;
 
         // 4 - Take the mapped row ids (TakeExec stays for legacy storage:
-        //     the v1 reader cannot serve a FilteredReadExec)
+        //     the v1 reader cannot serve a FilteredReadExec). An `update_if`
+        //     condition may read target columns the source omits.
         let projection = self
             .dataset
             .empty_projection()
-            .union_arrow_schema(schema.as_ref(), OnMissing::Error)?;
+            .union_arrow_schema(schema.as_ref(), OnMissing::Error)?
+            .union_columns(
+                condition_columns
+                    .iter()
+                    .map(|name| format_field_path(&[name.as_str()])),
+                OnMissing::Error,
+            )?;
         let mut target = versions::merge_insert_indexed_take(
             self.dataset
                 .manifest()
@@ -627,6 +636,7 @@ impl MergeInsertJob {
     async fn create_full_table_joined_stream(
         &self,
         source: SendableRecordBatchStream,
+        condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
         let session_config = SessionConfig::default().with_target_partitions(1);
         let session_ctx = SessionContext::new_with_config(session_config);
@@ -659,7 +669,8 @@ impl MergeInsertJob {
                 let existing = session_ctx.read_lance(self.dataset.clone(), true, true)?;
                 let columns = schema
                     .field_names()
-                    .iter()
+                    .into_iter()
+                    .chain(condition_columns)
                     .map(|s| s.as_str())
                     .chain([ROW_ID, ROW_ADDR])
                     .collect::<Vec<_>>();
@@ -690,6 +701,7 @@ impl MergeInsertJob {
         source_provider: Arc<dyn TableProvider>,
         source_mode: SourceProviderMode,
         source_projection: Option<Arc<Schema>>,
+        condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
         if self.params.use_index
             && matches!(
@@ -709,6 +721,7 @@ impl MergeInsertJob {
                         source_mode,
                         indexed_keys,
                         source_projection,
+                        condition_columns,
                     )
                     .await;
             }
@@ -738,7 +751,8 @@ impl MergeInsertJob {
         } else {
             source
         };
-        self.create_full_table_joined_stream(source).await
+        self.create_full_table_joined_stream(source, condition_columns)
+            .await
     }
 
     /// Executes the merge insert job from a one-shot stream source.
@@ -1467,34 +1481,56 @@ impl MergeInsertJob {
         // Convert to lance schema for comparison
         let lance_schema = lance_core::datatypes::Schema::try_from(source_schema)?;
         let full_schema = self.dataset.schema();
-        let is_full_schema = check_source_schema(
-            &lance_schema,
-            full_schema,
-            &SchemaCompareOptions {
-                compare_metadata: false,
-                // Allow nullable source fields for non-nullable targets.
-                compare_nullability: NullabilityComparison::Ignore,
-                // Allow columns to be in a different order; they will be matched by name.
-                ignore_field_order: true,
-                ..Default::default()
-            },
-        )
-        .is_ok();
+        let version = self.params.write_version(&self.dataset);
+        let options = SchemaCompareOptions {
+            compare_metadata: false,
+            // Allow nullable source fields for non-nullable targets.
+            compare_nullability: NullabilityComparison::Ignore,
+            // Allow columns to be in a different order; they will be matched by name.
+            ignore_field_order: true,
+            ..Default::default()
+        };
+        let is_full_schema =
+            check_source_schema(&lance_schema, full_schema, &options, version).is_ok();
 
         // Partial-schema upsert: every source field must exist in the target
         // and have a compatible data type (legacy blob input matches Blob v2,
         // as in `check_source_schema`). Missing target columns will be
         // filled from the target side of the join in `create_plan`.
-        let is_subset_schema = !is_full_schema
-            && lance_schema.fields.iter().all(|sf| {
-                full_schema
-                    .field(&sf.name)
-                    .map(|tf| {
-                        tf.data_type() == sf.data_type()
-                            || (tf.is_blob_v2() && sf.is_blob() && !sf.is_blob_v2())
+        let is_subset_schema = if is_full_schema {
+            false
+        } else {
+            let mismatches: Vec<_> = lance_schema
+                .fields
+                .iter()
+                .filter(|source| {
+                    full_schema.field(&source.name).is_none_or(|target| {
+                        target.data_type() != source.data_type()
+                            && !(target.is_blob_v2() && source.is_blob() && !source.is_blob_v2())
                     })
-                    .unwrap_or(false)
-            });
+                })
+                .collect();
+            if mismatches.is_empty() {
+                true
+            } else if writes_blob_v2(version)
+                && mismatches.iter().any(|field| subtree_has_blob(field))
+            {
+                let (source, target) =
+                    blob_write_comparison_schemas(&lance_schema, full_schema, version)?;
+                mismatches.into_iter().all(|field| {
+                    let (source, target) = if subtree_has_blob(field) {
+                        (source.field(&field.name), target.field(&field.name))
+                    } else {
+                        (Some(field), full_schema.field(&field.name))
+                    };
+                    source.zip(target).is_some_and(|(source, target)| {
+                        source.compare_with_options(target, &options)
+                    })
+                })
+            } else {
+                false
+            }
+        };
 
         // If the user is inserting unmatched rows with a partial source, any
         // target column missing from the source would receive NULL for those
@@ -1764,6 +1800,7 @@ impl MergeInsertJob {
                 ignore_field_order: true,
                 ..Default::default()
             },
+            self.params.write_version(&self.dataset),
         )
         .is_ok();
         let source_projection = if is_full_schema {
@@ -1775,8 +1812,15 @@ impl MergeInsertJob {
             None
         };
         let source_schema = source_projection.clone().unwrap_or(source_schema);
+        // Both joins must also take the target columns the condition reads.
+        let update_condition =
+            MergerCondition::try_new(&self.params, full_schema, source_schema.as_ref())?;
+        let condition_columns = update_condition
+            .as_ref()
+            .map(|condition| condition.target_only_columns.clone())
+            .unwrap_or_default();
         let joined = self
-            .create_joined_stream(provider, source_mode, source_projection)
+            .create_joined_stream(provider, source_mode, source_projection, &condition_columns)
             .await?;
         let inserted_rows_filter = self
             .params
@@ -1785,6 +1829,7 @@ impl MergeInsertJob {
             .map(KeyExistenceFilterBuilder::new);
         let merger = Merger::try_new(
             self.params.clone(),
+            update_condition,
             source_schema,
             joined.schema().as_ref(),
             !is_full_schema,

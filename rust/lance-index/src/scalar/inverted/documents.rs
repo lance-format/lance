@@ -1657,6 +1657,18 @@ impl PartitionDocuments {
         store: Arc<dyn IndexStore>,
         remapping: Option<DocumentRemapping>,
     ) -> Self {
+        self.with_store_and_cache(store, remapping, None)
+    }
+
+    /// Like [`Self::with_store`], optionally rebinding the weak partition cache
+    /// handle to a live `LanceCache` across session turnover while preserving
+    /// decoded document lengths and projections.
+    pub(crate) fn with_store_and_cache(
+        &self,
+        store: Arc<dyn IndexStore>,
+        remapping: Option<DocumentRemapping>,
+        index_cache: Option<&lance_core::cache::LanceCache>,
+    ) -> Self {
         let (remapper, batch_remapper) = match remapping {
             Some(DocumentRemapping::Sync(remapper)) => (Some(remapper), None),
             Some(DocumentRemapping::Batch(remapper)) => (None, Some(remapper)),
@@ -1666,7 +1678,9 @@ impl PartitionDocuments {
             store,
             path: self.path.clone(),
             partition_id: self.partition_id,
-            index_cache: self.index_cache.clone(),
+            index_cache: index_cache
+                .map(WeakLanceCache::from)
+                .unwrap_or_else(|| self.index_cache.clone()),
             num_docs: self.num_docs,
             coordinate_rank: self.coordinate_rank,
             persisted_total_tokens: self.persisted_total_tokens,
@@ -1969,6 +1983,49 @@ impl PartitionDocuments {
         if self.remapper.is_some() || self.batch_remapper.is_some() {
             let projection = self.address_projection().await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
+        }
+        // Only use sparse uncached `read_ranges` for genuinely large cold
+        // partitions (>2 MiB `_rowaddr` column) that are not already in cache.
+        // Smaller partitions load in a single read and populate `DocRowIdsKey`
+        // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
+        const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
+        if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
+            && self.shared_addresses.load().upgrade().is_none()
+            && self.prefer_sparse_document_read(doc_ids.len())
+            && self
+                .index_cache
+                .get_with_key(&DocRowIdsKey {
+                    partition_id: self.partition_id,
+                })
+                .await
+                .is_none()
+        {
+            let ranges = doc_ids
+                .iter()
+                .map(|doc_id| {
+                    let index = doc_id.as_usize();
+                    index..index + 1
+                })
+                .collect::<Vec<_>>();
+            let identity = self.identity_column;
+            let batch = self
+                .reader()
+                .await?
+                .read_ranges(&ranges, Some(&[identity]))
+                .await?;
+            let row_ids = required_u64_column(&batch, identity, &self.path)?;
+            if row_ids.null_count() != 0 || row_ids.len() != doc_ids.len() {
+                return Err(corrupt_docs(
+                    &self.path,
+                    format!(
+                        "sparse {identity} projection returned {} rows with {} nulls for {} candidates",
+                        row_ids.len(),
+                        row_ids.null_count(),
+                        doc_ids.len()
+                    ),
+                ));
+            }
+            return Ok(row_ids.values().to_vec());
         }
 
         let row_ids = self.row_ids_column().await?;

@@ -1044,7 +1044,7 @@ pub(crate) async fn build_distributed_vector_index(
                             column.to_owned(),
                             index_dir.clone(),
                             params.metric_type,
-                            shuffler,
+                            Some(shuffler),
                             Some(ivf_params),
                             Some(&()),
                             (),
@@ -1052,6 +1052,7 @@ pub(crate) async fn build_distributed_vector_index(
                         )
                     },
                     &mut BuildInput {
+                        update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
                         vectors: VectorInput::Dataset,
@@ -1073,7 +1074,7 @@ pub(crate) async fn build_distributed_vector_index(
                             column.to_owned(),
                             index_dir.clone(),
                             params.metric_type,
-                            shuffler,
+                            Some(shuffler),
                             Some(ivf_params),
                             Some(&()),
                             (),
@@ -1081,6 +1082,7 @@ pub(crate) async fn build_distributed_vector_index(
                         )
                     },
                     &mut BuildInput {
+                        update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
                         vectors: VectorInput::Dataset,
@@ -1129,7 +1131,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 column.to_owned(),
                                 index_dir.clone(),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(pq_params),
                                 (),
@@ -1137,6 +1139,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(global_pq),
                             vectors: VectorInput::Dataset,
@@ -1165,7 +1168,7 @@ pub(crate) async fn build_distributed_vector_index(
                         column.to_owned(),
                         index_dir.clone(),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(sq_params),
                         (),
@@ -1173,6 +1176,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: VectorInput::Dataset,
@@ -1204,7 +1208,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 column.to_owned(),
                                 index_dir.clone(),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(&()),
                                 hnsw_params.clone(),
@@ -1212,6 +1216,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: None,
                             quantizer: None,
                             vectors: VectorInput::Dataset,
@@ -1233,7 +1238,7 @@ pub(crate) async fn build_distributed_vector_index(
                                 column.to_owned(),
                                 index_dir.clone(),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(&()),
                                 hnsw_params.clone(),
@@ -1241,6 +1246,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: None,
                             quantizer: None,
                             vectors: VectorInput::Dataset,
@@ -1280,7 +1286,7 @@ pub(crate) async fn build_distributed_vector_index(
                         column.to_owned(),
                         index_dir.clone(),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(pq_params),
                         hnsw_params.clone(),
@@ -1288,6 +1294,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(global_pq),
                     vectors: VectorInput::Dataset,
@@ -1320,7 +1327,7 @@ pub(crate) async fn build_distributed_vector_index(
                         column.to_owned(),
                         index_dir.clone(),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(sq_params),
                         hnsw_params.clone(),
@@ -1328,6 +1335,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: VectorInput::Dataset,
@@ -1360,7 +1368,7 @@ pub(crate) async fn build_distributed_vector_index(
                         column.to_owned(),
                         index_dir.clone(),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(rq_params),
                         hnsw_params.clone(),
@@ -1368,6 +1376,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
                     vectors: VectorInput::Dataset,
@@ -1398,7 +1407,7 @@ pub(crate) async fn build_distributed_vector_index(
                         column.to_owned(),
                         index_dir.clone(),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(rq_params),
                         (),
@@ -1406,6 +1415,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
                     vectors: VectorInput::Dataset,
@@ -1561,7 +1571,7 @@ async fn build_vector_index_impl(
                             column.to_owned(),
                             dataset.indices_dir().clone().join(uuid.to_string()),
                             params.metric_type,
-                            shuffler,
+                            Some(shuffler),
                             Some(ivf_params),
                             Some(&()),
                             (),
@@ -1569,6 +1579,7 @@ async fn build_vector_index_impl(
                         )
                     },
                     &mut BuildInput {
+                        update: None,
                         ivf: None,
                         quantizer: None,
                         vectors: if train_only {
@@ -1594,7 +1605,7 @@ async fn build_vector_index_impl(
                             column.to_owned(),
                             dataset.indices_dir().clone().join(uuid.to_string()),
                             params.metric_type,
-                            shuffler,
+                            Some(shuffler),
                             Some(ivf_params),
                             Some(&()),
                             (),
@@ -1602,6 +1613,7 @@ async fn build_vector_index_impl(
                         )
                     },
                     &mut BuildInput {
+                        update: None,
                         ivf: None,
                         quantizer: None,
                         vectors: if train_only {
@@ -1675,7 +1687,7 @@ async fn build_vector_index_impl(
                                 column.to_owned(),
                                 dataset.indices_dir().join(uuid.to_string()),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(pq_params),
                                 (),
@@ -1683,6 +1695,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
@@ -1717,7 +1730,7 @@ async fn build_vector_index_impl(
                         column.to_owned(),
                         dataset.indices_dir().clone().join(uuid.to_string()),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(sq_params),
                         (),
@@ -1725,6 +1738,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
@@ -1758,7 +1772,7 @@ async fn build_vector_index_impl(
                         column.to_owned(),
                         dataset.indices_dir().join(uuid.to_string()),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(rq_params),
                         (),
@@ -1766,6 +1780,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
@@ -1799,7 +1814,7 @@ async fn build_vector_index_impl(
                                 column.to_owned(),
                                 dataset.indices_dir().clone().join(uuid.to_string()),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(&()),
                                 hnsw_params.clone(),
@@ -1807,6 +1822,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
@@ -1832,7 +1848,7 @@ async fn build_vector_index_impl(
                                 column.to_owned(),
                                 dataset.indices_dir().clone().join(uuid.to_string()),
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 Some(ivf_params),
                                 Some(&()),
                                 hnsw_params.clone(),
@@ -1840,6 +1856,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: None,
                             quantizer: None,
                             vectors: if train_only {
@@ -1879,7 +1896,7 @@ async fn build_vector_index_impl(
                         column.to_owned(),
                         dataset.indices_dir().clone().join(uuid.to_string()),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(pq_params),
                         hnsw_params.clone(),
@@ -1887,6 +1904,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
@@ -1924,7 +1942,7 @@ async fn build_vector_index_impl(
                         column.to_owned(),
                         dataset.indices_dir().clone().join(uuid.to_string()),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(sq_params),
                         hnsw_params.clone(),
@@ -1932,6 +1950,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
@@ -1967,7 +1986,7 @@ async fn build_vector_index_impl(
                         column.to_owned(),
                         dataset.indices_dir().clone().join(uuid.to_string()),
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         Some(ivf_params),
                         Some(rq_params),
                         hnsw_params.clone(),
@@ -1975,6 +1994,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: None,
                     quantizer: None,
                     vectors: if train_only {
@@ -2102,7 +2122,7 @@ pub(crate) async fn build_vector_index_incremental(
                         column.to_owned(),
                         index_dir,
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         None,
                         None,
                         (),
@@ -2110,6 +2130,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
                     vectors: VectorInput::Dataset,
@@ -2128,7 +2149,7 @@ pub(crate) async fn build_vector_index_incremental(
                         column.to_owned(),
                         index_dir,
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         None,
                         None,
                         (),
@@ -2136,6 +2157,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
                     vectors: VectorInput::Dataset,
@@ -2156,7 +2178,7 @@ pub(crate) async fn build_vector_index_incremental(
                         column.to_owned(),
                         index_dir,
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         None,
                         None,
                         (),
@@ -2164,6 +2186,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
                     vectors: VectorInput::Dataset,
@@ -2183,7 +2206,7 @@ pub(crate) async fn build_vector_index_incremental(
                         column.to_owned(),
                         index_dir,
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         None,
                         None,
                         (),
@@ -2191,6 +2214,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
                     vectors: VectorInput::Dataset,
@@ -2211,7 +2235,7 @@ pub(crate) async fn build_vector_index_incremental(
                         column.to_owned(),
                         index_dir,
                         params.metric_type,
-                        shuffler,
+                        Some(shuffler),
                         None,
                         None,
                         (),
@@ -2219,6 +2243,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
                     vectors: VectorInput::Dataset,
@@ -2247,7 +2272,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 column.to_owned(),
                                 index_dir,
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 None,
                                 None,
                                 hnsw_params.clone(),
@@ -2255,6 +2280,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
                             vectors: VectorInput::Dataset,
@@ -2273,7 +2299,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 column.to_owned(),
                                 index_dir,
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 None,
                                 None,
                                 hnsw_params.clone(),
@@ -2281,6 +2307,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
                             vectors: VectorInput::Dataset,
@@ -2299,7 +2326,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 column.to_owned(),
                                 index_dir,
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 None,
                                 None,
                                 hnsw_params.clone(),
@@ -2307,6 +2334,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
                             vectors: VectorInput::Dataset,
@@ -2325,7 +2353,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 column.to_owned(),
                                 index_dir,
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 None,
                                 None,
                                 hnsw_params.clone(),
@@ -2333,6 +2361,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
                             vectors: VectorInput::Dataset,
@@ -2351,7 +2380,7 @@ pub(crate) async fn build_vector_index_incremental(
                                 column.to_owned(),
                                 index_dir,
                                 params.metric_type,
-                                shuffler,
+                                Some(shuffler),
                                 None,
                                 None,
                                 hnsw_params.clone(),
@@ -2359,6 +2388,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
                             vectors: VectorInput::Dataset,
@@ -3066,7 +3096,7 @@ mod tests {
     use crate::dataset::{Dataset, WriteParams};
     use crate::index::DatasetIndexExt;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-    use arrow_array::types::{Float32Type, Int32Type};
+    use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
         Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
         RecordBatchIterator,
@@ -3327,6 +3357,157 @@ mod tests {
         let err = params.validate_quantizer_params().unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
+    }
+
+    /// Reads of the dataset's store between the start and end of the
+    /// `train_quantizer` stage.
+    #[derive(Debug, Default)]
+    struct TrainQuantizerReads {
+        tracker: lance_io::utils::tracking_store::IOTracker,
+        read_iops: std::sync::Mutex<Option<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for TrainQuantizerReads {
+        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let _ = self.tracker.incremental_stats();
+            }
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let reads = self.tracker.incremental_stats().read_iops;
+                *self.read_iops.lock().unwrap() = Some(reads);
+            }
+            Ok(())
+        }
+    }
+
+    /// With a supplied PQ codebook, training the quantizer needs no data, so
+    /// the `train_quantizer` stage must not read the dataset to sample it.
+    #[tokio::test]
+    async fn test_pq_build_with_codebook_does_not_sample_training_data() {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*progress.read_iops.lock().unwrap(), Some(0));
+    }
+
+    /// An `Int8` column is quantized as `Float32` residuals, so a supplied
+    /// codebook must be `Float32`: the skip-sampling path has to reject any
+    /// other type, as the training path does, and still read nothing.
+    #[rstest::rstest]
+    #[case::f32_codebook_l2(MetricType::L2, DataType::Float32, None)]
+    #[case::f16_codebook_l2(
+        MetricType::L2,
+        DataType::Float16,
+        Some("does not match the vector value type")
+    )]
+    // Pins parity with the training path, not a supported feature: `normalize_fsl_owned` is
+    // float-only, so `Int8` + Cosine already fails there. Update this case if that changes.
+    #[case::f32_codebook_cosine(
+        MetricType::Cosine,
+        DataType::Float32,
+        Some("Normalize only supports float")
+    )]
+    #[tokio::test]
+    async fn test_pq_codebook_int8_column_validates_effective_type(
+        #[case] metric: MetricType,
+        #[case] codebook_type: DataType,
+        #[case] expected_err: Option<&str>,
+    ) {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>((DIM as u32).into()))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook: Arc<dyn Array> = match codebook_type {
+            DataType::Float32 => Arc::new(Float32Array::from(vec![0.0; 16 * DIM])),
+            _ => Arc::new(Float16Array::from(vec![half::f16::ZERO; 16 * DIM])),
+        };
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        let result = build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .map(|_| ());
+
+        match expected_err {
+            // The quantizer stage completes, and it read nothing.
+            None => assert_eq!(*progress.read_iops.lock().unwrap(), Some(0), "{result:?}"),
+            // The stage fails before `stage_complete`, so read the tracker directly: it
+            // was reset when the stage started.
+            Some(msg) => {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(msg), "{err}");
+                assert_eq!(progress.tracker.incremental_stats().read_iops, 0);
+            }
+        }
     }
 
     #[rstest::rstest]

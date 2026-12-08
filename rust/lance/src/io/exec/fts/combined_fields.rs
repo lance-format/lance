@@ -47,8 +47,8 @@ use super::corpus::SharedFtsScorer;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_ids_and_scores,
-    fts_row_addr_to_row_id, fts_segments_are_address_domain, open_fts_segments,
-    widen_limit_for_tie_rerank,
+    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
+    fts_segments_are_address_domain, open_fts_segments, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection, validate_index_name};
 
@@ -665,7 +665,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rejects two columns' indexes that disagree on the domain: their
             // postings are merged on the stored identifier alone.
             let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
-            let row_addr_to_row_id = fts_row_addr_to_row_id(&ds_for_scope, address_domain).await?;
+            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
 
             if preset_base_scorer.is_some()
                 && covered_fragments
@@ -755,15 +755,14 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             .await;
             // Hold a tie group at the cutoff whole so it can be ordered by
             // row id after translation; see `finalize_row_ids_and_scores`.
-            let search_params =
-                match widen_limit_for_tie_rerank(params.limit, row_addr_to_row_id.is_some()) {
-                    widened if widened != params.limit => {
-                        let mut widened_params = params.clone();
-                        widened_params.limit = widened;
-                        widened_params
-                    }
-                    _ => params.clone(),
-                };
+            let search_params = match widen_limit_for_tie_rerank(params.limit, translating) {
+                widened if widened != params.limit => {
+                    let mut widened_params = params.clone();
+                    widened_params.limit = widened;
+                    widened_params
+                }
+                _ => params.clone(),
+            };
             let (doc_ids, scores) = combined_fields_search(
                 &columns,
                 &tokens,
@@ -794,6 +793,12 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
                 } else {
                     (doc_ids, scores)
                 };
+            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
+                &ds_for_scope,
+                address_domain,
+                doc_ids.iter().copied(),
+            )
+            .await?;
             let (doc_ids, scores) = finalize_row_ids_and_scores(
                 doc_ids,
                 scores,

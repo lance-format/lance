@@ -30,7 +30,7 @@ use lance_core::utils::tempfile::TempStrDir;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::{
-    Language,
+    InvertedListFormatVersion, Language,
     query::{MatchQuery, Operator},
     tokenizer::InvertedIndexParams,
 };
@@ -2940,25 +2940,79 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
 }
 
 #[rstest]
+#[case::single_segment(false)]
+#[case::multiple_partitions_and_segments(true)]
 #[tokio::test]
 async fn covering_match_pages_preserve_tied_rows_across_projections(
     #[values(false, true)] stable_row_ids: bool,
+    #[case] multiple_segments: bool,
 ) -> crate::Result<()> {
+    use crate::index::scalar::{load_segments, open_inverted_index_partitions};
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::inverted::DocumentGranularity;
+
     let dir = TempStrDir::default();
+    let first_rows: usize = if multiple_segments { 128 } else { 2 };
+    let total = first_rows + if multiple_segments { 2 } else { 0 };
+    let is_hit = |row: usize| !multiple_segments || row.is_multiple_of(16) || row >= first_rows - 1;
+    // A single worker writes the first fragment in order. Distinct dictionary entries
+    // force it to flush several partitions, with tied hits at both ends.
+    let titles: Vec<_> = (0..total)
+        .map(|row| {
+            let mut title = if is_hit(row) { "needle" } else { "absent" }.to_owned();
+            if multiple_segments {
+                use std::fmt::Write;
+                for term in 0..64 {
+                    write!(title, " t{row:03}x{term:02}").unwrap();
+                }
+            }
+            title
+        })
+        .collect();
+    let batch = combined_fields_batch(
+        (10..10 + total as i32).collect(),
+        titles.iter().map(String::as_str).collect(),
+        vec!["extra"; total],
+    );
     let mut ds = write_fts_dataset(
         &dir,
-        combined_fields_batch(vec![10, 11], vec!["needle"; 2], vec!["a", "b"]),
+        batch.slice(0, first_rows),
         Some(WriteParams {
             enable_stable_row_ids: stable_row_ids,
             ..Default::default()
         }),
     )
     .await;
-    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    let params = combined_fields_test_params()
+        .num_workers(1)
+        .memory_limit_mb(1)
+        .with_covering_columns(vec!["id".into()]);
     create_inverted_indices(&mut ds, &["title"], &params).await;
+    if multiple_segments {
+        let first = load_segments(&ds, "title", DocumentGranularity::Row)
+            .await?
+            .unwrap();
+        let [first] = first.as_slice() else {
+            panic!("expected one initial segment")
+        };
+        let index =
+            open_inverted_index_partitions(&ds, "title", &first.uuid, None, &NoOpMetricsCollector)
+                .await?;
+        assert!(index.partition_count() > 1);
+        ds = append_fts_dataset(&dir, batch.slice(first_rows, total - first_rows), None).await;
+        ds.optimize_indices(&OptimizeOptions::append()).await?;
+        assert_eq!(
+            load_segments(&ds, "title", DocumentGranularity::Row)
+                .await?
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // Exercise both a fixed candidate set and a top-k that grows with the page offset.
     let query = FullTextSearchQuery::new("needle".into())
         .with_column("title".into())?
-        .limit(Some(2));
+        .limit((!multiple_segments).then_some(2));
     let page = async |offset, covered| -> crate::Result<_> {
         let fields: &[&str] = if covered {
             &["id", "_score"]
@@ -2983,16 +3037,43 @@ async fn covering_match_pages_preserve_tied_rows_across_projections(
                 .to_bits(),
         ))
     };
+    let expected: Vec<_> = (0..total)
+        .filter(|&row| is_hit(row))
+        .map(|row| {
+            let row_id = if row >= first_rows && !stable_row_ids {
+                (1u64 << 32) + (row - first_rows) as u64
+            } else {
+                row as u64
+            };
+            (row_id, 10 + row as i32)
+        })
+        .collect();
     let mut rows = Vec::new();
-    for offset in 0..2 {
-        let ordinary = page(offset, false).await?;
-        assert_eq!(page(offset, true).await?, ordinary, "offset {offset}");
-        rows.push(ordinary);
+    let mut score_bits = None;
+    for offset in 0..expected.len() {
+        let ordinary = page(offset as i64, false).await?;
+        let covering = page(offset as i64, true).await?;
+        assert_eq!(covering, ordinary, "offset {offset}");
+        let (row_id, payload, score) = if offset.is_multiple_of(2) {
+            covering
+        } else {
+            ordinary
+        };
+        assert_eq!(
+            *score_bits.get_or_insert(score),
+            score,
+            "expected a score tie"
+        );
+        rows.push((row_id, payload));
     }
     rows.sort_unstable();
-    assert_eq!((rows[0].0, rows[0].1), (0, 10));
-    assert_eq!((rows[1].0, rows[1].1), (1, 11));
-    assert_eq!(rows[0].2, rows[1].2);
+    assert_eq!(rows, expected);
+    let mut scan = ds.scan();
+    scan.full_text_search(query)?
+        .project(&["id"])?
+        .limit(Some(expected.len() as i64), None)?;
+    let metrics = scan.analyze_plan().await?;
+    assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
     Ok(())
 }
 
@@ -3237,6 +3318,57 @@ async fn test_fts_large_tie_pagination_across_query_shapes(
         );
     }
     assert_eq!(pages, vec![0, 1, 2]);
+}
+
+#[tokio::test]
+async fn test_fts_v3_multi_match_tie_pagination_follows_row_id_order() {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch((0..300).collect(), vec!["alpha"; 300], vec!["beta"; 300]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    // Move row id 0 to the end of address order without changing its score.
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    let query =
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()]).unwrap();
+    // Exercise page depths where a bounded WAND completion can or cannot see
+    // the whole tie before truncating its candidates.
+    let offsets = [0, 1, 2, 170, 171, 172];
+    let mut pages = Vec::with_capacity(offsets.len());
+    for offset in offsets {
+        let batch = ds
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .full_text_search(FullTextSearchQuery::new_query(query.clone().into()))
+            .unwrap()
+            .limit(Some(1), Some(i64::from(offset)))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(batch.num_rows(), 1, "page at offset {offset}");
+        pages.push(batch["id"].as_primitive::<Int32Type>().value(0));
+    }
+    assert_eq!(pages, offsets);
 }
 
 /// The identity column in `docs.lance` has to be named for the domain the

@@ -1522,3 +1522,108 @@ async fn test_phrase_query_accepts_same_position_alternatives() {
     row_ids.sort_unstable();
     assert_eq!(row_ids, vec![100, 101]);
 }
+
+/// One modern partition whose documents all score identically, written so that
+/// doc-id order is the exact reverse of row-address order -- the arrangement
+/// consolidation, the parallel build pipeline and remap all produce. Without
+/// that reversal a partition's doc-id tiebreak would coincide with address
+/// order and the tests below would prove nothing.
+async fn load_reversed_address_tie_index(
+    num_docs: u64,
+) -> (TempObjDir, Arc<LanceCache>, Arc<InvertedIndex>) {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new_with_format_version(
+        0,
+        false,
+        TokenSetFormat::default(),
+        InvertedListFormatVersion::V1,
+    );
+    builder.tokens.get_or_add("alpha");
+    builder
+        .posting_lists
+        .push(PostingListBuilder::new_with_posting_tail_codec(
+            false,
+            InvertedListFormatVersion::V1.posting_tail_codec(),
+        ));
+    for doc_id in 0..num_docs {
+        // Same frequency over the same document length for every document, so
+        // every one of them earns exactly the same BM25 score.
+        builder.posting_lists[0].add(doc_id as u32, PositionRecorder::Count(1));
+        builder.docs.append(FIRST_TIE_ADDRESS - doc_id, 4);
+    }
+    write_test_partition_with_optional_impacts_and_positions(
+        &store,
+        0,
+        builder,
+        TokenSetFormat::default(),
+        true,
+        false,
+    )
+    .await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let cache = Arc::new(LanceCache::with_capacity(4096));
+    let index = InvertedIndex::load(store, None, cache.as_ref())
+        .await
+        .unwrap();
+    (tmpdir, cache, index)
+}
+
+const FIRST_TIE_ADDRESS: u64 = 1_000;
+
+async fn search_reversed_address_tie(num_docs: u64, limit: usize) -> Vec<u64> {
+    let (_tmpdir, _cache, index) = load_reversed_address_tie_index(num_docs).await;
+    let (addresses, scores) = index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_owned()], DocType::Text)),
+            Arc::new(FtsSearchParams::new().with_limit(Some(limit))),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    // Guard the premise: if these did not all tie the test would prove nothing.
+    for score in &scores {
+        assert_eq!(*score, scores[0]);
+    }
+    addresses
+}
+
+#[tokio::test]
+async fn test_score_tie_within_partition_is_cut_on_doc_id() {
+    // The cut keys on `(score DESC, doc id ASC)`, so a tie is settled by the
+    // partition's own doc order. Doc ids 0..4 hold the highest addresses here,
+    // which is the point: the answer follows doc order, not address order.
+    let addresses = search_reversed_address_tie(20, 4).await;
+    assert_eq!(addresses, vec![1000, 999, 998, 997]);
+}
+
+#[tokio::test]
+async fn test_score_tie_cut_on_doc_id_is_stable_across_limits() {
+    // Pagination consistency, the property this ordering exists for: a wider
+    // limit extends the narrower answer rather than reshuffling it, so paging
+    // through a tie neither skips nor repeats a row.
+    let wide = search_reversed_address_tie(20, 8).await;
+    assert_eq!(wide, vec![1000, 999, 998, 997, 996, 995, 994, 993]);
+    assert_eq!(wide[..4], search_reversed_address_tie(20, 4).await[..]);
+}
+
+#[tokio::test]
+async fn test_score_tie_far_larger_than_the_limit_still_pages() {
+    // The guarantee does not depend on the tie fitting in any budget: 200
+    // documents tie at `limit = 4`, and every page is still a prefix of the
+    // next. A retention buffer would have had to hold the whole tie to manage
+    // this; keying the cut on the doc id the partition already has does not.
+    let narrow = search_reversed_address_tie(200, 4).await;
+    let wide = search_reversed_address_tie(200, 8).await;
+    assert_eq!(narrow, vec![1000, 999, 998, 997]);
+    assert_eq!(wide[..4], narrow[..]);
+}

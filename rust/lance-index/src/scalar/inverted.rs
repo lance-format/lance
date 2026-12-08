@@ -796,6 +796,74 @@ impl BasicTrainer for InvertedIndexPlugin {
     }
 }
 
+impl InvertedIndexPlugin {
+    /// Load an inverted index restricted to an explicit non-empty subset of
+    /// physical postings-partition IDs, validating declared document granularity
+    /// and sharing `segment_cache / part-{id}` entries with whole-segment loads.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn load_index_partitions(
+        &self,
+        index_store: Arc<dyn IndexStore>,
+        index_details: &prost_types::Any,
+        index_version: u32,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        partition_ids: Arc<[u64]>,
+        segment_cache: &LanceCache,
+    ) -> Result<Arc<InvertedIndex>> {
+        let index = match batch_remapping {
+            Some(remapping) => {
+                InvertedIndex::load_with_remapping(index_store, Some(remapping), segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+            None => {
+                InvertedIndex::load(index_store, frag_reuse_index, segment_cache)
+                    .in_domain_of_version(index_version)
+                    .with_partition_ids(partition_ids)
+                    .await?
+            }
+        };
+        let details = decode_inverted_details(index_details)?;
+        let expected_granularity = DocumentGranularity::try_from(details.document_granularity)?;
+        let physical_granularity = index.params().get_document_granularity();
+        if physical_granularity != expected_granularity {
+            return Err(Error::index(format!(
+                "FTS document granularity in index details is {expected_granularity:?}, but the physical document schema implies {physical_granularity:?}"
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Rebind a cached [`InvertedIndex`] snapshot to a new store, optional
+    /// remapper, and live segment-scoped `segment_cache` (so partition posting
+    /// and document readers stay attached to a live cache across session turnover).
+    pub fn rebind_cached_index(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        frag_reuse_index: Option<Arc<dyn RowIdRemapper>>,
+        batch_remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        segment_cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        let remapping = match (batch_remapping, frag_reuse_index) {
+            (Some(batch), _) => {
+                lance_index_core::remapping::check_batch_remapping_entry()?;
+                Some(DocumentRemapping::Batch(batch))
+            }
+            (None, Some(sync)) => Some(DocumentRemapping::Sync(sync)),
+            (None, None) => None,
+        };
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(index_store, remapping, Some(segment_cache))
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
+    }
+}
+
 #[async_trait]
 impl ScalarIndexPlugin for InvertedIndexPlugin {
     fn can_remap(&self, _details: &prost_types::Any) -> Result<bool> {
@@ -898,6 +966,7 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
         load: ScalarIndexLoad<'_>,
     ) -> Result<Arc<dyn ScalarIndex>> {
         let rebind_store = index_store.clone();
+        let rebind_cache = cache.clone();
         single_flight_store_bound_open_with_snapshot(
             index_store,
             cache,
@@ -908,7 +977,11 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
                     .downcast_ref::<InvertedIndex>()
                     .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?;
                 index
-                    .with_store(rebind_store, frag_reuse_index.map(DocumentRemapping::Sync))
+                    .with_store_and_cache(
+                        rebind_store,
+                        frag_reuse_index.map(DocumentRemapping::Sync),
+                        Some(&rebind_cache),
+                    )
                     .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
             },
             |index| self.cache_snapshot(index),
@@ -960,6 +1033,26 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 
+    fn rebind_with_remapping_and_cache(
+        &self,
+        index: &dyn ScalarIndex,
+        index_store: Arc<dyn IndexStore>,
+        remapping: Option<Arc<dyn BatchRowIdRemapper>>,
+        cache: &LanceCache,
+    ) -> Result<Option<Arc<dyn ScalarIndex>>> {
+        lance_index_core::remapping::check_batch_remapping_entry()?;
+        index
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
+            .with_store_and_cache(
+                index_store,
+                remapping.map(DocumentRemapping::Batch),
+                Some(cache),
+            )
+            .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
+    }
+
     async fn get_from_cache(
         &self,
         index_store: Arc<dyn IndexStore>,
@@ -977,7 +1070,11 @@ impl ScalarIndexPlugin for InvertedIndexPlugin {
             .as_any()
             .downcast_ref::<InvertedIndex>()
             .ok_or_else(|| Error::internal("cached FTS index has an unexpected type"))?
-            .with_store(index_store, frag_reuse_index.map(DocumentRemapping::Sync))
+            .with_store_and_cache(
+                index_store,
+                frag_reuse_index.map(DocumentRemapping::Sync),
+                Some(cache),
+            )
             .map(|index| index.map(|index| Arc::new(index) as Arc<dyn ScalarIndex>))
     }
 

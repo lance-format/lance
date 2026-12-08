@@ -6,6 +6,7 @@
 //! Segment algorithms live in `lance-index`; this module only adapts dataset
 //! metadata and prefilters into calls on opened inverted indexes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::TryStreamExt;
@@ -18,14 +19,16 @@ use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
+use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
+use uuid::Uuid;
 
 use super::matches::PreparedMatch;
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
 use crate::dataset::rowids::live_row_addr_to_row_id_lookup;
-use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::prefilter_may_match_segment;
+use crate::index::scalar::open_inverted_index_partitions;
 use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 
 /// The translation from a stored physical row address to its row id.
@@ -125,21 +128,19 @@ pub(super) async fn open_fts_segment(
     coverage: Option<(&SegmentCoverage, usize)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<InvertedIndex>> {
-    let open = async {
-        let index = dataset
-            .open_scalar_index(column, &segment.uuid, metrics)
-            .await?;
-        index
-            .as_any()
-            .downcast_ref::<InvertedIndex>()
-            .cloned()
-            .ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "Index for column {} and segment {} is not an inverted index",
-                    column, segment.uuid
-                ))
-            })
-    };
+    open_fts_segment_with_partitions(dataset, column, segment, None, coverage, metrics).await
+}
+
+async fn open_fts_segment_with_partitions(
+    dataset: &Dataset,
+    column: &str,
+    segment: &IndexMetadata,
+    partition_ids: Option<&[u64]>,
+    coverage: Option<(&SegmentCoverage, usize)>,
+    metrics: &dyn MetricsCollector,
+) -> Result<Arc<InvertedIndex>> {
+    let open =
+        open_inverted_index_partitions(dataset, column, &segment.uuid, partition_ids, metrics);
     let allowed_rows = async {
         match coverage {
             Some((coverage, index)) => Ok(Some(coverage.allowed_row_mask(index).await?)),
@@ -147,10 +148,10 @@ pub(super) async fn open_fts_segment(
         }
     };
     let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
-    let result = Arc::new(match allowed_rows {
-        Some(allowed_rows) => inverted.with_allowed_rows(allowed_rows),
+    let result = match allowed_rows {
+        Some(allowed_rows) => Arc::new((*inverted).clone().with_allowed_rows(allowed_rows)),
         None => inverted,
-    });
+    };
     Ok(result)
 }
 
@@ -167,6 +168,18 @@ pub(super) async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
+    metrics: &dyn MetricsCollector,
+) -> Result<Vec<Arc<InvertedIndex>>> {
+    open_fts_segments_with_partitions(dataset, column, segments, None, metrics).await
+}
+
+/// Like [`open_fts_segments`], optionally scoping individual segments to an
+/// explicit non-empty subset of physical postings-partition IDs.
+pub(super) async fn open_fts_segments_with_partitions(
+    dataset: &Dataset,
+    column: &str,
+    segments: &[IndexMetadata],
+    partition_scopes: Option<&BTreeMap<Uuid, Vec<u64>>>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
@@ -194,7 +207,10 @@ pub(super) async fn open_fts_segments(
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
         let coverage = coverage.as_ref().map(|coverage| (coverage, index));
-        open_fts_segment(dataset, column, segment, coverage, metrics)
+        let part_ids = partition_scopes
+            .and_then(|scopes| scopes.get(&segment.uuid))
+            .map(Vec::as_slice);
+        open_fts_segment_with_partitions(dataset, column, segment, part_ids, coverage, metrics)
     }))
     .await
 }
@@ -219,19 +235,29 @@ pub(super) async fn open_fts_segments(
 /// every fragment any segment of the index could answer from; this uses the
 /// dataset's whole current fragment set rather than tracking each query's
 /// narrower per-segment union.
-pub(super) async fn fts_row_addr_to_row_id(
+/// Whether FTS results in `address_domain` must be translated from physical
+/// row addresses to stable row IDs before returning.
+pub(super) fn fts_needs_row_addr_translation(dataset: &Dataset, address_domain: bool) -> bool {
+    dataset.manifest.uses_stable_row_ids() && address_domain
+}
+
+/// Build the `row_addr -> row_id` lookup table lazily for ONLY the fragments
+/// present in `row_addrs`, avoiding loading every fragment's `row_id_sequence`
+/// and `deletion_vector` on every bounded FTS query.
+pub(super) async fn fts_row_addr_to_row_id_for_addrs(
     dataset: &Dataset,
     address_domain: bool,
+    row_addrs: impl IntoIterator<Item = u64>,
 ) -> Result<Option<Arc<RowAddrToRowId>>> {
-    if !dataset.manifest.uses_stable_row_ids() || !address_domain {
+    if !fts_needs_row_addr_translation(dataset, address_domain) {
         return Ok(None);
     }
-    let fragment_ids = dataset
-        .manifest
-        .fragments
-        .iter()
-        .map(|fragment| fragment.id as u32)
-        .collect::<Vec<_>>();
+    let mut fragment_ids: Vec<u32> = row_addrs
+        .into_iter()
+        .map(|addr| lance_core::utils::address::RowAddress::from(addr).fragment_id())
+        .collect();
+    fragment_ids.sort_unstable();
+    fragment_ids.dedup();
     let lookup = live_row_addr_to_row_id_lookup(dataset, fragment_ids).await?;
     Ok(Some(Arc::new(lookup)))
 }
@@ -522,6 +548,95 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
     retained
 }
 
+/// One segment's hit under the order a multi-segment search emits in: higher
+/// score first, then the lower segment ordinal, then the segment's own rank.
+///
+/// A segment cannot be ranked here on its stored identifier. Each one has
+/// already cut to its own top-k keyed on `(score DESC, partition ASC, doc id
+/// ASC)`, so ordering the merge on the identifier would cut on a key the
+/// segments did not select by, and a bounded result would stop being a prefix
+/// of either order. `rank` -- the hit's position in the list its segment
+/// returned -- *is* that segment's key, already materialized, so keying on
+/// `(segment, rank)` extends each segment's own order into a total one across
+/// all of them. This is what Lucene's `TopDocs.merge` does with
+/// `(shardIndex, doc)`.
+///
+/// Both ordinals are stored reversed so the derived order ranks a later
+/// segment and a later rank lower: the heap's smallest element is then the
+/// candidate a full heap should evict.
+#[derive(Debug)]
+struct RankedSegmentDoc<D> {
+    score: OrderedFloat,
+    segment_ordinal: std::cmp::Reverse<usize>,
+    rank: std::cmp::Reverse<usize>,
+    document: D,
+}
+
+impl<D> RankedSegmentDoc<D> {
+    fn new(segment_ordinal: usize, rank: usize, score: OrderedFloat, document: D) -> Self {
+        Self {
+            score,
+            segment_ordinal: std::cmp::Reverse(segment_ordinal),
+            rank: std::cmp::Reverse(rank),
+            document,
+        }
+    }
+
+    fn key(
+        &self,
+    ) -> (
+        OrderedFloat,
+        std::cmp::Reverse<usize>,
+        std::cmp::Reverse<usize>,
+    ) {
+        (self.score, self.segment_ordinal, self.rank)
+    }
+}
+
+impl<D> PartialEq for RankedSegmentDoc<D> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl<D> Eq for RankedSegmentDoc<D> {}
+
+impl<D> Ord for RankedSegmentDoc<D> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.key().cmp(&other.key())
+    }
+}
+
+impl<D> PartialOrd for RankedSegmentDoc<D> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Merge one segment's hits into a bounded best-`limit` heap on
+/// [`RankedSegmentDoc`]'s order.
+///
+/// Both segment searches route through this. They had separate copies of the
+/// loop before, and only one of them was given a tie key -- which left the
+/// Phrase path deciding ties by whichever segment finished first.
+fn merge_segment_hits<D>(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc<D>>>,
+    limit: usize,
+    segment_ordinal: usize,
+    documents: Vec<D>,
+    score: impl Fn(&D) -> OrderedFloat,
+) {
+    for (rank, document) in documents.into_iter().enumerate() {
+        let document = RankedSegmentDoc::new(segment_ordinal, rank, score(&document), document);
+        if candidates.len() < limit {
+            candidates.push(std::cmp::Reverse(document));
+        } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
+            candidates.pop();
+            candidates.push(std::cmp::Reverse(document));
+        }
+    }
+}
+
 pub(super) async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
@@ -531,42 +646,49 @@ pub(super) async fn search_prepared_segments(
     unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    search_ranked_segments(indices, limit, unordered_results, |index| {
-        let prepared = prepared.clone();
-        let pre_filter = pre_filter.clone();
-        let metrics = metrics.clone();
-        async move {
-            if let Some(initial_score_floor) = initial_score_floor {
-                index
-                    .bm25_search_prepared_documents_with_score_floor(
-                        prepared.query.clone(),
-                        prepared.params.clone(),
-                        prepared.operator,
-                        pre_filter,
-                        metrics,
-                        initial_score_floor,
-                    )
-                    .await
-            } else {
-                index
-                    .bm25_search_prepared_documents(
-                        prepared.query.clone(),
-                        prepared.params.clone(),
-                        prepared.operator,
-                        pre_filter,
-                        metrics,
-                    )
-                    .await
+    search_ranked_segments(
+        indices,
+        limit,
+        unordered_results,
+        |doc: &ScoredDoc| doc.score,
+        |index| {
+            let prepared = prepared.clone();
+            let pre_filter = pre_filter.clone();
+            let metrics = metrics.clone();
+            async move {
+                if let Some(initial_score_floor) = initial_score_floor {
+                    index
+                        .bm25_search_prepared_documents_with_score_floor(
+                            prepared.query.clone(),
+                            prepared.params.clone(),
+                            prepared.operator,
+                            pre_filter,
+                            metrics,
+                            initial_score_floor,
+                        )
+                        .await
+                } else {
+                    index
+                        .bm25_search_prepared_documents(
+                            prepared.query.clone(),
+                            prepared.params.clone(),
+                            prepared.operator,
+                            pre_filter,
+                            metrics,
+                        )
+                        .await
+                }
             }
-        }
-    })
+        },
+    )
     .await
 }
 
-pub(super) async fn search_ranked_segments<S: Clone, D: Ord, F: Future<Output = Result<Vec<D>>>>(
+pub(super) async fn search_ranked_segments<S: Clone, D, F: Future<Output = Result<Vec<D>>>>(
     segments: &[S],
     limit: usize,
     unordered_results: bool,
+    score: impl Fn(&D) -> OrderedFloat,
     search: impl Fn(S) -> F,
 ) -> Result<Vec<D>> {
     // A segment has already ranked its hits. Reinserting them into a heap
@@ -576,19 +698,19 @@ pub(super) async fn search_ranked_segments<S: Clone, D: Ord, F: Future<Output = 
         documents.truncate(limit);
         return Ok(documents);
     }
-    let searches = stream::iter(segments.iter().cloned().map(search))
-        .buffer_unordered(get_num_compute_intensive_cpus());
-    let mut candidates: std::collections::BinaryHeap<std::cmp::Reverse<D>> = Default::default();
+    let searches = segments
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(ordinal, segment)| {
+            let hits = search(segment);
+            async move { hits.await.map(|hits| (ordinal, hits)) }
+        });
+    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     futures::pin_mut!(searches);
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+    let mut candidates = std::collections::BinaryHeap::new();
+    while let Some((ordinal, hits)) = searches.try_next().await? {
+        merge_segment_hits(&mut candidates, limit, ordinal, hits, &score);
     }
 
     let documents = if unordered_results {
@@ -598,7 +720,7 @@ pub(super) async fn search_ranked_segments<S: Clone, D: Ord, F: Future<Output = 
     };
     Ok(documents
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(document)| document.document)
         .collect())
 }
 
@@ -649,7 +771,8 @@ pub(super) async fn search_segments(
     let mut candidates = std::collections::BinaryHeap::new();
     let searches = indices
         .iter()
-        .map(|index| {
+        .enumerate()
+        .map(|(segment_ordinal, index)| {
             let index = Arc::clone(index);
             let tokens = tokens.clone();
             let params = params.clone();
@@ -657,7 +780,7 @@ pub(super) async fn search_segments(
             let metrics = metrics.clone();
             let base_scorer = base_scorer.clone();
             async move {
-                if let Some(initial_score_floor) = initial_score_floor {
+                let documents = if let Some(initial_score_floor) = initial_score_floor {
                     index
                         .bm25_search_documents_with_score_floor(
                             tokens,
@@ -680,28 +803,24 @@ pub(super) async fn search_segments(
                             Some(base_scorer.as_ref()),
                         )
                         .await
-                }
+                }?;
+                Result::Ok((segment_ordinal, documents))
             }
         })
         .collect::<Vec<_>>();
     let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     let mut searches = searches;
 
-    while let Some(documents) = searches.try_next().await? {
-        for document in documents {
-            if candidates.len() < limit {
-                candidates.push(std::cmp::Reverse(document));
-            } else if candidates.peek().unwrap().0.score < document.score {
-                candidates.pop();
-                candidates.push(std::cmp::Reverse(document));
-            }
-        }
+    while let Some((segment_ordinal, documents)) = searches.try_next().await? {
+        merge_segment_hits(&mut candidates, limit, segment_ordinal, documents, |doc| {
+            doc.score
+        });
     }
 
     Ok(candidates
         .into_sorted_vec()
         .into_iter()
-        .map(|std::cmp::Reverse(document)| document)
+        .map(|std::cmp::Reverse(document)| document.document)
         .collect())
 }
 

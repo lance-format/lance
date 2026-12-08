@@ -388,6 +388,39 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        if old_data_filters.len() != old_segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted merge: expected one old-data filter per source segment \
+                 (segments={}, filters={})",
+                old_segments.len(),
+                old_data_filters.len()
+            )));
+        }
+        let total = old_segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = futures::stream::iter(
+            old_segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
+            .await
+    }
+
+    pub(super) async fn update_from_source_stream(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -399,7 +432,7 @@ impl InvertedIndexBuilder {
         }
 
         let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filters)
+            .merge_existing_segments(dest_store, sources, total_partitions)
             .await?;
 
         let new_data = document_input(new_data, doc_col)?;
@@ -417,30 +450,21 @@ impl InvertedIndexBuilder {
     async fn merge_existing_segments(
         &mut self,
         dest_store: &dyn IndexStore,
-        old_segments: &[Arc<InvertedIndex>],
-        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
+        mut sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
-        if old_data_filters.len() != old_segments.len() {
-            return Err(Error::invalid_input(format!(
-                "inverted merge: expected one old-data filter per source segment \
-                 (segments={}, filters={})",
-                old_segments.len(),
-                old_data_filters.len()
-            )));
-        }
         let num_workers = resolve_num_workers(&self.params);
         let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        let total = old_segments
-            .iter()
-            .map(|index| index.partitions.len() as u64)
-            .sum();
         self.progress
-            .stage_start("merge_fts_partitions", Some(total), "partitions")
+            .stage_start("merge_fts_partitions", total_partitions, "partitions")
             .await?;
         let mut processed = 0;
-        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
+        while let Some((index, old_data_filter)) = sources.try_next().await? {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
@@ -451,7 +475,7 @@ impl InvertedIndexBuilder {
                     .clone()
                     .into_builder_for_format(self.format_version)
                     .await?;
-                if let Some(filter) = old_data_filter {
+                if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
                 if !partition_builder.is_empty() {
@@ -604,6 +628,7 @@ impl InvertedIndexBuilder {
         let (sender, receiver) = async_channel::bounded(num_workers);
         let dest_store = dest_store.clone_arc();
         let mut index_tasks = JoinSet::new();
+        let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
             let tokenizer = tokenizer.clone();
             let receiver: async_channel::Receiver<RecordBatch> = receiver.clone();
@@ -611,22 +636,40 @@ impl InvertedIndexBuilder {
             let id_alloc = id_alloc.clone();
             let progress = self.progress.clone();
             let tokenized_count = tokenized_count.clone();
+            let stop = stop.clone();
             index_tasks.spawn(capture_compute_concurrency(async move {
-                let mut worker =
-                    IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
-                while let Ok(batch) = receiver.recv().await {
-                    let num_rows = batch.num_rows();
-                    worker.process_batch(batch).await?;
-                    let tokenized_count = tokenized_count
-                        .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
-                        + num_rows as u64;
-                    progress
-                        .stage_progress("tokenize_docs", tokenized_count)
-                        .await?;
-                    // A ready async-channel receiver does not consume Tokio's cooperative budget.
-                    tokio::task::yield_now().await;
+                let result = async {
+                    let mut worker =
+                        IndexWorker::new(tokenizer, dest_store, id_alloc, worker_config).await?;
+                    loop {
+                        let batch = tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            batch = receiver.recv() => match batch {
+                                Ok(batch) => batch,
+                                Err(_) => break,
+                            },
+                        };
+                        let num_rows = batch.num_rows();
+                        worker.process_batch(batch).await?;
+                        let tokenized_count = tokenized_count
+                            .fetch_add(num_rows as u64, std::sync::atomic::Ordering::Relaxed)
+                            + num_rows as u64;
+                        tokio::select! {
+                            biased;
+                            _ = stop.cancelled() => return Ok(WorkerOutput::default()),
+                            result = progress.stage_progress("tokenize_docs", tokenized_count) => result?,
+                        }
+                        // A ready async-channel receiver does not consume Tokio's cooperative budget.
+                        tokio::task::yield_now().await;
+                    }
+                    worker.finish().await
                 }
-                worker.finish().await
+                .await;
+                if result.is_err() {
+                    stop.cancel();
+                }
+                result
             }));
         }
 
@@ -642,13 +685,21 @@ impl InvertedIndexBuilder {
             let mut total_num_rows = 0;
             let start = std::time::Instant::now();
             loop {
-                let batch = match stream.try_next().await {
+                let next_batch = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    batch = stream.try_next() => batch,
+                };
+                let batch = match next_batch {
                     Ok(Some(batch)) => batch,
                     Ok(None) => break,
                     Err(err) => {
                         drop(stream);
                         drop(sender);
-                        index_tasks.shutdown().await;
+                        stop.cancel();
+                        // A failed build can reclaim its output once we return. Let
+                        // pending writes finish instead of detaching their publication.
+                        while index_tasks.join_next().await.is_some() {}
                         return Err(err.into());
                     }
                 };
@@ -700,16 +751,19 @@ impl InvertedIndexBuilder {
             let start = std::time::Instant::now();
             let mut tail_partitions = Vec::new();
             let mut files = Vec::new();
+            let mut first_error = None;
             while let Some(index_task) = index_tasks.join_next().await {
                 let output = match index_task {
                     Ok(Ok(output)) => output,
                     Ok(Err(err)) => {
-                        index_tasks.shutdown().await;
-                        return Err(err);
+                        stop.cancel();
+                        first_error.get_or_insert(err);
+                        continue;
                     }
                     Err(err) => {
-                        index_tasks.shutdown().await;
-                        return Err(err.into());
+                        stop.cancel();
+                        first_error.get_or_insert(err.into());
+                        continue;
                     }
                 };
                 self.new_partitions.extend(output.partitions);
@@ -717,6 +771,9 @@ impl InvertedIndexBuilder {
                 if let Some(tail_partition) = output.tail_partition {
                     tail_partitions.push(tail_partition);
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             let merged_tail_partitions =
                 merge_tail_partitions(tail_partitions, worker_memory_limit_bytes).await?;
@@ -735,9 +792,19 @@ impl InvertedIndexBuilder {
                     }
                 }))
                 .buffer_unordered(get_num_compute_intensive_cpus().clamp(1, 16));
-            while let Some((partition_id, partition_files)) = tail_writes.try_next().await? {
-                self.new_partitions.push(partition_id);
-                files.extend(partition_files);
+            while let Some(result) = tail_writes.next().await {
+                match result {
+                    Ok((partition_id, partition_files)) => {
+                        self.new_partitions.push(partition_id);
+                        files.extend(partition_files);
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
             log::info!("wait workers indexing elapsed: {:?}", start.elapsed());
             Result::Ok(files)
@@ -1671,7 +1738,9 @@ impl InnerBuilder {
         let posting_path = target.posting_path(id);
         let token_path = target.token_path(id);
         let doc_path = target.doc_path(id);
-        let (posting_file, token_file, doc_file) = tokio::try_join!(
+        // Keep sibling writes alive through a failure so the caller can safely
+        // reclaim the directory after the build returns.
+        let (posting_file, token_file, doc_file) = tokio::join!(
             Self::write_posting_lists_inner(
                 id,
                 with_position,
@@ -1684,8 +1753,8 @@ impl InnerBuilder {
             ),
             Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path),
             Self::write_docs_inner(id, identity_column, store, &docs, &doc_path, carried),
-        )?;
-        Ok(vec![posting_file, token_file, doc_file])
+        );
+        Ok(vec![posting_file?, token_file?, doc_file?])
     }
 
     #[cfg(test)]
@@ -4365,6 +4434,7 @@ mod tests {
         Batch,
         Finish,
         Pause,
+        PauseAndFailSibling,
     }
 
     #[derive(Debug)]
@@ -4372,6 +4442,7 @@ mod tests {
         suffix: &'static str,
         failure: PipelineWriteFailure,
         started: Notify,
+        sibling_failed: Notify,
         release: Notify,
         writers: AtomicUsize,
         metadata_opens: AtomicUsize,
@@ -4385,6 +4456,7 @@ mod tests {
                 suffix,
                 failure,
                 started: Notify::new(),
+                sibling_failed: Notify::new(),
                 release: Notify::new(),
                 writers: AtomicUsize::new(0),
                 metadata_opens: AtomicUsize::new(0),
@@ -4413,7 +4485,7 @@ mod tests {
                     PipelineWriteFailure::Batch => {
                         return Err(Error::io("injected pipeline batch failure"));
                     }
-                    PipelineWriteFailure::Pause
+                    PipelineWriteFailure::Pause | PipelineWriteFailure::PauseAndFailSibling
                         if !fault.is_paused.swap(true, Ordering::SeqCst) =>
                     {
                         *fault.paused_path.lock().unwrap() = Some(self.path.clone());
@@ -4480,6 +4552,13 @@ mod tests {
             _schema: Arc<Schema>,
         ) -> Result<Box<dyn IndexWriter>> {
             if let Some(fault) = &self.fault {
+                if name.ends_with(TOKENS_FILE)
+                    && fault.failure == PipelineWriteFailure::PauseAndFailSibling
+                {
+                    fault.started.notified().await;
+                    fault.sibling_failed.notify_one();
+                    return Err(Error::io("injected sibling write failure"));
+                }
                 if name == METADATA_FILE {
                     fault.metadata_opens.fetch_add(1, Ordering::SeqCst);
                 }
@@ -5734,6 +5813,35 @@ mod tests {
         callback_after_return: Arc<Notify>,
     }
 
+    #[derive(Debug)]
+    struct PanickingProgress {
+        calls: AtomicUsize,
+        wait_for_sibling: bool,
+        sibling_started: Notify,
+    }
+
+    #[async_trait]
+    impl IndexBuildProgress for PanickingProgress {
+        async fn stage_start(&self, _: &str, _: Option<u64>, _: &str) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                if self.wait_for_sibling {
+                    self.sibling_started.notified().await;
+                }
+                panic!("injected worker panic");
+            }
+            self.sibling_started.notify_one();
+            futures::future::pending().await
+        }
+
+        async fn stage_complete(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl IndexBuildProgress for LateCallbackDetectingProgress {
         async fn stage_start(&self, _stage: &str, _total: Option<u64>, _unit: &str) -> Result<()> {
@@ -6332,6 +6440,48 @@ mod tests {
         })
         .await
         .expect("cancelled supervisor must release all worker/progress owners");
+        assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
+        assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_failed_build_drains_sibling_write() -> Result<()> {
+        let fault = Arc::new(PipelineWriteFault::new(
+            INVERT_LIST_FILE,
+            PipelineWriteFailure::PauseAndFailSibling,
+        ));
+        let store = CountingStore {
+            fault: Some(fault.clone()),
+            ..Default::default()
+        };
+        let batch = make_doc_batch_from_docs(vec![Some("alpha beta"), None]);
+        let input = RecordBatchStreamAdapter::new(batch.schema(), stream::iter([Ok(batch)]));
+        let mut builder = InvertedIndexBuilder::new(consolidation_params().num_workers(1))
+            .with_format_version(InvertedListFormatVersion::V3);
+        let mut build = Box::pin(builder.update_index_with_pipeline(
+            document_input(Box::pin(input), "doc")?,
+            &store,
+            None,
+        ));
+        tokio::time::timeout(Duration::from_millis(500), async {
+            tokio::select! {
+                result = &mut build => panic!("build returned before the sibling write drained: {result:?}"),
+                _ = fault.sibling_failed.notified() => {}
+            }
+        }).await.expect("a sibling write should fail while the posting write is paused");
+        assert!(fault.is_paused.load(Ordering::SeqCst));
+        assert!(futures::poll!(&mut build).is_pending());
+        fault.release.notify_one();
+        let error = tokio::time::timeout(Duration::from_millis(500), build)
+            .await
+            .expect("build should finish after its last write")
+            .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected sibling write failure"),
+            "{error}"
+        );
         assert_eq!(fault.writers.load(Ordering::SeqCst), 0);
         assert_eq!(fault.metadata_opens.load(Ordering::SeqCst), 0);
         Ok(())
@@ -7241,6 +7391,41 @@ mod tests {
                 .is_err(),
             "detached worker invoked progress after update_index returned"
         );
+    }
+
+    // Backtrace formatting during the injected panic must not consume the deadlock timeout.
+    #[tokio::test(start_paused = true)]
+    async fn test_failed_build_stops_callbacks_after_worker_panic() -> Result<()> {
+        let store = CountingStore::new();
+        let batch = make_doc_batch("hello world", 0);
+        let input = RecordBatchStreamAdapter::new(
+            batch.schema(),
+            stream::iter([Ok(batch.clone()), Ok(batch)]),
+        );
+        let params = consolidation_params().num_workers(2);
+        let progress = Arc::new(PanickingProgress {
+            calls: AtomicUsize::new(0),
+            wait_for_sibling: resolve_num_workers(&params) > 1,
+            sibling_started: Notify::new(),
+        });
+        let mut builder = InvertedIndexBuilder::new(params).with_progress(progress);
+        let error = tokio::time::timeout(
+            Duration::from_millis(500),
+            builder.update_index_with_pipeline(
+                document_input(Box::pin(input), "doc")?,
+                &store,
+                None,
+            ),
+        )
+        .await
+        .expect("a worker panic must stop pending progress callbacks")
+        .unwrap_err();
+        assert!(matches!(error, Error::IO { .. }), "{error}");
+        assert!(
+            error.to_string().contains("injected worker panic"),
+            "{error}"
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -3,9 +3,45 @@
 
 //! Extension to arrow schema
 
+use std::collections::HashMap;
+
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema};
 
 use crate::{ARROW_EXT_NAME_KEY, BLOB_META_KEY, BLOB_V2_EXT_NAME};
+
+/// Metadata configuration for storing a struct as a single packed column.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FieldEncodingConfig {
+    /// Whether either packed metadata key enables packed struct encoding.
+    pub is_packed: bool,
+}
+
+impl FieldEncodingConfig {
+    /// Parse the packed struct options shared by readers and writers.
+    ///
+    /// Either `packed` or `lance-encoding:packed` enables packing with a value
+    /// of `1`, `true`, `on`, `yes`, or `y` (case-insensitive). A truthy value
+    /// under either key takes precedence over a false value under the other.
+    /// Missing keys and all other values leave packing disabled.
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    /// use lance_arrow::FieldEncodingConfig;
+    ///
+    /// let metadata = HashMap::from([("packed".to_owned(), "YES".to_owned())]);
+    /// assert!(FieldEncodingConfig::from_metadata(&metadata).is_packed);
+    /// ```
+    pub fn from_metadata(metadata: &HashMap<String, String>) -> Self {
+        let is_packed = ["packed", "lance-encoding:packed"].iter().any(|key| {
+            metadata.get(*key).is_some_and(|value| {
+                ["1", "true", "on", "yes", "y"]
+                    .iter()
+                    .any(|truthy| value.eq_ignore_ascii_case(truthy))
+            })
+        });
+        Self { is_packed }
+    }
+}
 
 pub enum Indentation {
     OneLine,
@@ -35,7 +71,9 @@ pub trait FieldExt {
     /// This is intended for display purposes and not for serialization
     fn to_compact_string(&self, indent: Indentation) -> String;
 
-    /// Check if the field is marked as a packed struct
+    /// Check if the field is marked as a packed struct.
+    ///
+    /// See [`FieldEncodingConfig::from_metadata`] for accepted keys and values.
     fn is_packed_struct(&self) -> bool;
 
     /// Check if the field is marked as a blob
@@ -91,16 +129,8 @@ impl FieldExt for Field {
         result
     }
 
-    // Check if field has metadata `packed` set to true, this check is case insensitive.
     fn is_packed_struct(&self) -> bool {
-        let field_metadata = self.metadata();
-        const PACKED_KEYS: [&str; 2] = ["packed", "lance-encoding:packed"];
-        PACKED_KEYS.iter().any(|key| {
-            field_metadata
-                .get(*key)
-                .map(|value| value.eq_ignore_ascii_case("true"))
-                .unwrap_or(false)
-        })
+        FieldEncodingConfig::from_metadata(self.metadata()).is_packed
     }
 
     fn is_blob(&self) -> bool {
@@ -203,5 +233,49 @@ impl SchemaExt for Schema {
         }
         result += "}";
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rstest::rstest;
+
+    #[rstest]
+    fn test_packed_struct_metadata(
+        #[values("packed", "lance-encoding:packed")] key: &str,
+        #[values("1", "true", "TRUE", "on", "ON", "yes", "YES", "y", "Y")] value: &str,
+    ) {
+        let field = Field::new("s", DataType::Struct(Default::default()), false)
+            .with_metadata(HashMap::from([(key.to_owned(), value.to_owned())]));
+        assert!(field.is_packed_struct());
+    }
+
+    #[rstest]
+    fn test_disabled_packed_struct_metadata(
+        #[values("packed", "lance-encoding:packed")] key: &str,
+        #[values("0", "false", "FALSE", "off", "no", "n", "", "unknown")] value: &str,
+    ) {
+        let metadata = HashMap::from([(key.to_owned(), value.to_owned())]);
+        assert_eq!(
+            FieldEncodingConfig::from_metadata(&metadata),
+            FieldEncodingConfig::default()
+        );
+    }
+
+    #[rstest]
+    #[case::absent(&[], false)]
+    #[case::both_false(&[("packed", "false"), ("lance-encoding:packed", "false")], false)]
+    #[case::legacy_truthy(&[("packed", "yes"), ("lance-encoding:packed", "false")], true)]
+    #[case::namespaced_truthy(&[("packed", "false"), ("lance-encoding:packed", "1")], true)]
+    fn test_packed_struct_aliases(#[case] metadata: &[(&str, &str)], #[case] is_packed: bool) {
+        let metadata = metadata
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(
+            FieldEncodingConfig::from_metadata(&metadata).is_packed,
+            is_packed
+        );
     }
 }

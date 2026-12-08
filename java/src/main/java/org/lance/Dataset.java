@@ -1799,6 +1799,35 @@ public class Dataset implements Closeable {
   private native long nativeCountRows(Optional<String> filter);
 
   /**
+   * Find fragment IDs that may contain rows matching a SQL filter in this dataset snapshot.
+   *
+   * <p>This uses manifest and index metadata. Scan the returned candidates in the same snapshot and
+   * apply the same filter to the rows. Bind query-scoped values such as {@code now()} once before
+   * passing the filter to this method and the workers. Some fragments may contain no matching rows.
+   *
+   * <p>Fragment IDs are unsigned 32-bit values. IDs at or above 2^31 are returned as negative ints
+   * with the same bit pattern; pass them unchanged to {@link ScanOptions.Builder#fragmentIds(List)}
+   * and use {@link Integer#toUnsignedLong(int)} to display them.
+   *
+   * <pre>
+   * int[] candidates = dataset.candidateFragmentIds("collection = 'manuals'");
+   * </pre>
+   *
+   * @param filter a SQL boolean expression
+   * @return candidate fragment IDs in ascending unsigned order
+   */
+  public int[] candidateFragmentIds(String filter) {
+    Preconditions.checkArgument(
+        filter != null && !filter.isEmpty(), "filter cannot be null or empty");
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeCandidateFragmentIds(filter);
+    }
+  }
+
+  private native int[] nativeCandidateFragmentIds(String filter);
+
+  /**
    * Returns the session associated with this dataset.
    *
    * <p>The session holds runtime state for the dataset, including index and metadata caches. If a

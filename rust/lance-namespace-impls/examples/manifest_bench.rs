@@ -155,14 +155,10 @@ fn create_test_ipc_data() -> Vec<u8> {
 /// `object_id`, `object_type`, `location`, `metadata` (Utf8), `base_objects` (List<Utf8>).
 fn manifest_schema() -> Arc<ArrowSchema> {
     Arc::new(ArrowSchema::new(vec![
-        Field::new("object_id", DataType::Utf8, false).with_metadata(
-            [(
-                LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
-                "0".to_string(),
-            )]
-            .into_iter()
-            .collect(),
-        ),
+        Field::new("object_id", DataType::Utf8, false).with_metadata(HashMap::from([(
+            LANCE_UNENFORCED_PRIMARY_KEY_POSITION.to_string(),
+            "0".to_string(),
+        )])),
         Field::new("object_type", DataType::Utf8, false),
         Field::new("location", DataType::Utf8, true),
         Field::new("metadata", DataType::Utf8, true),

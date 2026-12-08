@@ -17,10 +17,10 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
+use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
-use lance_index::scalar::{CreatedIndex, index_files_to_table, table_files_to_index};
 use lance_index::scalar::{RowAddrTranslator, materialize_remap};
 use lance_index::{IndexType, metrics::NoOpMetricsCollector, progress::NoopIndexBuildProgress};
 use roaring::RoaringBitmap;
@@ -239,7 +239,7 @@ pub(crate) async fn remap_index(
                 return Ok(RemapResult::Drop);
             }
 
-            match scalar_index.index_type() {
+            let created = match scalar_index.index_type() {
                 IndexType::Inverted => {
                     let inverted_index = scalar_index
                         .as_any()
@@ -320,7 +320,12 @@ pub(crate) async fn remap_index(
                     }
                 }
                 _ => scalar_index.remap_streaming(row_id_map, &new_store).await?,
-            }
+            };
+            (
+                created.index_details,
+                created.index_version,
+                index_files_to_table(created.files),
+            )
         }
         it if it.is_vector() => {
             let index_version = u32::try_from(matched.index_version).map_err(|_| {
@@ -340,17 +345,17 @@ pub(crate) async fn remap_index(
             )
             .await?;
 
-            CreatedIndex {
+            (
                 // A remap keeps the IVF model, quantizer and sub-index; only row
                 // addresses change, so the details carry over.
-                index_details: matched
+                matched
                     .index_details
                     .as_deref()
                     .cloned()
                     .unwrap_or_else(vector_index_details_default),
                 index_version,
-                files: table_files_to_index(files),
-            }
+                files,
+            )
         }
         _ => {
             return Err(Error::index(format!(
@@ -360,12 +365,13 @@ pub(crate) async fn remap_index(
         }
     };
 
+    let (index_details, index_version, files) = created_index;
     Ok(RemapResult::Remapped(RemappedIndex {
         old_id: *index_id,
         new_id,
-        index_details: created_index.index_details,
-        index_version: created_index.index_version,
-        files: Some(index_files_to_table(created_index.files)),
+        index_details,
+        index_version,
+        files: Some(files),
     }))
 }
 

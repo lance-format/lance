@@ -63,6 +63,7 @@ impl PreparedMatch {
 pub(super) async fn search_with_tie_completion<D, SearchFuture>(
     prepared: Arc<PreparedMatch>,
     translating: bool,
+    boost: f32,
     search: impl Fn(Arc<PreparedMatch>) -> SearchFuture,
     document: impl Fn(&D) -> &ScoredDoc,
 ) -> Result<Vec<D>>
@@ -89,7 +90,7 @@ where
     if cutoff_may_be_tied(documents.len(), requested_limit, searched_limit) {
         let mut scores = documents
             .iter()
-            .map(|hit| document(hit).score.0)
+            .map(|hit| document(hit).score.0 * boost)
             .collect::<Vec<_>>();
         // The search may have skipped its final sort. If a tie still reaches
         // the widened cutoff, search without a bound before ranking by row ID.

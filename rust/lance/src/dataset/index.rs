@@ -304,8 +304,8 @@ impl IndexRemapper for DatasetIndexRemapper {
         // On a stable-row-id table a row-id-domain index's ids survive the
         // rewrite untouched; translating them through an address map would
         // corrupt them. Of the address-domain indices, only a type that
-        // supports an eager remap is worth opening here: ZoneMap, BloomFilter
-        // and FM always report `RemapResult::Drop` below, so opening one
+        // supports an eager remap is worth opening here: ZoneMap and BloomFilter
+        // report `RemapResult::Drop` below, so opening one
         // only to immediately discard it would be wasted I/O; their fragment
         // bitmaps are fixed up from manifest metadata alone instead (see
         // `manifest_build.rs`'s stable-row-id `Operation::Rewrite` handler).
