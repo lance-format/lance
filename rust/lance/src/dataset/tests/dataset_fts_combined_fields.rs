@@ -2955,15 +2955,17 @@ async fn covering_match_pages_preserve_tied_rows_across_projections(
     let first_rows: usize = if multiple_segments { 128 } else { 2 };
     let total = first_rows + if multiple_segments { 2 } else { 0 };
     let is_hit = |row: usize| !multiple_segments || row.is_multiple_of(16) || row >= first_rows - 1;
-    // A single worker writes the first fragment in order. Distinct dictionary entries
-    // force it to flush several partitions, with tied hits at both ends.
+    // The first fragment has 128 * 64 distinct filler terms. Their 256-byte
+    // prefixes alone occupy 2 MiB in the builder's token buffer, so the single
+    // 1 MiB worker must flush between the first and last tied hits.
+    let prefix = "x".repeat(256);
     let titles: Vec<_> = (0..total)
         .map(|row| {
             let mut title = if is_hit(row) { "needle" } else { "absent" }.to_owned();
             if multiple_segments {
                 use std::fmt::Write;
                 for term in 0..64 {
-                    write!(title, " t{row:03}x{term:02}").unwrap();
+                    write!(title, " {prefix}{row:03}x{term:02}").unwrap();
                 }
             }
             title
@@ -2998,7 +3000,11 @@ async fn covering_match_pages_preserve_tied_rows_across_projections(
         let index =
             open_inverted_index_partitions(&ds, "title", &first.uuid, None, &NoOpMetricsCollector)
                 .await?;
-        assert!(index.partition_count() > 1);
+        let partitions = index.partition_ids();
+        assert!(
+            partitions.len() > 1,
+            "expected multiple partitions, got {partitions:?}"
+        );
         ds = append_fts_dataset(&dir, batch.slice(first_rows, total - first_rows), None).await;
         ds.optimize_indices(&OptimizeOptions::append()).await?;
         assert_eq!(
