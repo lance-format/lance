@@ -14,13 +14,16 @@ use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_table::format::{Fragment, ROW_ID_FIELD_ID, RowIdMeta};
 use lance_table::rowids::{
-    FragmentRowIdIndex, InlineRangeWireIndex, RowIdIndex, parse_single_inline_range,
-    segment::U64Segment,
+    FragmentRowIdIndex, InlineRangeWireIndex, RowIdIndex, is_first_segment_wire_range,
+    lookup_inline_row_ids, parse_single_inline_range, segment::U64Segment,
+};
+use lance_table_runtime::rowids::{
+    INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS, cached_inline_row_id_spans, inline_span_overlaps,
 };
 use roaring::RoaringBitmap;
 
 use crate::session::index_caches::{
-    PreparedRowIdFragmentKey, RowIdFragmentAliasKey, RowIdFragmentSpanKey,
+    PreparedRowIdFragmentKey, RowIdFragmentAliasKey, RowIdFragmentSpanKey, RowIdIndexKey,
 };
 use crate::{Dataset, Error, Result};
 
@@ -175,6 +178,241 @@ impl PreparedFragment {
         };
         outside_retained == removed
     }
+}
+
+/// Maximum requested row-ID count handled by [`try_resolve_inline_take_row_ids`]
+/// before delegating to the cached per-fragment / full-index path.
+const INLINE_DIRECT_TAKE_MAX_IDS: usize = 256;
+
+/// Fast zero-allocation resolution for small `Dataset::take_rows` batches over
+/// bounded inline fragments, preserving every `Dataset` metadata error boundary,
+/// base-path-qualified deletion cache key, and warm index/group reuse.
+///
+/// Returns `Ok(None)` when the snapshot or request should fall back to
+/// [`resolve_row_ids`].
+pub(super) async fn try_resolve_inline_take_row_ids(
+    dataset: &Dataset,
+    row_ids: &[u64],
+    with_deletions: bool,
+) -> Result<Option<Vec<Option<RowAddress>>>> {
+    if row_ids.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    if with_deletions {
+        if row_ids.len() > INLINE_DIRECT_TAKE_MAX_IDS {
+            return Ok(None);
+        }
+    } else if row_ids.len() != 1 {
+        return Ok(None);
+    }
+
+    // Step 1: Prefer an already-resident full RowIdIndex matching `with_deletions`.
+    let (scoped_cache, e_tag) = dataset
+        .table_state
+        .row_visibility_cache(&dataset.manifest, &dataset.index_cache);
+    if let Some(index) = scoped_cache
+        .get_with_key(&RowIdIndexKey {
+            version: dataset.manifest.version,
+            with_deletions,
+            e_tag,
+        })
+        .await
+    {
+        return Ok(Some(index.get_many(row_ids)?));
+    }
+
+    // Step 2: Only when `with_deletions == true`, reuse an already-cached
+    // view-scoped `MergedSourceGroup` route. Never consult it for
+    // `ignore_deletions`, since `MergedSourceGroup` always filters tombstones.
+    if with_deletions
+        && let Some(addresses) = super::group::try_resolve_cached_group(dataset, row_ids).await?
+    {
+        return Ok(Some(addresses));
+    }
+
+    // Step 3: Preserve `Dataset`'s per-fragment metadata validation on every
+    // fragment when `with_deletions` is enabled (uncached so shared-session
+    // manifest views with distinct `base_paths` never bypass validation).
+    if with_deletions {
+        for fragment in dataset.manifest.fragments.iter() {
+            let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
+            validate_deletion_base_id(dataset, fragment)?;
+        }
+    }
+
+    // Step 4: Load cached declared-bound spans for eligible inline snapshots.
+    let table = dataset.table_view().to_table();
+    let spans = cached_inline_row_id_spans(&table, &dataset.index_cache).await?;
+    let Some(spans) = spans.as_ref() else {
+        return Ok(None);
+    };
+
+    // Single-ID fast path avoids sorting/deduping allocations.
+    if let [row_id] = *row_ids {
+        let lower = spans.partition_point(|span| span.prefix_end < row_id);
+        let upper = spans.partition_point(|span| span.start <= row_id);
+        let mut matching_indices = Vec::new();
+        for (idx, span) in spans.iter().enumerate().take(upper).skip(lower) {
+            if span.end >= row_id {
+                matching_indices.push(idx);
+                if matching_indices.len() > INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut lookups = Vec::with_capacity(matching_indices.len());
+        for idx in matching_indices {
+            let span = &spans[idx];
+            let fragment = &dataset.manifest.fragments[span.slot];
+            let offset = if let Some(start) = span.single_range_start {
+                Some((row_id - start) as u32)
+            } else {
+                let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+                    return Ok(None);
+                };
+                let Some(offsets) = lookup_inline_row_ids(data, &[row_id], span.is_monotonic)
+                else {
+                    return Ok(None);
+                };
+                offsets[0]
+            };
+            let overlaps = inline_span_overlaps(spans, idx);
+            let deletion = deletion_identity(dataset, fragment, with_deletions || overlaps)?;
+            let address = offset.map(|off| RowAddress::new_from_parts(fragment.id as u32, off));
+            lookups.push(async move {
+                let deleted = match deletion {
+                    Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                    None => None,
+                };
+                let Some(address) = address else {
+                    return Ok(None);
+                };
+                if deleted
+                    .as_ref()
+                    .is_some_and(|dv| dv.contains(address.row_offset()))
+                {
+                    return Ok(None);
+                }
+                Ok::<_, Error>(Some(address))
+            });
+        }
+        let mut live = None;
+        let mut candidates = futures::stream::iter(lookups)
+            .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+        while let Some(candidate) = candidates.try_next().await? {
+            if let Some(address) = candidate
+                && live.replace(address).is_some()
+            {
+                return Err(Error::internal(format!(
+                    "row id index corrupt: stable row id {row_id} is live in multiple fragments"
+                )));
+            }
+        }
+        return Ok(Some(vec![live]));
+    }
+
+    // Small-batch path (`with_deletions == true`, `2..=INLINE_DIRECT_TAKE_MAX_IDS`).
+    let mut sorted: Vec<(u64, usize)> = row_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(position, id)| (id, position))
+        .collect();
+    if sorted.is_empty() {
+        return Ok(Some(vec![None; row_ids.len()]));
+    }
+    sorted.sort_unstable_by_key(|&(id, _)| id);
+    let mut unique_ids: Vec<u64> = sorted.iter().map(|&(id, _)| id).collect();
+    unique_ids.dedup();
+
+    // Route each unique ID to its overlapping spans while enforcing the per-ID
+    // candidate cap so high-overlap tables still build `MergedSourceGroup`.
+    let mut per_span: std::collections::HashMap<usize, Vec<usize>> =
+        std::collections::HashMap::new();
+    for (u_idx, &id) in unique_ids.iter().enumerate() {
+        let lower = spans.partition_point(|span| span.prefix_end < id);
+        let upper = spans.partition_point(|span| span.start <= id);
+        let mut match_count = 0usize;
+        for (span_idx, span) in spans.iter().enumerate().take(upper).skip(lower) {
+            if span.end >= id {
+                match_count += 1;
+                if match_count > INLINE_WIRE_MAX_CANDIDATE_FRAGMENTS {
+                    return Ok(None);
+                }
+                per_span.entry(span_idx).or_default().push(u_idx);
+            }
+        }
+    }
+
+    let mut lookups = Vec::with_capacity(per_span.len());
+    for (span_idx, u_indices) in per_span {
+        let span = &spans[span_idx];
+        let fragment = &dataset.manifest.fragments[span.slot];
+        let frag_id = fragment.id as u32;
+        let offsets: Vec<Option<u32>> = if let Some(start) = span.single_range_start {
+            u_indices
+                .iter()
+                .map(|&u_idx| Some((unique_ids[u_idx] - start) as u32))
+                .collect()
+        } else {
+            let Some(RowIdMeta::Inline(data)) = &fragment.row_id_meta else {
+                return Ok(None);
+            };
+            let query_ids: Vec<u64> = u_indices.iter().map(|&u_idx| unique_ids[u_idx]).collect();
+            let Some(offsets) = lookup_inline_row_ids(data, &query_ids, span.is_monotonic) else {
+                return Ok(None);
+            };
+            offsets
+        };
+        let deletion = deletion_identity(dataset, fragment, true)?;
+        lookups.push(async move {
+            let deleted = match deletion {
+                Some(identity) => Some(load_deletions(dataset, fragment, identity).await?),
+                None => None,
+            };
+            let matches: Vec<(usize, Option<RowAddress>)> = u_indices
+                .into_iter()
+                .zip(offsets)
+                .map(|(u_idx, off)| {
+                    let addr = off.and_then(|offset| {
+                        if deleted.as_ref().is_some_and(|dv| dv.contains(offset)) {
+                            None
+                        } else {
+                            Some(RowAddress::new_from_parts(frag_id, offset))
+                        }
+                    });
+                    (u_idx, addr)
+                })
+                .collect();
+            Ok::<_, Error>(matches)
+        });
+    }
+
+    let mut found = vec![None; unique_ids.len()];
+    let mut loads = futures::stream::iter(lookups)
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism());
+    while let Some(matches) = loads.try_next().await? {
+        for (u_idx, address) in matches {
+            if let Some(address) = address
+                && found[u_idx].replace(address).is_some()
+            {
+                let row_id = unique_ids[u_idx];
+                return Err(Error::internal(format!(
+                    "row id index corrupt: stable row id {row_id} is live in multiple fragments"
+                )));
+            }
+        }
+    }
+
+    let mut result = vec![None; row_ids.len()];
+    let mut unique_position = 0;
+    for (id, original_position) in sorted {
+        if unique_ids[unique_position] != id {
+            unique_position += 1;
+        }
+        result[original_position] = found[unique_position];
+    }
+    Ok(Some(result))
 }
 
 /// Map stable row IDs to physical row addresses, preserving input order and
@@ -655,6 +893,7 @@ async fn prepare_fragment(
     // duplicate-bearing sequence returns `Ok(None)` and falls through to stock.
     if let Some(RowIdMeta::Inline(inline)) = &fragment.row_id_meta
         && inline.len() > INLINE_PREPARE_BYTES
+        && is_first_segment_wire_range(inline)
     {
         let inline_clone = inline.clone();
         if let Some(wire_index) =
@@ -2642,6 +2881,427 @@ mod tests {
                 Some(RowAddress::new_from_parts(0, 4095)),
                 None,
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_inline_take_matches_oracle_on_bitmap_and_sorted_array_batches() {
+        let base = super::super::cache::tests::dataset(false).await;
+        let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
+
+        // Fragment 0: RangeWithBitmap over 0..1000 with 10% deleted + 1% updated (90, 190, ...).
+        let mut seq0 = RowIdSequence::from(0..1000);
+        let dels0: Vec<u32> = (0..1000u32)
+            .filter(|i| i % 100 < 10 || i % 100 == 90)
+            .collect();
+        seq0.mask(dels0).unwrap();
+        // Fragment 1: SortedArray of the 10 updated row IDs spanning 90..990.
+        let seq1 = RowIdSequence::try_from_iter((0..10u64).map(|k| k * 100 + 90)).unwrap();
+
+        let mut f0 = ds.manifest.fragments[0].clone();
+        f0.id = 0;
+        f0.row_id_meta = Some(RowIdMeta::Inline(
+            lance_table::rowids::write_row_ids(&seq0).into(),
+        ));
+        f0.physical_rows = Some(seq0.len() as usize);
+        f0.deletion_file = None;
+
+        let mut f1 = ds.manifest.fragments[1].clone();
+        f1.id = 1;
+        f1.row_id_meta = Some(RowIdMeta::Inline(
+            lance_table::rowids::write_row_ids(&seq1).into(),
+        ));
+        f1.physical_rows = Some(seq1.len() as usize);
+        f1.deletion_file = None;
+
+        Arc::make_mut(&mut ds.manifest).fragments = Arc::new(vec![f0, f1]);
+        Arc::make_mut(&mut ds.manifest).next_row_id = 2000;
+
+        let oracle_ds = cold_dataset(ds.clone(), 4 << 20, 4 << 20);
+        let oracle = get_row_id_index_with(&oracle_ds, true)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // Single-row cold takes (bitmap hit, bitmap hole, updated SortedArray hit, missing).
+        for id in [0u64, 10, 90, 555, 990, 1500] {
+            let got = try_resolve_inline_take_row_ids(&ds, &[id], true)
+                .await
+                .unwrap()
+                .expect("compact inline bitmap + sorted-array snapshot must hit wire fast path");
+            assert_eq!(got, vec![oracle.get(id).unwrap()], "id={id}");
+        }
+
+        // 100-row batch with out-of-order IDs, duplicates, holes, and missing IDs.
+        let batch_ids: Vec<u64> = (0..100u64)
+            .rev()
+            .map(|i| if i % 10 == 0 { 90 } else { i * 11 })
+            .collect();
+        let got = try_resolve_inline_take_row_ids(&ds, &batch_ids, true)
+            .await
+            .unwrap()
+            .expect("100-row batch must hit wire fast path");
+        assert_eq!(got, oracle.get_many(&batch_ids).unwrap());
+    }
+
+    #[tokio::test]
+    async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolation() {
+        let base = super::super::cache::tests::dataset(false).await;
+        let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
+
+        let mut seq0 = RowIdSequence::from(0..100);
+        // Interior holes keep declared bounds 0..=99 while omitting id 5.
+        seq0.mask([5, 15, 25]).unwrap();
+        let mut f0 = ds.manifest.fragments[0].clone();
+        f0.id = 0;
+        f0.row_id_meta = Some(RowIdMeta::Inline(
+            lance_table::rowids::write_row_ids(&seq0).into(),
+        ));
+        f0.physical_rows = Some(97);
+        f0.deletion_file = Some(lance_table::format::DeletionFile {
+            read_version: 1,
+            id: 777,
+            file_type: lance_table::format::DeletionFileType::Bitmap,
+            num_deleted_rows: Some(1),
+            base_id: Some(404),
+            path: None,
+            inline: None,
+        });
+        Arc::make_mut(&mut ds.manifest).fragments = Arc::new(vec![f0.clone()]);
+        Arc::make_mut(&mut ds.manifest).next_row_id = 500;
+
+        // Unknown base_id must still error even on a span-exterior miss.
+        let err = super::super::resolve_take_row_ids(&ds, &[250], true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidInput { .. }) && err.to_string().contains("base_id 404"),
+            "unexpected error: {err:?}"
+        );
+
+        // Missing deletion file must error on span-interior bitmap hole (id=5 in 0..=99).
+        let mut ds_missing_del = cold_dataset(ds.clone(), 4 << 20, 4 << 20);
+        let mut f0_missing = f0.clone();
+        f0_missing.deletion_file.as_mut().unwrap().base_id = None;
+        Arc::make_mut(&mut ds_missing_del.manifest).fragments = Arc::new(vec![f0_missing]);
+        assert!(
+            super::super::resolve_take_row_ids(&ds_missing_del, &[5], true)
+                .await
+                .is_err()
+        );
+
+        // Duplicate ROW_ID_FIELD_ID carrier must still error on span-exterior miss.
+        let mut ds_dup_carrier = cold_dataset(ds.clone(), 4 << 20, 4 << 20);
+        let mut f0_dup = f0;
+        f0_dup.deletion_file = None;
+        let mut c1 = f0_dup.files[0].clone();
+        c1.fields = Arc::from([ROW_ID_FIELD_ID]);
+        c1.column_indices = Arc::from([0]);
+        let mut c2 = c1.clone();
+        c2.path = "dup_carrier.lance".to_owned();
+        f0_dup.files = vec![c1, c2];
+        Arc::make_mut(&mut ds_dup_carrier.manifest).fragments = Arc::new(vec![f0_dup]);
+        assert!(
+            super::super::resolve_take_row_ids(&ds_dup_carrier, &[250], true)
+                .await
+                .is_err()
+        );
+
+        // Shared-session manifest views with different base_paths must use distinct deletion vectors.
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_local = lance_io::object_store::ObjectStore::local();
+        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let del_a = lance_table::io::deletion::write_deletion_file(
+            &path_a,
+            0,
+            1,
+            &DeletionVector::from_iter([0u32]), // deletes row_id 0
+            &store_local,
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let del_b = lance_table::io::deletion::write_deletion_file(
+            &path_b,
+            0,
+            1,
+            &DeletionVector::from_iter([1u32]), // deletes row_id 1
+            &store_local,
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        // Give both directories the identical deletion filename (`del_a.id`)
+        // with distinct deletion bitmaps.
+        std::fs::rename(
+            dir_b
+                .path()
+                .join(lance_table::io::deletion::relative_deletion_file_path(
+                    0, &del_b,
+                )),
+            dir_b
+                .path()
+                .join(lance_table::io::deletion::relative_deletion_file_path(
+                    0, &del_a,
+                )),
+        )
+        .unwrap();
+
+        let mut view_a = cold_dataset(ds_missing_del.clone(), 4 << 20, 4 << 20);
+        let mut f_a = view_a.manifest.fragments[0].clone();
+        f_a.deletion_file = Some(lance_table::format::DeletionFile {
+            base_id: Some(1),
+            ..del_a
+        });
+        Arc::make_mut(&mut view_a.manifest).fragments = Arc::new(vec![f_a]);
+        Arc::make_mut(&mut view_a.manifest).base_paths.insert(
+            1,
+            lance_table::format::BasePath::new(
+                1,
+                dir_a.path().to_str().unwrap().to_owned(),
+                None,
+                true,
+            ),
+        );
+
+        // View B shares the exact same session, index_cache, version, and e_tag,
+        // differing only in `base_paths[1]`.
+        let mut view_b = view_a.clone();
+        Arc::make_mut(&mut view_b.manifest).base_paths.insert(
+            1,
+            lance_table::format::BasePath::new(
+                1,
+                dir_b.path().to_str().unwrap().to_owned(),
+                None,
+                true,
+            ),
+        );
+
+        assert_eq!(
+            super::super::resolve_take_row_ids(&view_a, &[0, 1], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![None, Some(RowAddress::new_from_parts(0, 1))]
+        );
+        assert_eq!(
+            super::super::resolve_take_row_ids(&view_b, &[0, 1], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 0)), None]
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_warm_tail_point_take_above_segment_cap_uses_inline_wire_index() {
+        // 4,096 ascending Range segments (> INLINE_WIRE_LOOKUP_MAX_SEGMENTS = 512)
+        // must fall back to `resolve_row_ids` and populate `InlineRangeWireIndex`.
+        let ranges: Vec<Range<u64>> = (0..4_096u64).map(|i| (i * 2)..(i * 2 + 1)).collect();
+        let inline = encode_inline_ranges(&ranges);
+        assert!(inline.len() > INLINE_PREPARE_BYTES);
+
+        let base = super::super::cache::tests::dataset(false).await;
+        let mut ds = cold_dataset(base, 4 << 20, 4 << 20);
+        let mut f0 = ds.manifest.fragments[0].clone();
+        f0.id = 0;
+        f0.row_id_meta = Some(RowIdMeta::Inline(inline));
+        f0.physical_rows = Some(4_096);
+        f0.deletion_file = None;
+        Arc::make_mut(&mut ds.manifest).fragments = Arc::new(vec![f0]);
+        Arc::make_mut(&mut ds.manifest).next_row_id = 10_000;
+
+        let tail_id = 4_095 * 2;
+        assert_eq!(
+            super::super::resolve_take_row_ids(&ds, &[tail_id], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(0, 4_095))]
+        );
+        let key = PreparedRowIdFragmentKey {
+            source: sequence_identity(&ds, &ds.manifest.fragments[0]).unwrap(),
+            deletion: None,
+        };
+        let cached = ds.index_cache.get_with_key(&key).await.unwrap();
+        assert!(
+            cached.inline_wire().is_some(),
+            "fragments above INLINE_WIRE_LOOKUP_MAX_SEGMENTS must use InlineRangeWireIndex"
+        );
+    }
+
+    #[tokio::test]
+    async fn dataset_warm_merged_group_preserves_ignore_deletions_and_view_isolation() {
+        use crate::session::index_caches::SnapshotRowIdRouteKey;
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema as ArrowSchema};
+
+        // Build 66 fragments (> GROUP_OVERLAP_THRESHOLD = 64):
+        // - Fragments 0..65 overlap in ID space (interleaved SortedArray) to trigger MergedSourceGroup.
+        // - Fragment 65 is a disjoint Range(100_000..100_010) with row offset 0 (row_id 100_000) deleted.
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from_iter_values(0..10))],
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            dir.path().to_str().unwrap(),
+            Some(crate::dataset::WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let store_local = lance_io::object_store::ObjectStore::local();
+        let path_a = object_store::path::Path::from_absolute_path(dir_a.path()).unwrap();
+        let path_b = object_store::path::Path::from_absolute_path(dir_b.path()).unwrap();
+        let del_a = lance_table::io::deletion::write_deletion_file(
+            &path_a,
+            65,
+            1,
+            &DeletionVector::from_iter([0u32]), // deletes row_id 100_000 in view A
+            &store_local,
+            7,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let del_b = lance_table::io::deletion::write_deletion_file(
+            &path_b,
+            65,
+            1,
+            &DeletionVector::from_iter([1u32]), // deletes row_id 100_001 in view B
+            &store_local,
+            0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        std::fs::rename(
+            dir_b
+                .path()
+                .join(lance_table::io::deletion::relative_deletion_file_path(
+                    65, &del_b,
+                )),
+            dir_b
+                .path()
+                .join(lance_table::io::deletion::relative_deletion_file_path(
+                    65, &del_a,
+                )),
+        )
+        .unwrap();
+
+        let template = ds.manifest.fragments[0].clone();
+        let mut fragments = Vec::with_capacity(66);
+        for f in 0..66usize {
+            let mut frag = template.clone();
+            frag.id = f as u64;
+            if f < 65 {
+                let ids: Vec<u64> = (0..8u64).map(|o| o * 65 + f as u64).collect();
+                let seq = RowIdSequence::try_from_iter(ids).unwrap();
+                frag.row_id_meta = Some(RowIdMeta::Inline(
+                    lance_table::rowids::write_row_ids(&seq).into(),
+                ));
+                frag.physical_rows = Some(8);
+                frag.deletion_file = None;
+            } else {
+                let seq = RowIdSequence::from(100_000..100_010);
+                frag.row_id_meta = Some(RowIdMeta::Inline(
+                    lance_table::rowids::write_row_ids(&seq).into(),
+                ));
+                frag.physical_rows = Some(10);
+                frag.deletion_file = Some(lance_table::format::DeletionFile {
+                    base_id: Some(1),
+                    ..del_a.clone()
+                });
+            }
+            fragments.push(frag);
+        }
+        let mut view_a = cold_dataset(ds, 16 << 20, 16 << 20);
+        Arc::make_mut(&mut view_a.manifest).fragments = Arc::new(fragments);
+        Arc::make_mut(&mut view_a.manifest).next_row_id = 200_000;
+        Arc::make_mut(&mut view_a.manifest).base_paths.insert(
+            1,
+            lance_table::format::BasePath::new(
+                1,
+                dir_a.path().to_str().unwrap().to_owned(),
+                None,
+                true,
+            ),
+        );
+
+        // Warm the MergedSourceGroup route on view_a.
+        assert_eq!(
+            resolve_row_ids(&view_a, &[0, 100_000, 100_001], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![
+                Some(RowAddress::new_from_parts(0, 0)),
+                None,
+                Some(RowAddress::new_from_parts(65, 1)),
+            ]
+        );
+
+        // Assert the SnapshotRowIdRoute is resident in view_a's row_visibility_cache.
+        let (route_cache_a, e_tag_a) = view_a
+            .table_state
+            .row_visibility_cache(&view_a.manifest, &view_a.index_cache);
+        assert!(
+            route_cache_a
+                .get_with_key(&SnapshotRowIdRouteKey {
+                    version: view_a.manifest.version,
+                    e_tag: e_tag_a.unwrap_or_default(),
+                })
+                .await
+                .is_some(),
+            "MergedSourceGroup route must be resident before checking warm take guards"
+        );
+
+        // Guard 1: `ignore_deletions` (`with_deletions = false`) point take on
+        // disjoint fragment 65 must NOT reuse the deletion-filtering group and
+        // must return the physical address of deleted row 100_000.
+        assert_eq!(
+            super::super::resolve_take_row_ids(&view_a, &[100_000], false)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(65, 0))]
+        );
+
+        // Guard 2: A second manifest view sharing `(version, e_tag)` and session
+        // with different `base_paths[1]` must NOT reuse view_a's route/deletions.
+        let mut view_b = view_a.clone();
+        Arc::make_mut(&mut view_b.manifest).base_paths.insert(
+            1,
+            lance_table::format::BasePath::new(
+                1,
+                dir_b.path().to_str().unwrap().to_owned(),
+                None,
+                true,
+            ),
+        );
+        assert_eq!(
+            super::super::resolve_take_row_ids(&view_b, &[100_000, 100_001], true)
+                .await
+                .unwrap()
+                .unwrap(),
+            vec![Some(RowAddress::new_from_parts(65, 0)), None]
         );
     }
 }
