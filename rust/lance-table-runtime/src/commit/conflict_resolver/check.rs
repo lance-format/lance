@@ -116,25 +116,28 @@ impl<'a> TransactionRebase<'a> {
         latest: &Manifest,
         committed: &[(u64, &Transaction)],
     ) -> Result<()> {
-        let (Operation::CompositeOperation(_), Some((last, _))) =
-            (&self.transaction.operation, committed.last())
-        else {
+        if !matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
             for (version, transaction) in committed {
                 self.check_txn(transaction, *version)?;
             }
             return Ok(());
+        }
+        let Some(&(latest_version, _)) = committed.last() else {
+            return Ok(());
         };
         let mut footprints = Vec::with_capacity(committed.len());
         for (version, transaction) in committed {
-            let Some(footprint) = self.committed_footprint(transaction) else {
+            // A named operation's footprint would be opaque and conflict in
+            // the window check too; failing here names it and its version.
+            let Operation::CompositeOperation(composite_operation) = &transaction.operation else {
                 return Err(self.retryable_conflict_err(transaction, *version));
             };
-            footprints.push(footprint);
+            footprints.push(Footprint::from(composite_operation));
         }
         match Footprint::of(&self.transaction).check(&Window::new(since, latest, footprints)) {
             Verdict::Compatible => Ok(()),
             Verdict::Conflict(reason) => {
-                Err(self.window_conflict_err(since.version, *last, &reason))
+                Err(self.window_conflict_err(since.version, latest_version, &reason))
             }
         }
     }
@@ -150,17 +153,6 @@ impl<'a> TransactionRebase<'a> {
         other_version: u64,
     ) -> Result<()> {
         Err(self.retryable_conflict_err(other_transaction, other_version))
-    }
-
-    /// The footprint of `transaction`, committed: an action set's, from its
-    /// actions. A named operation's cannot be stated.
-    fn committed_footprint(&self, transaction: &Transaction) -> Option<Footprint> {
-        match &transaction.operation {
-            Operation::CompositeOperation(composite_operation) => {
-                Some(Footprint::from(composite_operation))
-            }
-            _ => None,
-        }
     }
 
     fn window_conflict_err(&self, since: u64, latest: u64, reason: &str) -> Error {
