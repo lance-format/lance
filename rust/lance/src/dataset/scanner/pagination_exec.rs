@@ -990,11 +990,11 @@ impl<'n> TreeNodeVisitor<'n> for CanonicalExprEncoder<'_> {
             }
             Expr::Cast(c) => {
                 encode_len_bytes(self.out, b"Cast");
-                encode_len_bytes(self.out, format!("{:?}", c.data_type).as_bytes());
+                encode_len_bytes(self.out, format!("{:?}", c.field).as_bytes());
             }
             Expr::TryCast(c) => {
                 encode_len_bytes(self.out, b"TryCast");
-                encode_len_bytes(self.out, format!("{:?}", c.data_type).as_bytes());
+                encode_len_bytes(self.out, format!("{:?}", c.field).as_bytes());
             }
             Expr::InList(il) => {
                 encode_len_bytes(self.out, b"InList");
