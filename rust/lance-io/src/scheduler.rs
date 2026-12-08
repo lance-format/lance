@@ -1599,24 +1599,14 @@ impl ScanScheduler {
         let reader = if let Some(pool) = self.memory_pool.get_or_init(|| None) {
             // SmallReader caches the entire object. Open the actual backend in
             // this mode, including admission and ownership for open/HEAD tasks.
-            let known_size = file_size_bytes
-                .get()
-                .map(|size| {
-                    usize::try_from(u64::from(size)).map_err(|_| {
-                        Error::invalid_input(format!("cached local file size={size} exceeds usize"))
-                    })
-                })
-                .transpose()?;
-            let reader = self
-                .object_store
-                .open_with_memory_reserver(path, known_size, pool.clone())
-                .await?;
-            let size = u64::try_from(reader.size().await?)
-                .map_err(|_| Error::invalid_input("local file size exceeds u64"))?;
-            if let Some(size) = NonZero::new(size) {
-                file_size_bytes.set(size);
-            }
-            reader
+            let known_size = usize::try_from(file_size_bytes).map_err(|_| {
+                Error::invalid_input(format!(
+                    "cached local file size={file_size_bytes} exceeds usize"
+                ))
+            })?;
+            self.object_store
+                .open_with_memory_reserver(path, Some(known_size), pool.clone())
+                .await?
         } else {
             self.object_store
                 .open_with_size_u64(path, file_size_bytes)
@@ -3277,7 +3267,9 @@ mod tests {
             use_lite_scheduler: Some(lite),
             ..SchedulerConfig::new(4096)
         };
-        let scheduler = ScanScheduler::new(Arc::new(ObjectStore::local()), config)
+        let root = Path::from_filesystem_path(directory.path()).unwrap();
+        let store = Arc::new(ObjectStore::local()).scoped_to(&root).unwrap();
+        let scheduler = ScanScheduler::new(store, config)
             .with_memory_reserver(pool.clone())
             .unwrap();
         let mut reader = scheduler

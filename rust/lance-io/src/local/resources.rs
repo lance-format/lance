@@ -18,8 +18,10 @@ use super::read_exact_at;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
-use super::LocalObjectReader;
-use crate::{traits::ByteStream, utils::tracking_store::IOTracker};
+use super::{LocalObjectReader, open_reader_file};
+use crate::{
+    object_store::rooted_local::RootedLocal, traits::ByteStream, utils::tracking_store::IOTracker,
+};
 
 // Close the final file handle before returning its file-state allowance.
 pub(super) struct LocalFile {
@@ -52,6 +54,7 @@ impl LocalObjectReader {
         io_tracker: Arc<IOTracker>,
         io_parallelism: usize,
         pool: Arc<dyn MemoryReserver>,
+        root: Option<Arc<RootedLocal>>,
     ) -> lance_core::Result<Box<dyn crate::traits::Reader>> {
         let bytes = path
             .as_ref()
@@ -63,7 +66,7 @@ impl LocalObjectReader {
         let path = path.clone();
         let reader_pool = pool.clone();
         io_task_with_resources(pool, "local file open", move || {
-            let file = File::open(super::to_local_path(&path)).map_err(|error| {
+            let file = open_reader_file(&path, root.as_deref(), false).map_err(|error| {
                 if error.kind() == std::io::ErrorKind::NotFound {
                     Error::not_found(path.to_string())
                 } else {
@@ -80,7 +83,7 @@ impl LocalObjectReader {
                 io_parallelism,
                 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
                 nowait_unsupported: Arc::default(),
-                size: tokio::sync::OnceCell::new_with(known_size),
+                size: tokio::sync::OnceCell::new_with(known_size.map(|size| size as u64)),
                 path,
                 io_tracker,
             }) as Box<dyn crate::traits::Reader>)
