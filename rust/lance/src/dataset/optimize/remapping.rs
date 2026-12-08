@@ -3898,7 +3898,10 @@ mod tests {
             let dataset = Box::pin(v0_compacted_fixture(eager_uri, false)).await;
             let destination = dataset.fragments().last().unwrap().id as u32;
             let before = stored_index(&dataset, "i_idx").await;
-            assert_eq!(before.fragment_bitmap, original.fragment_bitmap);
+            assert_eq!(
+                before.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1, destination]))
+            );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &before, 100).await,
                 vec![destination]
@@ -4086,10 +4089,7 @@ mod tests {
             let dataset = commit_stable_partition(dataset, &pair, 10).await;
             let before = stored_index(&dataset, "vec_idx").await;
             assert_eq!(before.uuid, original.uuid);
-            assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
-            );
+            assert_eq!(before.fragment_bitmap, original.fragment_bitmap);
             let mut dataset = commit_stable_partition(dataset, &[destination as u64], 20).await;
 
             remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))
