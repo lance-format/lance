@@ -316,9 +316,10 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
 
 
 def test_image_uri_arrays_with_nulls(png_uris):
-    uris = [png_uris[0], None, Path(png_uris[1])]
+    image_path = Path(__file__).parent / "images" / "1.png"
+    uris = [png_uris[0], None, image_path]
     image_array = ImageURIArray.from_uris(uris)
-    assert image_array.to_pylist() == [png_uris[0], None, png_uris[1]]
+    assert image_array.to_pylist() == [png_uris[0], None, str(image_path)]
     assert image_array.null_count == 1
 
     encoded = image_array.read_uris()
