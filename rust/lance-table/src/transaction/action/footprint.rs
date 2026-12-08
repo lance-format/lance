@@ -423,7 +423,8 @@ pub enum Collision {
     KeysInserted(Vec<i32>),
     /// Rows were moved out of this fragment.
     RowsMoved(u64),
-    /// Index coverage was added over rows the pending transaction moves.
+    /// An index was written that covers, or may cover, rows the pending
+    /// transaction moves.
     IndexCoverageAdded,
     /// A new fragment carries some of the same row ids.
     RowIdsReused,

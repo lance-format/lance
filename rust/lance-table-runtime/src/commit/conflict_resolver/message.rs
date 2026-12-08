@@ -233,7 +233,7 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             ),
             Collision::RowsMoved(fragment) => format!("rows were moved out of fragment {fragment}"),
             Collision::IndexCoverageAdded => {
-                "an index was extended over the moved rows".to_string()
+                "an index was written that may cover the moved rows".to_string()
             }
             Collision::RowIdsReused => "rows were added with some of the same row ids".to_string(),
             Collision::IndexWritten(name) => format!("index '{name}' was changed"),
