@@ -164,13 +164,25 @@ where
         .enumerate()
         .map(|(qi, q)| {
             let qn = query_norms[qi];
-            row_vals
-                .chunks_exact(dim)
-                .map(|v| pair(q, qn, v))
-                .min_by(f32::total_cmp)
-                .unwrap_or(f32::NAN)
+            nearest_token_distance(row_vals.chunks_exact(dim).map(|v| pair(q, qn, v)))
         })
         .sum()
+}
+
+/// The smallest of one query token's distances to a document's tokens.
+///
+/// A token whose distance is undefined (NaN, e.g. a zero vector) cannot be
+/// the nearest one, so it is skipped rather than ordered: under
+/// `f32::total_cmp` the NaN that `0.0 / 0.0` yields is negative on x86 and
+/// would win the minimum there, making the row's distance NaN and dropping
+/// the document from search results. NaN only when no token has a defined
+/// distance.
+#[inline]
+fn nearest_token_distance(distances: impl Iterator<Item = f32>) -> f32 {
+    distances
+        .filter(|distance| !distance.is_nan())
+        .min_by(f32::total_cmp)
+        .unwrap_or(f32::NAN)
 }
 
 #[inline]
@@ -3583,6 +3595,41 @@ mod tests {
         // Row 5: +Inf in tile 2 -> exact parity with pairwise fallback
         let want5 = cosine_row_with_pair(query, &q_norms, &row5, dim, f32::cosine_fast);
         assert_eq!(got[4].to_bits(), want5.to_bits());
+    }
+
+    /// A zero document token has no cosine distance (NaN). It must not be
+    /// picked as a query token's nearest token, or the row's MaxSim becomes
+    /// NaN and the document drops out of search results even though its
+    /// other tokens match the query exactly.
+    #[rstest]
+    #[case::single_query_token(1)]
+    #[case::tiled_kernel(4)]
+    fn test_zero_doc_token_does_not_make_row_nan(#[case] nq: usize) {
+        let dim = 8usize;
+        let query: Vec<f32> = (0..nq * dim).map(|i| (i % 7) as f32 + 1.0).collect();
+        for zero_at in [0, nq] {
+            let mut row = query.clone();
+            row.splice(
+                zero_at * dim..zero_at * dim,
+                std::iter::repeat_n(0.0f32, dim),
+            );
+            let list = make_list_f32(&[&row], dim);
+            let got = DistanceType::Cosine
+                .multivec(&Float32Array::from(query.clone()), &list)
+                .unwrap();
+            assert!(
+                got[0].abs() < 1e-5,
+                "nq={nq} zero token at {zero_at}: expected ~0, got {}",
+                got[0]
+            );
+        }
+        // A row with only zero tokens has no defined distance.
+        let zeros = vec![0.0f32; 2 * dim];
+        let list = make_list_f32(&[&zeros], dim);
+        let got = DistanceType::Cosine
+            .multivec(&Float32Array::from(query), &list)
+            .unwrap();
+        assert!(got[0].is_nan());
     }
 
     /// Giant row (`nd = 4096` -> 32 `DOC_TILE` tiles, same code path as 100K-token
