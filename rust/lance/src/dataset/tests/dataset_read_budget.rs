@@ -1901,7 +1901,7 @@ async fn test_row_stream_list_growth_doubling_and_map_take_capacity_bounded() {
         let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(map_array)]).unwrap();
         let params = WriteParams {
             max_rows_per_file: 2,
-            data_storage_version: Some(LanceFileVersion::V2_1),
+            data_storage_version: Some(LanceFileVersion::V2_2),
             ..Default::default()
         };
         Dataset::write(
