@@ -103,8 +103,7 @@ pub struct TransactionRebase<'a> {
     current_schema: Option<lance_core::datatypes::Schema>,
     /// The fragments and schema at the read version, kept for a CreateIndex
     /// to detect in-place column rewrites even after transaction cleanup,
-    /// and fields a concurrent `Merge` removed or retyped. The schema is also
-    /// kept for an action set, whose footprints relate fields through it.
+    /// and fields a concurrent `Merge` removed or retyped.
     read_fragments: Option<ReadFragments>,
     read_schema: Option<lance_core::datatypes::Schema>,
     /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative

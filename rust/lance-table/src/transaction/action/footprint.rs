@@ -519,7 +519,11 @@ impl Footprint {
     /// whatever the fragment held when it read, so nothing written into it
     /// since can be discarded.
     pub(super) fn compact_fragment(&mut self, fragment: u64) {
-        self.read_whole_fragment(fragment);
+        self.touch(Part::FragmentExists(fragment));
+        self.touch(Part::DataFiles(fragment));
+        self.touch(Part::Overlays(fragment));
+        self.touch(Part::RowVersions(fragment));
+        self.touch(Part::Deletions(fragment));
     }
 
     /// Record that this transaction adds a fragment, whose rows were prepared
@@ -689,16 +693,6 @@ impl Footprint {
     pub(super) fn reset_table(&mut self) {
         self.did.reset_table = true;
         self.rewrite_index(MEM_WAL_INDEX_NAME.to_string());
-    }
-
-    /// Record that this transaction needs every piece of `fragment` as it
-    /// read it.
-    fn read_whole_fragment(&mut self, fragment: u64) {
-        self.touch(Part::FragmentExists(fragment));
-        self.touch(Part::DataFiles(fragment));
-        self.touch(Part::Overlays(fragment));
-        self.touch(Part::RowVersions(fragment));
-        self.touch(Part::Deletions(fragment));
     }
 
     /// Record that this transaction moves some of `fragment`'s rows into a

@@ -322,18 +322,12 @@ impl<'a> TransactionRebase<'a> {
     /// submitting handle may already be newer, hiding rewritten columns or
     /// removed fields when compared with the latest version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
-        match self.transaction.operation {
-            Operation::CreateIndex { .. } => {
-                self.read_fragments = Some(ReadFragments {
-                    fragments: dataset.fragments().clone(),
-                    moved_files: None,
-                });
-                self.read_schema = Some(dataset.schema().clone());
-            }
-            Operation::CompositeOperation(_) => {
-                self.read_schema = Some(dataset.schema().clone());
-            }
-            _ => {}
+        if let Operation::CreateIndex { .. } = self.transaction.operation {
+            self.read_fragments = Some(ReadFragments {
+                fragments: dataset.fragments().clone(),
+                moved_files: None,
+            });
+            self.read_schema = Some(dataset.schema().clone());
         }
         self
     }
@@ -449,9 +443,10 @@ impl<'a> TransactionRebase<'a> {
         // check can establish safety across a gap.
         //
         // An action set is checked against every transaction in the window,
-        // whose facts the manifests do not show: replay re-validates only what still
-        // exists, not that a read, key, or definition it depends on is
-        // unchanged. Nearly every action set depends on one, so refuse them all.
+        // whose facts the manifests do not show: replay re-validates only
+        // what still exists, not that a read, key, or definition it depends
+        // on is unchanged. Nearly every action set depends on one, so refuse
+        // them all.
         if !self.modified_fragment_ids.is_empty()
             || matches!(
                 &self.transaction.operation,
