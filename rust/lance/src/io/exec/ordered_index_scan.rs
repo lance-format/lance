@@ -46,15 +46,18 @@ use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, Result, utils::address::RowAddress};
 use lance_datafusion::utils::{
     ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
+    SCALAR_INDEX_SEARCH_TIME_METRIC,
 };
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::{AnyQuery, ScalarIndex};
-use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_select::{RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::overlay_exclusion_offsets;
 use roaring::RoaringBitmap;
 
-use super::utils::InstrumentedRecordBatchStreamAdapter;
+use super::scalar_index::finalize_to_row_addrs;
+use super::utils::{IndexMetrics, InstrumentedRecordBatchStreamAdapter};
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Dataset, index::DatasetIndexInternalExt};
@@ -96,8 +99,11 @@ use crate::{Dataset, index::DatasetIndexInternalExt};
 pub struct OrderedIndexScanExec {
     dataset: Arc<Dataset>,
     segments: Vec<SegmentScan>,
+    extra_sorted_inputs: Vec<Arc<dyn ExecutionPlan>>,
     column: String,
     query: Option<Arc<dyn AnyQuery>>,
+    filter_expr: Option<ScalarIndexExpr>,
+    cached_filter_mask: Arc<tokio::sync::OnceCell<Arc<RowAddrMask>>>,
     options: SortOptions,
     resume_after: Option<ScalarValue>,
     fetch: Option<usize>,
@@ -357,8 +363,11 @@ impl OrderedIndexScanExec {
         let plan = Self {
             dataset,
             segments,
+            extra_sorted_inputs: Vec::new(),
             column,
             query,
+            filter_expr: None,
+            cached_filter_mask: Arc::new(tokio::sync::OnceCell::new()),
             options,
             resume_after,
             fetch: None,
@@ -371,6 +380,60 @@ impl OrderedIndexScanExec {
             .map(|segment| plan.checked_ordered_stream(segment, Arc::new(NoOpMetricsCollector)));
         try_join_all(preflights).await?;
         Ok(plan)
+    }
+
+    /// Attach an exact [`ScalarIndexExpr`] row-address filter evaluated once across
+    /// all scanned segments before rows count toward `fetch`.
+    pub fn with_filter_expr(mut self, filter_expr: ScalarIndexExpr) -> Self {
+        self.filter_expr = Some(filter_expr);
+        self.cached_filter_mask = Arc::new(tokio::sync::OnceCell::new());
+        self
+    }
+
+    /// Merge additional sorted inputs (such as bounded `SortExec` streams over
+    /// unindexed fragments) producing `(key, _rowaddr)` in `(options, _rowaddr ASC)`
+    /// order alongside the B-tree segment streams.
+    pub fn with_extra_sorted_inputs(mut self, inputs: Vec<Arc<dyn ExecutionPlan>>) -> Result<Self> {
+        let expected = self.schema();
+        let expected_types = [expected.field(0).data_type(), &DataType::UInt64];
+        for input in &inputs {
+            let input_schema = input.schema();
+            let actual_types = input_schema.fields().iter().map(|field| field.data_type());
+            if !actual_types.eq(expected_types) {
+                return Err(Error::invalid_input(format!(
+                    "OrderedIndexScanExec extra sorted input schema {input_schema:?} does not \
+                     match expected ({}, UInt64)",
+                    expected.field(0).data_type()
+                )));
+            }
+        }
+        self.extra_sorted_inputs = inputs;
+        Ok(self)
+    }
+
+    async fn resolve_filter_mask(&self, partition: usize) -> Result<Option<Arc<RowAddrMask>>> {
+        let Some(expr) = self.filter_expr.as_ref() else {
+            return Ok(None);
+        };
+        let dataset = self.dataset.clone();
+        let metrics = self.metrics.clone();
+        let mask = self
+            .cached_filter_mask
+            .get_or_try_init(|| async move {
+                let index_metrics = IndexMetrics::new(&metrics, partition);
+                let search_time = metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, partition);
+                let _timer = search_time.timer();
+                let raw = expr.evaluate(dataset.as_ref(), &index_metrics).await?;
+                let result = finalize_to_row_addrs(dataset.as_ref(), raw).await?;
+                if !result.is_exact() {
+                    return Err(Error::internal(
+                        "OrderedIndexScanExec received a non-exact filter index result",
+                    ));
+                }
+                Ok(Arc::new(result.upper))
+            })
+            .await?;
+        Ok(Some(mask.clone()))
     }
 
     async fn checked_ordered_stream(
@@ -428,6 +491,7 @@ impl OrderedIndexScanExec {
                 .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
                 .add(1);
         }
+        let filter_mask = self.resolve_filter_mask(partition).await?;
         let pages_loaded: Arc<dyn MetricsCollector> = Arc::new(PagesLoaded(
             self.metrics.new_count("pages_loaded", partition),
         ));
@@ -436,6 +500,7 @@ impl OrderedIndexScanExec {
         let mut streams = try_join_all(self.segments.iter().map(|segment| {
             let (plan, schema) = (&self, schema.clone());
             let (pages_loaded, metrics) = (pages_loaded.clone(), metrics.clone());
+            let filter_mask = filter_mask.clone();
             async move {
                 let batches = plan.checked_ordered_stream(segment, pages_loaded).await?;
                 let rows = LiveRows {
@@ -443,6 +508,7 @@ impl OrderedIndexScanExec {
                     batches,
                     dataset: plan.dataset.clone(),
                     scope: segment.scope.clone(),
+                    filter_mask,
                     loaded_fragments: RoaringBitmap::new(),
                     deleted: RowAddrTreeMap::new(),
                     remaining: plan.fetch,
@@ -456,6 +522,12 @@ impl OrderedIndexScanExec {
             }
         }))
         .await?;
+        for child in &self.extra_sorted_inputs {
+            let num_partitions = child.properties().output_partitioning().partition_count();
+            for child_partition in 0..num_partitions {
+                streams.push(child.execute(child_partition, context.clone())?);
+            }
+        }
         if streams.len() == 1 {
             return Ok(streams.remove(0));
         }
@@ -546,6 +618,7 @@ struct LiveRows {
     batches: SendableRecordBatchStream,
     dataset: Arc<Dataset>,
     scope: RoaringBitmap,
+    filter_mask: Option<Arc<RowAddrMask>>,
     loaded_fragments: RoaringBitmap,
     deleted: RowAddrTreeMap,
     remaining: Option<usize>,
@@ -625,7 +698,12 @@ impl LiveRows {
             if self.remaining == Some(live.len()) {
                 break;
             }
-            if !self.scope.contains(RowAddress::from(addr).fragment_id()) {
+            if !self.scope.contains(RowAddress::from(addr).fragment_id())
+                || self
+                    .filter_mask
+                    .as_ref()
+                    .is_some_and(|mask| !mask.selected(addr))
+            {
                 num_excluded += 1;
                 continue;
             }
@@ -640,6 +718,10 @@ impl LiveRows {
                             .enumerate()
                             .filter(|&(_, &addr)| {
                                 self.scope.contains(RowAddress::from(addr).fragment_id())
+                                    && self
+                                        .filter_mask
+                                        .as_ref()
+                                        .is_none_or(|mask| mask.selected(addr))
                             })
                             .nth(window - 1)
                             .map_or(addrs.len(), |(offset, _)| row + offset + 1)
@@ -690,6 +772,9 @@ impl DisplayAs for OrderedIndexScanExec {
         if let Some(query) = &self.query {
             write!(f, "{separator}query={}", query.format(&self.column))?;
         }
+        if let Some(filter) = &self.filter_expr {
+            write!(f, "{separator}filter={filter}")?;
+        }
         Ok(())
     }
 }
@@ -704,7 +789,7 @@ impl ExecutionPlan for OrderedIndexScanExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        vec![]
+        self.extra_sorted_inputs.iter().collect()
     }
 
     fn apply_expressions(
@@ -718,17 +803,37 @@ impl ExecutionPlan for OrderedIndexScanExec {
         self: Arc<Self>,
         children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
-        if children.is_empty() {
-            Ok(self)
-        } else {
-            Err(DataFusionError::Internal(
-                "OrderedIndexScanExec does not have children".to_string(),
-            ))
+        if children.len() != self.extra_sorted_inputs.len() {
+            return Err(DataFusionError::Internal(format!(
+                "OrderedIndexScanExec expected {} children, got {}",
+                self.extra_sorted_inputs.len(),
+                children.len()
+            )));
         }
+        if children
+            .iter()
+            .zip(&self.extra_sorted_inputs)
+            .all(|(new, old)| Arc::ptr_eq(new, old))
+        {
+            return Ok(self);
+        }
+        Ok(Arc::new(Self {
+            extra_sorted_inputs: children,
+            cached_filter_mask: Arc::new(tokio::sync::OnceCell::new()),
+            metrics: ExecutionPlanMetricsSet::new(),
+            ..self.as_ref().clone()
+        }))
     }
 
     fn reset_state(self: Arc<Self>) -> DataFusionResult<Arc<dyn ExecutionPlan>> {
+        let extra_sorted_inputs = self
+            .extra_sorted_inputs
+            .iter()
+            .map(|child| Arc::clone(child).reset_state())
+            .collect::<DataFusionResult<Vec<_>>>()?;
         Ok(Arc::new(Self {
+            extra_sorted_inputs,
+            cached_filter_mask: Arc::new(tokio::sync::OnceCell::new()),
             metrics: ExecutionPlanMetricsSet::new(),
             ..self.as_ref().clone()
         }))
@@ -767,7 +872,13 @@ impl ExecutionPlan for OrderedIndexScanExec {
     }
 
     fn with_fetch(&self, fetch: Option<usize>) -> Option<Arc<dyn ExecutionPlan>> {
+        let extra_sorted_inputs = self
+            .extra_sorted_inputs
+            .iter()
+            .map(|child| child.with_fetch(fetch).unwrap_or_else(|| child.clone()))
+            .collect();
         Some(Arc::new(Self {
+            extra_sorted_inputs,
             fetch,
             ..self.clone()
         }))
@@ -1928,6 +2039,7 @@ mod tests {
             )),
             dataset: fixture(false, false, None).await,
             scope: RoaringBitmap::from_iter([0]),
+            filter_mask: None,
             loaded_fragments: RoaringBitmap::from_iter([0]),
             deleted,
             remaining: Some(1),
