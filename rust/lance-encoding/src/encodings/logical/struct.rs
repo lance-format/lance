@@ -905,13 +905,15 @@ mod tests {
     use std::{collections::HashMap, ops::Range, sync::Arc};
 
     use arrow_array::{
-        Array, ArrayRef, BooleanArray, FixedSizeListArray, Float64Array, Int32Array, Int64Array,
-        LargeListArray, ListArray, NullArray, RecordBatch, StringArray, StructArray,
+        Array, ArrayRef, BooleanArray, DictionaryArray, FixedSizeListArray, Float64Array,
+        Int32Array, Int64Array, LargeListArray, ListArray, NullArray, RecordBatch, StringArray,
+        StructArray,
         builder::{Int32Builder, ListBuilder},
         cast::AsArray,
     };
     use arrow_buffer::{BooleanBuffer, NullBuffer, OffsetBuffer, ScalarBuffer};
-    use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema};
+    use arrow_ord::ord::make_comparator;
+    use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SortOptions};
     use lance_core::{cache::LanceCache, datatypes::Schema};
 
     use super::StructuralStructDecoder;
@@ -1544,6 +1546,21 @@ mod tests {
                 })))
             }
             DataType::Null => arrow_array::new_null_array(&DataType::Null, rows),
+            DataType::Dictionary(_, value_type) => {
+                let values = list_estimate_array(
+                    &Field::new("values", value_type.as_ref().clone(), field.is_nullable()),
+                    5,
+                    false,
+                );
+                // Keep an unused entry and exercise null keys independently of
+                // null dictionary values, which the writer normalizes into keys.
+                let keys = Int32Array::from(
+                    (0..rows)
+                        .map(|i| (!field.is_nullable() || i % 7 != 0).then_some((i % 4) as i32))
+                        .collect::<Vec<_>>(),
+                );
+                arrow_cast::cast(&DictionaryArray::new(keys, values), field.data_type()).unwrap()
+            }
             data_type => arrow_cast::cast(
                 &StringArray::from_iter((0..rows).map(|i| {
                     (!field.is_nullable() || i % 7 != 0).then(|| {
@@ -1572,6 +1589,10 @@ mod tests {
         FixedSizeList {
             has_page_estimates: bool,
         },
+        RetainedDictionary {
+            has_continuations: bool,
+            drain_together: bool,
+        },
     }
 
     async fn check_nested_estimates(
@@ -1581,10 +1602,24 @@ mod tests {
         ranges: &[Range<u64>],
         case: NestedEstimateCase,
     ) {
-        let is_list = matches!(case, NestedEstimateCase::List { .. });
+        let is_retained_dictionary = matches!(case, NestedEstimateCase::RetainedDictionary { .. });
+        let drain_together = matches!(
+            case,
+            NestedEstimateCase::RetainedDictionary {
+                drain_together: true,
+                ..
+            }
+        );
+        let is_list = matches!(
+            case,
+            NestedEstimateCase::List { .. } | NestedEstimateCase::RetainedDictionary { .. }
+        );
         let has_continuations = matches!(
             case,
             NestedEstimateCase::List {
+                has_continuations: true,
+                ..
+            } | NestedEstimateCase::RetainedDictionary {
                 has_continuations: true,
                 ..
             }
@@ -1594,10 +1629,10 @@ mod tests {
             NestedEstimateCase::List {
                 has_dictionary: true,
                 ..
-            }
+            } | NestedEstimateCase::RetainedDictionary { .. }
         );
         let has_page_estimates = match case {
-            NestedEstimateCase::List { .. } => true,
+            NestedEstimateCase::List { .. } | NestedEstimateCase::RetainedDictionary { .. } => true,
             NestedEstimateCase::FixedSizeList { has_page_estimates } => has_page_estimates,
         };
         let field = field.with_metadata(HashMap::from([(
@@ -1684,17 +1719,42 @@ mod tests {
             if remaining == 0 {
                 break;
             }
-            let count = requested.min(remaining);
+            let count = if drain_together {
+                remaining
+            } else {
+                requested.min(remaining)
+            };
             assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
             let planned = decoder.plan_decoded_bytes(remaining).unwrap();
             assert_eq!(decoder.plan_decoded_bytes(remaining).unwrap(), planned);
             let direct = decoder.decoded_bytes(count).unwrap();
             assert_eq!(decoder.decoded_bytes(count).unwrap(), direct);
             let decoded = decoder.drain(count).unwrap().decode().unwrap();
-            assert_eq!(
-                RecordBatch::from(decoded.array.as_struct()),
-                expected.slice(start as usize, count as usize)
-            );
+            let expected_batch = expected.slice(start as usize, count as usize);
+            let decoded_batch = RecordBatch::from(decoded.array.as_struct());
+            if is_retained_dictionary {
+                // The writer moves null dictionary values into null keys.
+                // Compare logical values while requiring the retained schema.
+                assert_eq!(decoded_batch.schema(), expected_batch.schema());
+                assert_eq!(decoded_batch.num_rows(), expected_batch.num_rows());
+                let expected_array = StructArray::from(expected_batch);
+                let compare = make_comparator(
+                    &expected_array,
+                    decoded.array.as_ref(),
+                    SortOptions::default(),
+                )
+                .unwrap();
+                for row in 0..count as usize {
+                    assert_eq!(
+                        compare(row, row),
+                        std::cmp::Ordering::Equal,
+                        "row {}",
+                        start as usize + row
+                    );
+                }
+            } else {
+                assert_eq!(decoded_batch, expected_batch);
+            }
             let candidate = CANDIDATE_BATCH_SIZES
                 .iter()
                 .position(|&rows| u64::from(rows) >= count)
@@ -1952,6 +2012,413 @@ mod tests {
             NestedEstimateCase::List {
                 has_continuations: false,
                 has_dictionary: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::ordinary(false, false)]
+    #[case::nullable_parent(false, true)]
+    #[case::continuation(true, false)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary(
+        #[case] has_continuations: bool,
+        #[case] has_nullable_parent: bool,
+        #[values(
+            DataType::Int32,
+            DataType::Boolean,
+            DataType::Utf8,
+            DataType::LargeUtf8,
+            DataType::Binary,
+            DataType::LargeBinary
+        )]
+        value_type: DataType,
+        #[values(DataType::Int8, DataType::UInt64)] key_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let child = Arc::new(list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(key_type), Box::new(value_type)),
+            is_nullable,
+        ));
+        let field = list_estimate_field(
+            "lists",
+            if is_large {
+                DataType::LargeList(child)
+            } else {
+                DataType::List(child)
+            },
+            is_nullable,
+        );
+        let field = if has_nullable_parent {
+            Field::new(
+                "parent",
+                DataType::Struct(vec![field.with_nullable(false)].into()),
+                is_nullable,
+            )
+        } else {
+            field
+        };
+        let array = list_estimate_array(&field, 48, has_continuations);
+        let (array, ranges) = if has_continuations {
+            (array.slice(7, 1), vec![0..1])
+        } else {
+            (array, vec![0..2, 5..10, 14..20, 31..48])
+        };
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &ranges,
+            NestedEstimateCase::RetainedDictionary {
+                has_continuations,
+                drain_together: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary_small_buffers(
+        #[values(DataType::Boolean, DataType::Utf8, DataType::Int32)] value_type: DataType,
+        #[values(DataType::Int8, DataType::UInt64)] key_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(2, 3)] items: usize,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let child = Arc::new(list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(key_type), Box::new(value_type)),
+            true,
+        ));
+        let values = list_estimate_array(&child, items, false);
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                child,
+                OffsetBuffer::new(vec![0_i64, items as i64].into()),
+                values,
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                child,
+                OffsetBuffer::new(vec![0_i32, items as i32].into()),
+                values,
+                None,
+            ))
+        };
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), true),
+            array,
+            encoding,
+            &[0..1],
+            NestedEstimateCase::RetainedDictionary {
+                has_continuations: false,
+                drain_together: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::different([3, 5], usize::MAX, false)]
+    #[case::key_capacity([64, 64], usize::MAX, false)]
+    #[case::key_overflow([64, 65], usize::MAX, true)]
+    #[case::unused_entries([100, 100], 2, false)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary_cross_page(
+        #[case] dictionary_lengths: [usize; 2],
+        #[case] referenced: usize,
+        #[case] exceeds_capacity: bool,
+        #[values(DataType::Int32, DataType::Utf8)] value_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let child = Arc::new(list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type.clone())),
+            true,
+        ));
+        let field = Field::new(
+            "lists",
+            if is_large {
+                DataType::LargeList(child.clone())
+            } else {
+                DataType::List(child.clone())
+            },
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field]));
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        let mut expected = Vec::new();
+        for (page_index, length) in dictionary_lengths.into_iter().enumerate() {
+            let values = Int32Array::from(
+                (0..length)
+                    .map(|i| (page_index * 200 + i) as i32)
+                    .collect::<Vec<_>>(),
+            );
+            let values = arrow_cast::cast(&values, &value_type).unwrap();
+            let count = length.min(referenced);
+            let keys = Int32Array::from(
+                (0..count)
+                    .map(|i| Some(i as i32))
+                    .chain([None])
+                    .collect::<Vec<_>>(),
+            );
+            let items =
+                arrow_cast::cast(&DictionaryArray::new(keys, values), child.data_type()).unwrap();
+            // An empty row permits a partial drain before the cross-page drain.
+            let array: ArrayRef = if is_large {
+                Arc::new(LargeListArray::new(
+                    child.clone(),
+                    OffsetBuffer::new(vec![0_i64, 0, count as i64, count as i64 + 1].into()),
+                    items,
+                    None,
+                ))
+            } else {
+                Arc::new(ListArray::new(
+                    child.clone(),
+                    OffsetBuffer::new(vec![0_i32, 0, count as i32, count as i32 + 1].into()),
+                    items,
+                    None,
+                ))
+            };
+            let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+            let encoded = encode_batch(
+                &batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(encoding).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            for column in &encoded.page_table {
+                for page in column.page_infos.iter() {
+                    let has_dictionary = match &page.encoding {
+                        PageEncoding::Structural(page) => match page.layout.as_ref().unwrap() {
+                            metadata::page_layout::Layout::MiniBlockLayout(page) => {
+                                page.dictionary.is_some()
+                            }
+                            other => panic!("expected MiniBlock: {other:?}"),
+                        },
+                        PageEncoding::Planar(page) => {
+                            match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
+                                pb23::value_plane::Codec::Chunked(page) => {
+                                    page.dictionary.is_some()
+                                }
+                                other => panic!("expected Chunked: {other:?}"),
+                            }
+                        }
+                        other => panic!("unexpected page: {other:?}"),
+                    };
+                    assert!(has_dictionary);
+                }
+            }
+            load_struct_pages(&mut decoder, &encoded, &[0..3]).await;
+            expected.push(batch);
+        }
+        let first_bound = decoder.decoded_bytes(1).unwrap();
+        let first = decoder.drain(1).unwrap().decode().unwrap();
+        assert_eq!(
+            RecordBatch::from(first.array.as_struct()),
+            expected[0].slice(0, 1)
+        );
+        assert!(first_bound >= logical_buffer_bytes(&first.array.to_data()));
+        let planned = decoder.plan_decoded_bytes(5).unwrap();
+        assert_eq!(decoder.plan_decoded_bytes(5).unwrap(), planned);
+        let direct = decoder.decoded_bytes(5).unwrap();
+        let result = decoder.drain(5).unwrap().decode();
+        if exceeds_capacity {
+            let error = result
+                .err()
+                .expect("the combined dictionary must exceed Int8 capacity");
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("could not merge the dictionaries"),
+                "{error}"
+            );
+        } else {
+            let decoded = result.unwrap();
+            let batch = RecordBatch::from(decoded.array.as_struct());
+            assert_eq!(batch.schema(), schema);
+            assert_eq!(batch.slice(0, 2), expected[0].slice(1, 2));
+            assert_eq!(batch.slice(2, 3), expected[1]);
+            let actual = logical_buffer_bytes(&decoded.array.to_data());
+            assert!(direct >= actual, "planned {direct}, decoded {actual}");
+            assert!(planned[2] >= actual);
+            assert!(decoded.array.get_buffer_memory_size() as u64 <= 2 * direct + 64);
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::null_keys(&[0..1])]
+    #[case::empty_null_lists(&[1..3])]
+    #[case::all(&[0..4])]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary_null_selection(
+        #[case] ranges: &[Range<u64>],
+        #[values(DataType::Boolean, DataType::Utf8, DataType::Int32)] value_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let child = Arc::new(list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type)),
+            true,
+        ));
+        let values = list_estimate_array(&child, 32, false);
+        let nulls = Some(NullBuffer::from(vec![true, true, false, true]));
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                child,
+                OffsetBuffer::new(vec![0_i64, 1, 1, 1, 32].into()),
+                values,
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                child,
+                OffsetBuffer::new(vec![0_i32, 1, 1, 1, 32].into()),
+                values,
+                nulls,
+            ))
+        };
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), true),
+            array,
+            encoding,
+            ranges,
+            NestedEstimateCase::RetainedDictionary {
+                has_continuations: false,
+                drain_together: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary_all_null_page(
+        #[values(false, true)] is_large: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let child = Arc::new(list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+            true,
+        ));
+        let values = arrow_array::new_null_array(child.data_type(), 32);
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                child,
+                OffsetBuffer::new((0_i64..=32).collect::<Vec<_>>().into()),
+                values,
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                child,
+                OffsetBuffer::new((0_i32..=32).collect::<Vec<_>>().into()),
+                values,
+                None,
+            ))
+        };
+        let field = Field::new("lists", array.data_type().clone(), true);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(encoding).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        let error = decoder.plan_decoded_bytes(32).unwrap_err();
+        assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+        assert!(
+            error.to_string().contains("without a retained dictionary"),
+            "{error}"
+        );
+        let decoded = decoder.drain(32).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
+    }
+
+    #[rstest::rstest]
+    #[case::structs(false)]
+    #[case::lists(true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_retained_dictionary_nested_bitmaps(
+        #[case] has_list_layers: bool,
+        #[values(1, 4, 8)] depth: usize,
+        #[values(DataType::Boolean, DataType::Int32)] value_type: DataType,
+        #[values(false, true)] is_large: bool,
+        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
+        encoding: TestEncoding,
+    ) {
+        let mut child = list_estimate_field(
+            "items",
+            DataType::Dictionary(Box::new(DataType::Int8), Box::new(value_type)),
+            true,
+        );
+        let mut values = list_estimate_array(&child, 3, false);
+        for _ in 0..depth {
+            let nulls = Some(NullBuffer::from(vec![false, true, true]));
+            values = if has_list_layers {
+                Arc::new(ListArray::new(
+                    Arc::new(child),
+                    OffsetBuffer::new(vec![0_i32, 1, 2, 3].into()),
+                    values,
+                    nulls,
+                ))
+            } else {
+                Arc::new(StructArray::new(vec![child].into(), vec![values], nulls))
+            };
+            child = list_estimate_field("items", values.data_type().clone(), true);
+        }
+        let array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                Arc::new(child),
+                OffsetBuffer::new(vec![0_i64, 3].into()),
+                values,
+                None,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                Arc::new(child),
+                OffsetBuffer::new(vec![0_i32, 3].into()),
+                values,
+                None,
+            ))
+        };
+        check_nested_estimates(
+            list_estimate_field("lists", array.data_type().clone(), true),
+            array,
+            encoding,
+            &[0..1],
+            NestedEstimateCase::RetainedDictionary {
+                has_continuations: false,
+                drain_together: true,
             },
         )
         .await;
