@@ -120,10 +120,6 @@ impl AddOverlays {
             fragment,
             &offsets,
             committed_version,
-            // A fragment with no sequence, such as one migrated to stable row
-            // ids, gets one. Scans read missing lineage as version 1, so that
-            // keeps every uncovered row where it was, as the legacy path does.
-            1,
             &spilled,
         )
         // Fails only when the kept lineage is stored outside the manifest and

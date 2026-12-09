@@ -378,7 +378,6 @@ impl MergeInsertJob {
                             &mut metadata,
                             &updated_offsets,
                             current_version,
-                            dataset.manifest.version,
                             &spilled_lineage,
                         )?;
                     }
@@ -566,7 +565,6 @@ impl MergeInsertJob {
                             &mut updated_fragment,
                             &updated_offsets,
                             current_version,
-                            dataset.manifest.version,
                             &spilled_lineage,
                         )?;
                     }

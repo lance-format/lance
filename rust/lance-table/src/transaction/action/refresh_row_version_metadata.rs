@@ -123,8 +123,6 @@ impl RefreshRowVersionMetadata {
                         fragment,
                         &offsets,
                         new_version,
-                        // The version scans read for a row with no sequence.
-                        1,
                         &spilled,
                     )
                     // Fails only when the kept lineage is stored outside the
