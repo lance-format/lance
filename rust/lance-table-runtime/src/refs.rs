@@ -1792,7 +1792,12 @@ fn parse_ref_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
 
 impl TagContents {
     pub async fn from_path(path: &Path, object_store: &ObjectStore) -> Result<Self> {
-        from_path(path, object_store).await
+        let mut contents: Self = from_path(path, object_store).await?;
+        // Records written before the `main` alias was normalized on write can
+        // name the default branch "main". Cleanup compares this field with the
+        // dataset's branch, so a raw "main" would leave the version unprotected.
+        contents.branch = contents.branch.as_deref().and_then(standardize_branch);
+        Ok(contents)
     }
 }
 
@@ -2107,6 +2112,32 @@ mod tests {
     #[case::adapter_escaped_unicode("caf%25C3%25A9", "café")]
     fn test_listed_tag_name(#[case] stem: &str, #[case] expected: &str) {
         assert_eq!(tag_name_from_selector(stem).unwrap(), expected);
+    }
+
+    /// Clients before the `main` alias was normalized on write stored the
+    /// default branch as `"main"`. Cleanup only protects tags whose branch
+    /// matches the dataset's (`None` on the default branch), so such a tag must
+    /// read back on the default branch.
+    #[tokio::test]
+    async fn test_tag_stored_on_main_alias_reads_as_default_branch() {
+        let (store, base) = ObjectStore::from_uri("memory:///table").await.unwrap();
+        let root = BranchLocation {
+            path: base.clone(),
+            uri: "memory:///table".into(),
+            branch: None,
+        };
+        let refs = Refs::new(store.clone(), Arc::new(ConditionalPutCommitHandler), root);
+        store
+            .put(
+                &tag_path(&base, "release"),
+                br#"{"branch":"main","version":1,"manifestSize":12}"#,
+            )
+            .await
+            .unwrap();
+
+        let tags = refs.tags();
+        assert_eq!(tags.get("release").await.unwrap().branch, None);
+        assert_eq!(tags.list().await.unwrap()["release"].branch, None);
     }
 
     #[tokio::test]
