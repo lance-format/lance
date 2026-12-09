@@ -1029,6 +1029,18 @@ struct StagedCoverageRecord {
     fragments: Vec<u32>,
 }
 
+impl StagedCoverageRecord {
+    fn matches_segment(&self, segment: &IndexMetadata) -> bool {
+        self.uuid == segment.uuid
+            && self.fields == segment.fields
+            && self.covering_fields == segment.covering_fields
+            && self.index_version == segment.index_version
+            && (self.index_details == index_file_details(segment)
+                || self.index_details == segment.index_details.as_deref().map(hash_index_details))
+            && !self.files.is_empty()
+    }
+}
+
 /// Bind the evidence to the snapshot the worker actually read. Explicit V1
 /// checkouts may lack an ETag even when the underlying object has one.
 fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
@@ -1098,10 +1110,10 @@ fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<Strin
 async fn staged_index_file_identities(
     store: &lance_io::object_store::ObjectStore,
     directory: &object_store::path::Path,
-    segment: &IndexMetadata,
+    index_files: &[lance_table::format::IndexFile],
 ) -> Result<Vec<StagedIndexFile>> {
-    let mut files = Vec::new();
-    for file in segment.files.iter().flatten() {
+    let mut files = Vec::with_capacity(index_files.len());
+    for file in index_files {
         if file.path == STAGED_COVERAGE_FILE {
             continue;
         }
@@ -1178,7 +1190,12 @@ pub(super) async fn record_built_coverage(
     let directory = dataset
         .indice_files_dir(segment)?
         .join(segment.uuid.to_string());
-    let files = staged_index_file_identities(&store, &directory, segment).await?;
+    let files = staged_index_file_identities(
+        &store,
+        &directory,
+        segment.files.as_deref().unwrap_or_default(),
+    )
+    .await?;
     if files.is_empty() {
         return Ok(());
     }
@@ -1249,6 +1266,53 @@ async fn read_staged_coverage_record(
     Ok(Some((record, None)))
 }
 
+/// Verify the actual staging directory on both sides of a copy into a fresh UUID.
+/// A missing receipt or a store without comparable object identities can still
+/// finalize legacy files, but cannot transfer a covering population to the copy.
+pub(super) async fn verify_staged_fts_copy<T>(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    copy: impl Future<Output = Result<T>>,
+) -> Result<(T, bool)> {
+    let Some((record, _)) = read_staged_coverage_record(dataset, segment).await? else {
+        return Ok((copy.await?, false));
+    };
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    if !record.matches_segment(segment) {
+        return Err(Error::invalid_input(format!(
+            "Invalid staged FTS build receipt in {directory}"
+        )));
+    }
+    let verify = || async {
+        let mut files =
+            lance_table::format::list_index_files_with_sizes(&store, &directory).await?;
+        files.retain(|file| is_staged_path(&file.path));
+        let actual = staged_index_file_identities(&store, &directory, &files).await?;
+        if actual.len() != record.files.len()
+            || record
+                .files
+                .iter()
+                .zip(&actual)
+                .any(|(expected, found)| expected.conflicts_with(found))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
+            )));
+        }
+        Ok(record.files.iter().zip(&actual).all(|(expected, found)| {
+            expected.etag().zip(found.etag()).is_some()
+                || expected.version().zip(found.version()).is_some()
+        }))
+    };
+    let verified_before = verify().await?;
+    let output = copy.await?;
+    let verified_after = verify().await?;
+    Ok((output, verified_before && verified_after))
+}
+
 enum CoverageComparison {
     Rebased,
     Endpoints { overlay_watermark: Option<u64> },
@@ -1264,15 +1328,7 @@ async fn check_staged_coverage_record(
     comparison: CoverageComparison,
 ) -> Result<RoaringBitmap> {
     let empty = RoaringBitmap::new();
-    if segment.uuid != record.uuid
-        || record.fields != segment.fields
-        || record.covering_fields != segment.covering_fields
-        || record.index_version != segment.index_version
-        || (record.index_details != index_file_details(segment)
-            && record.index_details != segment.index_details.as_deref().map(hash_index_details))
-        || record.snapshot_version > dataset.manifest.version
-        || record.files.is_empty()
-    {
+    if !record.matches_segment(segment) || record.snapshot_version > dataset.manifest.version {
         return Ok(empty);
     }
     let store = dataset.object_store_for_index(segment).await?;
@@ -1312,7 +1368,12 @@ async fn check_staged_coverage_record(
     if built.manifest_location().path.as_ref() != record.snapshot_path {
         return Ok(empty);
     }
-    let actual_files = staged_index_file_identities(&store, &directory, segment).await?;
+    let actual_files = staged_index_file_identities(
+        &store,
+        &directory,
+        segment.files.as_deref().unwrap_or_default(),
+    )
+    .await?;
     if record.files != actual_files {
         if segment_has_inverted_details(segment)
             && record.files.iter().all(|file| !is_staged_path(&file.path))

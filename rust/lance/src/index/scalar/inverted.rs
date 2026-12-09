@@ -1167,7 +1167,7 @@ impl Dataset {
                 let destination =
                     bind_document_columns(self, destination, &source.covering_fields).await?;
                 intermediates.push(uuid);
-                let files = finalize_staged_index_to(
+                let copy = finalize_staged_index_to(
                     self.table_state.object_store.as_ref(),
                     Arc::new(source_store),
                     Arc::new(destination),
@@ -1177,12 +1177,14 @@ impl Dataset {
                         FinalizeOptions::copy_only()
                     },
                     progress.clone(),
-                )
-                .await?;
+                );
+                let (files, verified) =
+                    crate::index::provenance::verify_staged_fts_copy(self, &source, copy).await?;
                 // The covering population is bound to the UUID that built it.
                 // Verify it under the source UUID before rebinding a byte-for-byte
                 // copy. A stale or missing source proof must still force a rescan.
-                let carry_population = !source.covering_fields.is_empty()
+                let carry_population = verified
+                    && !source.covering_fields.is_empty()
                     && !crate::index::fts_covering::needs_rescan(self, &source);
                 let mut copied = IndexMetadata {
                     uuid,
@@ -2229,13 +2231,15 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::promote(vec![vec![0, 1]], false)]
-    #[case::merge(vec![vec![0], vec![1]], false)]
-    #[case::stable_id_deletion(vec![vec![0, 1]], true)]
+    #[case::promote(vec![vec![0, 1]], false, false)]
+    #[case::merge(vec![vec![0], vec![1]], false, false)]
+    #[case::stable_id_deletion(vec![vec![0, 1]], true, false)]
+    #[case::unreceipted_build(vec![vec![0, 1]], false, true)]
     #[tokio::test]
     async fn staged_fts_copy_preserves_only_current_covering_population(
         #[case] groups: Vec<Vec<u32>>,
         #[case] delete_after_build: bool,
+        #[case] explicit_uuid: bool,
     ) {
         use lance_core::utils::tempfile::TempDir;
         use lance_index::IndexType;
@@ -2270,20 +2274,19 @@ mod tests {
             .with_covering_columns(vec!["id".into()]);
         let mut sources = Vec::new();
         for fragments in groups {
-            sources.push(
-                dataset
-                    .create_index_builder(&["text"], IndexType::Inverted, &params)
-                    .name("text_idx".into())
-                    .fragments(fragments)
-                    .execute_uncommitted()
-                    .await
-                    .unwrap(),
-            );
+            let mut builder = dataset
+                .create_index_builder(&["text"], IndexType::Inverted, &params)
+                .name("text_idx".into())
+                .fragments(fragments);
+            if explicit_uuid {
+                builder = builder.index_uuid(Uuid::new_v4());
+            }
+            sources.push(builder.execute_uncommitted().await.unwrap());
         }
         if delete_after_build {
             // The fragment still exists, but its stable-ID deletion vector changed.
             dataset.delete("id = 20").await.unwrap();
-        } else if input_count == 1 {
+        } else if input_count == 1 && !explicit_uuid {
             // Promotion only copies files and publishes metadata.
             std::fs::rename(dir.std_path().join("data"), dir.std_path().join("offline")).unwrap();
         }
@@ -2304,7 +2307,13 @@ mod tests {
         };
         assert_eq!(
             completed("tokenize_docs"),
-            if delete_after_build { 3 } else { 0 }
+            if delete_after_build {
+                3
+            } else if explicit_uuid {
+                4
+            } else {
+                0
+            }
         );
         assert_eq!(completed("merge_fts_partitions") > 0, input_count > 1);
         let store = LanceIndexStore::from_dataset_for_existing(&coordinator, &merged)
