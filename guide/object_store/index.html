@@ -307,6 +307,18 @@ forwarded to Lance as the <code>scheduler_error_mode</code> storage option.</p>
 </span></code></pre></div>
 <h3 id="local-tag-coordination">Local tag coordination<a class="headerlink" href="#local-tag-coordination" title="Permanent link">&para;</a></h3>
 <p>Local tag writers that use an external lock can set <code>local_tag_external_coordination</code> to <code>"true"</code> to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See <a href="../tags_and_branches/">Tags and branches</a>.</p>
+<h3 id="concurrent-local-dataset-creation">Concurrent local dataset creation<a class="headerlink" href="#concurrent-local-dataset-creation" title="Permanent link">&para;</a></h3>
+<p>On a supported native filesystem, Lance coordinates the first manifest of a
+new dataset across both manifest naming schemes. The first writer to publish
+wins. If two callers submit the same staged transaction, the second caller can
+recover the committed version by reading it back.</p>
+<p>Deep clones on these filesystems also hold the publication lock while copying
+data and managed blobs whose destination names are reused. A competing writer
+can proceed after the clone publishes or releases the lock.</p>
+<p>This guarantee requires each writer to use the native initial-commit protocol
+through a supported local mount. Older writers, custom commit handlers, and
+remote or unverified mounts may use per-manifest-path publication. For those
+configurations, coordinate initial creation outside Lance.</p>
 <h3 id="local-filesystem-durability">Local filesystem durability<a class="headerlink" href="#local-filesystem-durability" title="Permanent link">&para;</a></h3>
 <p>Set <code>local_fsync</code> to <code>"true"</code> for local datasets when writes must be durable
 before they return:</p>
@@ -1445,6 +1457,7 @@ option or set it to <code>true</code>.</p>
       <div class="ld-toc__label">On this page</div>
       <a class="ld-toc__h2" href="#general-configuration">General Configuration</a>
       <a class="ld-toc__h3" href="#local-tag-coordination">Local tag coordination</a>
+      <a class="ld-toc__h3" href="#concurrent-local-dataset-creation">Concurrent local dataset creation</a>
       <a class="ld-toc__h3" href="#local-filesystem-durability">Local filesystem durability</a>
       <a class="ld-toc__h3" href="#bulk-copy-strategy">Bulk copy strategy</a>
       <a class="ld-toc__h2" href="#per-base-configuration">Per-Base Configuration</a>
