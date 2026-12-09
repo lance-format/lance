@@ -422,6 +422,15 @@ async fn test_proven_fts_keeps_legacy_publication_without_transfer(
         .await
         .unwrap();
     assert_eq!(expected, actual);
+    let files = list_index_files_with_sizes(&build.table_state.object_store, &directory)
+        .await
+        .unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .any(|file| { lance_index::scalar::inverted::builder::is_staged_path(&file.path) }),
+        !unsupported_claim
+    );
     build
         .commit_existing_index_segments("text_idx", "text", vec![segment])
         .await

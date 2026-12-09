@@ -209,7 +209,9 @@ pub(super) async fn finalize_in_place(
                 "FTS finalization is already in progress for {index_dir}. Retry publication, or use a fresh UUID if the previous finalizer stopped"
             )));
         }
-        Err(object_store::Error::NotSupported { .. }) => {
+        Err(
+            object_store::Error::NotSupported { .. } | object_store::Error::NotImplemented { .. },
+        ) => {
             return finalize_with_receipt(
                 object_store,
                 index_dir,
@@ -302,7 +304,9 @@ async fn finalize_with_receipt(
         progress,
     )
     .await?;
-    if let Some(receipt) = receipt {
+    if let Some(receipt) = receipt
+        && may_rebind
+    {
         let remaining_staged = list_index_files(object_store, index_dir)
             .await?
             .into_iter()
@@ -312,7 +316,6 @@ async fn finalize_with_receipt(
             .verify(object_store, index_dir, &remaining_staged)
             .await?
             || !verified
-            || !may_rebind
             || !receipt.rebind(object_store, index_dir, &files).await?
         {
             return Ok(files);
