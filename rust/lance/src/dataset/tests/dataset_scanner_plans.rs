@@ -618,7 +618,7 @@ async fn test_null_check_with_late_materialized_column() {
         let plan = scan.explain_plan(true).await.unwrap();
         assert!(
             plan.contains("projection=[id, los.item.idx]")
-                && plan.contains("projection=[los], source=stream(_rowid)"),
+                && plan.contains("projection=[los.item.data], source=stream(_rowid)"),
             "{filter}:\n{plan}"
         );
         let batch = scan.try_into_batch().await.unwrap();
