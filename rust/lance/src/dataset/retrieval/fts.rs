@@ -32,8 +32,8 @@ use crate::io::exec::fts::{
     matches::PreparedMatch,
     segments::{
         cutoff_may_be_tied, cutoff_tie_unresolved, filter_segments_for_prefilter,
-        fts_segments_are_address_domain, open_fts_segments, search_prepared_segments,
-        widen_limit_for_tie_rerank,
+        fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
+        search_prepared_segments, translate_legacy_row_ids, widen_limit_for_tie_rerank,
     },
 };
 use crate::{Dataset, Error, Result};
@@ -486,8 +486,8 @@ pub async fn search_prepared_fts_segments(
     }
 
     let requested_limit = params.limit;
-    let translating = stable_row_ids && target.address_domain;
-    params.limit = widen_limit_for_tie_rerank(requested_limit, translating);
+    let completing_ties = fts_completes_cutoff_ties(dataset);
+    params.limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
     let prefilter = Arc::new(prefilter);
 
     let search = |search_params: FtsSearchParams| {
@@ -510,14 +510,30 @@ pub async fn search_prepared_fts_segments(
         let mut scores: Vec<f32> = documents.iter().map(|doc| doc.score.0).collect();
         scores.sort_unstable_by(|left, right| right.total_cmp(left));
         if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
-            // Rows beyond the widened cap may tie and rank earlier after
-            // address-to-row-ID translation; rerun without a cap to complete
-            // the tie group exactly.
+            // Rows beyond the widened cap may tie and rank earlier in physical
+            // `_rowaddr` order; rerun without a cap to complete the tie group
+            // identically to `MatchQueryExec`.
             documents = search(params.with_limit(None)).await?;
         }
     }
 
-    if translating && !documents.is_empty() {
+    if !target.address_domain {
+        // Legacy row-ID segments translate hits into `_rowaddr` before cutoff
+        // tie-breaking so selection order matches `MatchQueryExec`.
+        translate_legacy_row_ids(dataset, &mut documents).await?;
+    }
+
+    documents.retain(|doc| !doc.score.0.is_nan());
+    if completing_ties {
+        // Match `scored_documents_batch`: settle cutoff ties in physical
+        // `_rowaddr` order before translating surviving rows to logical row IDs.
+        documents.sort_unstable_by(compare_scored_docs);
+        if let Some(limit) = requested_limit {
+            documents.truncate(limit);
+        }
+    }
+
+    if stable_row_ids && !documents.is_empty() {
         let fragment_ids: HashSet<u32> = documents
             .iter()
             .map(|doc| RowAddress::from(doc.row_id).fragment_id())
@@ -533,11 +549,6 @@ pub async fn search_prepared_fts_segments(
         });
     }
 
-    documents.retain(|doc| !doc.score.0.is_nan());
-    documents.sort_unstable_by(compare_scored_docs);
-    if let Some(limit) = requested_limit {
-        documents.truncate(limit);
-    }
     Ok(fts_candidates(target.granularity, documents))
 }
 

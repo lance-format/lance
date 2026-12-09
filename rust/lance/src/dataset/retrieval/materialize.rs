@@ -90,11 +90,12 @@ pub async fn take_physical(
     options: TakeOptions,
     io_stats: Option<Arc<dyn IoStatsRecorder>>,
 ) -> Result<Option<RecordBatch>> {
-    dataset
+    let batch = dataset
         .table_view()
         .to_table()
         .take_physical_with_io_stats(selection, projection, with_row_offset, options, io_stats)
-        .await
+        .await?;
+    Ok(batch.filter(|batch| batch.num_rows() > 0))
 }
 
 pub(super) fn row_id_array(batch: &RecordBatch) -> Result<&UInt64Array> {

@@ -92,6 +92,13 @@ pub async fn evaluate_scoped_exact_scalar_filter(
         Err(reason) => return Ok(ExactScalarEval::RequiresResidual { reason }),
     };
 
+    if scope.is_empty() {
+        return Ok(ExactScalarEval::Exact {
+            mask: Arc::new(RowAddrMask::allow_nothing()),
+            domain: MaskDomain::RowAddress,
+        });
+    }
+
     let loader =
         ScopedScalarIndexLoader::for_expr(&index_expr, dataset, scope_fragments, segment_uuids);
     let result = index_expr

@@ -399,7 +399,9 @@ fn maybe_prepare_segment_membership(
 /// The search enforces segment ownership via `prefilter`, short-circuits before
 /// loading partitions when the intersected prefilter selects nothing, and
 /// applies Lance's adaptive probe policy unless `preselected_partitions` is
-/// supplied.
+/// supplied. When `preselected_partitions` is `Some`, it must provide one
+/// `(partition_ids, centroid_distances)` pair per query (`len() == query_count`)
+/// so batch queries never reuse another query's centroid distances.
 ///
 /// Distance bounds in `query` must be expressed in the segment's native index
 /// units (`ResolvedVectorTarget::distance_scale`). Set `query.k` to the desired
@@ -411,7 +413,7 @@ pub async fn search_vector_segment(
     query: &Query,
     is_batch: bool,
     query_count: usize,
-    preselected_partitions: Option<(&[u32], &[f32])>,
+    preselected_partitions: Option<&[(&[u32], &[f32])]>,
     prefilter: &VectorPreFilter,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<VectorCandidates> {
@@ -427,18 +429,34 @@ pub async fn search_vector_segment(
     let (scale, _) = resolve_distance_scales(metric, std::slice::from_ref(segment));
     let score_domain = ScoreDomain::IndexScaledDistance { metric, scale };
 
-    if let Some((partitions, distances)) = preselected_partitions
-        && (partitions.len() != distances.len()
-            || partitions
-                .iter()
-                .any(|&part| part as usize >= index.total_partitions()))
-    {
-        return Err(Error::invalid_input(format!(
-            "invalid preselected partitions for segment {}",
-            segment.metadata.uuid
-        )));
+    if let Some(selections) = preselected_partitions {
+        if selections.len() != query_count {
+            return Err(Error::invalid_input(format!(
+                "preselected partitions count ({}) must match query_count ({query_count}) for segment {}",
+                selections.len(),
+                segment.metadata.uuid
+            )));
+        }
+        for (partitions, distances) in selections {
+            if partitions.len() != distances.len()
+                || partitions
+                    .iter()
+                    .any(|&part| part as usize >= index.total_partitions())
+            {
+                return Err(Error::invalid_input(format!(
+                    "invalid preselected partitions for segment {}",
+                    segment.metadata.uuid
+                )));
+            }
+        }
     }
-    if k == 0 || preselected_partitions.is_some_and(|(partitions, _)| partitions.is_empty()) {
+    if k == 0
+        || preselected_partitions.is_some_and(|selections| {
+            selections
+                .iter()
+                .all(|(partitions, _)| partitions.is_empty())
+        })
+    {
         return Ok(VectorCandidates::empty(is_batch, score_domain));
     }
 
@@ -464,12 +482,15 @@ pub async fn search_vector_segment(
             let mut single = normalized.clone();
             single.key = normalized.key.slice(query_index * dim, dim);
             let (partitions, distances, initial, maximum) = match preselected_partitions {
-                Some((partitions, distances)) => (
-                    UInt32Array::from(partitions.to_vec()),
-                    Float32Array::from(distances.to_vec()),
-                    partitions.len(),
-                    partitions.len(),
-                ),
+                Some(selections) => {
+                    let (partitions, distances) = selections[query_index];
+                    (
+                        UInt32Array::from(partitions.to_vec()),
+                        Float32Array::from(distances.to_vec()),
+                        partitions.len(),
+                        partitions.len(),
+                    )
+                }
                 None => {
                     let (partitions, distances) =
                         find_partitions_on_cpu(index.clone(), single.clone()).await?;
@@ -544,12 +565,15 @@ pub async fn search_vector_segment(
             single.key = query.key.slice(idx * dim, dim);
             single = normalize_query_for_index(index.as_ref(), single)?;
             let (partitions, distances, initial, maximum) = match preselected_partitions {
-                Some((partitions, distances)) => (
-                    Arc::new(UInt32Array::from(partitions.to_vec())),
-                    Arc::new(Float32Array::from(distances.to_vec())),
-                    partitions.len(),
-                    partitions.len(),
-                ),
+                Some(selections) => {
+                    let (partitions, distances) = selections[idx];
+                    (
+                        Arc::new(UInt32Array::from(partitions.to_vec())),
+                        Arc::new(Float32Array::from(distances.to_vec())),
+                        partitions.len(),
+                        partitions.len(),
+                    )
+                }
                 None => {
                     let (partitions, distances) =
                         find_partitions_on_cpu(index.clone(), single.clone()).await?;

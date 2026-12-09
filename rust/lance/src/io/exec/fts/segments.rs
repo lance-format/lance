@@ -148,7 +148,7 @@ fn warn_legacy_row_id_segments(segment: &IndexMetadata) {
 /// A row id with no live address was deleted after the segment was written;
 /// its hit is dropped, as the prefilter would have dropped it had the index
 /// known about the deletion.
-pub(super) async fn translate_legacy_row_ids(
+pub async fn translate_legacy_row_ids(
     dataset: &Dataset,
     documents: &mut Vec<ScoredDoc>,
 ) -> Result<()> {
@@ -428,7 +428,7 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
 /// by [`FTS_TIE_RERANK_BUDGET`] candidates for a case that predates this
 /// domain move, so it belongs in its own change rather than being smuggled in
 /// here.
-pub(super) fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
+pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
     dataset.manifest.uses_stable_row_ids()
 }
 
