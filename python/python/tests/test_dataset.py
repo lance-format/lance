@@ -47,6 +47,7 @@ from lance.dataset import LANCE_COMMIT_MESSAGE_KEY
 from lance.debug import format_fragment
 from lance.file import LanceFileWriter, stable_version
 from lance.indices import IndexConfig
+from lance.progress import NoopFragmentWriteProgress
 from lance.schema import LanceSchema
 from lance.util import sanitize_ts, validate_vector_index
 
@@ -1364,10 +1365,25 @@ def test_migrate_to_non_reusable_field_ids(tmp_path: Path, migrate: bool):
 
 
 @pytest.mark.parametrize("enable", [False, True])
-def test_write_dataset_enable_non_reusable_field_ids(tmp_path: Path, enable: bool):
+@pytest.mark.parametrize(
+    "mode,n_jobs",
+    [
+        pytest.param("create", None, id="serial_create"),
+        pytest.param("overwrite", 2, id="parallel_overwrite_create"),
+    ],
+)
+def test_write_dataset_enable_non_reusable_field_ids(
+    tmp_path: Path, enable: bool, mode: str, n_jobs: int | None
+):
     ds = lance.write_dataset(
-        pa.table({"a": [1, 2, 3]}), tmp_path, enable_non_reusable_field_ids=enable
+        pa.table({"a": [1, 2, 3]}),
+        tmp_path,
+        mode=mode,
+        n_jobs=n_jobs,
+        enable_non_reusable_field_ids=enable,
     )
+    if n_jobs == 2:
+        assert len(ds.get_fragments()) > 1
     ds.add_columns({"b": "a * 10"})
     ds.drop_columns(["b"])
     ds.add_columns({"c": "a * 7"})
@@ -13775,6 +13791,398 @@ def test_all_files(tmp_path):
     }
     assert any(path.startswith("data/") and size > 0 for path, size in files.items())
     assert any(path.endswith(".manifest") and size > 0 for path, size in files.items())
+
+
+# --- write_dataset(n_jobs=...) parallel in-memory writes (issue #1980) ---
+
+
+def _n_jobs_table(num_rows: int = 1000) -> pa.Table:
+    return pa.table(
+        {
+            "id": pa.array(range(num_rows), pa.int64()),
+            "val": pa.array([float(i) for i in range(num_rows)], pa.float32()),
+        }
+    )
+
+
+@pytest.mark.parametrize("n_jobs", [None, 1])
+@pytest.mark.parametrize(
+    "mode, previous_version",
+    [
+        pytest.param("create", None, id="create"),
+        pytest.param("overwrite", None, id="overwrite"),
+        pytest.param("overwrite", "0.1", id="overwrite_legacy"),
+        pytest.param("overwrite", "2.0", id="overwrite_v2_0"),
+        pytest.param("append", None, id="append"),
+    ],
+)
+def test_write_dataset_n_jobs_sequential_all_modes(
+    tmp_path: Path, n_jobs, mode, previous_version
+):
+    previous = _n_jobs_table(2)
+    table = _n_jobs_table(10).slice(2)
+    uri = tmp_path / "ds"
+    if mode != "create":
+        lance.write_dataset(previous, uri, data_storage_version=previous_version)
+
+    lance.write_dataset(table, uri, mode=mode, n_jobs=n_jobs)
+
+    ds = lance.dataset(uri)
+    expected = pa.concat_tables([previous, table]) if mode == "append" else table
+    assert ds.version == (1 if mode == "create" else 2)
+    assert ds.to_table() == expected
+    if previous_version is not None:
+        assert ds.data_storage_version == previous_version
+
+
+@pytest.mark.parametrize("n_jobs", [2, 4])
+@pytest.mark.parametrize(
+    "previous_version", [None, "0.1", "2.0"], ids=["new", "legacy", "v2_0"]
+)
+def test_write_dataset_n_jobs_parallel_correctness(
+    tmp_path: Path, n_jobs, previous_version
+):
+    table = _n_jobs_table(23)
+    uri = tmp_path / "ds"
+    existing = previous_version is not None
+    if existing:
+        lance.write_dataset(
+            pa.table({"old": [0]}), uri, data_storage_version=previous_version
+        )
+
+    lance.write_dataset(
+        table, uri, mode="overwrite", n_jobs=n_jobs, data_storage_version="2.1"
+    )
+
+    ds = lance.dataset(uri)
+    assert ds.version == (2 if existing else 1)
+    assert ds.to_table() == table
+    assert ds.data_storage_version == "2.1"
+    assert ds.read_transaction(ds.version).read_version == (1 if existing else 0)
+
+
+@pytest.mark.parametrize("data_storage_version", ["2.1", "stable"])
+def test_write_dataset_n_jobs_dictionary_chunks(tmp_path: Path, data_storage_version):
+    first_value = "first"
+    values = [f"value-{i}" for i in range(128)]
+    first = pa.DictionaryArray.from_arrays(
+        pa.array([0], type=pa.int8()), pa.array([first_value])
+    )
+    second = pa.DictionaryArray.from_arrays(
+        pa.array([*range(128), None], type=pa.int8()), pa.array(values)
+    )
+    table = pa.table({"label": pa.chunked_array([first, second])})
+    uri = tmp_path / "ds"
+
+    lance.write_dataset(
+        table,
+        uri,
+        mode="overwrite",
+        n_jobs=2,
+        data_storage_version=data_storage_version,
+    )
+
+    ds = lance.dataset(uri)
+    expected_version = (
+        stable_version() if data_storage_version == "stable" else data_storage_version
+    )
+    assert ds.data_storage_version == expected_version
+    assert ds.schema == table.schema
+    assert ds.to_table()["label"].to_pylist() == [first_value, *values, None]
+
+
+@pytest.mark.parametrize("mode", ["create", "append"])
+@pytest.mark.parametrize("n_jobs", [2, 4])
+def test_write_dataset_n_jobs_unsupported_mode_rejected(tmp_path: Path, n_jobs, mode):
+    # Parallel writes currently support only mode="overwrite"; create/append
+    # must raise clearly rather than silently degrade their semantics.
+    table = _n_jobs_table(10)
+    with pytest.raises(ValueError, match="only supports mode='overwrite'"):
+        lance.write_dataset(table, str(tmp_path / "ds"), mode=mode, n_jobs=n_jobs)
+
+
+def test_write_dataset_n_jobs_produces_multiple_fragments(tmp_path: Path):
+    table = _n_jobs_table(1000)
+    uri = str(tmp_path / "ds")
+
+    lance.write_dataset(table, uri, mode="overwrite", n_jobs=4)
+
+    ds = lance.dataset(uri)
+    # Parallel writes fan out into several fragments. The exact count is not a
+    # public guarantee, so only assert that more than one fragment was produced.
+    assert len(ds.get_fragments()) > 1
+    assert ds.count_rows() == 1000
+
+
+def test_write_dataset_n_jobs_one_matches_sequential(tmp_path: Path):
+    table = _n_jobs_table(1000)
+    seq_uri = str(tmp_path / "seq")
+    one_uri = str(tmp_path / "one")
+
+    lance.write_dataset(table, seq_uri, mode="create")
+    lance.write_dataset(table, one_uri, mode="create", n_jobs=1)
+
+    seq = lance.dataset(seq_uri)
+    one = lance.dataset(one_uri)
+    # n_jobs=1 must be identical to the sequential path, including fragment layout.
+    assert len(one.get_fragments()) == len(seq.get_fragments())
+    assert one.to_table().to_pydict() == seq.to_table().to_pydict()
+
+
+@pytest.mark.parametrize("bad", [0, -1, -5])
+def test_write_dataset_n_jobs_invalid_value(tmp_path: Path, bad):
+    table = _n_jobs_table(10)
+    with pytest.raises(ValueError, match="n_jobs must be >= 1"):
+        lance.write_dataset(table, str(tmp_path / "ds"), n_jobs=bad)
+
+
+@pytest.mark.parametrize("bad", [2.5, "2", True, False])
+def test_write_dataset_n_jobs_invalid_type(tmp_path: Path, bad):
+    table = _n_jobs_table(10)
+    with pytest.raises(TypeError, match="n_jobs must be an int or None"):
+        lance.write_dataset(table, str(tmp_path / "ds"), n_jobs=bad)
+
+
+def test_write_dataset_n_jobs_oversized_workers(tmp_path: Path):
+    table = _n_jobs_table(3)
+    uri = str(tmp_path / "ds")
+
+    # More workers requested than rows: must succeed and cap effective workers
+    # at the number of non-empty partitions (no empty fragments).
+    lance.write_dataset(table, uri, mode="overwrite", n_jobs=100)
+
+    ds = lance.dataset(uri)
+    assert ds.count_rows() == 3
+    assert 1 <= len(ds.get_fragments()) <= 3
+    assert ds.to_table().sort_by("id").to_pydict() == table.sort_by("id").to_pydict()
+
+
+@pytest.mark.parametrize("num_rows", [0, 1], ids=["empty", "single_row"])
+def test_write_dataset_n_jobs_small_table(tmp_path: Path, num_rows):
+    table = _n_jobs_table(num_rows)
+    uri = tmp_path / "ds"
+
+    lance.write_dataset(table, uri, mode="overwrite", n_jobs=4)
+
+    ds = lance.dataset(uri)
+    assert ds.version == 1
+    assert ds.to_table() == table
+
+
+def test_write_dataset_n_jobs_null_values(tmp_path: Path):
+    num_rows = 100
+    table = pa.table(
+        {
+            "id": pa.array(range(num_rows), pa.int64()),
+            "maybe": pa.array([None] * num_rows, pa.int64()),
+        }
+    )
+    uri = str(tmp_path / "ds")
+
+    lance.write_dataset(table, uri, mode="overwrite", n_jobs=4)
+
+    ds = lance.dataset(uri)
+    assert ds.count_rows() == num_rows
+    assert ds.to_table().column("maybe").null_count == num_rows
+
+
+@pytest.mark.parametrize("converter", [pa.Table.to_reader, pa.Table.to_pandas])
+def test_write_dataset_n_jobs_unsupported_input_type(tmp_path: Path, converter):
+    with pytest.raises(TypeError, match="only supported for in-memory pyarrow.Table"):
+        lance.write_dataset(converter(_n_jobs_table(10)), tmp_path / "ds", n_jobs=2)
+
+
+def test_write_dataset_n_jobs_unsupported_option(tmp_path: Path):
+    table = _n_jobs_table(10)
+    with pytest.raises(ValueError, match="cannot be combined with"):
+        lance.write_dataset(
+            table,
+            str(tmp_path / "ds"),
+            mode="overwrite",
+            n_jobs=2,
+            commit_message="hello",
+        )
+
+
+def test_write_dataset_n_jobs_schema_not_silently_ignored(tmp_path: Path):
+    table = _n_jobs_table(10)
+    # The parallel path uses table.schema directly, so an explicit schema= must
+    # be rejected rather than silently ignored.
+    other_schema = pa.schema(
+        [pa.field("id", pa.int64()), pa.field("val", pa.float64())]
+    )
+    with pytest.raises(ValueError, match="cannot be combined with.*schema"):
+        lance.write_dataset(
+            table,
+            str(tmp_path / "ds"),
+            mode="overwrite",
+            n_jobs=2,
+            schema=other_schema,
+        )
+
+
+@pytest.fixture
+def set_write_progress(monkeypatch):
+    """Install a progress callback at the native write boundary."""
+    dataset_module = importlib.import_module("lance.dataset")
+    write_dataset = dataset_module._write_dataset
+
+    def install(progress):
+        def write_with_progress(reader, uri, params, **kwargs):
+            return write_dataset(
+                reader, uri, {**params, "progress": progress}, **kwargs
+            )
+
+        monkeypatch.setattr(dataset_module, "_write_dataset", write_with_progress)
+
+    return install
+
+
+@pytest.mark.parametrize("old_version", ["0.1", "2.0"], ids=["legacy", "v2_0"])
+@pytest.mark.parametrize(
+    "num_rows, inherit",
+    [
+        pytest.param(2, False, id="explicit"),
+        pytest.param(2, True, id="inherited"),
+        pytest.param(0, False, id="empty"),
+        pytest.param(1, True, id="single_row"),
+    ],
+)
+def test_write_dataset_n_jobs_rejects_old_format(
+    tmp_path: Path, set_write_progress, old_version, num_rows, inherit
+):
+    uri = tmp_path / "ds"
+    previous = pa.table({"id": [99]})
+    if inherit:
+        lance.write_dataset(previous, uri, data_storage_version=old_version)
+    files_before = {path for path in uri.rglob("*") if path.is_file()}
+
+    class UnexpectedProgress(NoopFragmentWriteProgress):
+        def begin(self, fragment, **kwargs):
+            raise AssertionError("format rejection must precede fragment writing")
+
+    set_write_progress(UnexpectedProgress())
+    expected_version = re.escape(old_version)
+    message = rf"require data storage version 2\.1 or later, got {expected_version}"
+    with pytest.raises(OSError, match=message):
+        lance.write_dataset(
+            _n_jobs_table(num_rows),
+            uri,
+            mode="overwrite",
+            n_jobs=2,
+            data_storage_version=None if inherit else old_version,
+        )
+
+    assert {path for path in uri.rglob("*") if path.is_file()} == files_before
+    if inherit:
+        ds = lance.dataset(uri)
+        assert ds.version == 1
+        assert ds.data_storage_version == old_version
+        assert ds.to_table() == previous
+    else:
+        with pytest.raises(ValueError, match="was not found"):
+            lance.dataset(uri)
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new", "existing"])
+def test_write_dataset_n_jobs_worker_failure_no_commit(
+    tmp_path, set_write_progress, existing
+):
+    uri = tmp_path / "ds"
+    previous = pa.table({"id": [99]})
+    if existing:
+        lance.write_dataset(previous, uri)
+    data_dir = uri / "data"
+    before = {path for path in data_dir.rglob("*") if path.is_file()}
+    table = pa.Table.from_arrays(
+        [pa.array([1, 2]), lance.blob_array([b"left", b"right"])],
+        schema=pa.schema(
+            [
+                pa.field("id", pa.int64()),
+                lance.blob_field("blob", inline_size_threshold=0),
+            ],
+            metadata={"lance.blob.managed": "true"},
+        ),
+    )
+
+    class FailingProgress(NoopFragmentWriteProgress):
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.completed = 0
+
+        def complete(self, fragment):
+            with self.lock:
+                self.completed += 1
+                if self.completed == 2:
+                    assert len(list(uri.glob("_blobs/*.blob"))) == 2
+                    raise RuntimeError("fragment write failed")
+
+    set_write_progress(FailingProgress())
+    with pytest.raises(OSError, match="fragment write failed"):
+        lance.write_dataset(
+            table, uri, mode="overwrite", n_jobs=2, data_storage_version="2.2"
+        )
+
+    assert {path for path in data_dir.rglob("*") if path.is_file()} == before
+    assert not list(uri.glob("_blobs/*.blob"))
+    if existing:
+        ds = lance.dataset(uri)
+        assert ds.version == 1
+        assert ds.to_table() == previous
+    else:
+        with pytest.raises(ValueError, match="was not found"):
+            lance.dataset(uri)
+
+
+@pytest.mark.parametrize("n_jobs", [1, 2], ids=["sequential", "parallel"])
+def test_write_dataset_n_jobs_overwrite_conflict(tmp_path, set_write_progress, n_jobs):
+    uri = tmp_path / "ds"
+    lance.write_dataset(pa.table({"id": [0]}), uri)
+    data_dir = uri / "data"
+    files_before = set(data_dir.glob("*.lance"))
+
+    class CompetingOverwrite(NoopFragmentWriteProgress):
+        def __init__(self):
+            self.lock = threading.Lock()
+            self.started = False
+
+        def begin(self, fragment, **kwargs):
+            # The native writer has resolved the destination before staging files.
+            with self.lock:
+                if self.started:
+                    return
+                self.started = True
+
+            # The callback runs inside the Lance runtime. Use another process to
+            # commit to the same dataset while this writer is still staging files.
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import lance, pyarrow as pa, sys; "
+                    "ds = lance.write_dataset(pa.table({'id': [99]}), sys.argv[1], "
+                    "mode='overwrite'); assert ds.version == 2",
+                    str(uri),
+                ],
+                check=True,
+                timeout=30,
+            )
+
+    set_write_progress(CompetingOverwrite())
+    with pytest.raises(OSError, match="Retryable commit conflict for version 2"):
+        lance.write_dataset(
+            pa.table({"id": [1, 2]}), uri, mode="overwrite", n_jobs=n_jobs
+        )
+
+    ds = lance.dataset(uri)
+    assert ds.version == 2
+    assert ds.to_table() == pa.table({"id": [99]})
+    winner_files = {
+        data_dir / data_file.path
+        for fragment in ds.get_fragments()
+        for data_file in fragment.data_files()
+    }
+    assert set(data_dir.glob("*.lance")) == files_before | winner_files
 
 
 class TestLanceScannerTake:
