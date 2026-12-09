@@ -125,6 +125,11 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(FIND_NEXT_GEQ_LINEAR: FindNextGeqFn)]
     fn find_next_geq_linear(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         // SAFETY: the scalar search reads only `docs[pos..docs.len()]`.
         unsafe { find_next_geq_scalar(docs.as_ptr(), pos, docs.len(), target) }
     }
@@ -134,6 +139,11 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(FIND_NEXT_GEQ_BINARY: FindNextGeqFn)]
     fn find_next_geq_binary(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         pos + docs[pos..].partition_point(|&doc_id| doc_id < target)
     }
 }
@@ -143,6 +153,11 @@ lance_core::target_kernel! {
     #[target_features("avx2")]
     #[candidate(FIND_NEXT_GEQ_LINEAR_AVX2: FindNextGeqFn)]
     fn find_next_geq_linear_avx2(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         // SAFETY: the AVX2 search reads only `docs[pos..docs.len()]`.
         unsafe { find_next_geq_avx2(docs.as_ptr(), pos, docs.len(), target) }
     }
