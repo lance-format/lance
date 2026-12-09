@@ -10,7 +10,7 @@ use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder, LanceCache};
 use lance_core::{Error, Result};
 use lance_table::feature_flags::CoveringContract;
 use lance_table::format::overlay::staleness::field_affects_index;
-use lance_table::format::{DataFile, IndexMetadata, Manifest};
+use lance_table::format::{DataFile, IndexMetadata, Manifest, is_detached_version};
 use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     CompactFragReuseIndex, FRAG_REUSE_INDEX_NAME, metadata::is_tagged,
@@ -527,6 +527,12 @@ pub(super) async fn validate_new_segments(
     candidate: &Manifest,
     indices: &[IndexMetadata],
 ) -> Result<()> {
+    if let Operation::CreateIndex { new_indices, .. } = operation
+        && is_detached_version(candidate.version)
+        && !is_detached_version(table.version_id())
+    {
+        validate_historical_index_coverage(table, new_indices, indices).await?;
+    }
     if let Some(hook) = hook {
         return hook
             .validate_new_segments(table, operation, candidate, indices)
@@ -575,6 +581,67 @@ pub(super) async fn validate_new_segments(
     Ok(())
 }
 
+async fn validate_historical_index_coverage(
+    table: &Table,
+    new_indices: &[IndexMetadata],
+    indices: &[IndexMetadata],
+) -> Result<()> {
+    let added = indices.iter().filter(|index| {
+        !is_system_index(index) && new_indices.iter().any(|new| new.uuid == index.uuid)
+    });
+    if added.clone().next().is_none() {
+        return Ok(());
+    }
+    let latest = table.latest_version_id().await?;
+    if latest <= table.version_id() {
+        return Ok(());
+    }
+    let registered = table.load_index_metadata().await?;
+    let pending = added
+        .map(|index| {
+            (
+                index,
+                unregistered_live_coverage(table, index, &registered),
+                index.dependency_fields(),
+            )
+        })
+        .filter(|(_, coverage, _)| !coverage.is_empty())
+        .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    // A merge records its oldest input version, so detached publication can
+    // see later inputs even when the declared build version equals its base.
+    // Check each later snapshot against the base: a restore can make the
+    // latest snapshot match the base even after an intervening rewrite.
+    for version in table.version_id() + 1..=latest {
+        let later = coverage_snapshot(table, version).await?.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "CreateIndex: cannot publish unverified coverage on detached base version {}; \
+                 later version {version} is unavailable",
+                table.version_id(),
+            ))
+        })?;
+        for (index, coverage, fields) in &pending {
+            for id in coverage {
+                // A later build can omit rows deleted after the detached base.
+                // Compare back towards the publication snapshot to detect that.
+                if indexed_fragment_unchanged(&later, table, u64::from(id), fields).await? {
+                    continue;
+                }
+                return Err(Error::invalid_input(format!(
+                    "CreateIndex: cannot publish unverified coverage of fragment {id} for \
+                     segment {} on detached base version {}; cannot verify against later version {version}",
+                    index.uuid,
+                    table.version_id(),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn validate_unhooked_index_coverage(
     table: &Table,
     new_indices: &[IndexMetadata],
@@ -593,22 +660,7 @@ async fn validate_unhooked_index_coverage(
     }
     let registered = table.load_index_metadata().await?;
     for index in older {
-        let Some(bitmap) = &index.fragment_bitmap else {
-            continue;
-        };
-        let mut unverified = bitmap & table.fragment_bitmap().as_ref();
-        if let Some(stored) = registered.iter().find(|stored| {
-            stored.uuid == index.uuid
-                && stored.base_id == index.base_id
-                && stored.dataset_version == index.dataset_version
-                && stored.declares_same_fields(index)
-                && stored.index_version == index.index_version
-                && stored.index_details == index.index_details
-                && stored.files == index.files
-        }) && let Some(proven) = &stored.fragment_bitmap
-        {
-            unverified -= proven;
-        }
+        let mut unverified = unregistered_live_coverage(table, index, &registered);
         if !unverified.is_empty() && index.dataset_version < table.version_id() {
             verify_coverage_history(table, index, &mut unverified).await?;
         }
@@ -620,6 +672,30 @@ async fn validate_unhooked_index_coverage(
         }
     }
     Ok(())
+}
+
+fn unregistered_live_coverage(
+    table: &Table,
+    index: &IndexMetadata,
+    registered: &[IndexMetadata],
+) -> RoaringBitmap {
+    let Some(bitmap) = &index.fragment_bitmap else {
+        return RoaringBitmap::new();
+    };
+    let mut unverified = bitmap & table.fragment_bitmap().as_ref();
+    if let Some(stored) = registered.iter().find(|stored| {
+        stored.uuid == index.uuid
+            && stored.base_id == index.base_id
+            && stored.dataset_version == index.dataset_version
+            && stored.declares_same_fields(index)
+            && stored.index_version == index.index_version
+            && stored.index_details == index.index_details
+            && stored.files == index.files
+    }) && let Some(proven) = &stored.fragment_bitmap
+    {
+        unverified -= proven;
+    }
+    unverified
 }
 
 async fn coverage_snapshot(table: &Table, version: u64) -> Result<Option<Table>> {

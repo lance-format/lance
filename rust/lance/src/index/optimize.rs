@@ -2903,6 +2903,77 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_mixed_version_zonemap_cannot_publish_on_its_oldest_input(
+        #[values(false, true)] with_index_hook: bool,
+        #[values(false, true)] restore_latest: bool,
+    ) {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::ZoneMap)
+            .with_params(&serde_json::json!({"rows_per_zone": 50, "store_null_bitmap": true}));
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::ZoneMap, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let base = dataset.clone();
+        let mut later = rewrite_values(dataset, dir.as_str(), 1, &[2, 3], &[Some(53), None]).await;
+        let second = CreateIndexBuilder::new(&mut later, &["value"], IndexType::ZoneMap, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = later
+            .merge_existing_index_segments(vec![first.clone(), second])
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(
+            merged.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([0, 1]))
+        );
+        if restore_latest {
+            base.clone().restore().await.unwrap();
+        }
+        let publish = |index| {
+            let transaction = TransactionBuilder::new(
+                base.version_id(),
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices: vec![],
+                },
+            )
+            .build();
+            let base = base.clone();
+            async move {
+                if with_index_hook {
+                    crate::dataset::write::CommitBuilder::new(Arc::new(base))
+                        .with_detached(true)
+                        .execute(transaction)
+                        .await
+                        .map(|_| ())
+                } else {
+                    lance_table_runtime::CommitBuilder::new(base.table_view().to_table())
+                        .with_detached(true)
+                        .execute(transaction)
+                        .await
+                        .map(|_| ())
+                }
+            }
+        };
+        let error = publish(merged).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("unverified coverage of fragment 1"),
+            "{error}"
+        );
+        publish(first).await.unwrap();
+    }
+
     /// A column rewrite takes the rewritten fragment out of the segment that
     /// covered it. The merge leaves that fragment's old zones and null rows
     /// out and indexes the fragment anew. A bounded optimize keeps the index
