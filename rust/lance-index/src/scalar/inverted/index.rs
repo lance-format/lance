@@ -134,6 +134,7 @@ pub(super) use posting_batch_builder::*;
 pub use posting_builder::*;
 pub use posting_list::*;
 pub use posting_reader::*;
+pub(super) use prewarm::POSTING_READ_CHUNK_TARGET_BYTES;
 use prewarm::*;
 pub use scan_statistics::*;
 pub(super) use search::expand_fuzzy_vocabulary;

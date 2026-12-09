@@ -113,6 +113,8 @@ pub(super) async fn build(
         fragment_mask: builder.fragment_mask,
         token_set_format: builder.token_set_format,
         worker_memory_limit_bytes: config.run_memory_limit_bytes,
+        single_doc_memory_limit_bytes: Some(config.run_memory_limit_bytes),
+        write_options: super::PartitionWriteOptions::default(),
         block_size: builder.params.block_size,
         coordinate_rank: document_coordinate_rank(&stream.schema()),
         identity_column: builder.identity_column(),
