@@ -636,6 +636,16 @@ scans rather than being loaded into memory first.</p>
 <td>Choose hash join build sides from estimates of what every plan node produces (see <a href="#join-planning">Join planning</a>); <code>false</code> leaves DataFusion with the statistics of the Lance scans alone.</td>
 </tr>
 <tr>
+<td><code>SQL_JOIN_COLLECT_MAX_BYTES</code></td>
+<td><code>1048576</code></td>
+<td>A hash join whose build input is estimated below this many bytes collects it into one hash table, broadcast to every task of a distributed plan; larger joins partition both inputs by key (see <a href="#join-planning">Join planning</a>). <code>0</code> partitions every hash join that can be.</td>
+</tr>
+<tr>
+<td><code>SQL_JOIN_COLLECT_MAX_ROWS</code></td>
+<td><code>131072</code></td>
+<td>The same limit in estimated rows, for build inputs without a byte estimate.</td>
+</tr>
+<tr>
 <td><code>SQL_FILTER_SAMPLE_ROWS</code></td>
 <td><code>4096</code></td>
 <td>Rows a filtered scan of a large table reads from each sampled fragment to measure its filter (see <a href="#join-planning">Join planning</a>); <code>0</code> keeps the guesses.</td>
@@ -739,6 +749,15 @@ query is planned, never its result. At TPC-H scale factor 100, they let Q7,
 Q18 and Q21 run within the default memory pool on one node, where DataFusion
 alone built hash tables over hundreds of millions of lineitem rows and failed
 with <code>resources_exhausted</code>.</p>
+<p>A hash join whose build input is estimated below <code>SQL_JOIN_COLLECT_MAX_BYTES</code>
+(1 MiB, DataFusion's default) or, without a byte estimate, below
+<code>SQL_JOIN_COLLECT_MAX_ROWS</code> rows (131,072) collects that input into one hash
+table, which the node's partitions share and distributed plans broadcast to
+every task. Any other hash join partitions both inputs by key, and each
+partition (each task, in distributed plans) builds its table from its share.
+<code>0</code> partitions every hash join that can be partitioned. Staged execution can
+choose the build side of partitioned joins again from the committed sizes of
+their inputs (see <a href="#adaptive-join-selection">Adaptive join selection</a>).</p>
 <h3 id="runtime-filters">Runtime filters<a class="headerlink" href="#runtime-filters" title="Permanent link">&para;</a></h3>
 <p>Once a hash join has built its table, it knows which keys its other input
 can match: their bounds, and the keys themselves (a list when there are at
@@ -999,6 +1018,16 @@ references immediately. Existing partition streams retain their own references.<
 <td><code>SQL_SCALES_COALESCE_TARGET_BYTES</code></td>
 <td><code>0</code></td>
 <td>Adaptive coalescing (see <a href="#adaptive-coalescing">Adaptive coalescing</a>): a staged stage that reads shuffled outputs runs as fewer tasks than planned, each covering consecutive planned tasks that together read at most this many committed (encoded) bytes. <code>0</code> keeps the planned tasks.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_ADAPTIVE_JOINS</code></td>
+<td><code>false</code></td>
+<td>Adaptive join selection (see <a href="#adaptive-join-selection">Adaptive join selection</a>): each partitioned hash join of a staged query builds its table from whichever input committed fewer bytes.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_SKIP_EMPTY_STAGES</code></td>
+<td><code>false</code></td>
+<td>Empty-stage elimination (see <a href="#empty-stages">Empty stages</a>): a staged stage whose committed inputs prove it produces no rows runs no tasks.</td>
 </tr>
 <tr>
 <td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
@@ -1436,6 +1465,51 @@ largest task. A coalesced stage's <code>stats.stages</code> entry carries
 format 2 (<code>codec/2</code> in the worker version, whether or not coalescing is
 enabled), so members of earlier versions and this one refuse each other's
 tasks instead of reading the wrong partitions.</p>
+<h4 id="empty-stages">Empty stages<a class="headerlink" href="#empty-stages" title="Permanent link">&para;</a></h4>
+<p>With <code>SQL_SCALES_SKIP_EMPTY_STAGES=true</code>, a stage whose committed inputs prove
+that it produces no rows runs no tasks: the owner commits it as a stage of
+no tasks, which every consumer reads as empty. The proof is conservative. It
+starts from the rows each input stage committed and follows only operators
+that never produce a row from no rows: projections, filters, sorts, limits,
+repartitions, windows, grouped aggregates, unions whose every input is empty,
+and joins whose needed inputs are empty (an inner or semi join with either
+input empty, an outer or anti join with its preserved input empty, a full
+join with both empty). Global aggregates, which return a row for no input
+(<code>count(*)</code> is 0), the grouping sets of <code>CUBE</code>, <code>ROLLUP</code> and <code>GROUPING SETS</code>,
+scans and every other operator count as producing rows, so such stages run.
+An eliminated stage is reported in <code>stats.adaptive</code> with the decision
+<code>empty_inputs</code> and <code>tasks</code> 0, and its <code>stats.stages</code> entry shows <code>tasks</code> 0
+next to its <code>planned_tasks</code>. Its inputs' outputs stay committed for lineage;
+nothing reads them, so losing them later recomputes nothing.</p>
+<h4 id="adaptive-join-selection">Adaptive join selection<a class="headerlink" href="#adaptive-join-selection" title="Permanent link">&para;</a></h4>
+<p>With <code>SQL_SCALES_ADAPTIVE_JOINS=true</code>, the same decision point also selects
+which input of each partitioned hash join builds its in-memory table. The
+distributed planner chose the build (left) input from estimates; before the
+join's stage first runs, the owner compares the encoded bytes its two inputs
+committed and, when the planned build input committed more, swaps the join's
+inputs, so the smaller one is held in memory. A swap mirrors the join type
+(a left outer join becomes a right outer join of the swapped inputs, a left
+semi join a right semi join) and keeps the keys, the join filter, NULL
+equality and the output columns, which a projection restores to the planned
+order. Both inputs stay partitioned as they were, so each task partition
+still joins matching hash buckets, and the swapped plan is kept for retries
+and recomputation of the stage like coalescing groups are.</p>
+<p>Only inputs whose committed size is the size of what the join reads qualify:
+an input that reads one shuffled stage through projections or batch
+coalescing. A join whose other input scans a table, reads a broadcast, or
+filters, aggregates or joins rows first keeps its plan (<code>unknown_sizes</code>), as
+does a join that cannot be mirrored (<code>unswappable</code>): the null-aware anti
+joins of <code>NOT IN</code> and joins whose output order the plan relies on.
+Collect-left joins, which build from a broadcast, are not candidates.</p>
+<p>Every partitioned hash join of a staged query is reported in
+<code>stats.adaptive_joins</code>: its stage, its position among the stage's
+partitioned hash joins (inputs before the joins that read them), its planned
+join type, the decision (<code>swapped</code>, <code>build_smaller</code>, <code>unknown_sizes</code> or
+<code>unswappable</code>) and the committed bytes of its planned build and probe inputs
+when known. The <code>ScalesExec</code> line of <code>EXPLAIN ANALYZE</code> lists them as
+<code>adaptive join stage &lt;stage&gt;#&lt;join&gt;=[...]</code>. The swap changes only which
+input a task holds in memory; the plan format and worker protocol are those
+of adaptive coalescing.</p>
 <p>Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1699,7 +1773,11 @@ the query ran:</p>
 </tr>
 <tr>
 <td><code>adaptive</code></td>
-<td>For a staged query with adaptive coalescing enabled, per stage planned as several tasks: <code>stage</code>, <code>decision</code>, <code>planned_tasks</code>, <code>tasks</code> and, for stages that qualified, <code>input_bytes</code> and <code>max_task_input_bytes</code> (see <a href="#adaptive-coalescing">Adaptive coalescing</a>). Absent otherwise.</td>
+<td>For a staged query with adaptive coalescing or empty-stage elimination enabled, per stage planned as several tasks and per stage run as no tasks: <code>stage</code>, <code>decision</code>, <code>planned_tasks</code>, <code>tasks</code> and, for stages that qualified, <code>input_bytes</code> and <code>max_task_input_bytes</code> (see <a href="#adaptive-coalescing">Adaptive coalescing</a>). Absent otherwise.</td>
+</tr>
+<tr>
+<td><code>adaptive_joins</code></td>
+<td>For a staged query with adaptive join selection enabled, per partitioned hash join: <code>stage</code>, <code>join</code>, <code>join_type</code>, <code>decision</code> and, when known, <code>build_bytes</code> and <code>probe_bytes</code> (see <a href="#adaptive-join-selection">Adaptive join selection</a>). Absent otherwise.</td>
 </tr>
 </tbody>
 </table>

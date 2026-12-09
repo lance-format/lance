@@ -575,9 +575,11 @@ an explicit external-reference or managed-ingest description through the
   defaults accept constant-foldable bytes and <code>NULL</code>; URI inputs are a
   DML value contract and are rejected as stored defaults, and non-foldable
   expressions such as column references or volatile functions fail with an
-  explicit error. The stored <code>duckdb_default_expr</code> metadata is persisted by a
-  separate best-effort commit after the schema evolution; this does not create
-  a new atomic DDL guarantee.</li>
+  explicit error. The stored <code>duckdb_default_expr</code> metadata is attached to the
+  Arrow field before the native schema change, so the new column and its default
+  appear in one publication; <code>CREATE TABLE ... DEFAULT</code> does the same in the
+  initial writer commit. No version exposes the column without its default and
+  a metadata-write failure cannot leave a schema change half persisted.</li>
 <li>Datasets written with an older file version keep their existing binary
   encoding.</li>
 <li>Existing plain binary and legacy Blob columns keep their encoding. They
