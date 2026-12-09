@@ -415,6 +415,10 @@ fn ex_dot_scalar<const EX_BITS: u8>(ex_query: &[f32], codes: &[u8]) -> f32 {
 /// Dot product of an `f32` query and full codes stored as high/low blocked
 /// planes. The selected kernel fixes their widths and combines the codes
 /// before accumulation. The query is padded to whole 64-dimensional blocks.
+///
+/// # Panics
+/// The kernel panics if the high and low planes have incompatible lengths.
+/// Prefix kernels also require each plane to cover exactly the padded query.
 pub type ExDotLayeredFn = fn(&[f32], &[u8], &[u8]) -> f32;
 
 /// Resolve the layered `4 + 4` dot kernel once.
@@ -512,7 +516,24 @@ fn select_prefix_kernel<const H: i32, const L: i32>() -> ExDotLayeredFn {
     prefix_scalar::<H, L>
 }
 
+// Every prefix implementation, including the publicly exposed profiling
+// variants, must validate its slices before entering the pointer-based loop.
+#[inline]
+fn check_prefix_lengths<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) {
+    assert_eq!(
+        hi.len(),
+        q.len() * H as usize / 8,
+        "RaBitQ high plane length"
+    );
+    assert_eq!(
+        lo.len(),
+        q.len() * L as usize / 8,
+        "RaBitQ low plane length"
+    );
+}
+
 fn prefix_scalar<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
+    check_prefix_lengths::<H, L>(q, hi, lo);
     let mut sum = 0.0;
     for (block, query) in q.as_chunks::<64>().0.iter().enumerate() {
         let mut high = [0; 64];
@@ -586,7 +607,11 @@ const LAYERED_GROUP_BYTES: usize = 8;
 
 fn ex_dot_layered_scalar(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
     debug_assert_eq!(ex_query.len() % EX_DOT_BLOCK_DIMS, 0);
-    debug_assert_eq!(hi.len(), lo.len());
+    assert_eq!(
+        hi.len(),
+        lo.len(),
+        "RaBitQ high and low plane lengths must match"
+    );
     debug_assert!(hi.len() * 2 <= ex_query.len());
     let mut sum = 0.0f32;
     let mut hi_codes = [0u8; 64];
@@ -1218,8 +1243,7 @@ mod x86 {
     }
     #[target_feature(enable = "avx2,fma")]
     unsafe fn prefix_avx2<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [_mm256_setzero_ps(); 2];
         for block in 0..q.len() / 64 {
             // SAFETY: complete 64-dimensional padded blocks cover both planes.
@@ -1249,8 +1273,7 @@ mod x86 {
         hi: &[u8],
         lo: &[u8],
     ) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [_mm512_setzero_ps(); CHAINS];
         for block in 0..q.len() / 64 {
             // SAFETY: complete 64-dimensional padded blocks cover both planes.
@@ -1306,8 +1329,7 @@ mod x86 {
     }
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx2")]
     unsafe fn prefix_vbmi<const H: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() / 4);
+        super::check_prefix_lengths::<H, 2>(q, hi, lo);
         // Each word selects one bit field from each of its eight source bytes.
         const BYTE_SHIFTS: i64 = 0x3830_2820_1810_0800;
         const SHIFT_TWO: i64 = 0x0202_0202_0202_0202;
@@ -1397,7 +1419,11 @@ mod x86 {
             #[target_feature(enable = "avx2", enable = "fma")]
             unsafe fn $name(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
                 debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-                debug_assert_eq!(hi.len(), lo.len());
+                assert_eq!(
+                    hi.len(),
+                    lo.len(),
+                    "RaBitQ high and low plane lengths must match"
+                );
                 let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
                 let mut acc = [_mm256_setzero_ps(); 2];
                 for group in 0..groups {
@@ -1422,7 +1448,11 @@ mod x86 {
             #[target_feature(enable = "avx512f")]
             unsafe fn $name(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
                 debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-                debug_assert_eq!(hi.len(), lo.len());
+                assert_eq!(
+                    hi.len(),
+                    lo.len(),
+                    "RaBitQ high and low plane lengths must match"
+                );
                 let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
                 let mut acc = [_mm512_setzero_ps(); 2];
                 for group in 0..groups {
@@ -1467,7 +1497,11 @@ mod x86 {
     #[target_feature(enable = "avx2", enable = "fma")]
     unsafe fn dot_layered_avx2(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         const BLOCK_BYTES: usize = super::EX_DOT_BLOCK_DIMS / 2;
         let blocks = (ex_query.len() / super::EX_DOT_BLOCK_DIMS).min(hi.len() / BLOCK_BYTES);
         let mut acc = [_mm256_setzero_ps(); 2];
@@ -1502,7 +1536,11 @@ mod x86 {
     #[target_feature(enable = "avx512f", enable = "avx2")]
     unsafe fn dot_layered_avx512(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         const BLOCK_BYTES: usize = super::EX_DOT_BLOCK_DIMS / 2;
         let blocks = (ex_query.len() / super::EX_DOT_BLOCK_DIMS).min(hi.len() / BLOCK_BYTES);
         let mut acc = [_mm512_setzero_ps(); 2];
@@ -1823,8 +1861,7 @@ mod neon {
 
     #[target_feature(enable = "neon")]
     unsafe fn prefix_neon<const H: i32, const L: i32>(q: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
-        debug_assert_eq!(hi.len(), q.len() * H as usize / 8);
-        debug_assert_eq!(lo.len(), q.len() * L as usize / 8);
+        super::check_prefix_lengths::<H, L>(q, hi, lo);
         let mut acc = [vdupq_n_f32(0.0); 4];
         for block in 0..q.len() / 64 {
             // SAFETY: each plane stores whole 64-dimensional padded blocks.
@@ -1852,7 +1889,11 @@ mod neon {
     #[target_feature(enable = "neon")]
     unsafe fn dot_layered_neon(ex_query: &[f32], hi: &[u8], lo: &[u8]) -> f32 {
         debug_assert_eq!(ex_query.len() % super::EX_DOT_BLOCK_DIMS, 0);
-        debug_assert_eq!(hi.len(), lo.len());
+        assert_eq!(
+            hi.len(),
+            lo.len(),
+            "RaBitQ high and low plane lengths must match"
+        );
         let groups = (ex_query.len() / 16).min(hi.len() / super::LAYERED_GROUP_BYTES);
         let mut acc = [vdupq_n_f32(0.0); 4];
         for group in 0..groups {
@@ -1964,9 +2005,43 @@ mod tests {
     }
 
     #[rstest]
+    #[case::short_high(true, false)]
+    #[case::empty_high(true, true)]
+    #[case::short_low(false, false)]
+    #[case::empty_low(false, true)]
+    fn test_prefix_kernels_reject_short_planes(
+        #[values(3, 4, 5, 6, 7, 8, 9)] bits: u8,
+        #[case] shorten_high: bool,
+        #[case] empty: bool,
+    ) {
+        let layout = crate::vector::bq::layered::RQLayout::try_new(bits).unwrap();
+        let mut hi = vec![0; 8 * layout.high_bits as usize];
+        let mut lo = vec![0; 8 * layout.low_bits as usize];
+        let short = if shorten_high { &mut hi } else { &mut lo };
+        short.truncate(if empty { 0 } else { short.len() - 1 });
+        for (name, kernel) in ex_dot_prefix_kernel_variants(bits) {
+            let panic = std::panic::catch_unwind(|| kernel(&[0.0; 64], &hi, &lo))
+                .expect_err("short RaBitQ planes must be rejected");
+            let message = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap();
+            let expected = if bits == 9 {
+                "RaBitQ high and low plane lengths must match"
+            } else if shorten_high {
+                "RaBitQ high plane length"
+            } else {
+                "RaBitQ low plane length"
+            };
+            assert!(message.contains(expected), "{name}, bits={bits}: {message}");
+        }
+    }
+
+    #[rstest]
     fn test_prefix_kernels(
         #[values(3, 4, 5, 6, 7, 8, 9)] bits: u8,
-        #[values(7, 64, 72, 128, 1024, 1536, 2048)] dim: usize,
+        #[values(0, 7, 64, 72, 128, 1024, 1536, 2048)] dim: usize,
     ) {
         let mut rng = SmallRng::seed_from_u64(1234);
         let layout = crate::vector::bq::layered::RQLayout::try_new(bits).unwrap();
@@ -2008,7 +2083,7 @@ mod tests {
     }
 
     #[rstest]
-    fn test_layered_kernel_matches_8bit(#[values(64, 128, 1024, 1536, 2048)] dim: usize) {
+    fn test_layered_kernel_matches_8bit(#[values(0, 64, 128, 1024, 1536, 2048)] dim: usize) {
         let mut rng = SmallRng::seed_from_u64(dim as u64);
         let values: Vec<u8> = (0..dim).map(|_| rng.random()).collect();
         let hi_values: Vec<u8> = values.iter().map(|v| v >> 4).collect();
