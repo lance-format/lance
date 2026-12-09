@@ -1592,7 +1592,6 @@ impl MiniBlockDecoder {
         // Sparse structure maps parent rows before delegating FSL allocation
         // bounds to a value plane with one stored item per row.
         let is_flat_fsl = matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
-            && self.dictionary.is_none()
             && self.rep_decompressor.is_none()
             && self.def_decompressor.is_none()
             && self.def_meaning.as_ref() == [DefinitionInterpretation::AllValidItem];
@@ -3305,13 +3304,18 @@ mod tests {
         );
         for rows in [1, 2, 1] {
             let result = decoder.decoded_repeated_bytes(rows, Some(0));
-            if has_dictionary || is_nullable {
+            if is_nullable {
                 let error = result.unwrap_err();
                 assert!(matches!(error, lance_core::Error::NotSupported { .. }));
                 assert!(error.to_string().contains("requires ordinary list values"));
             } else {
                 let estimate = result.unwrap();
-                assert_eq!(estimate.bytes, rows * stored_bytes);
+                let dictionary_bytes = if has_dictionary { 64 } else { 0 };
+                let indices = if has_dictionary { 4 * 8 } else { 0 };
+                assert_eq!(
+                    estimate.bytes,
+                    dictionary_bytes + rows * (stored_bytes + indices)
+                );
                 assert_eq!(estimate.max_items, rows * 4);
             }
         }
@@ -5244,19 +5248,27 @@ mod tests {
         assert!(planned >= actual, "planned {planned}, actual {actual}");
     }
 
+    enum DictionaryValueValidity {
+        AllValid,
+        Nullable,
+        AllNull,
+    }
+
     #[rstest]
-    #[case::all_valid(false, false)]
-    #[case::nullable(true, false)]
-    #[case::all_null(true, true)]
-    fn test_miniblock_planned_list_expanded_fsl_dictionary_allocations(
-        #[case] is_child_nullable: bool,
-        #[case] has_all_null_values: bool,
+    #[case::all_valid(DictionaryValueValidity::AllValid)]
+    #[case::nullable(DictionaryValueValidity::Nullable)]
+    #[case::all_null(DictionaryValueValidity::AllNull)]
+    fn test_miniblock_planned_expanded_fsl_dictionary_allocations(
+        #[case] validity: DictionaryValueValidity,
         #[values(DataType::Int8, DataType::Int32, DataType::Boolean)] leaf_type: DataType,
         #[values(1, 2, 128, 1024)] dimension: i32,
         #[values(false, true)] is_nested: bool,
         #[values(1, 2)] num_pages: u64,
         #[values(1, 17)] rows_per_page: u64,
+        #[values(false, true)] is_value_plane: bool,
     ) {
+        let is_child_nullable = !matches!(validity, DictionaryValueValidity::AllValid);
+        let has_all_null_values = matches!(validity, DictionaryValueValidity::AllNull);
         let mut expected = Vec::new();
         for page_index in 0..num_pages {
             let values = Int32Array::from_iter((0..dimension).map(|i| {
@@ -5292,10 +5304,14 @@ mod tests {
                 &vec![0; rows_per_page as usize],
                 false,
             );
-            page.def_meaning = Arc::from([
-                DefinitionInterpretation::AllValidItem,
-                DefinitionInterpretation::AllValidList,
-            ]);
+            page.def_meaning = if is_value_plane {
+                Arc::from([DefinitionInterpretation::AllValidItem])
+            } else {
+                Arc::from([
+                    DefinitionInterpretation::AllValidItem,
+                    DefinitionInterpretation::AllValidList,
+                ])
+            };
             decoder
                 .accept_page(LoadedPageShard {
                     decoder: Box::new(page),

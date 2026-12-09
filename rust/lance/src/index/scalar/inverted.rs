@@ -1030,7 +1030,7 @@ impl Dataset {
 }
 
 /// Finalize a staged segment in place. Returns the final index files, or
-/// `None` when the segment already had its root metadata.
+/// `None` for an already finalized segment without a staged build receipt.
 pub(crate) async fn finalize_segment_files_if_needed(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1039,13 +1039,11 @@ pub(crate) async fn finalize_segment_files_if_needed(
     let metadata_path = index_dir
         .clone()
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    if dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .exists(&metadata_path)
-        .await?
-    {
+    let object_store = dataset.table_state.object_store.as_ref();
+    let receipt_path = index_dir
+        .clone()
+        .join(crate::index::provenance::STAGED_COVERAGE_FILE);
+    if object_store.exists(&metadata_path).await? && !object_store.exists(&receipt_path).await? {
         return Ok(None);
     }
 
@@ -1054,7 +1052,7 @@ pub(crate) async fn finalize_segment_files_if_needed(
         &segment.uuid,
     )?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        dataset.table_state.object_store.as_ref(),
+        object_store,
         &index_dir,
         store,
         lance_index::scalar::inverted::builder::FinalizeOptions::default(),
@@ -1892,6 +1890,7 @@ mod tests {
     #[case::multiple(2)]
     #[tokio::test]
     async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
+        use crate::index::provenance::STAGED_COVERAGE_FILE;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_index::progress::noop_progress;
         use lance_index::scalar::FullTextSearchQuery;
@@ -1924,7 +1923,13 @@ mod tests {
                 .await
                 .unwrap();
             let files = index_file_contents(&dataset, segment.uuid).await;
-            assert!(!files.is_empty() && files.keys().all(|path| path.starts_with("staging/")));
+            assert!(files.contains_key(STAGED_COVERAGE_FILE));
+            assert!(files.keys().any(|path| path.starts_with("staging/")));
+            assert!(
+                files
+                    .keys()
+                    .all(|path| { path == STAGED_COVERAGE_FILE || path.starts_with("staging/") })
+            );
             originals.push((segment.uuid, files));
             sources.push(segment);
         }
@@ -1973,7 +1978,9 @@ mod tests {
             .flat_map(|(_, files)| {
                 files
                     .iter()
-                    .filter(|(path, _)| !path.ends_with("metadata.lance"))
+                    .filter(|(path, _)| {
+                        path.starts_with("staging/") && !path.ends_with("metadata.lance")
+                    })
                     .map(|(_, data)| data.len() as u64)
             })
             .collect();
@@ -2111,10 +2118,11 @@ mod tests {
                 .all(|meta| !meta.location.as_ref().contains("/staging/")),
             "staging is cleared after the root metadata is published"
         );
-        let listed = final_paths
+        let mut listed = final_paths
             .iter()
             .map(|meta| meta.location.filename().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
+        assert!(listed.remove(crate::index::provenance::STAGED_COVERAGE_FILE));
         let reported = merged
             .files
             .as_ref()

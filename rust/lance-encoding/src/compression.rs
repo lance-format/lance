@@ -1405,6 +1405,28 @@ pub fn try_packed_struct_per_value(
     ))))
 }
 
+/// Encode packed structs for Lance 2.3 planar pages with adaptive per-value child encoding
+/// (`Constant`, fixed-length `Variable(Range)`, and fixed-width `ZippedValues` promotion).
+pub fn try_planar_packed_struct_per_value(
+    strategy: Arc<dyn CompressionStrategy>,
+    field: &Field,
+    data: &DataBlock,
+) -> Result<Option<Box<dyn PerValueCompressor>>> {
+    let Some(has_variable_child) = validate_packed_struct(field, data)? else {
+        return Ok(None);
+    };
+    if has_variable_child {
+        return Ok(Some(Box::new(
+            PackedStructVariablePerValueEncoder::new(strategy, field.children.clone())
+                .with_adaptive_encoding(true),
+        )));
+    }
+
+    Ok(Some(Box::new(PackedStructFixedPerValueEncoder::new(
+        field.children.clone(),
+    ))))
+}
+
 /// Which explicitly requested general codecs variable-width per-value compression honors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PerValueGeneralCompression {

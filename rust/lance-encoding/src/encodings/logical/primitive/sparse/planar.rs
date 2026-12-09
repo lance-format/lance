@@ -1210,12 +1210,12 @@ impl PlanarSparseDecoder {
             let expected = match self.data_type {
                 DataType::Boolean => Some(1),
                 DataType::Null => Some(0),
-                DataType::FixedSizeList(..) if !self.has_dictionary_values => {
+                DataType::FixedSizeList(..) => {
                     // The field counts FSL child buffers from max_items. Keep
                     // this page's count in FSL slots, without scaling dimensions.
                     fixed_width_decoded_bytes(&self.data_type, 0, false)?.map(|_| 0)
                 }
-                DataType::FixedSizeList(..) | DataType::Dictionary(..) => None,
+                DataType::Dictionary(..) => None,
                 _ => self
                     .data_type
                     .byte_width_opt()
@@ -3458,30 +3458,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn repeated_fsl_declines_dictionary_pages() {
-        let mut decoder = list_decoder(
-            1,
-            3,
-            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
-        );
-        decoder.has_dictionary_values = true;
-        // Sparse wrappers do not expose dictionary_len, so the field's
-        // dictionary guard cannot enforce this estimate's scope.
-        assert_eq!(decoder.dictionary_len(), None);
-        assert_eq!(
-            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
-            RepeatedSizeEstimate::default()
-        );
-        let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("Repeated byte planning is unavailable")
-        );
-    }
-
     #[rstest::rstest]
     #[case::known(Some(16), Some(165))]
     #[case::double_overflow(Some(u64::MAX / 2 + 1), None)]
@@ -3490,11 +3466,18 @@ mod tests {
     fn repeated_fsl_child_allocation_bounds(
         #[case] child_bytes: Option<u64>,
         #[case] expected: Option<u64>,
+        #[values(false, true)] has_dictionary: bool,
     ) {
         let mut decoder = list_decoder(
             1,
             1,
             DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int8, true)), 3),
+        );
+        decoder.has_dictionary_values = has_dictionary;
+        assert_eq!(decoder.dictionary_len(), None);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
+            RepeatedSizeEstimate::default()
         );
         Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(1);
         decoder
@@ -3756,18 +3739,20 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::variable(None, false, 1)]
-    #[case::dictionary(None, true, 1)]
-    #[case::int32(Some(32), false, 1)]
-    #[case::boolean(Some(1), false, 1)]
-    #[case::fsl(Some(0), false, 1)]
-    #[case::structural_fsl_int32(Some(32), false, 5)]
-    #[case::structural_fsl_boolean(Some(1), false, 5)]
+    #[case::variable(None, false, 1, false)]
+    #[case::dictionary(None, true, 1, false)]
+    #[case::int32(Some(32), false, 1, false)]
+    #[case::boolean(Some(1), false, 1, false)]
+    #[case::fsl(Some(0), false, 1, false)]
+    #[case::structural_fsl_int32(Some(32), false, 5, false)]
+    #[case::structural_fsl_boolean(Some(1), false, 5, false)]
+    #[case::expanded_fsl_dictionary(Some(0), false, 1, true)]
     #[tokio::test]
     async fn repeated_byte_planning_preserves_io_and_cursors(
         #[case] bits_per_value: Option<u64>,
         #[case] retained: bool,
         #[case] dimension: u64,
+        #[case] has_fsl_dictionary: bool,
     ) {
         let array: ArrayRef =
             Arc::new(StringArray::from_iter((0..1000).map(|i| {
@@ -3777,9 +3762,9 @@ mod tests {
             Some(0) => Arc::new(FixedSizeListArray::new(
                 Arc::new(ArrowField::new("item", DataType::Int32, true)),
                 3,
-                Arc::new(Int32Array::from_iter(
-                    (0..3000).map(|i| (i % 7 != 0).then_some(i)),
-                )),
+                Arc::new(Int32Array::from_iter((0..3000).map(|i| {
+                    (i % 7 != 0).then_some(if has_fsl_dictionary { i % 6 } else { i })
+                }))),
                 Some(arrow_buffer::NullBuffer::from_iter(
                     (0..1000).map(|i| i % 11 != 0),
                 )),
@@ -3825,6 +3810,14 @@ mod tests {
                 | (None, true, Some(pb23::value_plane::Codec::Chunked(_)))
                 | (Some(_), false, Some(pb23::value_plane::Codec::Chunked(_)))
         ));
+        if bits_per_value == Some(0) {
+            let Some(pb23::value_plane::Codec::Chunked(values)) =
+                layout.values.as_ref().unwrap().codec.as_ref()
+            else {
+                panic!("expected chunked FSL values");
+            };
+            assert_eq!(values.dictionary.is_some(), has_fsl_dictionary);
+        }
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut scheduler = scheduler(&page, &field).unwrap();
         initialize(&mut scheduler, &io).await.unwrap();

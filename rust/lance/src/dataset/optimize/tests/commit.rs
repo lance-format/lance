@@ -681,11 +681,15 @@ async fn test_index_built_before_the_rewrite_publishes_is_retained_and_caught_up
     let second = stored_index(&dataset, "second").await;
     assert!(second.dataset_version < watermark);
     let coverage = second.fragment_bitmap.as_ref().unwrap();
+    let listed = dataset.load_index_by_name("second").await.unwrap().unwrap();
+    let live = listed.fragment_bitmap.as_ref().unwrap();
     for new_frag in frag_reuse.details.versions[0].new_frag_ids() {
-        assert!(coverage.contains(new_frag as u32));
+        assert!(!coverage.contains(new_frag as u32));
+        assert!(live.contains(new_frag as u32));
     }
     for old_frag in frag_reuse.details.versions[0].old_frag_ids() {
-        assert!(!coverage.contains(old_frag as u32));
+        assert!(coverage.contains(old_frag as u32));
+        assert!(!live.contains(old_frag as u32));
     }
 
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();

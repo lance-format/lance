@@ -2080,14 +2080,14 @@ impl Dataset {
 
     /// Add new base paths to the dataset.
     ///
-    /// This method allows you to register additional storage locations (buckets)
-    /// that can be used for future data writes. The base paths are added to the
-    /// dataset's manifest and can be referenced by name in subsequent write operations.
+    /// This method registers additional storage locations for future data writes.
+    /// The base paths are added to the dataset's manifest and can be referenced
+    /// by path or by their optional name in subsequent write operations.
     ///
     /// # Arguments
     ///
-    /// * `new_bases` - A vector of `lance_table::format::BasePath` objects representing the new storage
-    ///   locations to add. Each base path should have a unique name and path.
+    /// * `new_bases` - The storage locations to add. Paths must be unique in the
+    ///   dataset. Names are optional and must be unique when provided.
     ///
     /// # Returns
     ///

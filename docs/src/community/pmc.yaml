@@ -3,8 +3,8 @@
 # This file drives two things, so keep it accurate:
 #   1. The roster table in `pmc.md`, rendered at docs build time by the
 #      `docs/hooks/pmc_roster.py` MkDocs hook.
-#   2. The format-specification vote gate, which only counts PR approvals from
-#      the `handle`s listed here (see `.github/workflows/format-vote-gate.yml`).
+#   2. The format-specification vote gate (enforced by Lance Format Bot), which
+#      only counts PR approvals from the `handle`s listed here.
 #
 # Adding or removing a member is itself a PMC vote (roster change). After the
 # vote passes, edit this file; the docs table updates automatically.

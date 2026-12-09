@@ -329,35 +329,34 @@ impl StructuralFileSink {
     }
 
     pub async fn write_page(&mut self, encoded_page: EncodedPage) -> Result<()> {
-        let chunked = match &encoded_page.description {
-            PageEncoding::Planar(layout) => match layout
+        let codec = match &encoded_page.description {
+            PageEncoding::Planar(layout) => layout
                 .values
                 .as_ref()
-                .and_then(|plane| plane.codec.as_ref())
-            {
-                Some(Codec::Chunked(chunked)) => Some(chunked),
-                _ => None,
-            },
+                .and_then(|plane| plane.codec.as_ref()),
             _ => None,
         };
-        // Chunked values start with metadata and data. Dense lists may put
-        // a repetition index after the optional dictionary. Sparse structure
-        // buffers follow the values plane and have no repetition index.
-        let repetition_index = chunked
-            .filter(|chunked| {
-                chunked
+        let (initialization_buffer, repetition_index) = match codec {
+            Some(Codec::Chunked(chunked)) => {
+                // Chunked metadata comes first. Dense lists may put a repetition index
+                // after the values and optional dictionary.
+                let rep_index = chunked
                     .levels
                     .as_ref()
-                    .is_some_and(|levels| levels.repetition_index_depth != 0)
-            })
-            .map(|chunked| 2 + usize::from(chunked.dictionary.is_some()));
+                    .filter(|levels| levels.repetition_index_depth != 0)
+                    .map(|_| 2 + usize::from(chunked.dictionary.is_some()));
+                (Some(0), rep_index)
+            }
+            Some(Codec::Zipped(zipped)) => (None, zipped.has_repetition_index().then_some(1)),
+            _ => (None, None),
+        };
         let buffers = encoded_page.data;
         let mut buffer_offsets = Vec::with_capacity(buffers.len());
         let mut buffer_sizes = Vec::with_capacity(buffers.len());
         for (buffer_index, buffer) in buffers.into_iter().enumerate() {
             buffer_sizes.push(buffer.len() as u64);
-            if chunked.is_some()
-                && (buffer_index == 0 || Some(buffer_index) == repetition_index)
+            if (Some(buffer_index) == initialization_buffer
+                || Some(buffer_index) == repetition_index)
                 && self
                     .page_buffer_tail
                     .as_mut()

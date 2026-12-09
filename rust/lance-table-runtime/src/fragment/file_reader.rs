@@ -374,6 +374,13 @@ impl FileFragment {
             Some(stats) => file_scheduler.with_io_stats(stats),
             None => file_scheduler,
         };
+        // The session estimates memory only for pages touched by the caller's
+        // selection. An index prefetch could read other pages without a charge.
+        let file_scheduler = if self.table.state.session.read_budget().is_some() {
+            file_scheduler.without_prefetch()
+        } else {
+            file_scheduler
+        };
         let full_metadata_scheduler = if standard_metadata_layout {
             Self::full_metadata_read_size(data_file, file_scheduler.io_buffer_size())
                 .map(|read_size| file_scheduler.with_metadata_read_size(read_size))

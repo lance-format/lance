@@ -541,9 +541,28 @@ struct CachedProjectionPlan {
     /// Pre-built reusable structural scheduler for v2.1+ structural/planar files.
     /// `None` for legacy v2.0 files.
     scheduler: Option<Arc<ReusableStructuralScheduler>>,
-    /// Precomputed exact-aligned single-page index for `O(cols * log(pages))`
+    /// Lazily computed exact-aligned single-page index for `O(cols * log(pages))`
     /// single-GET range reads (`None` for nested/Blob/v2.0 projections).
-    single_get_index: Option<single_get::SingleGetIndex>,
+    single_get_index: OnceLock<Option<single_get::SingleGetIndex>>,
+}
+
+impl CachedProjectionPlan {
+    fn single_get_index(&self) -> Option<&single_get::SingleGetIndex> {
+        self.single_get_index
+            .get_or_init(|| {
+                if self.output_schema.is_none() && self.scheduler.is_some() {
+                    single_get::SingleGetIndex::try_build(
+                        &self.prepared.decoder_projection.schema,
+                        &self.prepared.column_infos,
+                        &self.prepared.decoder_projection.column_indices,
+                        self.read_len,
+                    )
+                } else {
+                    None
+                }
+            })
+            .as_ref()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2394,16 +2413,6 @@ impl DecodeEngine {
                 prepared.decoder_projection.schema.as_ref(),
             )),
         };
-        let single_get_index = if output_schema.is_none() && scheduler.is_some() {
-            single_get::SingleGetIndex::try_build(
-                &prepared.decoder_projection.schema,
-                &prepared.column_infos,
-                &prepared.decoder_projection.column_indices,
-                read_len,
-            )
-        } else {
-            None
-        };
         Ok(Arc::new(CachedProjectionPlan {
             projection: original_projection,
             prepared,
@@ -2411,7 +2420,7 @@ impl DecodeEngine {
             output_schema,
             arrow_schema,
             scheduler,
-            single_get_index,
+            single_get_index: OnceLock::new(),
         }))
     }
 
@@ -2578,9 +2587,9 @@ impl DecodeEngine {
             // in one range GET and serve detached buffers from memory.
             let io_for_decode: Arc<dyn EncodingsIo> = if single_get::single_get_range_enabled()
                 && effective_filter.is_noop()
-                && let Some(single_get_index) = &plan.single_get_index
                 && let RequestedRows::Ranges(ref ranges) = requested_rows
                 && ranges.len() == 1
+                && let Some(single_get_index) = plan.single_get_index()
             {
                 let max_span = (*lance_io::object_store::DEFAULT_MAX_IOP_SIZE)
                     .min(self.options.read_chunk_size)
@@ -8687,6 +8696,179 @@ mod tests {
             warm_bytes < cold_bytes,
             "expected the reused scheduler to skip reading the chunk index ({warm_bytes} vs {cold_bytes} bytes read)"
         );
+    }
+
+    #[tokio::test]
+    async fn test_single_get_index_built_lazily() {
+        let fs = FsFixture::default();
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "x",
+            DataType::UInt64,
+            false,
+        )]));
+        let values = UInt64Array::from_iter_values(0..64);
+        let input = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(input)], schema.clone()),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+        let projected = ProjectedFileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            Some(ReaderProjection {
+                schema: Arc::new(lance_schema),
+                column_indices: vec![0],
+            }),
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let tasks = projected
+            .read_tasks(
+                ReadBatchParams::Range(0..1),
+                16,
+                None,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches: Vec<_> = tasks
+            .map(|t| t.task)
+            .buffered(1)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
+        let projected_plan = projected.core.base_plan.get().unwrap();
+        assert!(projected_plan.scheduler.is_some());
+        assert!(
+            projected_plan.single_get_index.get().is_none(),
+            "read_tasks should not eagerly build SingleGetIndex"
+        );
+
+        let reader = FileReader::try_open(
+            fs.scheduler
+                .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+                .await
+                .unwrap(),
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &test_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Indices and multi-range stream reads do not qualify for single-GET.
+        let indices_batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::Indices(arrow_array::UInt32Array::from(vec![0, 5])),
+                16,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            indices_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            2
+        );
+        let plan = reader.core.base_plan.get().unwrap();
+        assert!(plan.scheduler.is_some());
+        assert!(
+            plan.single_get_index.get().is_none(),
+            "Indices read_stream should not initialize SingleGetIndex"
+        );
+
+        let multi_range_batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::Ranges(Arc::from([0..2, 10..12])),
+                16,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            multi_range_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            4
+        );
+        assert!(
+            plan.single_get_index.get().is_none(),
+            "multi-range read_stream should not initialize SingleGetIndex"
+        );
+
+        // A single contiguous range read lazily initializes and caches the index.
+        let range_batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::Range(0..4),
+                16,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            range_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            4
+        );
+        let first_ptr = plan
+            .single_get_index
+            .get()
+            .expect("contiguous range read_stream should initialize SingleGetIndex")
+            .as_ref()
+            .expect("flat single-page column should build SingleGetIndex")
+            as *const super::single_get::SingleGetIndex;
+
+        let second_batches: Vec<_> = reader
+            .read_stream(
+                ReadBatchParams::Range(4..8),
+                16,
+                1,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            second_batches
+                .iter()
+                .map(RecordBatch::num_rows)
+                .sum::<usize>(),
+            4
+        );
+        let second_ptr = plan.single_get_index.get().unwrap().as_ref().unwrap()
+            as *const super::single_get::SingleGetIndex;
+        assert!(std::ptr::eq(first_ptr, second_ptr));
     }
 
     async fn write_file_with_global_buffer(fs: &FsFixture, buffer: Bytes) {

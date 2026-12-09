@@ -5460,6 +5460,7 @@ mod tests {
             &params,
         )
         .name("body_idx".into())
+        .index_uuid(Uuid::new_v4())
         .execute_uncommitted()
         .await
         .unwrap();
@@ -7117,6 +7118,7 @@ mod tests {
                 index_type,
                 &ScalarIndexParams::for_builtin(builtin),
             )
+            .index_uuid(Uuid::new_v4())
             .execute_uncommitted()
             .await
             .unwrap();
