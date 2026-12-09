@@ -102,6 +102,18 @@ impl PostingReader {
         }
     }
 
+    /// Share immutable open state while binding a recorder only for this read.
+    pub(super) async fn for_query(
+        &self,
+        metrics: Option<&dyn MetricsCollector>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.get().await?;
+        Ok(metrics
+            .and_then(|metrics| metrics.io_stats())
+            .and_then(|stats| reader.with_io_stats(stats.recorder()))
+            .unwrap_or_else(|| reader.clone()))
+    }
+
     pub(super) async fn get(&self) -> Result<&Arc<dyn IndexReader>> {
         match self {
             Self::Opened { reader, .. } => Ok(reader),
@@ -525,7 +537,7 @@ impl PostingListReader {
                     }
                 }
                 if !missed_positions.is_empty() {
-                    let reader = self.reader.get().await?;
+                    let reader = self.reader.for_query(metrics).await?;
                     let num_rows = reader.num_rows();
                     // Deduplicate and sort missed token IDs for a single ordered read_ranges.
                     let mut unique_missed: Vec<u32> =
@@ -634,7 +646,7 @@ impl PostingListReader {
                 let result = self
                     .index_cache
                     .get_or_insert_with_key_hit(PostingMetadataKey { token_id }, || async move {
-                        let reader = self.reader.get().await?;
+                        let reader = self.reader.for_query(metrics).await?;
                         let (max_score, length) =
                             read_posting_metadata_row(reader.as_ref(), token_id, true).await?;
                         let max_score = max_score
@@ -686,10 +698,11 @@ impl PostingListReader {
         Ok(())
     }
 
-    pub(crate) async fn posting_batch(
+    async fn posting_batch(
         &self,
         token_id: u32,
         with_position: bool,
+        metrics: &dyn MetricsCollector,
     ) -> Result<RecordBatch> {
         if self.is_legacy_layout() {
             self.posting_batch_legacy(token_id, with_position).await
@@ -715,7 +728,7 @@ impl PostingListReader {
             }
             let batch = self
                 .reader
-                .get()
+                .for_query(Some(metrics))
                 .await?
                 .read_range(token_id..token_id + 1, Some(&columns))
                 .await?;
@@ -812,7 +825,7 @@ impl PostingListReader {
                             // single-row metadata read plus one posting-row read,
                             // instead of pulling the full per-token metadata table.
                             let (batch, (max_score, length)) = futures::try_join!(
-                                self.posting_batch(token_id, false),
+                                self.posting_batch(token_id, false, metrics),
                                 self.posting_metadata_for_token(token_id, Some(metrics)),
                             )?;
                             self.posting_list_from_batch(&batch, max_score, length)
@@ -912,7 +925,7 @@ impl PostingListReader {
                 || async move {
                     metrics.record_part_load();
                     info!(target: TRACE_IO_EVENTS, r#type=IO_TYPE_LOAD_SCALAR_PART, index_type="inverted", part_id=start);
-                    self.load_posting_list_group(start, end).await
+                    self.load_posting_list_group(start, end, metrics).await
                 },
             )
             .await;
@@ -1041,7 +1054,12 @@ impl PostingListReader {
     /// Read rows `[start, end)` into one compact Arrow-backed cache value.
     /// Positions are excluded; phrase queries load them on demand via
     /// [`Self::read_positions`].
-    async fn load_posting_list_group(&self, start: u32, end: u32) -> Result<PostingListGroup> {
+    async fn load_posting_list_group(
+        &self,
+        start: u32,
+        end: u32,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<PostingListGroup> {
         let skip_metadata_cols = if start + 1 == end {
             match &self.metadata {
                 PostingMetadata::LegacyV1 { .. } => true,
@@ -1067,7 +1085,7 @@ impl PostingListReader {
         }
         let batch = self
             .reader
-            .get()
+            .for_query(Some(metrics))
             .await?
             .read_range(start as usize..end as usize, Some(&columns))
             .await?;

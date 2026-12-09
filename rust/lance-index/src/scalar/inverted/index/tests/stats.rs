@@ -1952,3 +1952,202 @@ async fn test_scan_corpus_statistics_stream_partition_union(#[case] is_empty: bo
         .unwrap();
     assert_eq!(frequencies, [Some(2), Some(2), Some(0)]);
 }
+
+#[derive(Debug, Default)]
+struct LifecycleRecorder {
+    requests: std::sync::atomic::AtomicU64,
+    iops: std::sync::atomic::AtomicU64,
+    bytes_read: std::sync::atomic::AtomicU64,
+    started: std::sync::atomic::AtomicU64,
+    completed: std::sync::atomic::AtomicU64,
+}
+
+impl lance_core::utils::io_stats::IoStatsRecorder for LifecycleRecorder {
+    fn record_request(&self, ranges: &[std::ops::Range<u64>]) {
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.iops.fetch_add(ranges.len() as u64, Ordering::Relaxed);
+        self.bytes_read.fetch_add(
+            ranges.iter().map(|r| r.end - r.start).sum(),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn records_read_lifecycle(&self) -> bool {
+        true
+    }
+
+    fn record_read_started(&self, _queue_time: std::time::Duration) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_read_completed(&self, _read_time: std::time::Duration) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+struct IoMetricsCollector {
+    io: lance_io::scheduler::IoStats,
+    local: LocalMetricsCollector,
+}
+
+impl IoMetricsCollector {
+    fn with_recorder(recorder: Arc<LifecycleRecorder>) -> Self {
+        Self {
+            io: lance_io::scheduler::IoStats::with_recorder(recorder),
+            local: LocalMetricsCollector::default(),
+        }
+    }
+}
+
+impl MetricsCollector for IoMetricsCollector {
+    fn record_parts_loaded(&self, num_parts: usize) {
+        self.local.record_parts_loaded(num_parts);
+    }
+    fn record_index_loads(&self, num_indexes: usize) {
+        self.local.record_index_loads(num_indexes);
+    }
+    fn record_comparisons(&self, num_comparisons: usize) {
+        self.local.record_comparisons(num_comparisons);
+    }
+    fn record_index_cache_hits(&self, num_hits: usize) {
+        self.local.record_index_cache_hits(num_hits);
+    }
+    fn record_index_cache_misses(&self, num_misses: usize) {
+        self.local.record_index_cache_misses(num_misses);
+    }
+    fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+        Some(self.io.clone())
+    }
+}
+
+#[tokio::test]
+async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stats() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    // Build a v2 inverted index with positions so posting, metadata, and
+    // position reads all go through `CurrentIndexReader`.
+    let mut builder = InnerBuilder::new(0, true, TokenSetFormat::default());
+    for token_idx in 0..8usize {
+        builder.tokens.get_or_add(&format!("tok_{token_idx}"));
+        let mut pl = PostingListBuilder::new(true);
+        // Vary posting counts so different tokens read different payload sizes.
+        let doc_count = (token_idx + 1) * 4;
+        for doc_id in 0..doc_count {
+            pl.add(
+                doc_id as u32,
+                PositionRecorder::Position(smallvec::smallvec![doc_id as u32, (doc_id * 2) as u32]),
+            );
+        }
+        builder.posting_lists.push(pl);
+    }
+    for doc_id in 0..32u64 {
+        builder.docs.append(doc_id, 16);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    let posting_reader_handle = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    // Use `LanceCache::no_cache()` so concurrent queries against the exact same
+    // shared `PostingListReader` all hit storage and exercise per-query
+    // `IoStatsRecorder` isolation without cache singleflight sharing.
+    let no_cache = LanceCache::no_cache();
+    let shared_reader = PostingListReader::try_new(posting_reader_handle.clone(), &no_cache)
+        .await
+        .unwrap();
+
+    let rec_a = Arc::new(LifecycleRecorder::default());
+    let rec_b = Arc::new(LifecycleRecorder::default());
+    let metrics_a = IoMetricsCollector::with_recorder(rec_a.clone());
+    let metrics_b = IoMetricsCollector::with_recorder(rec_b.clone());
+
+    let (posting_a, lens_b, posting_untracked) = tokio::join!(
+        shared_reader.posting_list(0, true, &metrics_a),
+        shared_reader.posting_lens_for_tokens(&[1, 2], Some(&metrics_b as &dyn MetricsCollector)),
+        shared_reader.posting_list(7, true, &NoOpMetricsCollector),
+    );
+    assert_eq!(posting_a.unwrap().len(), 4);
+    assert_eq!(lens_b.unwrap(), vec![8, 12]);
+    assert_eq!(posting_untracked.unwrap().len(), 32);
+
+    let snap_a = metrics_a.io.snapshot();
+    let snap_b = metrics_b.io.snapshot();
+    assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+    assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+    assert_eq!(rec_a.bytes_read.load(Ordering::Relaxed), snap_a.bytes_read);
+    assert_eq!(rec_a.iops.load(Ordering::Relaxed), snap_a.iops);
+    assert!(rec_a.started.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        rec_a.started.load(Ordering::Relaxed),
+        rec_a.completed.load(Ordering::Relaxed)
+    );
+    assert_eq!(rec_b.bytes_read.load(Ordering::Relaxed), snap_b.bytes_read);
+    assert_eq!(rec_b.iops.load(Ordering::Relaxed), snap_b.iops);
+    assert!(rec_b.started.load(Ordering::Relaxed) > 0);
+    assert_eq!(
+        rec_b.started.load(Ordering::Relaxed),
+        rec_b.completed.load(Ordering::Relaxed)
+    );
+    // Query A (posting + positions) and Query B (metadata lengths only) stay distinct.
+    assert_ne!(snap_a.bytes_read, snap_b.bytes_read);
+
+    // Prewarm on a reader sharing the exact same underlying `CurrentIndexReader`
+    // concurrently with a foreground query on `shared_reader`: prewarm I/O must
+    // not leak into any query recorder.
+    let warm_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let warm_reader = PostingListReader::try_new(posting_reader_handle, &warm_cache)
+        .await
+        .unwrap();
+    let rec_c = Arc::new(LifecycleRecorder::default());
+    let metrics_c = IoMetricsCollector::with_recorder(rec_c.clone());
+    let (prewarm_res, query_c_res) = tokio::join!(
+        warm_reader.prewarm_posting_lists(true, 2),
+        shared_reader.posting_list(4, true, &metrics_c),
+    );
+    prewarm_res.unwrap();
+    assert_eq!(query_c_res.unwrap().len(), 20);
+
+    // Prewarm on `shared_reader` itself also must not mutate prior query recorders.
+    let snap_c = metrics_c.io.snapshot();
+    assert!(snap_c.bytes_read > 0 && snap_c.iops > 0);
+    assert_eq!(rec_c.bytes_read.load(Ordering::Relaxed), snap_c.bytes_read);
+    shared_reader.prewarm_posting_lists(true, 2).await.unwrap();
+    assert_eq!(metrics_a.io.snapshot().bytes_read, snap_a.bytes_read);
+    assert_eq!(metrics_a.io.snapshot().iops, snap_a.iops);
+    assert_eq!(metrics_b.io.snapshot().bytes_read, snap_b.bytes_read);
+    assert_eq!(metrics_b.io.snapshot().iops, snap_b.iops);
+    assert_eq!(metrics_c.io.snapshot().bytes_read, snap_c.bytes_read);
+    assert_eq!(metrics_c.io.snapshot().iops, snap_c.iops);
+
+    // A deferred `PostingReader` reopened via `with_store_and_cache` also binds
+    // per-query recorders without leaking into other callers.
+    let deferred_reader = shared_reader
+        .with_store_and_cache(store.clone(), posting_file_path(0), Some(&no_cache))
+        .unwrap();
+    let rec_d = Arc::new(LifecycleRecorder::default());
+    let metrics_d = IoMetricsCollector::with_recorder(rec_d.clone());
+    let deferred_posting = deferred_reader
+        .posting_list(5, true, &metrics_d)
+        .await
+        .unwrap();
+    assert_eq!(deferred_posting.len(), 24);
+    let snap_d = metrics_d.io.snapshot();
+    assert!(snap_d.bytes_read > 0 && snap_d.iops > 0);
+    assert_eq!(rec_d.bytes_read.load(Ordering::Relaxed), snap_d.bytes_read);
+
+    // A query served from `warm_reader`'s prewarmed cache records zero I/O.
+    let rec_warm = Arc::new(LifecycleRecorder::default());
+    let metrics_warm = IoMetricsCollector::with_recorder(rec_warm.clone());
+    let cached = warm_reader
+        .posting_list(0, true, &metrics_warm)
+        .await
+        .unwrap();
+    assert_eq!(cached.len(), 4);
+    assert_eq!(metrics_warm.io.snapshot().bytes_read, 0);
+    assert_eq!(metrics_warm.io.snapshot().iops, 0);
+    assert_eq!(rec_warm.bytes_read.load(Ordering::Relaxed), 0);
+    assert_eq!(rec_warm.started.load(Ordering::Relaxed), 0);
+}

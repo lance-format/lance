@@ -197,6 +197,29 @@ pub trait IndexBinaryReader: std::fmt::Debug + Send + Sync {
 /// Trait for reading an index (or parts of an index) from storage
 #[async_trait]
 pub trait IndexReader: Send + Sync {
+    /// Bind an [`IoStatsRecorder`](lance_core::utils::io_stats::IoStatsRecorder)
+    /// to a copy of this immutable reader so I/O performed through the returned
+    /// handle is attributed to `stats` without affecting other callers sharing
+    /// `self`.
+    ///
+    /// Implementations without a scoped scheduler may return `None` to fall back
+    /// to the existing reader.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_core::utils::io_stats::IoStatsRecorder;
+    /// # use lance_index_core::scalar::IndexReader;
+    /// # fn bind(reader: &dyn IndexReader, stats: Arc<dyn IoStatsRecorder>) -> Option<Arc<dyn IndexReader>> {
+    /// reader.with_io_stats(stats)
+    /// # }
+    /// ```
+    fn with_io_stats(
+        &self,
+        _stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        None
+    }
+
     /// Return this immutable file's optional, bounded metadata cache namespace.
     ///
     /// Auxiliary metadata can use this tier independently of index payload

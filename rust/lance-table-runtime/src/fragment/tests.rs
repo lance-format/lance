@@ -687,4 +687,45 @@ mod open_cache {
             .unwrap();
         assert_eq!(cache.num_entries(), 0);
     }
+
+    #[tokio::test]
+    async fn test_open_with_io_stats_and_shared_reader_isolate_concurrent_reads() {
+        use crate::FragReadConfig;
+        use lance_io::scheduler::IoStats;
+
+        let (table, fragment, _) = first_file(1).await;
+        let projection = table.schema().clone();
+        let open_stats = IoStats::new();
+        let shared = fragment
+            .open_with_io_stats(
+                &projection,
+                FragReadConfig::default(),
+                Some(open_stats.recorder()),
+            )
+            .await
+            .unwrap();
+        let open_snap = open_stats.snapshot();
+        assert!(open_snap.bytes_read > 0);
+
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder());
+        let reader_b = shared.with_io_stats(stats_b.recorder());
+
+        let (batch_a, batch_b) = tokio::join!(
+            reader_a.read_range_as_batch(0..3),
+            reader_b.read_range_as_batch(3..10),
+        );
+        assert_eq!(batch_a.unwrap().num_rows(), 3);
+        assert_eq!(batch_b.unwrap().num_rows(), 7);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reads through rebound clones must not leak back into `open_stats`.
+        let open_after = open_stats.snapshot();
+        assert_eq!(open_after.bytes_read, open_snap.bytes_read);
+        assert_eq!(open_after.iops, open_snap.iops);
+    }
 }

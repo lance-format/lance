@@ -457,6 +457,13 @@ async fn collect_index_batches(
 
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_io_stats(stats))))
+    }
+
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
         Some(self.0.metadata_cache())
     }
@@ -2833,6 +2840,58 @@ mod tests {
                 .await?;
             assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_index_reader_with_io_stats_isolates_concurrent_reads() -> Result<()> {
+        use lance_io::scheduler::IoStats;
+
+        let tempdir = TempDir::default();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("values", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("ids", UInt64, [10, 20, 30, 40])
+        )?;
+        let mut writer = store.new_index_file("shared.lance", batch.schema()).await?;
+        writer.write_record_batch(batch).await?;
+        let file = writer.finish().await?;
+
+        let shared = store.open_index_file(&file.path).await?;
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder()).unwrap();
+        let reader_b = shared.with_io_stats(stats_b.recorder()).unwrap();
+
+        let (batch_a, batch_b, batch_unbound) = tokio::join!(
+            reader_a.read_range(0..2, Some(&["ids"])),
+            reader_b.read_range(0..4, Some(&["values", "ids"])),
+            shared.read_range(2..4, Some(&["values"])),
+        );
+        assert_eq!(batch_a?.num_rows(), 2);
+        assert_eq!(batch_b?.num_rows(), 4);
+        assert_eq!(batch_unbound?.num_rows(), 2);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reading both columns (`values` + `ids`) must exceed reading only `ids`,
+        // and subsequent reads on the unbound shared reader must not leak into either sink.
+        assert!(snap_b.bytes_read > snap_a.bytes_read);
+
+        let extra = shared.read_range(0..4, None).await?;
+        assert_eq!(extra.num_rows(), 4);
+        assert_eq!(stats_a.snapshot().bytes_read, snap_a.bytes_read);
+        assert_eq!(stats_a.snapshot().iops, snap_a.iops);
+        assert_eq!(stats_b.snapshot().bytes_read, snap_b.bytes_read);
+        assert_eq!(stats_b.snapshot().iops, snap_b.iops);
         Ok(())
     }
 }
