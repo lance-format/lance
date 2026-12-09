@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use datafusion::execution::memory_pool::MemoryReservation;
-use futures::TryStreamExt;
-use futures::future::try_join_all;
+use futures::future::{BoxFuture, try_join_all};
 use futures::stream::{self, StreamExt};
+use futures::{FutureExt, TryStreamExt};
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
 use lance_core::{Error, Result};
 use lance_index::metrics::MetricsCollector;
@@ -692,6 +692,10 @@ fn merge_segment_hits(
     Ok(())
 }
 
+// Erase the individual search future before combining it with the executor's
+// stream so its Send bound is checked where it owns the segment inputs.
+type SegmentSearch = BoxFuture<'static, Result<(usize, FtsSearchResults<ScoredDoc>)>>;
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
@@ -706,13 +710,14 @@ pub(super) async fn search_prepared_segments(
     let searches = indices
         .iter()
         .cloned()
-        .map(|index| {
+        .enumerate()
+        .map(|(ordinal, index)| -> SegmentSearch {
             let prepared = prepared.clone();
             let pre_filter = pre_filter.clone();
             let metrics = metrics.clone();
             let memory = memory.clone();
             async move {
-                index
+                let documents = index
                     .bm25_search_prepared_documents_with_memory(
                         prepared.query.clone(),
                         prepared.params.clone(),
@@ -722,8 +727,10 @@ pub(super) async fn search_prepared_segments(
                         initial_score_floor,
                         memory,
                     )
-                    .await
+                    .await?;
+                Ok((ordinal, documents))
             }
+            .boxed()
         })
         .collect::<Vec<_>>();
     merge_segment_results(
@@ -751,7 +758,8 @@ pub(super) async fn search_segments(
     let searches = indices
         .iter()
         .cloned()
-        .map(|index| {
+        .enumerate()
+        .map(|(ordinal, index)| -> SegmentSearch {
             let tokens = tokens.clone();
             let params = params.clone();
             let pre_filter = pre_filter.clone();
@@ -759,7 +767,7 @@ pub(super) async fn search_segments(
             let base_scorer = base_scorer.clone();
             let memory = memory.clone();
             async move {
-                index
+                let documents = index
                     .bm25_search_documents_with_memory(
                         tokens,
                         params,
@@ -770,15 +778,17 @@ pub(super) async fn search_segments(
                         initial_score_floor,
                         memory,
                     )
-                    .await
+                    .await?;
+                Ok((ordinal, documents))
             }
+            .boxed()
         })
         .collect::<Vec<_>>();
     merge_segment_results(searches.into_iter(), limit, false, memory.as_deref()).await
 }
 
-async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<ScoredDoc>>> + Send>(
-    mut searches: impl ExactSizeIterator<Item = F> + Send,
+async fn merge_segment_results(
+    mut searches: impl ExactSizeIterator<Item = SegmentSearch> + Send,
     limit: usize,
     unordered_results: bool,
     memory: Option<&FtsSearchMemory>,
@@ -786,15 +796,12 @@ async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<Scored
     if searches.len() == 1
         && let Some(search) = searches.next()
     {
-        let mut documents = search.await?;
+        let (_, mut documents) = search.await?;
         documents.rows.truncate(limit);
         return Ok(documents);
     }
     let mut candidates = std::collections::BinaryHeap::new();
     let heap_memory = memory.map(FtsSearchMemory::reservation);
-    let searches = searches
-        .enumerate()
-        .map(|(ordinal, search)| async move { Result::Ok((ordinal, search.await?)) });
     let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     while let Some((segment_ordinal, documents)) = searches.try_next().await? {
         merge_segment_hits(
@@ -849,7 +856,7 @@ mod tests {
         let budget = 4 * coordinate_bytes + heap_bytes + input_bytes.max(output_bytes);
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
         let memory = FtsSearchMemory::for_pool(&pool).unwrap();
-        let make_segment = |rows: [(u64, u32, f32); 2]| {
+        let make_segment = |ordinal, rows: [(u64, u32, f32); 2]| -> SegmentSearch {
             let mut docs = Vec::with_capacity(rows.len());
             for (row_id, coordinate, score) in rows {
                 let mut doc_index = Vec::with_capacity(COORDINATE_CAPACITY);
@@ -866,11 +873,15 @@ mod tests {
                         .sum::<usize>(),
             )
             .unwrap();
-            std::future::ready(Ok(FtsSearchResults::from_reserved(docs, Some(reservation))))
+            std::future::ready(Ok((
+                ordinal,
+                FtsSearchResults::from_reserved(docs, Some(reservation)),
+            )))
+            .boxed()
         };
         let segments = [
-            make_segment([(40, 7, 4.0), (40, 8, 2.0)]),
-            make_segment([(10, 3, 4.0), (10, 4, 2.0)]),
+            make_segment(0, [(40, 7, 4.0), (40, 8, 2.0)]),
+            make_segment(1, [(10, 3, 4.0), (10, 4, 2.0)]),
         ];
         let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
         let results = merge_segment_results(segments.into_iter(), limit, false, Some(&memory))
