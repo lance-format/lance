@@ -9,6 +9,7 @@ use super::{AddIndexSegment, Coordinate, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 /// The contents of an [`AdjustIndexCoverage`], before its caller certifies them with
@@ -57,8 +58,10 @@ pub struct AdjustIndexCoverageParts {
 /// fragment may only be added when they already describe its rows. In practice
 /// that means one case: a rewrite -- compaction, or an in-place column rewrite --
 /// moved rows the segment already covered into a new fragment, and the segment
-/// reaches them through the fragment-reuse remapping. The matching removal of the
-/// old fragment ids belongs in the same action.
+/// reaches them using the identifiers already in its files. The matching
+/// removal of the old fragment ids belongs in the same action. An address
+/// index that relies on fragment reuse keeps its source coverage until its
+/// files are remapped.
 ///
 /// Adding a fragment of genuinely new rows is a writer error, even though nothing
 /// here can detect it: the segment has no entries for those rows, so a query
@@ -84,8 +87,9 @@ impl AdjustIndexCoverage {
     /// existing index files already describe every row of each fragment in
     /// `add_fragments`, as they stand after this operation. In practice that
     /// means a rewrite moved rows the segment already covered into the
-    /// fragment, and the segment reaches them through the fragment reuse
-    /// history. Adding a fragment of new rows breaks the contract.
+    /// fragment while keeping the identifiers recorded in the index.
+    /// Coverage available only through fragment reuse cannot be added
+    /// directly. Adding a fragment of new rows breaks the contract.
     ///
     /// Breaking the contract is not undefined behavior, but queries the index
     /// serves miss rows or return the wrong ones.
@@ -152,12 +156,14 @@ impl AdjustIndexCoverage {
                 self.parts.uuid
             )));
         };
-        for fragment in added {
-            bitmap.insert(fragment);
-        }
+        let added = added
+            .into_iter()
+            .filter(|&fragment| bitmap.insert(fragment))
+            .collect::<RoaringBitmap>();
         for fragment in removed {
             bitmap.remove(fragment);
         }
+        state.record_added_index_coverage(self.parts.uuid, added);
         Ok(())
     }
 
