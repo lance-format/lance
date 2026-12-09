@@ -1346,12 +1346,14 @@ impl ObjectStore {
     }
 
     /// Bind a store to a table path without translating the backend's object keys.
-    /// A branch inside the same table keeps the existing binding.
+    /// A previously scoped store can be reused or narrowed to a descendant.
     #[doc(hidden)]
     pub fn scoped_to(self: Arc<Self>, root: &Path) -> Result<Arc<Self>> {
         if let Some(scope) = self.table_scope.as_ref() {
             scope.check(root)?;
-            return Ok(self);
+            if &scope.root == root {
+                return Ok(self);
+            }
         }
         let mut store = self.as_ref().clone();
         store.apply_table_scope(root, Some(self))?;
@@ -1374,10 +1376,11 @@ impl ObjectStore {
         } else {
             None
         };
+        let parent = self.rooted_local();
         let scope = Arc::new(StoreScope {
             root: root.clone(),
             local: local_directory
-                .map(|directory| Arc::new(RootedLocal::new(root.clone(), directory))),
+                .map(|directory| Arc::new(RootedLocal::new(root.clone(), directory, parent))),
             _origin: origin,
         });
         let scoped = |inner| {
@@ -1659,6 +1662,9 @@ impl ObjectStore {
     /// # }
     /// ```
     pub async fn canonicalize_local_path(&self, path: &Path) -> Result<Option<PathBuf>> {
+        if let Some(scope) = &self.table_scope {
+            scope.check(path)?;
+        }
         if let Some(local_dir_operations) = &self.local_dir_operations {
             return local_dir_operations.canonicalize(path).await;
         }
@@ -2992,6 +2998,10 @@ impl ObjectStore {
         observer: Option<&dyn CopyObserver>,
         diagnostics: &CopyDiagnostics,
     ) -> Result<()> {
+        if self.rooted_local().is_some() {
+            self.copy_via_stream(from, self, to).await?;
+            return Ok(());
+        }
         if self.has_direct_local_paths() {
             // Native filesystem copies bypass the writer's file and directory syncs.
             if self.local_fsync {
@@ -3096,6 +3106,9 @@ impl ObjectStore {
     pub async fn remove_dir_all(&self, dir_path: impl Into<Path>) -> Result<()> {
         let path = dir_path.into();
         let path = Path::parse(&path)?;
+        if let Some(scope) = &self.table_scope {
+            scope.check(&path)?;
+        }
 
         if let Some(local_dir_operations) = &self.local_dir_operations {
             let metrics = self.io_tracker.begin_io("delete");
@@ -3183,6 +3196,9 @@ impl ObjectStore {
         }
 
         let path = Path::parse(root_path.into())?;
+        if let Some(scope) = &self.table_scope {
+            scope.check(&path)?;
+        }
         let metrics = self.io_tracker.begin_io("delete");
         let result = tokio::task::spawn_blocking(move || {
             super::local::remove_empty_dirs(&path, &retained_dirs, &verified_dirs, unmodified_since)

@@ -22,7 +22,6 @@ use lance_core::{Error, Result};
 use object_store::path::Path;
 
 use std::cell::{LazyCell, RefCell};
-use std::fs::File;
 use std::future::Future;
 use std::io::{self, ErrorKind};
 use std::ops::Range;

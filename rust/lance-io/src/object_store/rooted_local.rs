@@ -30,6 +30,7 @@ use windows as platform;
 pub(crate) struct RootedLocal {
     prefix: Path,
     directory: PathBuf,
+    parent: Option<Arc<Self>>,
     // Opening and listing a table that has not been created yet must report
     // NotFound. The first successful read pins its directory for this binding.
     root: OnceLock<File>,
@@ -45,10 +46,11 @@ enum EntryKind {
 }
 
 impl RootedLocal {
-    pub(super) fn new(prefix: Path, directory: PathBuf) -> Self {
+    pub(super) fn new(prefix: Path, directory: PathBuf, parent: Option<Arc<Self>>) -> Self {
         Self {
             prefix,
             directory,
+            parent,
             root: OnceLock::new(),
         }
     }
@@ -94,7 +96,10 @@ impl RootedLocal {
         let root = if let Some(root) = self.root.get() {
             root
         } else {
-            let opened = platform::open_root(&self.directory)?;
+            let opened = match &self.parent {
+                Some(parent) => parent.open(&self.prefix, true, false)?,
+                None => platform::open_root(&self.directory)?,
+            };
             self.root.get_or_init(|| opened)
         };
         platform::open_relative(root, relative, directory, direct)

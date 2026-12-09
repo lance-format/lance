@@ -137,7 +137,7 @@ pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>>
     // FILE_FULL_DIR_INFO starts at an aligned offset in each batch.
     let mut buffer = [0u64; 4096];
     let size = size_of_val(&buffer);
-    let mut record = buffer.as_mut_ptr().cast::<u8>();
+    let record = buffer.as_mut_ptr().cast::<u8>();
     loop {
         // SAFETY: directory is a live handle and buffer is writable for size bytes.
         let read = unsafe {
@@ -198,7 +198,6 @@ pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>>
             }
             offset += stride;
         }
-        record = buffer.as_mut_ptr().cast();
     }
 }
 
