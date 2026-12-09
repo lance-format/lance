@@ -703,20 +703,31 @@ pub(super) async fn search_prepared_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    let searches = indices.iter().map(|index| {
-        index.bm25_search_prepared_documents_with_memory(
-            prepared.query.clone(),
-            prepared.params.clone(),
-            prepared.operator,
-            pre_filter.clone(),
-            metrics.clone(),
-            initial_score_floor,
-            memory.clone(),
-        )
-    });
+    let searches = indices
+        .iter()
+        .cloned()
+        .map(|index| {
+            let prepared = prepared.clone();
+            let pre_filter = pre_filter.clone();
+            let metrics = metrics.clone();
+            let memory = memory.clone();
+            async move {
+                index
+                    .bm25_search_prepared_documents_with_memory(
+                        prepared.query.clone(),
+                        prepared.params.clone(),
+                        prepared.operator,
+                        pre_filter,
+                        metrics,
+                        initial_score_floor,
+                        memory,
+                    )
+                    .await
+            }
+        })
+        .collect::<Vec<_>>();
     merge_segment_results(
-        indices.len(),
-        searches,
+        searches.into_iter(),
         limit,
         unordered_results,
         memory.as_deref(),
@@ -737,29 +748,42 @@ pub(super) async fn search_segments(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = params.limit.unwrap_or(usize::MAX);
-    let searches = indices.iter().map(|index| {
-        index.bm25_search_documents_with_memory(
-            tokens.clone(),
-            params.clone(),
-            operator,
-            pre_filter.clone(),
-            metrics.clone(),
-            Some(base_scorer.as_ref()),
-            initial_score_floor,
-            memory.clone(),
-        )
-    });
-    merge_segment_results(indices.len(), searches, limit, false, memory.as_deref()).await
+    let searches = indices
+        .iter()
+        .cloned()
+        .map(|index| {
+            let tokens = tokens.clone();
+            let params = params.clone();
+            let pre_filter = pre_filter.clone();
+            let metrics = metrics.clone();
+            let base_scorer = base_scorer.clone();
+            let memory = memory.clone();
+            async move {
+                index
+                    .bm25_search_documents_with_memory(
+                        tokens,
+                        params,
+                        operator,
+                        pre_filter,
+                        metrics,
+                        Some(&base_scorer),
+                        initial_score_floor,
+                        memory,
+                    )
+                    .await
+            }
+        })
+        .collect::<Vec<_>>();
+    merge_segment_results(searches.into_iter(), limit, false, memory.as_deref()).await
 }
 
-async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<ScoredDoc>>>>(
-    num_segments: usize,
-    mut searches: impl Iterator<Item = F>,
+async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<ScoredDoc>>> + Send>(
+    mut searches: impl ExactSizeIterator<Item = F> + Send,
     limit: usize,
     unordered_results: bool,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<FtsSearchResults<ScoredDoc>> {
-    if num_segments == 1
+    if searches.len() == 1
         && let Some(search) = searches.next()
     {
         let mut documents = search.await?;
@@ -849,7 +873,7 @@ mod tests {
             make_segment([(10, 3, 4.0), (10, 4, 2.0)]),
         ];
         let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
-        let results = merge_segment_results(2, segments.into_iter(), limit, false, Some(&memory))
+        let results = merge_segment_results(segments.into_iter(), limit, false, Some(&memory))
             .await
             .unwrap();
         assert_eq!(results.len(), limit);
