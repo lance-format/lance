@@ -513,6 +513,21 @@ fn test_array_elements_stops_after_a_decode_error() {
 }
 
 #[test]
+fn test_get_by_index_reports_a_decode_error_before_the_index() {
+    // Two declared elements; the first string's payload is missing. Asking
+    // for the second reports the corrupt data rather than a missing element,
+    // which is what `nth` returned once a failed read ended the iterator.
+    let bytes = [0x80, 0, 0, 2, 0x10, 0, 0, 1, 0, 0, 0, 0];
+    assert!(matches!(
+        RawJsonb::new(&bytes).get_by_index(1),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // An index past the declared length is still a missing element.
+    assert_eq!(RawJsonb::new(&bytes).get_by_index(2).unwrap(), None);
+}
+
+#[test]
 fn test_json_text_is_not_decoded_as_jsonb() {
     // A JSON document starting with `"` or a digit lands inside the JSONB
     // scalar header range. Its jentry is not a valid scalar entry, so these
