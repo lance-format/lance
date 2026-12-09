@@ -261,28 +261,20 @@ async fn decode_filtered_read(
     only_indexed_fragments: bool,
     overlay_block: Option<RowAddrMask>,
 ) -> Result<FilteredReadExec> {
-    if let (Some(dataset), Some(table)) = (&dataset, &proto.table) {
-        if dataset.uri() != table.uri || dataset.manifest.version != table.version {
-            return Err(Error::invalid_input(format!(
-                "FilteredReadExec requires dataset '{}' version {}, supplied '{}' version {}",
-                table.uri,
-                table.version,
-                dataset.uri(),
-                dataset.manifest.version
-            )));
-        }
-        // A table recreated at the same URI can reuse the version number.
-        if let Some(manifest) = &table.serialized_manifest
-            && !holds_manifest(dataset, manifest)?
-        {
-            return Err(Error::invalid_input(format!(
-                "FilteredReadExec requires the manifest embedded for dataset '{}' version {}, \
-                 supplied a dataset with a different manifest",
-                table.uri, table.version
-            )));
-        }
-    }
+    let has_supplied_dataset = dataset.is_some();
     let dataset = resolve_dataset(dataset, proto.table.as_ref()).await?;
+    // A table recreated at the same URI can reuse the version number.
+    if has_supplied_dataset
+        && let Some(table) = &proto.table
+        && let Some(manifest) = &table.serialized_manifest
+        && !holds_manifest(&dataset, manifest)?
+    {
+        return Err(Error::invalid_input(format!(
+            "FilteredReadExec requires the manifest embedded for dataset '{}' version {}, \
+             supplied a dataset with a different manifest",
+            table.uri, table.version
+        )));
+    }
 
     let options_proto = proto.options.ok_or_else(|| {
         Error::invalid_input_source("Missing options in FilteredReadExecProto".into())
@@ -1429,7 +1421,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("FilteredReadExec requires dataset")
+                .contains("TableIdentifier requires dataset")
         );
     }
 

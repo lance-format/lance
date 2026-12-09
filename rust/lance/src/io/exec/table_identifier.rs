@@ -86,20 +86,36 @@ pub async fn open_dataset_from_table_identifier(
 
 /// Resolve a dataset from an optional pre-loaded instance or from a table identifier.
 ///
-/// If `dataset` is `Some`, returns it directly. Otherwise, opens the dataset
-/// from the table identifier proto.
+/// A supplied handle must match the identifier's URI, version, and branch scope.
+/// With only a handle, use its existing binding. With only an identifier, open it.
 pub async fn resolve_dataset(
     dataset: Option<Arc<Dataset>>,
     table_id: Option<&pb::TableIdentifier>,
 ) -> Result<Arc<Dataset>> {
-    match dataset {
-        Some(ds) => Ok(ds),
-        None => {
-            let table_id = table_id.ok_or_else(|| {
-                Error::invalid_input_source("Missing TableIdentifier in proto".into())
-            })?;
-            open_dataset_from_table_identifier(table_id).await
+    match (dataset, table_id) {
+        (Some(dataset), Some(table)) => {
+            if dataset.uri() != table.uri || dataset.version_id() != table.version {
+                return Err(Error::invalid_input(format!(
+                    "TableIdentifier requires dataset '{}' version {}, supplied '{}' version {}",
+                    table.uri,
+                    table.version,
+                    dataset.uri(),
+                    dataset.version_id(),
+                )));
+            }
+            let scope = dataset.refs.table_root_and_branch().unzip();
+            if scope != (table.table_root_uri.as_deref(), table.branch.as_deref()) {
+                return Err(Error::invalid_input(
+                    "TableIdentifier branch scope does not match the supplied dataset",
+                ));
+            }
+            Ok(dataset)
         }
+        (Some(dataset), None) => Ok(dataset),
+        (None, Some(table)) => open_dataset_from_table_identifier(table).await,
+        (None, None) => Err(Error::invalid_input_source(
+            "Missing TableIdentifier in proto".into(),
+        )),
     }
 }
 
