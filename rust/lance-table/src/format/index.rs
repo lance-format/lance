@@ -945,6 +945,8 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             // No segment this build produces declares requirements, and
             // `from_manifest_proto` refuses one that does.
             index_feature_flags: 0,
+            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
+            minor_version: None,
         }
     }
 }

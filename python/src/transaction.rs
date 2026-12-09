@@ -1409,6 +1409,7 @@ impl FromPyObject<'_, '_> for PyLance<RewrittenIndex> {
             },
             new_index_version,
             new_index_files: None,
+            new_minor_version: None,
         }))
     }
 }
