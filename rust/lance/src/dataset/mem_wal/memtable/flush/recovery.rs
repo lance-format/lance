@@ -84,11 +84,24 @@ fn conform(batch: &RecordBatch, target: &SchemaRef, pk_columns: &[String]) -> Re
 fn check_projection(
     current: &RecordBatch,
     candidate: &RecordBatch,
+    visible_schema: &SchemaRef,
     pk_columns: &[String],
     target: &str,
 ) -> Result<()> {
-    let projected = conform(candidate, &current.schema(), pk_columns)?;
-    if projected.columns() != current.columns() {
+    // An unstamped writer matches generation fields by name. A generation
+    // can assign its own ids, including to the children of a prepared Blob.
+    // Resolve those fields through the writer's schema before comparing the
+    // columns that the latest base still exposes.
+    let current_schema = current.schema();
+    let projected = conform(candidate, &current_schema, pk_columns)?;
+    let equal = if current_schema.fields() == visible_schema.fields() {
+        projected.columns() == current.columns()
+    } else {
+        let current = conform(current, visible_schema, pk_columns)?;
+        let projected = conform(&projected, visible_schema, pk_columns)?;
+        projected.columns() == current.columns()
+    };
+    if !equal {
         return Err(Error::invalid_input(format!(
             "reserved generation {target} would lose replayed row values under its stored schema"
         )));
@@ -99,6 +112,7 @@ fn check_projection(
 pub(super) fn check_existing_generation_schema(
     dataset: &Dataset,
     current: &SchemaRef,
+    replay_schema: &ReplaySchema<'_>,
     pk_columns: &[String],
     batches: &[RecordBatch],
 ) -> Result<()> {
@@ -107,8 +121,14 @@ pub(super) fn check_existing_generation_schema(
         return Ok(());
     }
     for batch in batches {
-        let projected = conform(batch, &candidate, pk_columns)?;
-        check_projection(batch, &projected, pk_columns, dataset.uri())?;
+        let staged = conform(batch, &candidate, pk_columns)?;
+        check_projection(
+            batch,
+            &staged,
+            &replay_schema.visible,
+            pk_columns,
+            dataset.uri(),
+        )?;
     }
     Ok(())
 }
@@ -140,28 +160,44 @@ pub(super) fn index_build_view(dataset: &Dataset) -> Dataset {
     )
 }
 
+/// The schema that decides which replayed values a generation must preserve.
+pub(super) struct ReplaySchema<'a> {
+    base: Option<&'a Dataset>,
+    visible: SchemaRef,
+}
+
 impl MemTableFlusher {
-    pub(super) async fn check_replay_against_latest_base(
+    pub(super) async fn validate_replay_schema<'a>(
         &self,
-        base: &Dataset,
+        base: Option<&'a Dataset>,
         memtable: &MemTable,
         pk_columns: &[String],
         epoch: u64,
-    ) -> Result<()> {
+    ) -> Result<Option<ReplaySchema<'a>>> {
         if memtable.replayed_target().is_none() {
-            return Ok(());
+            return Ok(None);
         }
-        let visible = prepared_schema(base.schema(), pk_columns)?;
         let staged = without_local_system_ids(memtable.schema());
-        if visible.fields() == staged.fields() {
-            return Ok(());
-        }
+        let visible = match base {
+            Some(base) => prepared_schema(base.schema(), pk_columns)?,
+            None => staged.clone(),
+        };
 
         // A stale owner may already have projected away a value. Check the
         // original WAL before it can write or reuse a generation.
-        self.replayed_batches(memtable, pk_columns, epoch, visible, staged)
+        if visible.fields() != staged.fields() {
+            self.replayed_batches(
+                memtable,
+                pk_columns,
+                epoch,
+                visible.clone(),
+                staged,
+                visible.clone(),
+            )
             .try_for_each(|_| std::future::ready(Ok(())))
-            .await
+            .await?;
+        }
+        Ok(Some(ReplaySchema { base, visible }))
     }
 
     pub(super) async fn recover_reserved_file(
@@ -170,7 +206,7 @@ impl MemTableFlusher {
         pk_columns: &[String],
         epoch: u64,
         attempted_version: ConcreteFileVersion,
-        base: Option<&Dataset>,
+        replay_schema: &ReplaySchema<'_>,
         conflict: Error,
     ) -> Result<Dataset> {
         let target = memtable.target().expect("replayed target was recorded");
@@ -224,6 +260,7 @@ impl MemTableFlusher {
             memtable,
             target,
             pk_columns,
+            visible: &replay_schema.visible,
             epoch,
         };
         let mut checked = Vec::new();
@@ -233,12 +270,15 @@ impl MemTableFlusher {
         let replay = memtable
             .replayed_target()
             .expect("replayed target was recorded");
-        for schema in std::iter::once(memtable.schema()).chain(&replay.schemas) {
+        for schema in std::iter::once(memtable.schema())
+            .chain(std::iter::once(&replay_schema.visible))
+            .chain(&replay.schemas)
+        {
             if let Some(dataset) = restage.try_schema(schema.clone(), &mut checked).await? {
                 return Ok(dataset);
             }
         }
-        if let Some(base) = base {
+        if let Some(base) = replay_schema.base {
             const PAGE_SIZE: usize = 32;
             let mut offset = 0;
             loop {
@@ -272,8 +312,9 @@ impl MemTableFlusher {
         memtable: &MemTable,
         pk_columns: &[String],
         epoch: u64,
-        visible_schema: SchemaRef,
+        reference_schema: SchemaRef,
         staged_schema: SchemaRef,
+        visible_schema: SchemaRef,
     ) -> impl Stream<Item = Result<RecordBatch>> + use<> {
         let tailer = Arc::new(WalTailer::new(
             self.object_store.clone(),
@@ -296,6 +337,7 @@ impl MemTableFlusher {
                 let tailer = tailer.clone();
                 let target = target.clone();
                 let pk_columns = pk_columns.clone();
+                let reference_schema = reference_schema.clone();
                 let staged_schema = staged_schema.clone();
                 let visible_schema = visible_schema.clone();
                 async move {
@@ -337,8 +379,14 @@ impl MemTableFlusher {
                     let mut batches = Vec::with_capacity(entry.batches.len());
                     for source in entry.batches {
                         let staged = conform(&source, &staged_schema, &pk_columns)?;
-                        let visible = conform(&source, &visible_schema, &pk_columns)?;
-                        check_projection(&visible, &staged, &pk_columns, &target.generation_dir)?;
+                        let reference = conform(&source, &reference_schema, &pk_columns)?;
+                        check_projection(
+                            &reference,
+                            &staged,
+                            &visible_schema,
+                            &pk_columns,
+                            &target.generation_dir,
+                        )?;
                         rows += staged.num_rows();
                         batches.push(staged);
                     }
@@ -366,6 +414,7 @@ struct Restage<'a> {
     memtable: &'a MemTable,
     target: &'a MemTableDataTarget,
     pk_columns: &'a [String],
+    visible: &'a SchemaRef,
     epoch: u64,
 }
 
@@ -391,6 +440,7 @@ impl Restage<'_> {
             self.epoch,
             self.memtable.schema().clone(),
             schema.clone(),
+            self.visible.clone(),
         );
         let batches: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
             schema,

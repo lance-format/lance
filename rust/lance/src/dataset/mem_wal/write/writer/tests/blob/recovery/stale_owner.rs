@@ -297,8 +297,12 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
     }
 }
 
+#[rstest]
+#[case::new_file(None)]
+#[case::reserved_file(Some(false))]
+#[case::inner_manifest(Some(true))]
 #[tokio::test]
-async fn stale_owner_can_publish_after_a_non_key_column_drop() {
+async fn stale_owner_can_publish_after_a_non_key_column_drop(#[case] has_manifest: Option<bool>) {
     let mut fixture = Fixture::new(with_note(90, b"base", "note", "base")).await;
     fixture
         .dataset
@@ -308,19 +312,35 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop() {
         .await
         .unwrap();
     let stale = fixture.dataset.clone();
-    fixture.dataset.drop_columns(&["note"]).await.unwrap();
-
     let shard = fixture.config.shard_id;
-    let latest = fixture
-        .dataset
+    let first = stale
         .mem_wal_writer(shard, fixture.config.clone())
         .await
         .unwrap();
-    fixture.config.dir_id = latest.config().dir_id.clone();
-    latest.put(vec![blob_row(1, b"packed")]).await.unwrap();
+    fixture.config.dir_id = first.config().dir_id.clone();
+    first
+        .put(vec![with_note(1, b"packed", "note", "keep")])
+        .await
+        .unwrap();
     let target = fixture.target(1).await;
-    drop(latest);
+    drop(first);
+    fixture.dataset.drop_columns(&["note"]).await.unwrap();
 
+    let generation_uri = fixture.generation_uri(&target.generation_dir);
+    let data_file = fixture
+        .data_dir(&target)
+        .join(target.data_file_name.as_str());
+    let staged = if let Some(has_manifest) = has_manifest {
+        let latest = fixture.open(&fixture.dataset).await;
+        fixture.fail_close(latest, has_manifest).await;
+        assert_eq!(Dataset::open(&generation_uri).await.is_ok(), has_manifest);
+        Some(fixture.store.read_one_all(&data_file).await.unwrap())
+    } else {
+        None
+    };
+    let before = fixture.manifest().await;
+    assert!(before.sstables.is_empty());
+    assert_eq!(before.replay_after_wal_entry_position, 0);
     let old = stale
         .mem_wal_writer(shard, fixture.config.clone())
         .await
@@ -330,12 +350,15 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop() {
     let manifest = fixture.manifest().await;
     assert_eq!(manifest.sstables.len(), 1);
     assert_eq!(manifest.sstables[0].path, target.generation_dir);
-    assert!(manifest.replay_after_wal_entry_position >= 1);
-    let generation = Arc::new(
-        Dataset::open(&fixture.generation_uri(&target.generation_dir))
-            .await
-            .unwrap(),
-    );
+    assert!(manifest.replay_after_wal_entry_position > before.replay_after_wal_entry_position);
+    let generation = Arc::new(Dataset::open(&generation_uri).await.unwrap());
+    if let Some(staged) = staged {
+        assert!(generation.schema().field("note").is_none());
+        assert_eq!(
+            fixture.store.read_one_all(&data_file).await.unwrap(),
+            staged
+        );
+    }
     let blobs = generation
         .take_blobs_by_indices(&[0], "blob")
         .await

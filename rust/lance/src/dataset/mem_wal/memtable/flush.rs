@@ -444,10 +444,9 @@ impl MemTableFlusher {
             .iter()
             .map(|f| f.name.clone())
             .collect();
-        if let Some(base) = &base {
-            self.check_replay_against_latest_base(base, memtable, &pk_columns, epoch)
-                .await?;
-        }
+        let replay_schema = self
+            .validate_replay_schema(base.as_ref(), memtable, &pk_columns, epoch)
+            .await?;
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
@@ -491,10 +490,11 @@ impl MemTableFlusher {
                             .iter()
                             .any(|file| file.path == preassigned_data_file_name);
                     if is_expected {
-                        if memtable.replayed_target().is_some() {
+                        if let Some(replay_schema) = &replay_schema {
                             recovery::check_existing_generation_schema(
                                 &dataset,
                                 memtable.schema(),
+                                replay_schema,
                                 &pk_columns,
                                 &batches,
                             )?;
@@ -526,18 +526,20 @@ impl MemTableFlusher {
             .await
         {
             Ok(dataset) => dataset,
-            Err(error) if memtable.replayed_target().is_some() => {
+            Err(error) => {
+                let Some(replay_schema) = &replay_schema else {
+                    return Err(error);
+                };
                 self.recover_reserved_file(
                     memtable,
                     &pk_columns,
                     epoch,
                     storage_version,
-                    base.as_ref(),
+                    replay_schema,
                     error,
                 )
                 .await?
             }
-            Err(error) => return Err(error),
         };
         Ok((total_rows, deleted, dataset))
     }
