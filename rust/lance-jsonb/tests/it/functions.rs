@@ -513,6 +513,21 @@ fn test_array_elements_stops_after_a_decode_error() {
 }
 
 #[test]
+fn test_get_by_index_reports_a_decode_error_before_the_index() {
+    // Two declared elements; the first string's payload is missing. Asking
+    // for the second reports the corrupt data rather than a missing element,
+    // which is what `nth` returned once a failed read ended the iterator.
+    let bytes = [0x80, 0, 0, 2, 0x10, 0, 0, 1, 0, 0, 0, 0];
+    assert!(matches!(
+        RawJsonb::new(&bytes).get_by_index(1),
+        Err(Error::InvalidJsonb)
+    ));
+
+    // An index past the declared length is still a missing element.
+    assert_eq!(RawJsonb::new(&bytes).get_by_index(2).unwrap(), None);
+}
+
+#[test]
 fn test_json_text_is_not_decoded_as_jsonb() {
     // A JSON document starting with `"` or a digit lands inside the JSONB
     // scalar header range. Its jentry is not a valid scalar entry, so these
@@ -1122,6 +1137,35 @@ fn test_to_string() {
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
     }
+}
+
+/// Stored decimal bytes carry their scale as one byte, which need not be one
+/// the crate's own encoders produce. Formatting such a number as text has to
+/// produce text rather than panic. (`RawJsonb::to_string` takes the serde
+/// path, which writes a decimal as a float.)
+#[test]
+fn test_decimal_bytes_with_any_scale_display() {
+    // A scalar whose payload is a Decimal64: the NUMBER_DECIMAL tag, an i64
+    // coefficient and a scale byte.
+    let mut bytes = vec![0x20, 0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x0A, 0x70];
+    bytes.extend_from_slice(&1i64.to_be_bytes());
+    bytes.push(200);
+    let owned = OwnedJsonb::from(bytes.clone());
+    let number = owned.as_raw().as_number().unwrap().unwrap();
+    assert_eq!(number.to_string(), format!("0.{}1", "0".repeat(199)));
+    // The serde path is not allowed to panic either.
+    let _ = owned.to_string();
+    assert!(serde_json::to_string(&owned.as_raw()).is_ok());
+
+    // The most negative coefficient.
+    let n = bytes.len();
+    bytes[n - 9..n - 1].copy_from_slice(&i64::MIN.to_be_bytes());
+    bytes[n - 1] = 1;
+    let owned = OwnedJsonb::from(bytes);
+    assert_eq!(
+        owned.as_raw().as_number().unwrap().unwrap().to_string(),
+        "-922337203685477580.8"
+    );
 }
 
 /// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
