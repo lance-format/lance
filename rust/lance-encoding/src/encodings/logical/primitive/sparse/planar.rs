@@ -1197,24 +1197,40 @@ impl PlanarSparseDecoder {
         Ok(value_type)
     }
 
-    fn variable_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
-        let offset_width = match self.data_type {
-            DataType::Utf8 | DataType::Binary => 4,
-            DataType::LargeUtf8 | DataType::LargeBinary => 8,
-            _ => {
-                return Err(Error::not_supported(
-                    "Sparse byte planning requires binary or string values",
-                ));
+    fn value_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<RepeatedSizeEstimate> {
+        let offset_width = if let Some(bits) = bits_per_value {
+            let expected = match self.data_type {
+                DataType::Boolean => Some(1),
+                DataType::Null => Some(0),
+                DataType::FixedSizeList(..) | DataType::Dictionary(..) => None,
+                _ => self
+                    .data_type
+                    .byte_width_opt()
+                    .and_then(|width| (width as u64).checked_mul(8)),
+            };
+            if expected != Some(bits) {
+                return Err(Error::not_supported(format!(
+                    "Repeated byte planning is unavailable for {} with {bits} bits per value",
+                    self.data_type,
+                )));
+            }
+            0
+        } else {
+            match self.data_type {
+                DataType::Utf8 | DataType::Binary => 4,
+                DataType::LargeUtf8 | DataType::LargeBinary => 8,
+                _ => {
+                    return Err(Error::not_supported(
+                        "Sparse byte planning requires binary or string values",
+                    ));
+                }
             }
         };
         let selection = self.selected_structure(num_rows)?;
-        let selected = select_position_set(
-            &self.state.positions,
-            &selection.leaf_ranges,
-            self.state.plan.num_visible_items,
-            "planar byte planning",
-        )?;
-        let materialized = selected.positions.len();
         let leaf_slots = selection.plan.num_visible_items;
         // Intermediate empty/null lists can outnumber both parent rows and
         // leaf values. Every enclosing field uses this bound for its buffers.
@@ -1230,6 +1246,20 @@ impl PlanarSparseDecoder {
                     count.max(*num_slots)
                 });
         let overflow = || Error::not_supported("Sparse decoded byte count overflowed u64");
+        if let Some(bits) = bits_per_value {
+            // Decode restores omitted null slots. Size the output from the
+            // selected structure, including Boolean's rounded final byte.
+            let bytes = u64::try_from((u128::from(leaf_slots) * u128::from(bits)).div_ceil(8))
+                .map_err(|_| overflow())?;
+            return Ok(RepeatedSizeEstimate { bytes, max_items });
+        }
+        let selected = select_position_set(
+            &self.state.positions,
+            &selection.leaf_ranges,
+            self.state.plan.num_visible_items,
+            "planar byte planning",
+        )?;
+        let materialized = selected.positions.len();
         // Even an all-null selection needs the leading offset. Nonempty children
         // include their own leading offsets, which conservatively overcounts joins.
         let missing_offsets = if materialized == 0 {
@@ -1427,7 +1457,7 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
                 "Sparse byte planning requires row-preserving validity layers",
             ));
         }
-        Ok(self.variable_bytes(num_rows)?.bytes)
+        Ok(self.value_bytes(num_rows, None)?.bytes)
     }
 
     fn decoded_repeated_bytes(
@@ -1438,9 +1468,9 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         if num_rows == 0 {
             return Ok(RepeatedSizeEstimate::default());
         }
-        if bits_per_value.is_some()
-            || self.structural_projection.is_some()
-            || self.scalar.is_some()
+        if self.structural_projection.is_some()
+            || bits_per_value.is_none() && self.scalar.is_some()
+            || bits_per_value.is_some() && self.decoders.len() > 1
             || self.row_scale != 1
             || !self
                 .state
@@ -1459,10 +1489,10 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
                 "Repeated byte planning is unavailable for this sparse layout",
             ));
         }
-        let mut estimate = self.variable_bytes(num_rows)?;
+        let mut estimate = self.value_bytes(num_rows, bits_per_value)?;
         // Enclosing fields count logical validity bits. Each nullable layer can
-        // also retain a separately rounded Arrow bitmap. Empty/all-null values
-        // can allocate a rounded offsets buffer even without a nullable layer.
+        // also retain a separately rounded Arrow bitmap. Fixed-width values
+        // and empty/all-null offsets can allocate rounded buffers too.
         let mut padding = 64_u64;
         for layer in &self.state.plan.layers {
             let (SparseStructuralLayerPlan::Validity {
@@ -3093,6 +3123,143 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::boolean_7(DataType::Boolean, 1, 7, Some(1))]
+    #[case::boolean_8(DataType::Boolean, 1, 8, Some(1))]
+    #[case::boolean_9(DataType::Boolean, 1, 9, Some(2))]
+    #[case::null(DataType::Null, 0, 9, Some(0))]
+    #[case::odd_width(DataType::FixedSizeBinary(3), 24, 9, Some(27))]
+    #[case::wide_product(DataType::Int64, 64, u64::MAX / 8 - 128, Some((u64::MAX / 8 - 128) * 8))]
+    #[case::value_overflow(DataType::Int64, 64, u64::MAX, None)]
+    #[case::padding_overflow(DataType::Int64, 64, u64::MAX / 8, None)]
+    fn repeated_fixed_width_byte_planning_limits(
+        #[case] data_type: DataType,
+        #[case] bits: u64,
+        #[case] items: u64,
+        #[case] bytes: Option<u64>,
+    ) {
+        let decoder = list_decoder(1, items, data_type);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(bits)).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        for _ in 0..2 {
+            let result = decoder.decoded_repeated_bytes(1, Some(bits));
+            if let Some(bytes) = bytes {
+                let estimate = result.unwrap();
+                assert_eq!(estimate.max_items, items);
+                assert_eq!(estimate.bytes, bytes + 128);
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::NotSupported { .. }));
+                assert!(error.to_string().contains("overflowed u64"));
+            }
+        }
+        let error = decoder.decoded_repeated_bytes(2, Some(bits)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("exceeds scheduled rows"));
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.ranges.front(), Some(&(0..1)));
+    }
+
+    #[rstest::rstest]
+    #[case::fsl(
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+        0
+    )]
+    #[case::dictionary(
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)),
+        8
+    )]
+    #[case::string(DataType::Utf8, 32)]
+    #[case::view(DataType::Utf8View, 128)]
+    #[case::packed(DataType::Struct(vec![ArrowField::new("value", DataType::Int32, false)].into()), 32)]
+    #[case::boolean_width(DataType::Boolean, 8)]
+    #[case::null_width(DataType::Null, 8)]
+    #[case::int_width(DataType::Int32, 16)]
+    fn repeated_fixed_width_declines_unsupported_types(
+        #[case] data_type: DataType,
+        #[case] bits: u64,
+    ) {
+        let decoder = list_decoder(1, 1, data_type);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(bits)).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1, Some(bits)).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty(UnsupportedLayout::EmptyLayers)]
+    #[case::projection(UnsupportedLayout::Projection)]
+    #[case::fsl(UnsupportedLayout::FixedSizeList)]
+    #[case::scale(UnsupportedLayout::ScaledRows)]
+    fn repeated_fixed_width_declines_unsupported_layouts(#[case] layout: UnsupportedLayout) {
+        let mut decoder = list_decoder(1, 1, DataType::Int32);
+        match layout {
+            UnsupportedLayout::EmptyLayers => Arc::get_mut(&mut decoder.state)
+                .unwrap()
+                .plan
+                .layers
+                .clear(),
+            UnsupportedLayout::Projection => {
+                decoder.structural_projection = Some(
+                    crate::encodings::logical::primitive::structure::StructuralProjection {
+                        mode: crate::decoder::ListReadMode::Length,
+                        data_type: DataType::Int32,
+                    },
+                )
+            }
+            UnsupportedLayout::FixedSizeList => {
+                Arc::get_mut(&mut decoder.state).unwrap().plan.layers.push(
+                    SparseStructuralLayerPlan::FixedSizeList {
+                        num_slots: 1,
+                        dimension: 1,
+                        validity: SparseValiditySet {
+                            meaning: SparseValidityMeaning::NullPositions,
+                            positions: SparsePositionPlan::empty(),
+                        },
+                    },
+                )
+            }
+            UnsupportedLayout::ScaledRows => decoder.row_scale = 2,
+            _ => unreachable!(),
+        }
+        let error = decoder.decoded_repeated_bytes(1, Some(32)).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[test]
+    fn repeated_fixed_width_declines_multiple_value_decoders() {
+        let mut decoder = list_decoder(1, 2, DataType::Int32);
+        decoder.decoders = (0..2)
+            .map(|_| {
+                (
+                    Box::new(EstimatedChild(None)) as Box<dyn StructuralPageDecoder>,
+                    1,
+                )
+            })
+            .collect();
+        let error = decoder.decoded_repeated_bytes(1, Some(32)).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[rstest::rstest]
     #[case::known(Some(32))]
     #[case::overflow(Some(u64::MAX))]
     #[case::padding_overflow(Some(u64::MAX - 128))]
@@ -3321,14 +3488,28 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::variable(None, false)]
+    #[case::dictionary(None, true)]
+    #[case::int32(Some(32), false)]
+    #[case::boolean(Some(1), false)]
     #[tokio::test]
     async fn repeated_byte_planning_preserves_io_and_cursors(
-        #[values(false, true)] retained: bool,
+        #[case] bits_per_value: Option<u64>,
+        #[case] retained: bool,
     ) {
         let array: ArrayRef =
             Arc::new(StringArray::from_iter((0..1000).map(|i| {
                 (i % 11 != 0).then(|| format!("{:03}{}", i % 100, "x".repeat(1024)))
             })));
+        let array: ArrayRef = match bits_per_value {
+            Some(32) => Arc::new(Int32Array::from_iter(
+                (0..1000).map(|i| (i % 11 != 0).then_some(i)),
+            )),
+            Some(1) => Arc::new(BooleanArray::from_iter(
+                (0..1000).map(|i| (i % 11 != 0).then_some(i % 3 == 0)),
+            )),
+            _ => array,
+        };
         let array = if retained {
             arrow_cast::cast(
                 &array,
@@ -3349,9 +3530,14 @@ mod tests {
             panic!("expected Planar");
         };
         assert!(matches!(
-            (retained, layout.values.as_ref().unwrap().codec.as_ref()),
-            (false, Some(pb23::value_plane::Codec::Indexed(_)))
-                | (true, Some(pb23::value_plane::Codec::Chunked(_)))
+            (
+                bits_per_value,
+                retained,
+                layout.values.as_ref().unwrap().codec.as_ref()
+            ),
+            (None, false, Some(pb23::value_plane::Codec::Indexed(_)))
+                | (None, true, Some(pb23::value_plane::Codec::Chunked(_)))
+                | (Some(_), false, Some(pb23::value_plane::Codec::Chunked(_)))
         ));
         let io: Arc<dyn EncodingsIo> = recorder.clone();
         let mut scheduler = scheduler(&page, &field).unwrap();
@@ -3386,9 +3572,13 @@ mod tests {
                 );
                 estimate.repeated
             } else {
-                let estimate = decoder.decoded_repeated_bytes(count, None).unwrap();
+                let estimate = decoder
+                    .decoded_repeated_bytes(count, bits_per_value)
+                    .unwrap();
                 assert_eq!(
-                    decoder.decoded_repeated_bytes(count, None).unwrap(),
+                    decoder
+                        .decoded_repeated_bytes(count, bits_per_value)
+                        .unwrap(),
                     estimate
                 );
                 estimate
@@ -3417,7 +3607,9 @@ mod tests {
         let error = if retained {
             decoder.decoded_repeated_dictionary_size(1).unwrap_err()
         } else {
-            decoder.decoded_repeated_bytes(1, None).unwrap_err()
+            decoder
+                .decoded_repeated_bytes(1, bits_per_value)
+                .unwrap_err()
         };
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("exceeds scheduled rows"));
