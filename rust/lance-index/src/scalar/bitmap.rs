@@ -5561,7 +5561,7 @@ mod tests {
         for source in 0..=MAX_OPEN_LOCAL_MERGE_SOURCES as u64 {
             let store = Arc::new(LanceIndexStore::new(
                 object_store.clone(),
-                table_dir.child(source.to_string()),
+                table_dir.as_ref().clone().join(source.to_string()),
                 Arc::new(LanceCache::no_cache()),
             ));
             let values = (0..keys).map(|i| Some(format!("k-{i:05}")));
