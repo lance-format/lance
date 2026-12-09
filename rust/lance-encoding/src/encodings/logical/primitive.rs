@@ -51,6 +51,7 @@ pub use all_null::{
     ComplexAllNullPageDecoder, ComplexAllNullScheduler, DecodeComplexAllNullTask,
     SimpleAllNullPageDecoder, SimpleAllNullScheduler,
 };
+pub(crate) use field::fixed_width_decoded_bytes;
 pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler,
