@@ -17,6 +17,7 @@ use lance_core::{Error, Result};
 use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_file::writer::FileWriterOptions;
 use lance_table::feature_flags::frag_reuse_with_stable_row_ids_enabled;
+use lance_table::format::clustering::IdentityClusteringProvider;
 use lance_table::format::overlay::TOMBSTONE_FIELD_ID;
 use lance_table::format::{
     BasePath, Fragment, IndexMetadata, ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID,
@@ -37,6 +38,8 @@ use crate::fragment::validate_write_version;
 use crate::write::PRIMARY_BASE_ID;
 use crate::write::dictionary_budget::DictionaryValueBudget;
 use crate::{FileFragment, FragReadConfig, Table, WriteParams};
+
+mod identity;
 
 /// Default small-file threshold as a percentage of the maximum file size.
 const DEFAULT_MIN_FILE_SIZE_PERCENT: u128 = 95;
@@ -1245,6 +1248,16 @@ impl DefaultCompactionPlanner {
         groups: Vec<CompactionGroup>,
         hooks: &CompactionHooks<'_>,
     ) -> Result<CompactionPlanningResult> {
+        self.plan_grouped_tasks(dataset, groups, hooks, false).await
+    }
+
+    async fn plan_grouped_tasks(
+        &self,
+        dataset: &Table,
+        groups: Vec<CompactionGroup>,
+        hooks: &CompactionHooks<'_>,
+        include_repacks: bool,
+    ) -> Result<CompactionPlanningResult> {
         let write_version = self.options.write_version(dataset);
         validate_write_version(
             dataset.manifest.data_storage_format.lance_file_format(),
@@ -1548,6 +1561,14 @@ impl DefaultCompactionPlanner {
             );
         }
 
+        if include_repacks && self.options.scope == CompactionScope::All {
+            let rewritten = all_tasks
+                .iter()
+                .flat_map(|(task, _)| task.fragments.iter().map(|fragment| fragment.id))
+                .collect();
+            all_tasks.extend(self.plan_repacks(dataset, &rewritten)?);
+        }
+
         // Preserve hard-mode fragment admission before byte-size validation.
         // Soft mode must reach the shared limiter to admit its first task.
         let num_candidate_tasks = all_tasks.len();
@@ -1727,6 +1748,23 @@ impl DefaultCompactionPlanner {
         dataset: &Table,
         hooks: &CompactionHooks<'_>,
     ) -> Result<CompactionPlanningResult> {
+        if self.options.scope != CompactionScope::RepackColumns
+            && let Some(provider) =
+                IdentityClusteringProvider::from_manifest_for_write(&dataset.manifest)?
+        {
+            if !provider.routes().is_empty() {
+                return Err(Error::invalid_input(
+                    "Compacting a routed identity-clustered dataset requires output bases; \
+                     call compact_files() or DefaultCompactionPlanner::plan_identity_clustered_with_output_bases_and_hooks()",
+                ));
+            }
+            let groups = self
+                .identity_compaction_groups(dataset, &provider)?
+                .into_iter()
+                .map(|(group, _)| group)
+                .collect();
+            return self.plan_grouped_tasks(dataset, groups, hooks, true).await;
+        }
         let write_version = self.options.write_version(dataset);
         validate_write_version(
             dataset.manifest.data_storage_format.lance_file_format(),

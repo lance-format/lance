@@ -19,6 +19,7 @@ use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
 use super::Dataset;
+use super::scanner::clustering_pruning::clustering_candidate_ids;
 use super::scanner::{ExprFilter, TakeOperation};
 use crate::index::DatasetIndexExt;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
@@ -73,7 +74,20 @@ impl Dataset {
         }
 
         let expr = Planner::new(schema).optimize_expr(expr)?;
-        self.evaluate_fragment_filter(&expr, &OnceCell::new()).await
+        let clustering_candidates = clustering_candidate_ids(self, &expr);
+        if clustering_candidates
+            .as_ref()
+            .is_some_and(RoaringBitmap::is_empty)
+        {
+            return Ok(RoaringBitmap::new());
+        }
+        let mut candidates = self
+            .evaluate_fragment_filter(&expr, &OnceCell::new())
+            .await?;
+        if let Some(clustering_candidates) = clustering_candidates {
+            candidates &= clustering_candidates;
+        }
+        Ok(candidates)
     }
 
     async fn fragment_pruning_index_info(&self) -> Result<(Vec<IndexMetadata>, ScalarIndexInfo)> {

@@ -4,7 +4,7 @@
 use arrow_buffer::ToByteSlice;
 use uuid::Uuid;
 
-pub(crate) mod clustering;
+pub mod clustering;
 mod encoded_fragments;
 mod fragment;
 mod index;

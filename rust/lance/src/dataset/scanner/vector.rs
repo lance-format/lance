@@ -156,6 +156,20 @@ impl Scanner {
         filter_plan: &ExprFilterPlan,
         q: &Query,
     ) -> Result<Arc<dyn ExecutionPlan>> {
+        // Segment-only ANN prunes inside the prefilter. Installing a fragment
+        // scope here would also enable flat fallback outside the selected segments.
+        let searches_selected_segments_only =
+            q.use_index && self.index_segments.is_some() && self.fragments.is_none();
+        if !searches_selected_segments_only
+            && let Some(filter) = &filter_plan.full_expr
+            && let Some(mut scanner) = self.with_clustering_pruned_fragments(filter)
+        {
+            // Apply the verified scope to both ANN and the flat-search fallback.
+            // Ranked postfilters pass an empty filter plan here.
+            scanner.use_clustering_pruning = false;
+            return scanner.vector_search(filter_plan, q).await;
+        }
+
         let mut q = q.clone();
 
         if matches!(self.quantized_refine_factor, Some(0)) {
@@ -1789,8 +1803,23 @@ impl Scanner {
             .cloned()
             .collect();
 
-        // If explicitly specified fragments with .with_fragments(), intersect with those
-        let fragments = Arc::new(self.retain_target_fragments(fragments));
+        // Restrict predicate reads without changing the FTS scoring corpus.
+        let clustering_scope: Option<RoaringBitmap> = filter_plan
+            .full_expr
+            .as_ref()
+            .and_then(|filter| self.clustering_pruned_fragments(filter))
+            .and_then(|fragments| {
+                fragments
+                    .iter()
+                    .map(|fragment| u32::try_from(fragment.id))
+                    .collect::<std::result::Result<RoaringBitmap, _>>()
+                    .ok()
+            });
+        let mut fragments = self.retain_target_fragments(fragments);
+        if let Some(scope) = &clustering_scope {
+            fragments.retain(|fragment| scope.contains(fragment.id as u32));
+        }
+        let fragments = Arc::new(fragments);
 
         let is_legacy = self
             .dataset
@@ -1896,7 +1925,8 @@ impl Scanner {
                 }
                 // The consumer bounds hits to its own index fragments. A separate scope
                 // mask is needed only for explicit selections or skipped/missing coverage.
-                if self.fragments.is_none() && !has_missing_fragments {
+                if self.fragments.is_none() && clustering_scope.is_none() && !has_missing_fragments
+                {
                     return Ok(PreFilterSource::ScalarIndexQuery(Arc::new(exec)));
                 }
                 let plan = crate::io::exec::PrefilterUnionExec::new(

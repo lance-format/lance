@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod builder;
+pub(super) mod clustering_pruning;
 mod filter_schema;
 pub(crate) mod fts;
 mod fts_metadata;
@@ -637,6 +638,10 @@ pub struct Scanner {
     ///
     /// This is used for debugging or benchmarking purposes.
     use_stats: bool,
+
+    /// Whether scans and prefilters can prune fragments using enforced identity
+    /// clustering metadata (default: true).
+    use_clustering_pruning: bool,
 
     /// Whether to scan in deterministic order (default: true)
     ///

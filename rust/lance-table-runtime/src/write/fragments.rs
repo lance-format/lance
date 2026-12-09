@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
-use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
-use futures::{StreamExt, TryStreamExt};
+use arrow_array::{
+    RecordBatch, UInt32Array,
+    cast::AsArray,
+    types::{Int32Type, Int64Type},
+};
+use arrow_cast::cast;
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use arrow_select::take::take_record_batch;
+use futures::{StreamExt, TryStreamExt, future, stream};
 use lance_core::utils::tracing::{
     AUDIT_MODE_CREATE, AUDIT_MODE_DELETE, AUDIT_TYPE_DATA, TRACE_FILE_AUDIT,
 };
@@ -20,6 +26,9 @@ use lance_io::stream::chunker::{
     break_stream, break_stream_with_sizes, chunk_stream, chunk_stream_with_sizes,
 };
 use lance_table::format::Fragment;
+use lance_table::format::clustering::{
+    IDENTITY_VALUE_KEY, IdentityClusteringProvider, IdentityKeyType, IdentityKeyValue,
+};
 use object_store::path::Path;
 use tracing::info;
 
@@ -54,6 +63,218 @@ pub struct FragmentWriteOptions<'a> {
     pub created_blob_payloads: Option<BlobPayloadInventory>,
     pub sidecar_rewrite: Option<Arc<SidecarRewrite>>,
     pub seed_hook: Option<&'a dyn WriteSeedHook>,
+}
+
+/// Active identity clustering write routing resolved from the target dataset.
+pub struct IdentityClusteringRouting {
+    provider: IdentityClusteringProvider,
+    column: String,
+    single_fragment: bool,
+}
+
+impl IdentityClusteringRouting {
+    pub(crate) fn require_single_fragment(&mut self) {
+        self.single_fragment = true;
+    }
+}
+
+/// Resolve the active identity clustering provider and populate registered
+/// target base IDs on `params` before writing.
+pub fn resolve_identity_clustering_routing(
+    dataset: Option<&Table>,
+    params: &mut WriteParams,
+) -> Result<Option<IdentityClusteringRouting>> {
+    let Some(dataset) = dataset else {
+        return Ok(None);
+    };
+    let Some(provider) = IdentityClusteringProvider::from_manifest_for_write(&dataset.manifest)?
+    else {
+        return Ok(None);
+    };
+    if !matches!(params.mode, WriteMode::Append) {
+        return Err(Error::not_supported_source(
+            format!(
+                "Enforced identity clustering routing only supports append, got {:?}",
+                params.mode
+            )
+            .into(),
+        ));
+    }
+    if params.target_bases.is_some()
+        || params.target_base_names_or_paths.is_some()
+        || params.target_all_bases.is_some()
+        || params.initial_bases.is_some()
+    {
+        return Err(Error::invalid_input(
+            "Explicit target bases cannot override active identity clustering routes",
+        ));
+    }
+    let column = dataset
+        .schema()
+        .fields
+        .iter()
+        .find(|field| field.id == provider.field_id())
+        .ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Identity clustering key field ID {} is missing from table schema",
+                provider.field_id()
+            ))
+        })?
+        .name
+        .clone();
+    if !provider.routes().is_empty() {
+        params.target_bases = Some(provider.routes().values().copied().collect());
+    }
+    Ok(Some(IdentityClusteringRouting {
+        provider,
+        column,
+        single_fragment: false,
+    }))
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct WriterClusteringGroup {
+    clustering_id: u32,
+    key: IdentityKeyValue,
+    base_id: Option<u32>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriterTarget {
+    RoundRobin,
+    Primary,
+    Registered(u32),
+}
+
+fn partition_batch_chunk(
+    routing: &IdentityClusteringRouting,
+    batches: Vec<RecordBatch>,
+) -> Result<Vec<(Option<WriterClusteringGroup>, Vec<RecordBatch>)>> {
+    let mut groups = BTreeMap::<IdentityKeyValue, (Option<u32>, Vec<RecordBatch>)>::new();
+    for batch in batches {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let values = batch.column_by_name(&routing.column).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Write batch is missing identity clustering column '{}'",
+                routing.column
+            ))
+        })?;
+        let mut rows_by_key = BTreeMap::<IdentityKeyValue, (Option<u32>, Vec<u32>)>::new();
+        match routing.provider.key_type() {
+            IdentityKeyType::Utf8 => {
+                let converted;
+                let strings = if let Some(strings) = values.as_string_opt::<i32>() {
+                    strings
+                } else {
+                    converted = cast(values, &DataType::Utf8)?;
+                    converted.as_string_opt::<i32>().ok_or_else(|| {
+                        Error::internal("Identity clustering column did not normalize to Utf8")
+                    })?
+                };
+                for (position, value) in strings.iter().enumerate() {
+                    let value = value.ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Identity clustering column '{}' is null at batch row {position}",
+                            routing.column
+                        ))
+                    })?;
+                    let key = IdentityKeyValue::Utf8(value.to_owned());
+                    let base_id = routing.provider.route_for(&key)?;
+                    let row = u32::try_from(position).map_err(|_| {
+                        Error::invalid_input("Write batch exceeds u32 row offset limit")
+                    })?;
+                    rows_by_key
+                        .entry(key)
+                        .or_insert_with(|| (base_id, Vec::new()))
+                        .1
+                        .push(row);
+                }
+            }
+            IdentityKeyType::Int32 => {
+                let array = values.as_primitive_opt::<Int32Type>().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Identity clustering column '{}' must be Int32, got {}",
+                        routing.column,
+                        values.data_type()
+                    ))
+                })?;
+                for (position, value) in array.iter().enumerate() {
+                    let value = value.ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Identity clustering column '{}' is null at batch row {position}",
+                            routing.column
+                        ))
+                    })?;
+                    let key = IdentityKeyValue::Int32(value);
+                    let base_id = routing.provider.route_for(&key)?;
+                    let row = u32::try_from(position).map_err(|_| {
+                        Error::invalid_input("Write batch exceeds u32 row offset limit")
+                    })?;
+                    rows_by_key
+                        .entry(key)
+                        .or_insert_with(|| (base_id, Vec::new()))
+                        .1
+                        .push(row);
+                }
+            }
+            IdentityKeyType::Int64 => {
+                let array = values.as_primitive_opt::<Int64Type>().ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "Identity clustering column '{}' must be Int64, got {}",
+                        routing.column,
+                        values.data_type()
+                    ))
+                })?;
+                for (position, value) in array.iter().enumerate() {
+                    let value = value.ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Identity clustering column '{}' is null at batch row {position}",
+                            routing.column
+                        ))
+                    })?;
+                    let key = IdentityKeyValue::Int64(value);
+                    let base_id = routing.provider.route_for(&key)?;
+                    let row = u32::try_from(position).map_err(|_| {
+                        Error::invalid_input("Write batch exceeds u32 row offset limit")
+                    })?;
+                    rows_by_key
+                        .entry(key)
+                        .or_insert_with(|| (base_id, Vec::new()))
+                        .1
+                        .push(row);
+                }
+            }
+        }
+        for (key, (base_id, rows)) in rows_by_key {
+            let selected = if rows.len() == batch.num_rows() {
+                batch.clone()
+            } else {
+                let indices = UInt32Array::from(rows);
+                take_record_batch(&batch, &indices)?
+            };
+            groups
+                .entry(key)
+                .or_insert_with(|| (base_id, Vec::new()))
+                .1
+                .push(selected);
+        }
+    }
+    let clustering_id = routing.provider.clustering_id();
+    Ok(groups
+        .into_iter()
+        .map(|(key, (base_id, batches))| {
+            (
+                Some(WriterClusteringGroup {
+                    clustering_id,
+                    key,
+                    base_id,
+                }),
+                batches,
+            )
+        })
+        .collect())
 }
 
 fn take_batch_rows(batches: &mut VecDeque<RecordBatch>, max_rows: usize) -> Vec<RecordBatch> {
@@ -100,11 +321,12 @@ async fn do_write_fragments_impl<OpenWriter, OpenWriterFuture>(
     object_store: Arc<ObjectStore>,
     base_dir: &Path,
     schema: &Schema,
-    mut buffered_reader: futures::stream::BoxStream<'static, Result<Vec<RecordBatch>>>,
+    buffered_reader: futures::stream::BoxStream<'static, Result<Vec<RecordBatch>>>,
     params: WriteParams,
     open_writer: OpenWriter,
     external_base_resolver: Option<Arc<ExternalBaseResolver>>,
     target_bases_info: Option<Vec<TargetBaseInfo>>,
+    clustering_routing: Option<IdentityClusteringRouting>,
     mut seeds: SeedCollector,
     file_row_counts: Option<Vec<usize>>,
     preassigned_data_file_name: Option<Arc<String>>,
@@ -132,7 +354,21 @@ where
         target_bases_info,
         options,
     );
+    let requires_single_fragment = clustering_routing
+        .as_ref()
+        .is_some_and(|routing| routing.single_fragment);
+    let has_blob_v2 =
+        clustering_routing.is_some() && schema.fields_pre_order().any(|field| field.is_blob_v2());
+    let mut buffered_reader = match clustering_routing {
+        Some(routing) => buffered_reader
+            .and_then(move |batches| future::ready(partition_batch_chunk(&routing, batches)))
+            .map_ok(|groups| stream::iter(groups.into_iter().map(Ok)))
+            .try_flatten()
+            .boxed(),
+        None => buffered_reader.map_ok(|batches| (None, batches)).boxed(),
+    };
     let mut writer: Option<Box<dyn GenericWriter>> = None;
+    let mut writer_key: Option<IdentityKeyValue> = None;
     let mut num_rows_in_current_file = 0;
     let mut fragments: Vec<Fragment> = Vec::new();
     let mut bytes_completed: u64 = 0;
@@ -159,19 +395,24 @@ where
     // can run cleanup before propagating the error.
     let loop_result: Result<()> = async {
         while let Some(batch_chunk) = buffered_reader.next().await {
-            let mut pending_batches = VecDeque::from(batch_chunk?);
+            let (clustering_group, batches) = batch_chunk?;
+            let mut pending_batches = VecDeque::from(batches);
 
             while !pending_batches.is_empty() {
-                let mut rows_to_take = if has_file_row_counts {
+                let reached_clustering_boundary = writer.is_some()
+                    && writer_key.as_ref() != clustering_group.as_ref().map(|g| &g.key);
+                let mut rows_to_take = if reached_clustering_boundary {
+                    0
+                } else if has_file_row_counts {
                     rows_remaining_in_planned_file.ok_or_else(|| {
                         Error::internal(
                             "Writer received rows after all planned file boundaries were consumed",
                         )
                     })?
-                } else if dictionary_budget.is_some() {
+                } else if dictionary_budget.is_some() || clustering_group.is_some() {
                     // The input is cut at multiples of `max_rows_per_file` from its start,
-                    // which a file finished early for its dictionaries no longer lines up
-                    // with, so take no more than the file has room for.
+                    // which a file finished early for its dictionaries or clustering boundary
+                    // no longer lines up with, so take no more than the file has room for.
                     params
                         .max_rows_per_file
                         .checked_sub(num_rows_in_current_file)
@@ -185,7 +426,9 @@ where
                     usize::MAX
                 };
                 let mut reached_dictionary_limit = false;
-                if let Some(budget) = dictionary_budget.as_mut() {
+                if rows_to_take > 0
+                    && let Some(budget) = dictionary_budget.as_mut()
+                {
                     let admission = budget.admit(&pending_batches, rows_to_take)?;
                     rows_to_take = admission.rows;
                     reached_dictionary_limit = admission.is_full;
@@ -193,7 +436,7 @@ where
                 let mut reached_planned_file_boundary = false;
                 let mut current_encoded_bytes = 0;
                 // Nothing is admitted when the next batch would overflow a dictionary of
-                // the current file; finish the file without writing.
+                // the current file or crosses a clustering boundary; finish the file without writing.
                 if rows_to_take > 0 {
                     let batch_chunk = take_batch_rows(&mut pending_batches, rows_to_take);
                     if batch_chunk.is_empty() {
@@ -208,9 +451,36 @@ where
                         .collect::<Result<Vec<_>>>()?;
 
                     if writer.is_none() {
-                        let (new_writer, new_fragment) = writer_generator.new_writer().await?;
+                        if requires_single_fragment && !fragments.is_empty() {
+                            return Err(Error::invalid_input(
+                                "Input requires multiple identity-clustered fragments; use the multi-fragment writer",
+                            ));
+                        }
+                        let target = match &clustering_group {
+                            None => WriterTarget::RoundRobin,
+                            Some(group) => match group.base_id {
+                                Some(base_id) if has_blob_v2 => {
+                                    return Err(Error::not_supported(format!(
+                                        "Identity clustering row writes cannot route Blob v2 columns to non-primary bases: key '{}' targets base ID {base_id}",
+                                        group.key.to_canonical_string(),
+                                    )));
+                                }
+                                Some(base_id) => WriterTarget::Registered(base_id),
+                                None => WriterTarget::Primary,
+                            },
+                        };
+                        let (new_writer, mut new_fragment) =
+                            writer_generator.new_writer(target).await?;
+                        if let Some(group) = &clustering_group {
+                            new_fragment.clustering_id = Some(group.clustering_id);
+                            new_fragment.metadata.insert(
+                                IDENTITY_VALUE_KEY.into(),
+                                group.key.to_canonical_string(),
+                            );
+                        }
                         params.progress.begin(&new_fragment).await?;
                         writer = Some(new_writer);
+                        writer_key = clustering_group.as_ref().map(|g| g.key.clone());
                         fragments.push(new_fragment);
                     }
 
@@ -302,7 +572,11 @@ where
                 };
                 let reached_byte_limit = current_encoded_bytes >= params.max_bytes_per_file as u64;
 
-                if reached_row_limit || reached_byte_limit || reached_dictionary_limit {
+                if reached_clustering_boundary
+                    || reached_row_limit
+                    || reached_byte_limit
+                    || reached_dictionary_limit
+                {
                     if has_file_row_counts {
                         if reached_planned_file_boundary {
                             rows_remaining_in_planned_file = file_row_counts
@@ -356,6 +630,7 @@ where
                         });
                     }
                     num_rows_in_current_file = 0;
+                    writer_key = None;
                     if let Some(budget) = dictionary_budget.as_mut() {
                         budget.reset();
                     }
@@ -571,16 +846,34 @@ where
 
     /// Select the next target base using round-robin strategy.
     /// TODO: In the future, we can develop different strategies for selecting target bases
-    fn select_target_base(&self) -> Option<&TargetBaseInfo> {
-        self.target_bases_info.as_ref().map(|bases| {
-            let index = self
-                .next_base_index
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            &bases[index % bases.len()]
-        })
+    fn select_target_base(&self, target: WriterTarget) -> Result<Option<&TargetBaseInfo>> {
+        match target {
+            WriterTarget::RoundRobin => Ok(self.target_bases_info.as_ref().map(|bases| {
+                let index = self
+                    .next_base_index
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                &bases[index % bases.len()]
+            })),
+            WriterTarget::Primary => Ok(None),
+            WriterTarget::Registered(base_id) => {
+                let base = self
+                    .target_bases_info
+                    .as_ref()
+                    .and_then(|bases| bases.iter().find(|b| b.base_id == base_id))
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Registered base ID {base_id} was not resolved for writer"
+                        ))
+                    })?;
+                Ok(Some(base))
+            }
+        }
     }
 
-    pub async fn new_writer(&self) -> Result<(Box<dyn GenericWriter>, Fragment)> {
+    pub async fn new_writer(
+        &self,
+        target: WriterTarget,
+    ) -> Result<(Box<dyn GenericWriter>, Fragment)> {
         let writer_index = self
             .writers_created
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -592,7 +885,7 @@ where
         // Use temporary ID 0; will assign ID later.
         let fragment = Fragment::new(0);
 
-        let writer = if let Some(base_info) = self.select_target_base() {
+        let writer = if let Some(base_info) = self.select_target_base(target)? {
             (self.open_writer)(
                 base_info.object_store.clone(),
                 self.schema.clone(),
@@ -634,8 +927,34 @@ pub async fn write_fragments(
     base_dir: &Path,
     schema: Schema,
     data: SendableRecordBatchStream,
+    params: WriteParams,
+    options: FragmentWriteOptions<'_>,
+) -> Result<(Vec<Fragment>, Schema)> {
+    write_fragments_with_clustering(
+        version,
+        dataset,
+        object_store,
+        base_dir,
+        schema,
+        data,
+        params,
+        options,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn write_fragments_with_clustering(
+    version: ConcreteFileVersion,
+    dataset: Option<&Table>,
+    object_store: Arc<ObjectStore>,
+    base_dir: &Path,
+    schema: Schema,
+    data: SendableRecordBatchStream,
     mut params: WriteParams,
     options: FragmentWriteOptions<'_>,
+    clustering_routing: Option<IdentityClusteringRouting>,
 ) -> Result<(Vec<Fragment>, Schema)> {
     let FragmentWriteOptions {
         target_bases_info,
@@ -697,6 +1016,7 @@ pub async fn write_fragments(
         data,
         params,
         target_bases_info,
+        clustering_routing,
         seeds,
         file_row_counts,
         preassigned_data_file_name,
@@ -718,6 +1038,7 @@ pub async fn write_fragments_direct(
     data: SendableRecordBatchStream,
     params: WriteParams,
     target_bases_info: Option<Vec<TargetBaseInfo>>,
+    clustering_routing: Option<IdentityClusteringRouting>,
     seeds: SeedCollector,
     file_row_counts: Option<Vec<usize>>,
     preassigned_data_file_name: Option<Arc<String>>,
@@ -726,6 +1047,16 @@ pub async fn write_fragments_direct(
     sidecar_rewrite: Option<Arc<SidecarRewrite>>,
 ) -> Result<Vec<Fragment>> {
     validate_row_limits(version, &params)?;
+    if clustering_routing.is_some()
+        && (version == ConcreteFileVersion::V1
+            || file_row_counts.is_some()
+            || preassigned_data_file_name.is_some())
+    {
+        return Err(Error::not_supported_source(
+            "Identity clustering write routing requires V2 files and dynamic fragment boundaries"
+                .into(),
+        ));
+    }
     let buffered_reader = if let Some(file_row_counts) = file_row_counts.as_ref() {
         if let Some(rows) = file_row_counts.iter().find(|rows| **rows == 0) {
             return Err(Error::invalid_input(format!(
@@ -808,6 +1139,7 @@ pub async fn write_fragments_direct(
         },
         external_base_resolver,
         target_bases_info,
+        clustering_routing,
         seeds,
         file_row_counts,
         preassigned_data_file_name,
@@ -948,7 +1280,10 @@ mod tests {
         );
 
         // Create a writer
-        let (writer, fragment) = writer_generator.new_writer().await.unwrap();
+        let (writer, fragment) = writer_generator
+            .new_writer(WriterTarget::RoundRobin)
+            .await
+            .unwrap();
 
         // Verify fragment is created
         assert_eq!(fragment.id, 0); // Temporary ID
@@ -1070,7 +1405,10 @@ mod tests {
         // Create multiple writers and verify round-robin selection
         let mut base_ids = Vec::new();
         for _ in 0..6 {
-            let (mut writer, _fragment) = writer_generator.new_writer().await.unwrap();
+            let (mut writer, _fragment) = writer_generator
+                .new_writer(WriterTarget::RoundRobin)
+                .await
+                .unwrap();
             writer.write(std::slice::from_ref(&batch)).await.unwrap();
             let (_num_rows, data_file) = writer.finish().await.unwrap();
             base_ids.push(data_file.base_id.unwrap());

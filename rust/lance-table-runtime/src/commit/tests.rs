@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
-use arrow_array::{Int32Array, RecordBatch};
+use arrow_array::{Int32Array, RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -1118,6 +1118,400 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         "{error}"
     );
     assert_eq!(table.latest_version_id().await.unwrap(), version);
+}
+
+#[tokio::test]
+async fn identity_clustering_commit_guardrails_and_column_ops() {
+    use std::collections::BTreeMap;
+
+    use arrow_array::{Int64Array, StringArray};
+    use lance_table::feature_flags::{FLAG_ENFORCED_CLUSTERING, FLAG_OBJECT_METADATA};
+    use lance_table::format::BasePath;
+    use lance_table::format::clustering::{
+        ENFORCED_CLUSTERING_KEY, IDENTITY_CLUSTERING_CONFIG_KEY, IDENTITY_VALUE_KEY,
+        IdentityClusteringProvider,
+    };
+    use lance_table::transaction::{DataReplacementGroup, RewriteGroup, UpdateMap, UpdateMapEntry};
+
+    let schema = ArrowSchema::new(vec![
+        ArrowField::new("doc_id", DataType::Int64, false),
+        ArrowField::new("collection", DataType::Utf8, true),
+        ArrowField::new("full_text", DataType::Utf8, true),
+    ]);
+    let lance_schema = Schema::try_from(&schema).unwrap();
+    let table = CommitBuilder::new("memory://identity_commit")
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: lance_schema,
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: Some(vec![
+                    BasePath::new(1, "memory://identity_hot".into(), Some("hot".into()), true),
+                    BasePath::new(
+                        2,
+                        "memory://identity_tickets".into(),
+                        Some("tickets".into()),
+                        true,
+                    ),
+                    BasePath::new(
+                        3,
+                        "memory://identity_cold".into(),
+                        Some("cold".into()),
+                        true,
+                    ),
+                ]),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let key_field_id = table.schema().field("collection").unwrap().id;
+    let (def, cfg) = IdentityClusteringProvider::prepare_registration(
+        &table.manifest,
+        key_field_id,
+        BTreeMap::from([("manuals".into(), 1)]),
+        true,
+    )
+    .unwrap();
+
+    // Detached activation must be rejected.
+    let detached_err = CommitBuilder::new(Arc::new(table.clone()))
+        .with_detached(true)
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![
+                        UpdateMapEntry::from((ENFORCED_CLUSTERING_KEY, "[1]")),
+                        UpdateMapEntry::from((
+                            IDENTITY_CLUSTERING_CONFIG_KEY.into(),
+                            Some(cfg.clone()),
+                        )),
+                    ],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(detached_err, Error::InvalidInput { .. }),
+        "{detached_err}"
+    );
+
+    // Normal activation sets both FLAG_OBJECT_METADATA and FLAG_ENFORCED_CLUSTERING.
+    let table = CommitBuilder::new(Arc::new(table))
+        .with_clustering_definitions(vec![def])
+        .execute(Transaction::new(
+            1,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![
+                        UpdateMapEntry::from((ENFORCED_CLUSTERING_KEY, "[1]")),
+                        UpdateMapEntry::from((IDENTITY_CLUSTERING_CONFIG_KEY.into(), Some(cfg))),
+                    ],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_ne!(
+        table.manifest.writer_feature_flags & FLAG_OBJECT_METADATA,
+        0
+    );
+    assert_ne!(
+        table.manifest.writer_feature_flags & FLAG_ENFORCED_CLUSTERING,
+        0
+    );
+
+    // Monotonic route addition succeeds.
+    let before_route_addition = table.version_id();
+    let updated_cfg = IdentityClusteringProvider::prepare_route_additions(
+        &table.manifest,
+        BTreeMap::from([("tickets".into(), 2)]),
+    )
+    .unwrap();
+    let version = table.version_id();
+    let table = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            version,
+            Operation::UpdateConfig {
+                config_updates: None,
+                table_metadata_updates: Some(UpdateMap {
+                    update_entries: vec![UpdateMapEntry::from((
+                        IDENTITY_CLUSTERING_CONFIG_KEY.into(),
+                        Some(updated_cfg),
+                    ))],
+                    replace: false,
+                }),
+                schema_metadata_updates: None,
+                field_metadata_updates: HashMap::new(),
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let fragment_table = table.clone();
+    let arrow_schema = Arc::new(ArrowSchema::from(table.schema()));
+    let make_frag = |name: &'static str,
+                     cols: &'static [Option<&'static str>],
+                     label: &'static str,
+                     base_id: Option<u32>| {
+        let fragment_table = fragment_table.clone();
+        let schema = arrow_schema.clone();
+        async move {
+            let store = fragment_table.object_store(base_id).await.unwrap();
+            let base = base_id.map_or_else(
+                || fragment_table.state.base.clone(),
+                |id| {
+                    fragment_table.manifest.base_paths[&id]
+                        .extract_path(fragment_table.session().store_registry())
+                        .unwrap()
+                },
+            );
+            let batch = RecordBatch::try_new(
+                schema,
+                vec![
+                    Arc::new(Int64Array::from_iter_values(0..cols.len() as i64)),
+                    Arc::new(StringArray::from(cols.to_vec())),
+                    Arc::new(StringArray::from(vec![Some("body"); cols.len()])),
+                ],
+            )
+            .unwrap();
+            let mut file = write_file(&store, &base, name, &batch, ConcreteFileVersion::V2_1).await;
+            file.base_id = base_id;
+            let mut frag = Fragment {
+                files: vec![file],
+                physical_rows: Some(cols.len()),
+                ..Fragment::new(0)
+            };
+            frag.clustering_id = Some(1);
+            frag.metadata
+                .insert(IDENTITY_VALUE_KEY.into(), label.into());
+            frag
+        }
+    };
+
+    // A write staged for primary before this key gained a route must replan.
+    let stale = make_frag("stale.lance", &[Some("tickets")], "tickets", None).await;
+    let error = CommitBuilder::new(Arc::new(table.clone()))
+        .execute(Transaction::new(
+            before_route_addition,
+            Operation::Append {
+                fragments: vec![stale],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }));
+    assert!(error.to_string().contains("expected current route Some(2)"));
+
+    // Valid append succeeds for manuals & tickets.
+    let frag_manuals = make_frag(
+        "m1.lance",
+        &[Some("manuals"), Some("manuals")],
+        "manuals",
+        Some(1),
+    )
+    .await;
+    let frag_tickets = make_frag(
+        "t1.lance",
+        &[Some("tickets"), Some("tickets")],
+        "tickets",
+        Some(2),
+    )
+    .await;
+    let version = table.version_id();
+    let table = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            version,
+            Operation::Append {
+                fragments: vec![frag_manuals, frag_tickets],
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(table.manifest.fragments.len(), 2);
+
+    // Mismatched row value is rejected.
+    let bad_frag = make_frag(
+        "bad.lance",
+        &[Some("manuals"), Some("tickets")],
+        "manuals",
+        Some(1),
+    )
+    .await;
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Append {
+                fragments: vec![bad_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside its declared identity value"),
+        "{err}"
+    );
+
+    // NULL key value is rejected.
+    let null_frag = make_frag("null.lance", &[Some("manuals"), None], "manuals", Some(1)).await;
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Append {
+                fragments: vec![null_frag],
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("outside its declared identity value"),
+        "{err}"
+    );
+
+    // Cross-partition Rewrite is rejected.
+    let f0 = table.manifest.fragments[0].clone();
+    let f1 = table.manifest.fragments[1].clone();
+    let out = make_frag(
+        "out.lance",
+        &[Some("manuals"), Some("manuals")],
+        "manuals",
+        Some(1),
+    )
+    .await;
+    let err = CommitBuilder::new(Arc::new(table.clone()))
+        .execute(Transaction::new(
+            table.version_id(),
+            Operation::Rewrite {
+                groups: vec![RewriteGroup {
+                    old_fragments: vec![f0.clone(), f1],
+                    new_fragments: vec![out],
+                }],
+                rewritten_indices: vec![],
+                frag_reuse_index: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("different key values"), "{err}");
+
+    let reordered_batch = arrow_array::record_batch!(
+        ("doc_id", Int64, [0, 1]),
+        ("full_text", Utf8, ["body", "body"]),
+        ("collection", Utf8, ["manuals", "manuals"])
+    )
+    .unwrap();
+    let mut reordered_file = write_file(
+        &table.state.object_store,
+        &table.state.base,
+        "reordered.lance",
+        &reordered_batch,
+        ConcreteFileVersion::V2_1,
+    )
+    .await;
+    reordered_file.fields = f0.files[0].fields.clone();
+    reordered_file.column_indices = vec![0, 2, 1].into();
+
+    // An exact-field swap would retain the old physical mapping and read
+    // full_text as the key despite the replacement's supplied mapping.
+    let version = table.version_id();
+    let error = CommitBuilder::new(Arc::new(table.clone()))
+        .execute(Transaction::new(
+            version,
+            Operation::DataReplacement {
+                replacements: vec![DataReplacementGroup(f0.id, reordered_file.clone())],
+                data_change: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("outside its declared identity value"),
+        "{error}"
+    );
+    assert_eq!(table.latest_version_id().await.unwrap(), version);
+
+    let full_text_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "full_text",
+        DataType::Utf8,
+        true,
+    )]));
+    let cold_batch = RecordBatch::try_new(
+        full_text_schema,
+        vec![Arc::new(StringArray::from(vec!["body", "body"]))],
+    )
+    .unwrap();
+    let mut cold_file = write_file(
+        &table.state.object_store,
+        &table.state.base,
+        "cold_text.lance",
+        &cold_batch,
+        ConcreteFileVersion::V2_1,
+    )
+    .await;
+    cold_file.fields = vec![table.schema().field("full_text").unwrap().id].into();
+    cold_file.column_indices = vec![0].into();
+
+    // Moving full_text first makes the second replacement a repack instead
+    // of an exact-field swap, so the reordered mapping is installed.
+    let table = CommitBuilder::new(Arc::new(table))
+        .execute(Transaction::new(
+            version,
+            Operation::DataReplacement {
+                replacements: vec![
+                    DataReplacementGroup(f0.id, cold_file),
+                    DataReplacementGroup(f0.id, reordered_file.clone()),
+                ],
+                data_change: false,
+            },
+            None,
+        ))
+        .await
+        .unwrap();
+    let fragment = table.get_fragment(f0.id as usize).unwrap();
+    assert_eq!(fragment.metadata().clustering_id, Some(1));
+    assert_eq!(fragment.metadata().files, vec![reordered_file]);
+    assert_eq!(
+        fragment
+            .metadata()
+            .metadata
+            .get(IDENTITY_VALUE_KEY)
+            .map(String::as_str),
+        Some("manuals")
+    );
+    let projected_key = fragment
+        .take(&[0, 1], &table.schema().project(&["collection"]).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        projected_key["collection"].as_string::<i32>(),
+        &StringArray::from(vec!["manuals", "manuals"])
+    );
 }
 
 mod publication;

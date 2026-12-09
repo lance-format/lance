@@ -74,7 +74,25 @@ pub async fn compact_files(
     options: CompactionOptions,
 ) -> Result<CompactionMetrics> {
     info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = table.uri());
-    let planner = DefaultCompactionPlanner::new(options)?;
+    let planner = DefaultCompactionPlanner::new(options.clone())?;
+    if options.scope != CompactionScope::RepackColumns
+        && let Some(planned) = planner
+            .plan_identity_clustered_with_output_bases_and_hooks(table, &CompactionHooks::default())
+            .await?
+    {
+        let repack_options = planned.source_budget.remaining_repack_options(options);
+        let mut metrics = execute_compaction_plan_with_output_bases(
+            table,
+            planned.plan,
+            &CompactionHooks::default(),
+        )
+        .await?;
+        if let Some(repack_options) = repack_options {
+            let repack_planner = DefaultCompactionPlanner::new(repack_options)?;
+            metrics += Box::pin(compact_files_with_planner(table, &repack_planner)).await?;
+        }
+        return Ok(metrics);
+    }
     Box::pin(compact_files_with_planner(table, &planner)).await
 }
 

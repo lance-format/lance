@@ -4,6 +4,7 @@
 //! Publish transactions over prewritten table fragments.
 
 mod builder;
+mod clustering;
 mod create;
 mod detached;
 mod hooks;

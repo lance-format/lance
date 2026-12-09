@@ -196,7 +196,11 @@ pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
 pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
-/// The first bit that is unknown as a feature flag
+/// The snapshot enforces a clustering provider invariant on mutations.
+/// Writers that do not understand this flag must reject modifications,
+/// including detached commits. Readers may ignore it.
+pub const FLAG_ENFORCED_CLUSTERING: u64 = 1 << 28;
+/// The first bit outside the contiguous range of assigned feature flags.
 pub const FLAG_UNKNOWN: u64 = 1 << 25;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
@@ -232,6 +236,7 @@ const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
 // the previous `FLAG_UNKNOWN` boundary guarantees.
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
 const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+const _: () = assert!(FLAG_ENFORCED_CLUSTERING >= FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -717,6 +722,7 @@ pub fn apply_feature_flags(
         manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
     }
     manifest.writer_feature_flags |= object_metadata;
+    apply_enforced_clustering_feature_flag(manifest);
 
     manifest.reader_feature_flags |= covering_flags;
     manifest.writer_feature_flags |= covering_flags;
@@ -783,6 +789,17 @@ pub fn apply_index_object_metadata_flag(
         .any(|index| index.clustering_id.is_some() || !index.metadata.is_empty())
     {
         manifest.writer_feature_flags |= FLAG_OBJECT_METADATA;
+    }
+}
+
+/// Set the writer fences when the proposed manifest declares active providers.
+/// Commit validation checks the declaration, configuration, and operations.
+pub fn apply_enforced_clustering_feature_flag(manifest: &mut Manifest) {
+    if manifest
+        .table_metadata
+        .contains_key(crate::format::clustering::ENFORCED_CLUSTERING_KEY)
+    {
+        manifest.writer_feature_flags |= FLAG_OBJECT_METADATA | FLAG_ENFORCED_CLUSTERING;
     }
 }
 
@@ -929,7 +946,7 @@ pub fn can_read_dataset(reader_flags: u64) -> bool {
 }
 
 pub fn can_write_dataset(writer_flags: u64) -> bool {
-    writer_flags & !supported_flags() == 0
+    writer_flags & !(supported_flags() | FLAG_ENFORCED_CLUSTERING) == 0
 }
 
 /// Refuse reads from manifests whose required reader features this build does
@@ -965,7 +982,9 @@ pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
             .into(),
         ));
     }
-    validate_decimal32_and_decimal64_manifest(manifest)
+    validate_decimal32_and_decimal64_manifest(manifest)?;
+    crate::format::clustering::IdentityClusteringProvider::from_manifest_for_write(manifest)?;
+    Ok(())
 }
 
 /// Reject a manifest whose schema holds a `decimal:32` or `decimal:64` field, at
@@ -1571,6 +1590,19 @@ mod tests {
                 store_null_bitmap,
             })
         );
+    }
+
+    #[test]
+    fn test_enforced_clustering_is_writer_only_and_does_not_enable_unknown_bits() {
+        assert_eq!(FLAG_ENFORCED_CLUSTERING, 1 << 28);
+        assert!(!can_read_dataset(FLAG_ENFORCED_CLUSTERING));
+        assert!(can_write_dataset(FLAG_ENFORCED_CLUSTERING));
+        for position in [25, 26, 27, 29] {
+            assert!(!can_read_dataset(1 << position));
+            assert!(!can_write_dataset(
+                FLAG_ENFORCED_CLUSTERING | (1 << position)
+            ));
+        }
     }
 
     #[test]

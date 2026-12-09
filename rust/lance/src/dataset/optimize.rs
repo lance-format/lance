@@ -90,7 +90,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use super::index::DatasetIndexRemapperOptions;
-use crate::{Dataset, Result};
+use crate::{Dataset, Error, Result};
 
 mod hooks;
 mod planner;
@@ -135,6 +135,45 @@ pub async fn compact_files(
     info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = &dataset.table_state.uri);
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
+    if options.scope != CompactionScope::RepackColumns
+        && lance_table::format::clustering::IdentityClusteringProvider::from_manifest_for_write(
+            dataset.manifest(),
+        )?
+        .is_some()
+    {
+        // Keep the clustered plan and execution state out of callers' futures.
+        return Box::pin(async {
+            let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+            let mut table = dataset.table_view().to_table();
+            let planner = runtime::DefaultCompactionPlanner::new(options.clone())?;
+            let planned = planner
+                .plan_identity_clustered_with_output_bases_and_hooks(&table, &bindings.runtime())
+                .await?
+                .ok_or_else(|| {
+                    Error::internal("Active identity clustering lost before planning")
+                })?;
+            let repack_options = planned.source_budget.remaining_repack_options(options);
+            let mut metrics = runtime::execute_compaction_plan_with_output_bases(
+                &mut table,
+                planned.plan,
+                &bindings.runtime(),
+            )
+            .await?;
+            (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+            if let Some(repack_options) = repack_options {
+                let repack_planner = DefaultCompactionPlanner::new(repack_options)?
+                    .with_index_remapper(remap_options.as_ref());
+                metrics += Box::pin(compact_files_with_planner(
+                    dataset,
+                    Some(remap_options),
+                    &repack_planner,
+                ))
+                .await?;
+            }
+            Ok(metrics)
+        })
+        .await;
+    }
     let planner =
         DefaultCompactionPlanner::new(options)?.with_index_remapper(remap_options.as_ref());
     // Keep the compaction state machine from inflating callers' futures.

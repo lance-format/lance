@@ -7,6 +7,7 @@ use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
+use lance_table::format::clustering::IdentityClusteringProvider;
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
@@ -135,6 +136,11 @@ pub async fn commit_new_dataset_with_publication(
         )
         .await?;
         ensure_can_write_manifest(&source_manifest)?;
+        if IdentityClusteringProvider::from_manifest_for_write(&source_manifest)?.is_some() {
+            return Err(Error::not_supported(
+                "Cloning tables with an enforced identity clustering provider is unsupported",
+            ));
+        }
 
         // Prepare the cloned index metadata now: an uncloneable tagged FRI
         // history must be rejected before anything is written to the target.
