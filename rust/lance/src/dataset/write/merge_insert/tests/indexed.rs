@@ -3,10 +3,12 @@
 
 use super::*;
 use async_trait::async_trait;
-use datafusion::execution::memory_pool::PeakRecordingPool;
-use lance_datafusion::exec::{
-    ExecutionMetricValue, new_session_context, new_session_context_with_memory_tracking,
+use datafusion::execution::{
+    disk_manager::{DiskManagerBuilder, DiskManagerMode},
+    memory_pool::{FairSpillPool, PeakRecordingPool},
+    runtime_env::RuntimeEnvBuilder,
 };
+use lance_datafusion::exec::{ExecutionMetricValue, new_session_context};
 
 #[tokio::test]
 async fn test_indexed_merge_insert_spills_wide_source() {
@@ -56,17 +58,32 @@ async fn test_indexed_merge_insert_spills_wide_source() {
         )
         .await
         .unwrap();
+    let spill_dir = tempfile::tempdir().unwrap();
+    let pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+        POOL_BYTES as usize,
+    ))));
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool.clone())
+        .with_disk_manager_builder(
+            DiskManagerBuilder::default()
+                .with_mode(DiskManagerMode::Directories(vec![
+                    spill_dir.path().to_path_buf(),
+                ]))
+                .with_max_temp_directory_size(32 * 1024 * 1024),
+        )
+        .build_arc()
+        .unwrap();
     let mut job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
         .unwrap()
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::InsertAll)
         // A one-shot source takes the indexed replay path before the probe.
         .conflict_retries(0)
+        .with_runtime_env(runtime)
         .try_build()
         .unwrap();
-    job.spill_execution_options.mem_pool_size = Some(POOL_BYTES);
-    let session = new_session_context_with_memory_tracking(&job.spill_execution_options).unwrap();
     let scope = analysis::AnalysisScope::observing_subplan_starts(job.dataset.uri());
+    let session = &job.spill_session_context;
     job.spill_session_context = SessionContext::new_with_config_rt(
         session
             .copied_config()
@@ -125,10 +142,7 @@ async fn test_indexed_merge_insert_spills_wide_source() {
             "{stage} spilled {spills} files, expected at least {minimum}"
         );
     }
-    let pool = session.runtime_env().memory_pool.clone();
-    let peak = PeakRecordingPool::from_pool(pool.as_ref())
-        .unwrap()
-        .max_reserved();
+    let peak = pool.max_reserved();
     assert!(
         (1..=POOL_BYTES as usize).contains(&peak),
         "reserved {peak} bytes in a {POOL_BYTES}-byte pool; operator memory peaks: {:?}",
