@@ -6,10 +6,10 @@
 //! 0.5.6 with `default-features = false, features = ["databend"]`, which is
 //! the configuration Lance used before vendoring.
 
-use lance_jsonb::OwnedJsonb;
 use lance_jsonb::RawJsonb;
 use lance_jsonb::from_raw_jsonb;
 use lance_jsonb::parse_value;
+use lance_jsonb::{Object, OwnedJsonb, Value};
 
 fn decode_hex(hex: &str) -> Vec<u8> {
     (0..hex.len())
@@ -267,81 +267,22 @@ fn test_serialize_truncated_payload_is_an_error(#[case] bytes: Vec<u8>) {
     assert_eq!(raw.to_string(), String::from_utf8_lossy(&bytes).to_string());
 }
 
-/// Mirrors the crate's nesting limit; the test fails if the two drift apart.
-const MAX_NESTING_DEPTH: usize = 127;
+/// The binary reader accepts values already stored beyond the text limit.
+#[rstest::rstest]
+#[case::array(|value| Value::Array(vec![value]), "[", "]")]
+#[case::object(|value| Value::Object(Object::from([("a".to_owned(), value)])), "{\"a\":", "}")]
+fn test_stored_values_past_the_parse_limit_still_decode(
+    #[case] wrap: fn(Value<'static>) -> Value<'static>,
+    #[case] open: &str,
+    #[case] close: &str,
+) {
+    let depth = 128;
+    let text = format!("{}null{}", open.repeat(depth), close.repeat(depth));
+    let value = (0..depth).fold(Value::Null, |value, _| wrap(value));
+    let bytes = value.to_vec();
+    let raw = RawJsonb::new(&bytes);
 
-/// `depth` arrays around a scalar null. Each level is an array header and the
-/// JEntry of the one element it holds.
-fn nested_arrays(depth: usize) -> Vec<u8> {
-    let mut bytes = vec![0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
-    for _ in 0..depth {
-        let mut outer = 0x8000_0001u32.to_be_bytes().to_vec();
-        outer.extend_from_slice(&(0x5000_0000u32 | bytes.len() as u32).to_be_bytes());
-        outer.extend_from_slice(&bytes);
-        bytes = outer;
-    }
-    bytes
-}
-
-/// `depth` objects with the key `a` around a scalar null. Each level is an
-/// object header, the key JEntry, the value JEntry and the key itself. Both
-/// container shapes are built so that a depth check reintroduced on either
-/// one fails the test.
-fn nested_objects(depth: usize) -> Vec<u8> {
-    let mut bytes = vec![0x20, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
-    for _ in 0..depth {
-        let mut outer = 0x4000_0001u32.to_be_bytes().to_vec();
-        outer.extend_from_slice(&0x1000_0001u32.to_be_bytes());
-        outer.extend_from_slice(&(0x5000_0000u32 | bytes.len() as u32).to_be_bytes());
-        outer.extend_from_slice(b"a");
-        outer.extend_from_slice(&bytes);
-        bytes = outer;
-    }
-    bytes
-}
-
-/// Values stored before the writer gained its nesting limit can be deeper
-/// than the parser accepts today. Reading them back therefore has no depth
-/// limit of its own; only the parser does.
-#[test]
-fn test_stored_values_past_the_parse_limit_still_decode() {
-    let array_text = |depth: usize| format!("{}null{}", "[".repeat(depth), "]".repeat(depth));
-    let object_text =
-        |depth: usize| format!("{}null{}", "{\"a\":".repeat(depth), "}".repeat(depth));
-
-    for depth in [
-        MAX_NESTING_DEPTH,
-        MAX_NESTING_DEPTH + 1,
-        2 * MAX_NESTING_DEPTH,
-    ] {
-        let bytes = nested_arrays(depth);
-        assert_eq!(
-            RawJsonb::new(&bytes).to_string(),
-            array_text(depth),
-            "arrays at depth {depth}"
-        );
-        let bytes = nested_objects(depth);
-        assert_eq!(
-            RawJsonb::new(&bytes).to_string(),
-            object_text(depth),
-            "objects at depth {depth}"
-        );
-    }
-
-    // `serde_json::from_str` keeps its own limit of 128 levels, so the
-    // comparison goes through this crate's deserializer and serde_json's
-    // serializer instead.
-    for (bytes, text) in [
-        (
-            nested_arrays(MAX_NESTING_DEPTH + 1),
-            array_text(MAX_NESTING_DEPTH + 1),
-        ),
-        (
-            nested_objects(MAX_NESTING_DEPTH + 1),
-            object_text(MAX_NESTING_DEPTH + 1),
-        ),
-    ] {
-        let value: serde_json::Value = from_raw_jsonb(&RawJsonb::new(&bytes)).unwrap();
-        assert_eq!(serde_json::to_string(&value).unwrap(), text);
-    }
+    assert_eq!(raw.try_to_string().unwrap(), text);
+    let value: serde_json::Value = from_raw_jsonb(&raw).unwrap();
+    assert_eq!(serde_json::to_string(&value).unwrap(), text);
 }

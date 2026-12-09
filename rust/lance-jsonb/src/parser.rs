@@ -16,8 +16,8 @@ use super::value::Value;
 
 use crate::constants::MAX_DECIMAL128_PRECISION;
 use crate::constants::MAX_DECIMAL256_PRECISION;
+use crate::constants::MAX_NESTING_DEPTH;
 use crate::constants::MAX_UNICODE_ESCAPE_DIGITS;
-use crate::constants::enter_container;
 
 use crate::constants::INT64_MAX;
 use crate::constants::INT64_MIN;
@@ -106,6 +106,12 @@ impl<'a> JsonAst<'a> {
 /// The parser will follow extended JSON syntax rules like leading plus signs,
 /// multiple leading zeros, decimal points without digits, and empty array elements.
 /// Numeric values are preferentially parsed as decimal values to ensure that precision is not lost.
+/// JSON text can contain up to 127 nested arrays and objects.
+///
+/// ```
+/// use lance_jsonb::parse_value;
+/// assert!(parse_value(br#"{"items":[1,2]}"#).is_ok());
+/// ```
 ///
 /// Inspired by `https://github.com/jorgecarleitao/json-deserializer`
 /// Thanks Jorge Leitao.
@@ -830,7 +836,7 @@ impl<'a> Parser<'a> {
         self.must_is(&b'[')?;
         // An error aborts the whole parse, so the depth only needs restoring
         // on success.
-        self.depth = self.enter_container()?;
+        self.enter_container()?;
 
         let mut first = true;
         let mut values = Vec::new();
@@ -864,13 +870,12 @@ impl<'a> Parser<'a> {
         Ok(JsonAst::Array(values))
     }
 
-    /// The depth after entering one more container, or an error once the
-    /// nesting exceeds `MAX_NESTING_DEPTH`: without a bound, input nested
-    /// deeply enough overflows the stack here, and again when the tree is
-    /// converted, encoded and dropped.
-    fn enter_container(&self) -> Result<usize> {
-        enter_container(self.depth)
-            .ok_or_else(|| self.error(ParseErrorCode::RecursionLimitExceeded))
+    fn enter_container(&mut self) -> Result<()> {
+        if self.depth >= MAX_NESTING_DEPTH {
+            return Err(self.error(ParseErrorCode::RecursionLimitExceeded));
+        }
+        self.depth += 1;
+        Ok(())
     }
 
     /// Parse an object key with extended syntax support
@@ -906,7 +911,7 @@ impl<'a> Parser<'a> {
     fn parse_json_object(&mut self) -> Result<JsonAst<'a>> {
         // Ensure the object starts with an opening brace
         self.must_is(&b'{')?;
-        self.depth = self.enter_container()?;
+        self.enter_container()?;
 
         let mut first = true;
         let mut obj = Vec::new();
