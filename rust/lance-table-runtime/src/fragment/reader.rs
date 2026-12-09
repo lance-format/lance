@@ -19,7 +19,7 @@ use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
-use lance_file::reader::ReadEstimate;
+use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use lance_table::rowids::RowIdSequence;
@@ -34,6 +34,7 @@ use crate::overlay::{
     OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads, merge_overlay_batch,
     plan_overlays, resolve_overlays,
 };
+use crate::read_budget::DecodedColumnWidths;
 use crate::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
 
 const DEFAULT_BATCH_READ_SIZE: u32 = 1024;
@@ -319,17 +320,54 @@ impl FragmentReader {
         reader
     }
 
+    /// Enable width observation across units when the scan plans to read
+    /// every physical row of this fragment. Store the measurement only after
+    /// the file reader has actually decoded them all.
+    #[doc(hidden)]
+    pub fn observe_widths_for_full_read(&mut self, ranges: &[Range<u64>]) {
+        let covers_file = ranges.first().is_some_and(|range| range.start == 0)
+            && ranges
+                .last()
+                .is_some_and(|range| range.end == self.num_physical_rows as u64)
+            && ranges.windows(2).all(|pair| pair[0].end == pair[1].start);
+        if covers_file {
+            for reader in &mut self.readers {
+                reader.observe_widths_across_units();
+            }
+        }
+    }
+
     /// Estimates what [`Self::read_ranges`] loads for `ranges` (sorted and
     /// disjoint).
     pub async fn estimate_read(&self, ranges: Arc<[Range<u64>]>) -> Result<ReadEstimate> {
-        let base = futures::future::try_join_all(
-            self.readers
-                .iter()
-                .map(|reader| reader.estimate_read(ranges.clone(), reader.projection().clone())),
-        );
+        Ok(self.estimate_read_for_budget(ranges).await?.initial())
+    }
+
+    /// Estimate the base and overlay reads while retaining the metadata
+    /// baseline for the budget's decode feedback.
+    #[doc(hidden)]
+    pub async fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+    ) -> Result<ReadEstimates> {
+        self.estimate_read_with_decoded_widths(ranges, None).await
+    }
+
+    pub(crate) async fn estimate_read_with_decoded_widths(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        widths: Option<&DecodedColumnWidths>,
+    ) -> Result<ReadEstimates> {
+        let base = futures::future::try_join_all(self.readers.iter().map(|reader| {
+            reader.estimate_read_with_decoded_widths(
+                ranges.clone(),
+                reader.projection().clone(),
+                widths,
+            )
+        }));
         let overlays = async {
             let Some(overlay) = &self.overlay else {
-                return Ok(ReadEstimate::default());
+                return Ok(ReadEstimates::default());
             };
             let physical_rows = self.num_physical_rows as u32;
             if let Some(range) = ranges
@@ -346,11 +384,12 @@ impl FragmentReader {
                 &self.fragment,
                 &overlay.read_config,
                 overlay.io_stats.as_ref(),
+                widths,
             )
             .await
         };
         let (base, overlays) = futures::try_join!(base, overlays)?;
-        Ok(base.into_iter().sum::<ReadEstimate>() + overlays)
+        base.into_iter().try_fold(overlays, ReadEstimates::try_add)
     }
 }
 

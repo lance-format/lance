@@ -13,18 +13,20 @@ use std::sync::Arc;
 use arrow::array::AsArray;
 use arrow::datatypes::Int32Type;
 use arrow_array::Array;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::{Error, Result};
 
 use crate::scalar::inverted::builder::BLOCK_SIZE;
 use crate::scalar::inverted::encoding::{
     MAX_POSTING_BLOCK_SIZE, decode_position_stream_block, decompress_positions,
-    decompress_posting_block_doc_ids_direct, decompress_posting_block_frequencies_direct,
-    decompress_posting_remainder_doc_ids, decompress_posting_remainder_frequencies,
-    seek_packed_doc_positions,
+    decompress_positions_into, decompress_posting_block_doc_ids_direct,
+    decompress_posting_block_frequencies_direct, decompress_posting_remainder_doc_ids,
+    decompress_posting_remainder_frequencies, read_num_positions, seek_packed_doc_positions,
 };
 use crate::scalar::inverted::impact::{IMPACT_LEVEL1_BLOCKS, ImpactScoreCache, ImpactSkipData};
 use crate::scalar::inverted::index::PositionStreamCodec;
 use crate::scalar::inverted::scorer::{BM25_DOC_WEIGHT_UPPER_BOUND, Scorer, idf};
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 use crate::scalar::inverted::{
     CompressedPositionStorage, CompressedPostingList, DocInfo, PostingList, RawDocInfo,
 };
@@ -212,6 +214,7 @@ fn scorer_upper_bound<S: Scorer + ?Sized>(query_weight: f32, scorer: &S) -> f32 
 pub(in crate::scalar::inverted) struct GroupedTermScorer {
     query_weight: f32,
     freqs_by_posting_doc_id: Vec<(u64, u32)>,
+    _memory: Option<MemoryReservation>,
 }
 
 impl GroupedTermScorer {
@@ -223,7 +226,40 @@ impl GroupedTermScorer {
         Self {
             query_weight,
             freqs_by_posting_doc_id,
+            _memory: None,
         }
+    }
+
+    pub(in crate::scalar::inverted) fn for_query(
+        query_weight: f32,
+        posting: &PostingList,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<Self> {
+        let (Some(memory), PostingList::Compressed(posting)) = (memory, posting) else {
+            return Ok(Self::new(query_weight, posting));
+        };
+        let reservation = memory.reservation();
+        let size = posting.length as usize;
+        reserve_bytes(Some(&reservation), size * size_of::<(u64, u32)>())?;
+        let mut freqs_by_posting_doc_id = Vec::with_capacity(size);
+        let mut iterator = PostingIterator::with_query_weight(
+            String::new(),
+            0,
+            0,
+            query_weight,
+            PostingList::Compressed(posting.clone()),
+            size,
+        )
+        .with_memory(Some(memory))?;
+        while let Some(doc) = iterator.doc() {
+            freqs_by_posting_doc_id.push((doc.doc_id(), doc.frequency()));
+            iterator.next(doc.doc_id() + 1);
+        }
+        Ok(Self {
+            query_weight,
+            freqs_by_posting_doc_id,
+            _memory: Some(reservation),
+        })
     }
 
     pub(in crate::scalar::inverted) fn query_weight(&self) -> f32 {
@@ -269,6 +305,7 @@ pub struct PostingIterator {
 
     // for compressed posting list
     pub(super) compressed: Option<UnsafeCell<CompressedState>>,
+    memory: Option<MemoryReservation>,
 }
 
 #[derive(Clone)]
@@ -776,9 +813,26 @@ impl PostingIterator {
             grouped_terms: None,
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
+            memory: None,
         };
         posting.refresh_current_doc();
         posting
+    }
+
+    pub(in crate::scalar::inverted) fn with_memory(
+        mut self,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<Self> {
+        if let Some(memory) = memory {
+            let reservation = memory.reservation();
+            let block_bytes = self.compressed.as_mut().map_or(0, |state| {
+                let state = state.get_mut();
+                (state.doc_ids.capacity() + state.freqs.capacity()) * size_of::<u32>()
+            });
+            reserve_bytes(Some(&reservation), block_bytes + self.token.capacity())?;
+            self.memory = Some(reservation);
+        }
+        Ok(self)
     }
 
     pub(in crate::scalar::inverted) fn with_scorer_upper_bound(mut self) -> Self {
@@ -827,6 +881,7 @@ impl PostingIterator {
             grouped_terms: self.grouped_terms.clone(),
             position_scratch: RefCell::new(Some(Vec::new())),
             compressed,
+            memory: None,
         };
         posting.refresh_current_doc();
         posting
@@ -928,7 +983,7 @@ impl PostingIterator {
     }
 
     #[inline]
-    pub(super) fn doc(&self) -> Option<DocInfo> {
+    pub(in crate::scalar::inverted) fn doc(&self) -> Option<DocInfo> {
         let current_doc = self.current_doc?;
         match self.list {
             PostingList::Compressed(ref list) => {
@@ -1041,11 +1096,21 @@ impl PostingIterator {
             })? {
                 CompressedPositionStorage::LegacyPerDoc(positions) => {
                     let positions = positions.value(self.index);
-                    let positions = decompress_positions(positions.as_binary());
-                    Ok(PositionCursor::new(
-                        PositionValues::Owned(positions),
-                        self.position as i32,
-                    ))
+                    let positions = positions.as_binary();
+                    let values = if self.memory.is_some() {
+                        let mut values = self.recycled_positions();
+                        values.values.clear();
+                        reserve_vec(
+                            &mut values.values,
+                            read_num_positions(positions) as usize,
+                            self.memory.as_ref(),
+                        )?;
+                        decompress_positions_into(positions, &mut values.values);
+                        PositionValues::Recycled(values)
+                    } else {
+                        PositionValues::Owned(decompress_positions(positions))
+                    };
+                    Ok(PositionCursor::new(values, self.position as i32))
                 }
                 CompressedPositionStorage::SharedStream(stream) => {
                     let block_idx = self.index >> list.block_shift();
@@ -1063,13 +1128,22 @@ impl PostingIterator {
                             // them.
                             if compressed.position_block_idx != Some(block_idx) {
                                 compressed.position_group_offsets.clear();
+                                reserve_vec(
+                                    &mut compressed.position_group_offsets,
+                                    1,
+                                    self.memory.as_ref(),
+                                )?;
                                 compressed.position_group_offsets.push(0);
                                 compressed.position_tail.clear();
                                 compressed.position_unpacked_group_idx = None;
                                 compressed.position_offsets.clear();
-                                compressed
-                                    .position_offsets
-                                    .reserve(compressed.freqs.len() + 1);
+                                let offset_count = compressed.freqs.len() + 1;
+                                reserve_vec(
+                                    &mut compressed.position_offsets,
+                                    offset_count,
+                                    self.memory.as_ref(),
+                                )?;
+                                compressed.position_offsets.reserve(offset_count);
                                 compressed.position_offsets.push(0);
                                 let mut offset = 0usize;
                                 for &freq in &compressed.freqs {
@@ -1081,12 +1155,14 @@ impl PostingIterator {
                             }
                             let delta_start = compressed.position_offsets[block_offset];
                             let delta_end = compressed.position_offsets[block_offset + 1];
-                            let mut position_values = self
-                                .position_scratch
-                                .borrow_mut()
-                                .take()
-                                .unwrap_or_default();
-                            if let Err(error) = seek_packed_doc_positions(
+                            let mut values = self.recycled_positions();
+                            if compressed.position_unpacked_group.is_none() {
+                                reserve_bytes(
+                                    self.memory.as_ref(),
+                                    size_of::<[u32; BLOCK_SIZE]>(),
+                                )?;
+                            }
+                            seek_packed_doc_positions(
                                 stream.block(block_idx),
                                 compressed.position_total_deltas,
                                 delta_start..delta_end,
@@ -1096,25 +1172,32 @@ impl PostingIterator {
                                     .get_or_insert_with(|| Box::new([0; BLOCK_SIZE])),
                                 &mut compressed.position_unpacked_group_idx,
                                 &mut compressed.position_tail,
-                                &mut position_values,
-                            ) {
-                                *self.position_scratch.borrow_mut() = Some(position_values);
-                                return Err(Error::index(format!(
-                                    "failed to decode positions for token {:?} (token id {}, query position {}) at posting index {}: {error}",
+                                &mut values.values,
+                                self.memory.as_ref(),
+                            ).map_err(|error| match error {
+                                Error::External { .. } => error,
+                                other => Error::index(format!(
+                                    "failed to decode positions for token {:?} (token id {}, query position {}) at posting index {}: {other}",
                                     self.token, self.token_id, self.position, self.index
-                                )));
-                            }
-                            Ok(PositionCursor::new(
-                                PositionValues::Recycled(RecycledPositionValues::new(
-                                    position_values,
-                                    &self.position_scratch,
                                 )),
+                            })?;
+                            Ok(PositionCursor::new(
+                                PositionValues::Recycled(values),
                                 self.position as i32,
                             ))
                         }
                         PositionStreamCodec::VarintDocDelta => {
                             if compressed.position_block_idx != Some(block_idx) {
                                 compressed.position_values.clear();
+                                if self.memory.is_some() {
+                                    let count =
+                                        compressed.freqs.iter().map(|&freq| freq as usize).sum();
+                                    reserve_vec(
+                                        &mut compressed.position_values,
+                                        count,
+                                        self.memory.as_ref(),
+                                    )?;
+                                }
                                 decode_position_stream_block(
                                     stream.block(block_idx),
                                     compressed.freqs.as_slice(),
@@ -1128,9 +1211,13 @@ impl PostingIterator {
                                     ))
                                 })?;
                                 compressed.position_offsets.clear();
-                                compressed
-                                    .position_offsets
-                                    .reserve(compressed.freqs.len() + 1);
+                                let offset_count = compressed.freqs.len() + 1;
+                                reserve_vec(
+                                    &mut compressed.position_offsets,
+                                    offset_count,
+                                    self.memory.as_ref(),
+                                )?;
+                                compressed.position_offsets.reserve(offset_count);
                                 compressed.position_offsets.push(0);
                                 let mut offset = 0usize;
                                 for &freq in &compressed.freqs {
@@ -1141,19 +1228,14 @@ impl PostingIterator {
                             }
                             let start = compressed.position_offsets[block_offset];
                             let end = compressed.position_offsets[block_offset + 1];
-                            let mut position_values = self
-                                .position_scratch
-                                .borrow_mut()
-                                .take()
-                                .unwrap_or_default();
-                            position_values.clear();
-                            position_values
+                            let mut values = self.recycled_positions();
+                            values.values.clear();
+                            reserve_vec(&mut values.values, end - start, self.memory.as_ref())?;
+                            values
+                                .values
                                 .extend_from_slice(&compressed.position_values[start..end]);
                             Ok(PositionCursor::new(
-                                PositionValues::Recycled(RecycledPositionValues::new(
-                                    position_values,
-                                    &self.position_scratch,
-                                )),
+                                PositionValues::Recycled(values),
                                 self.position as i32,
                             ))
                         }
@@ -1163,8 +1245,31 @@ impl PostingIterator {
         }
     }
 
+    pub(in crate::scalar::inverted) fn append_current_positions(
+        &self,
+        positions: &mut Vec<u32>,
+        memory: &MemoryReservation,
+    ) -> Result<()> {
+        let cursor = self.position_cursor()?;
+        reserve_vec(positions, cursor.len(), Some(memory))?;
+        positions.extend_from_slice(cursor.positions.as_slice());
+        Ok(())
+    }
+
+    fn recycled_positions(&self) -> RecycledPositionValues<'_> {
+        RecycledPositionValues {
+            values: self
+                .position_scratch
+                .borrow_mut()
+                .take()
+                .unwrap_or_default(),
+            scratch: &self.position_scratch,
+            memory: self.memory.as_ref(),
+        }
+    }
+
     // move to the next doc id that is greater than or equal to least_id
-    pub(super) fn next(&mut self, least_id: u64) {
+    pub(in crate::scalar::inverted) fn next(&mut self, least_id: u64) {
         match self.list {
             PostingList::Compressed(ref list) => {
                 debug_assert!(least_id <= u32::MAX as u64);
@@ -1603,34 +1708,27 @@ pub(super) fn take_position_cursor_calls() -> usize {
 
 #[derive(Debug)]
 pub(super) struct RecycledPositionValues<'a> {
-    values: Option<Vec<u32>>,
-    pool: &'a RefCell<Option<Vec<u32>>>,
+    values: Vec<u32>,
+    scratch: &'a RefCell<Option<Vec<u32>>>,
+    memory: Option<&'a MemoryReservation>,
 }
 
-impl<'a> RecycledPositionValues<'a> {
-    fn new(values: Vec<u32>, pool: &'a RefCell<Option<Vec<u32>>>) -> Self {
-        Self {
-            values: Some(values),
-            pool,
-        }
-    }
-
+impl RecycledPositionValues<'_> {
     fn as_slice(&self) -> &[u32] {
-        self.values
-            .as_deref()
-            .expect("position values are present until drop")
+        &self.values
     }
 }
 
 impl Drop for RecycledPositionValues<'_> {
     fn drop(&mut self) {
-        let values = self
-            .values
-            .take()
-            .expect("position values are present until drop");
-        let mut pool = self.pool.borrow_mut();
-        if pool.is_none() {
-            *pool = Some(values);
+        let values = std::mem::take(&mut self.values);
+        let mut scratch = self.scratch.borrow_mut();
+        if scratch.is_none() {
+            *scratch = Some(values);
+        } else if let Some(memory) = self.memory {
+            let bytes = values.capacity() * size_of::<u32>();
+            drop(values);
+            memory.shrink(bytes);
         }
     }
 }

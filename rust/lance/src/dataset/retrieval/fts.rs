@@ -490,6 +490,8 @@ pub async fn search_prepared_fts_segments(
     params.limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
     let prefilter = Arc::new(prefilter);
 
+    // Snapshot retrieval owns its result buffers directly. Scanner supplies
+    // a task pool for its own search and output buffers.
     let search = |search_params: FtsSearchParams| {
         search_prepared_segments(
             &indices,
@@ -502,6 +504,7 @@ pub async fn search_prepared_fts_segments(
             metrics.clone(),
             None,
             false,
+            None,
         )
     };
 
@@ -517,6 +520,7 @@ pub async fn search_prepared_fts_segments(
         }
     }
 
+    let mut documents = documents.rows;
     if !target.address_domain {
         // Legacy row-ID segments translate hits into `_rowaddr` before cutoff
         // tie-breaking so selection order matches `MatchQueryExec`.

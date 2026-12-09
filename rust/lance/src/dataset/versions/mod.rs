@@ -18,7 +18,6 @@ use lance_core::{
     datatypes::{Field, Projection, Schema},
 };
 use lance_file::version::ConcreteFileVersion;
-use lance_io::read_budget::BudgetReader;
 use lance_table::format::Fragment;
 
 use super::Dataset;
@@ -30,6 +29,7 @@ use super::schema_evolution::optimize::{
 use super::statistics::FieldStatistics;
 use super::write::GenericWriter;
 use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
+use crate::io::exec::read_budget::ScanBudget;
 use crate::io::exec::{
     AddRowAddrExec, FilterPlan as ExprFilterPlan, LanceScanConfig, LanceStream, TakeExec,
 };
@@ -45,7 +45,7 @@ pub fn create_scan_stream(
     offsets: Option<Range<u64>>,
     projection: Arc<Schema>,
     config: LanceScanConfig,
-    read_budget: Option<BudgetReader>,
+    scan_budget: Option<ScanBudget>,
     metrics: &ExecutionPlanMetricsSet,
     partition: usize,
     fragment_id_column: Option<crate::io::exec::FragmentIdColumn>,
@@ -70,7 +70,7 @@ pub fn create_scan_stream(
             offsets,
             projection,
             config,
-            read_budget,
+            scan_budget,
             metrics,
             partition,
         ),
