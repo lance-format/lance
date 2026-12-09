@@ -14,6 +14,7 @@
 package org.lance.namespace;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
 import org.lance.namespace.model.AlterTableAddColumnsResponse;
 import org.lance.namespace.model.AlterTableAlterColumnsRequest;
@@ -112,6 +113,8 @@ import java.lang.reflect.Constructor;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
 
 /**
  * RestNamespace implementation that provides Lance namespace functionality via REST API endpoints.
@@ -159,7 +162,9 @@ public class RestNamespace implements LanceNamespace, Closeable {
   private static final ObjectMapper OBJECT_MAPPER =
       new ObjectMapper().registerModule(new JavaTimeModule());
 
-  private long nativeRestNamespaceHandle;
+  private final LockManager lockManager = new LockManager();
+  private final ThreadLocal<Integer> readLockDepth = new ThreadLocal<>();
+  private volatile long nativeRestNamespaceHandle;
   private BufferAllocator allocator;
 
   /** Creates a new RestNamespace. Must call initialize() before use. */
@@ -189,38 +194,43 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> configProperties,
       BufferAllocator allocator,
       DynamicContextProvider contextProvider) {
-    if (this.nativeRestNamespaceHandle != 0) {
-      throw new IllegalStateException("RestNamespace already initialized");
+    if (holdsReadLockOnCurrentThread()) {
+      throw new IllegalStateException(
+          "Cannot initialize RestNamespace from within an active operation callback");
     }
-    this.allocator = allocator;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (this.nativeRestNamespaceHandle != 0) {
+        throw new IllegalStateException("RestNamespace already initialized");
+      }
+      this.allocator = allocator;
 
-    // If no explicit provider, try to create from properties
-    DynamicContextProvider provider = contextProvider;
-    if (provider == null) {
-      provider = createProviderFromProperties(configProperties).orElse(null);
-    }
+      // If no explicit provider, try to create from properties
+      DynamicContextProvider provider = contextProvider;
+      if (provider == null) {
+        provider = createProviderFromProperties(configProperties).orElse(null);
+      }
 
-    // Filter out provider properties before passing to native layer
-    Map<String, String> filteredProperties = filterProviderProperties(configProperties);
+      // Filter out provider properties before passing to native layer
+      Map<String, String> filteredProperties = filterProviderProperties(configProperties);
 
-    if (provider != null) {
-      this.nativeRestNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
-    } else {
-      this.nativeRestNamespaceHandle = createNative(filteredProperties);
+      if (provider != null) {
+        this.nativeRestNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
+      } else {
+        this.nativeRestNamespaceHandle = createNative(filteredProperties);
+      }
     }
   }
 
   @Override
   public String namespaceId() {
-    ensureInitialized();
-    return namespaceIdNative(nativeRestNamespaceHandle);
+    return withReadLock(this::namespaceIdNative);
   }
 
   @Override
   public ListNamespacesResponse listNamespaces(ListNamespacesRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listNamespacesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listNamespacesNative(h, requestJson));
     return fromJson(responseJson, ListNamespacesResponse.class);
   }
 
@@ -228,7 +238,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DescribeNamespaceResponse describeNamespace(DescribeNamespaceRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> describeNamespaceNative(h, requestJson));
     return fromJson(responseJson, DescribeNamespaceResponse.class);
   }
 
@@ -236,7 +246,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateNamespaceResponse createNamespace(CreateNamespaceRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createNamespaceNative(h, requestJson));
     return fromJson(responseJson, CreateNamespaceResponse.class);
   }
 
@@ -244,7 +254,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DropNamespaceResponse dropNamespace(DropNamespaceRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> dropNamespaceNative(h, requestJson));
     return fromJson(responseJson, DropNamespaceResponse.class);
   }
 
@@ -252,7 +262,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public NamespaceExistsResponse namespaceExists(NamespaceExistsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    namespaceExistsNative(nativeRestNamespaceHandle, requestJson);
+    runWithReadLock(h -> namespaceExistsNative(h, requestJson));
     return new NamespaceExistsResponse();
   }
 
@@ -260,7 +270,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public ListTablesResponse listTables(ListTablesRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTablesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listTablesNative(h, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
@@ -268,7 +278,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DescribeTableResponse describeTable(DescribeTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> describeTableNative(h, requestJson));
     return fromJson(responseJson, DescribeTableResponse.class);
   }
 
@@ -276,7 +286,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public RegisterTableResponse registerTable(RegisterTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = registerTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> registerTableNative(h, requestJson));
     return fromJson(responseJson, RegisterTableResponse.class);
   }
 
@@ -284,7 +294,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public TableExistsResponse tableExists(TableExistsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    tableExistsNative(nativeRestNamespaceHandle, requestJson);
+    runWithReadLock(h -> tableExistsNative(h, requestJson));
     return new TableExistsResponse();
   }
 
@@ -292,7 +302,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DropTableResponse dropTable(DropTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> dropTableNative(h, requestJson));
     return fromJson(responseJson, DropTableResponse.class);
   }
 
@@ -300,7 +310,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DeregisterTableResponse deregisterTable(DeregisterTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deregisterTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> deregisterTableNative(h, requestJson));
     return fromJson(responseJson, DeregisterTableResponse.class);
   }
 
@@ -308,7 +318,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CountTableRowsResponse countTableRows(CountTableRowsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    Long count = countTableRowsNative(nativeRestNamespaceHandle, requestJson);
+    Long count = withReadLock(h -> countTableRowsNative(h, requestJson));
     return new CountTableRowsResponse().count(count);
   }
 
@@ -316,7 +326,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateTableResponse createTable(CreateTableRequest request, byte[] requestData) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+    String responseJson = withReadLock(h -> createTableNative(h, requestJson, requestData));
     return fromJson(responseJson, CreateTableResponse.class);
   }
 
@@ -324,7 +334,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DeclareTableResponse declareTable(DeclareTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = declareTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> declareTableNative(h, requestJson));
     return fromJson(responseJson, DeclareTableResponse.class);
   }
 
@@ -332,7 +342,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public RenameTableResponse renameTable(RenameTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = renameTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> renameTableNative(h, requestJson));
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
@@ -341,8 +351,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       InsertIntoTableRequest request, byte[] requestData) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson =
-        insertIntoTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+    String responseJson = withReadLock(h -> insertIntoTableNative(h, requestJson, requestData));
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
@@ -352,7 +361,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
     ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        mergeInsertIntoTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+        withReadLock(h -> mergeInsertIntoTableNative(h, requestJson, requestData));
     return fromJson(responseJson, MergeInsertIntoTableResponse.class);
   }
 
@@ -360,7 +369,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public UpdateTableResponse updateTable(UpdateTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> updateTableNative(h, requestJson));
     return fromJson(responseJson, UpdateTableResponse.class);
   }
 
@@ -368,7 +377,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DeleteFromTableResponse deleteFromTable(DeleteFromTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteFromTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> deleteFromTableNative(h, requestJson));
     return fromJson(responseJson, DeleteFromTableResponse.class);
   }
 
@@ -376,7 +385,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public QueryTableResponse queryTable(QueryTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    byte[] data = queryTableNative(nativeRestNamespaceHandle, requestJson);
+    byte[] data = withReadLock(h -> queryTableNative(h, requestJson));
     return new QueryTableResponse().data(data);
   }
 
@@ -384,7 +393,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateTableIndexResponse createTableIndex(CreateTableIndexRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createTableIndexNative(h, requestJson));
     return fromJson(responseJson, CreateTableIndexResponse.class);
   }
 
@@ -392,7 +401,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public ListTableIndicesResponse listTableIndices(ListTableIndicesRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableIndicesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listTableIndicesNative(h, requestJson));
     return fromJson(responseJson, ListTableIndicesResponse.class);
   }
 
@@ -401,7 +410,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       DescribeTableIndexStatsRequest request, String indexName) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableIndexStatsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> describeTableIndexStatsNative(h, requestJson));
     return fromJson(responseJson, DescribeTableIndexStatsResponse.class);
   }
 
@@ -409,7 +418,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DescribeTransactionResponse describeTransaction(DescribeTransactionRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTransactionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> describeTransactionNative(h, requestJson));
     return fromJson(responseJson, DescribeTransactionResponse.class);
   }
 
@@ -417,7 +426,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public AlterTransactionResponse alterTransaction(AlterTransactionRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTransactionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> alterTransactionNative(h, requestJson));
     return fromJson(responseJson, AlterTransactionResponse.class);
   }
 
@@ -425,7 +434,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableVersionsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listTableVersionsNative(h, requestJson));
     return fromJson(responseJson, ListTableVersionsResponse.class);
   }
 
@@ -433,7 +442,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateTableVersionResponse createTableVersion(CreateTableVersionRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createTableVersionNative(h, requestJson));
     return fromJson(responseJson, CreateTableVersionResponse.class);
   }
 
@@ -441,7 +450,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DescribeTableVersionResponse describeTableVersion(DescribeTableVersionRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> describeTableVersionNative(h, requestJson));
     return fromJson(responseJson, DescribeTableVersionResponse.class);
   }
 
@@ -450,7 +459,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       BatchDeleteTableVersionsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = batchDeleteTableVersionsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> batchDeleteTableVersionsNative(h, requestJson));
     return fromJson(responseJson, BatchDeleteTableVersionsResponse.class);
   }
 
@@ -458,7 +467,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateTableScalarIndexResponse createTableScalarIndex(CreateTableIndexRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableScalarIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createTableScalarIndexNative(h, requestJson));
     return fromJson(responseJson, CreateTableScalarIndexResponse.class);
   }
 
@@ -466,7 +475,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DropTableIndexResponse dropTableIndex(DropTableIndexRequest request, String indexName) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropTableIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> dropTableIndexNative(h, requestJson));
     return fromJson(responseJson, DropTableIndexResponse.class);
   }
 
@@ -474,7 +483,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public ListTablesResponse listAllTables(ListTablesRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listAllTablesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listAllTablesNative(h, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
@@ -482,7 +491,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public RestoreTableResponse restoreTable(RestoreTableRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = restoreTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> restoreTableNative(h, requestJson));
     return fromJson(responseJson, RestoreTableResponse.class);
   }
 
@@ -491,7 +500,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       UpdateTableSchemaMetadataRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableSchemaMetadataNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> updateTableSchemaMetadataNative(h, requestJson));
     return fromJson(responseJson, UpdateTableSchemaMetadataResponse.class);
   }
 
@@ -499,7 +508,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public GetTableStatsResponse getTableStats(GetTableStatsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableStatsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> getTableStatsNative(h, requestJson));
     return fromJson(responseJson, GetTableStatsResponse.class);
   }
 
@@ -507,21 +516,21 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public String explainTableQueryPlan(ExplainTableQueryPlanRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    return explainTableQueryPlanNative(nativeRestNamespaceHandle, requestJson);
+    return withReadLock(h -> explainTableQueryPlanNative(h, requestJson));
   }
 
   @Override
   public String analyzeTableQueryPlan(AnalyzeTableQueryPlanRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    return analyzeTableQueryPlanNative(nativeRestNamespaceHandle, requestJson);
+    return withReadLock(h -> analyzeTableQueryPlanNative(h, requestJson));
   }
 
   @Override
   public AlterTableAddColumnsResponse alterTableAddColumns(AlterTableAddColumnsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAddColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> alterTableAddColumnsNative(h, requestJson));
     return fromJson(responseJson, AlterTableAddColumnsResponse.class);
   }
 
@@ -530,7 +539,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       AlterTableAlterColumnsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAlterColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> alterTableAlterColumnsNative(h, requestJson));
     return fromJson(responseJson, AlterTableAlterColumnsResponse.class);
   }
 
@@ -538,7 +547,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public AlterTableDropColumnsResponse alterTableDropColumns(AlterTableDropColumnsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableDropColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> alterTableDropColumnsNative(h, requestJson));
     return fromJson(responseJson, AlterTableDropColumnsResponse.class);
   }
 
@@ -546,7 +555,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public ListTableTagsResponse listTableTags(ListTableTagsRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableTagsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> listTableTagsNative(h, requestJson));
     return fromJson(responseJson, ListTableTagsResponse.class);
   }
 
@@ -554,7 +563,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public GetTableTagVersionResponse getTableTagVersion(GetTableTagVersionRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableTagVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> getTableTagVersionNative(h, requestJson));
     return fromJson(responseJson, GetTableTagVersionResponse.class);
   }
 
@@ -562,7 +571,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public CreateTableTagResponse createTableTag(CreateTableTagRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createTableTagNative(h, requestJson));
     return fromJson(responseJson, CreateTableTagResponse.class);
   }
 
@@ -570,7 +579,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public DeleteTableTagResponse deleteTableTag(DeleteTableTagRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> deleteTableTagNative(h, requestJson));
     return fromJson(responseJson, DeleteTableTagResponse.class);
   }
 
@@ -578,7 +587,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
   public UpdateTableTagResponse updateTableTag(UpdateTableTagRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> updateTableTagNative(h, requestJson));
     return fromJson(responseJson, UpdateTableTagResponse.class);
   }
 
@@ -587,15 +596,22 @@ public class RestNamespace implements LanceNamespace, Closeable {
       CreateMaterializedViewRequest request) {
     ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createMaterializedViewNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withReadLock(h -> createMaterializedViewNative(h, requestJson));
     return fromJson(responseJson, CreateMaterializedViewResponse.class);
   }
 
   @Override
   public void close() {
-    if (nativeRestNamespaceHandle != 0) {
-      releaseNative(nativeRestNamespaceHandle);
-      nativeRestNamespaceHandle = 0;
+    if (holdsReadLockOnCurrentThread()) {
+      throw new IllegalStateException(
+          "Cannot close RestNamespace from within an active operation callback");
+    }
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeRestNamespaceHandle != 0) {
+        long handle = nativeRestNamespaceHandle;
+        nativeRestNamespaceHandle = 0;
+        releaseNative(handle);
+      }
     }
   }
 
@@ -604,8 +620,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * namespace commit handler support.
    */
   public long getNativeHandle() {
-    ensureInitialized();
-    return nativeRestNamespaceHandle;
+    return withReadLock(h -> h);
   }
 
   // Operation metrics methods
@@ -621,8 +636,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * @return operation name to call count mapping
    */
   public Map<String, Long> retrieveOpsMetrics() {
-    ensureInitialized();
-    return retrieveOpsMetricsNative(nativeRestNamespaceHandle);
+    return withReadLock(this::retrieveOpsMetricsNative);
   }
 
   /**
@@ -631,8 +645,46 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * <p>Does nothing if {@code ops_metrics_enabled} was false when creating the namespace.
    */
   public void resetOpsMetrics() {
-    ensureInitialized();
-    resetOpsMetricsNative(nativeRestNamespaceHandle);
+    runWithReadLock(this::resetOpsMetricsNative);
+  }
+
+  private <T> T withReadLock(LongFunction<T> fn) {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      ensureInitialized();
+      enterReadLock();
+      try {
+        return fn.apply(nativeRestNamespaceHandle);
+      } finally {
+        exitReadLock();
+      }
+    }
+  }
+
+  private void runWithReadLock(LongConsumer fn) {
+    withReadLock(
+        handle -> {
+          fn.accept(handle);
+          return null;
+        });
+  }
+
+  private void enterReadLock() {
+    Integer depth = readLockDepth.get();
+    readLockDepth.set(depth == null ? 1 : depth + 1);
+  }
+
+  private void exitReadLock() {
+    Integer depth = readLockDepth.get();
+    if (depth == null || depth <= 1) {
+      readLockDepth.remove();
+    } else {
+      readLockDepth.set(depth - 1);
+    }
+  }
+
+  private boolean holdsReadLockOnCurrentThread() {
+    Integer depth = readLockDepth.get();
+    return depth != null && depth > 0;
   }
 
   private void ensureInitialized() {

@@ -26,9 +26,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -610,5 +617,74 @@ public class SessionTest {
     assertThrows(
         IllegalArgumentException.class,
         () -> Session.builder().indexCacheSizeBytes(-1).metadataCacheSizeBytes(-1).build());
+  }
+
+  @Test
+  void testConcurrentCacheStatsAndClose() throws Exception {
+    int readers = 4;
+    ExecutorService executor = Executors.newFixedThreadPool(readers + 2);
+    try {
+      for (int round = 0; round < 25; round++) {
+        try (Session session = Session.builder().build()) {
+          CountDownLatch start = new CountDownLatch(1);
+          CountDownLatch active = new CountDownLatch(readers);
+          CountDownLatch closeLatch = new CountDownLatch(1);
+          List<Future<?>> futures = new ArrayList<>();
+          try {
+            for (int i = 0; i < readers; i++) {
+              final boolean metadata = (i % 2 == 0);
+              futures.add(
+                  executor.submit(
+                      () -> {
+                        start.await();
+                        assertNotNull(
+                            metadata ? session.metadataCacheStats() : session.getIndexCacheStats());
+                        active.countDown();
+                        while (!Thread.currentThread().isInterrupted()) {
+                          try {
+                            assertNotNull(
+                                metadata
+                                    ? session.metadataCacheStats()
+                                    : session.getIndexCacheStats());
+                          } catch (IllegalArgumentException e) {
+                            assertEquals("Session is closed", e.getMessage());
+                            break;
+                          }
+                        }
+                        return null;
+                      }));
+            }
+            for (int c = 0; c < 2; c++) {
+              futures.add(
+                  executor.submit(
+                      () -> {
+                        closeLatch.await();
+                        session.close();
+                        return null;
+                      }));
+            }
+            start.countDown();
+            assertTrue(active.await(10, TimeUnit.SECONDS));
+            closeLatch.countDown();
+            for (Future<?> f : futures) {
+              f.get(30, TimeUnit.SECONDS);
+            }
+          } finally {
+            start.countDown();
+            closeLatch.countDown();
+            for (Future<?> f : futures) {
+              f.cancel(true);
+            }
+          }
+          assertTrue(session.isClosed());
+          session.close();
+          assertThrows(IllegalArgumentException.class, session::metadataCacheStats);
+          assertThrows(IllegalArgumentException.class, session::getIndexCacheStats);
+        }
+      }
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
   }
 }
