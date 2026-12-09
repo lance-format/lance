@@ -1016,6 +1016,7 @@ mod tests {
             use arrow_array::{UInt64Array, cast::AsArray, types::UInt64Type};
             use futures::TryStreamExt;
             use lance_core::ROW_ADDR;
+            use lance_index::scalar::inverted::InvertedIndexPlugin;
             use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
 
             assert!(
@@ -1045,12 +1046,17 @@ mod tests {
                         .await
                         .unwrap();
                     let ordinal = ordinal as usize;
+                    // Without stable row IDs the file can store the same address
+                    // under the legacy identity column for reader compatibility.
+                    let identity = InvertedIndexPlugin::identity_column_for_version(
+                        segment.index_version.try_into().unwrap(),
+                    );
                     let backref = file
-                        .read_range(ordinal..ordinal + 1, Some(&[ROW_ADDR]))
+                        .read_range(ordinal..ordinal + 1, Some(&[identity]))
                         .await
                         .unwrap();
                     assert_eq!(
-                        backref[ROW_ADDR].as_primitive::<UInt64Type>().value(0),
+                        backref[identity].as_primitive::<UInt64Type>().value(0),
                         address
                     );
                     addresses.push(address);
