@@ -3706,6 +3706,9 @@ async fn srid_v2_indexed_merge_insert_fails_closed_on_oob_index_hit() {
     assert_eq!(reopened.count_rows(None).await.unwrap(), 4);
 }
 
+/// Deferred-remap compaction requires the debug-gated FRI support
+/// (`frag_reuse_with_stable_row_ids_enabled()`).
+#[cfg(debug_assertions)]
 #[tokio::test]
 async fn srid_v2_indexed_merge_insert_compaction_fri_overlays_and_composite() {
     use crate::dataset::optimize::{CompactionOptions, compact_files};
