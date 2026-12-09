@@ -137,11 +137,23 @@ fn test_shared_position_cursors_use_independent_scratch(
 
     assert_eq!(second.positions.as_slice(), &[1, 3, 10]);
     assert_eq!(first.positions.as_slice(), &[1, 3, 10]);
+    let returned_buffer = second.positions.as_slice().as_ptr();
+    assert_ne!(first.positions.as_slice().as_ptr(), returned_buffer);
     assert!(posting.position_scratch.borrow().is_none());
     drop(second);
-    assert!(posting.position_scratch.borrow().is_some());
     drop(first);
-    assert!(posting.position_scratch.borrow().is_some());
+
+    // The iterator keeps the first returned allocation, even after both
+    // cursors have gone away. The next cursor borrows that allocation again.
+    {
+        let storage = posting.position_scratch.borrow();
+        let scratch = storage.as_ref().unwrap();
+        assert_eq!(scratch.as_ptr(), returned_buffer);
+        assert!(scratch.capacity() >= 3);
+    }
+    let reused = posting.position_cursor()?;
+    assert_eq!(reused.positions.as_slice(), &[1, 3, 10]);
+    assert_eq!(reused.positions.as_slice().as_ptr(), returned_buffer);
     Ok(())
 }
 

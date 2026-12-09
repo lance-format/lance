@@ -991,10 +991,6 @@ impl InvertedIndex {
                             let (address_projection, addr_reservation) = match resident_proj {
                                 Some(proj) => (proj, addr_reservation),
                                 None => {
-                                    #[cfg(test)]
-                                    if let Some(pause) = documents.take_cold_reserve_pause_hook() {
-                                        pause.await;
-                                    }
                                     let pool_res = memory_pool.as_ref().zip(addr_reservation);
                                     documents
                                         .address_projection_with_pool_reservation(pool_res)

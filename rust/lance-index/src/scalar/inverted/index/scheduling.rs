@@ -82,8 +82,9 @@ where
 
 /// Consume ready inputs before unrelated reads finish. The caller retains its
 /// original bounded I/O window; at most two CPU batches and one pending input
-/// are retained here. The byte target bounds queued cache references, not RSS
-/// or the upstream decoder's working memory.
+/// are retained here. The byte target measures inputs after fetch yields them.
+/// Source reads, Arrow decode, and compaction can allocate before that point.
+/// Scored output is accumulated separately until the caller consumes it.
 pub(super) async fn score_ready_partitions<T, R, S, W, F>(
     loads: S,
     chunk_size: usize,
@@ -168,8 +169,17 @@ impl Drop for SearchGuard<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::{sync::Arc, time::Duration};
+
+    use datafusion_execution::memory_pool::{
+        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
+    };
     use futures::StreamExt;
+    use tokio::sync::{Notify, oneshot};
+
+    use super::super::search_candidates::{PartitionCandidates, rescore_partition_candidates};
+    use super::super::{DocCandidate, DocId, MemBM25Scorer, Scorer};
+    use super::*;
 
     #[tokio::test]
     async fn ready_partition_releases_before_pending_load() {
@@ -232,6 +242,95 @@ mod tests {
         assert_eq!(result, (0..33).collect::<Vec<_>>());
         assert!(peak.load(Ordering::Relaxed) <= 8);
         assert_eq!(live.load(Ordering::Relaxed), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::consume(false)]
+    #[case::cancel(true)]
+    #[tokio::test]
+    async fn scored_partition_keeps_output_reserved_until_drop(#[case] cancel: bool) {
+        struct NotifyOnDrop(Arc<Notify>);
+
+        impl Drop for NotifyOnDrop {
+            fn drop(&mut self) {
+                self.0.notify_one();
+            }
+        }
+
+        struct ScoredPartition {
+            rows: Vec<(DocId, f32)>,
+            _reservation: MemoryReservation,
+            _released: NotifyOnDrop,
+        }
+
+        let doc_id = DocId::new(0);
+        let scorer = MemBM25Scorer::new(2, 1, Default::default());
+        let expected_score = scorer.doc_weight(2, 2);
+        let partition = PartitionCandidates {
+            idf_by_position: vec![1.0],
+            grouped_expansions: Vec::new(),
+            candidates: vec![DocCandidate {
+                document: doc_id,
+                posting_doc_id: 0,
+                freqs: vec![(0, 2)],
+                doc_length: 2,
+            }],
+        };
+        let (finish_loading, pending_load) = oneshot::channel::<()>();
+        let loads = futures::stream::iter([Ok(partition)])
+            .chain(futures::stream::once(pending_load).filter_map(|_| std::future::ready(None)));
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
+        let produced = Arc::new(Notify::new());
+        let released = Arc::new(Notify::new());
+        let mut scoring = Box::pin(score_ready_partitions(loads, 1, |_| 1, {
+            let pool = pool.clone();
+            let produced = produced.clone();
+            let released = released.clone();
+            move |mut partitions| {
+                let rows = rescore_partition_candidates(partitions.pop().unwrap(), &scorer);
+                let reservation = MemoryConsumer::new("scored partition fixture").register(&pool);
+                reservation.try_grow(rows.capacity() * std::mem::size_of::<(DocId, f32)>())?;
+                let output = ScoredPartition {
+                    rows,
+                    _reservation: reservation,
+                    _released: NotifyOnDrop(released.clone()),
+                };
+                produced.notify_one();
+                Ok(vec![output])
+            }
+        }));
+
+        let timeout = Duration::from_secs(10);
+        tokio::time::timeout(timeout, async {
+            tokio::select! {
+                _ = produced.notified() => {},
+                _ = &mut scoring => panic!("scoring finished while an input was pending"),
+            }
+        })
+        .await
+        .expect("the ready partition must score before the pending input finishes");
+        assert!(pool.reserved() > 0);
+
+        if cancel {
+            drop(scoring);
+        } else {
+            finish_loading.send(()).unwrap();
+            let output = tokio::time::timeout(timeout, scoring)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].rows, [(doc_id, expected_score)]);
+            assert_eq!(
+                pool.reserved(),
+                output[0].rows.capacity() * std::mem::size_of::<(DocId, f32)>()
+            );
+            drop(output);
+        }
+        tokio::time::timeout(timeout, released.notified())
+            .await
+            .expect("the output must release its reservation after consumption or cancellation");
+        assert_eq!(pool.reserved(), 0);
     }
 
     #[tokio::test]

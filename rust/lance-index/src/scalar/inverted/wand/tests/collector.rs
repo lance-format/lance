@@ -7,10 +7,15 @@ use super::*;
 fn test_top_k_collector_reuses_frequency_slots() -> Result<()> {
     const LIMIT: usize = 8;
     const NUM_DOCS: usize = 10_000;
+    const INITIAL_TERMS: usize = 16;
     let mut collector = TopKCollector::new(LIMIT, LIMIT);
 
     for doc in 0..NUM_DOCS {
-        let num_terms = doc % 4 + 1;
+        let num_terms = if doc < LIMIT {
+            INITIAL_TERMS
+        } else {
+            doc % 4 + 1
+        };
         let inserted = collector.insert(
             ScoredDoc::new(doc as u64, doc as f32),
             num_terms as u32,
@@ -32,6 +37,9 @@ fn test_top_k_collector_reuses_frequency_slots() -> Result<()> {
             .map(|term| (term as u32, expected_doc as u32))
             .collect::<Vec<_>>();
         assert_eq!(candidate.freqs, expected_freqs);
+        // Replacing the first hits cleared their slots without freeing the
+        // allocations that the collector now hands to the candidates.
+        assert!(candidate.freqs.capacity() >= INITIAL_TERMS);
     }
     Ok(())
 }

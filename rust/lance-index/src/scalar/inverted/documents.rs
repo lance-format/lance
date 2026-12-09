@@ -1477,19 +1477,6 @@ pub(super) struct PartitionDocuments {
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
     #[cfg(test)]
     live_hull_pause_hook: Arc<ReverseLookupPauseHook>,
-    #[cfg(test)]
-    cold_reserve_pause_hook: Arc<AsyncPauseHook>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct AsyncPauseHook(std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>);
-
-#[cfg(test)]
-impl std::fmt::Debug for AsyncPauseHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AsyncPauseHook")
-    }
 }
 
 #[cfg(test)]
@@ -1866,8 +1853,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
             #[cfg(test)]
             live_hull_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
-            #[cfg(test)]
-            cold_reserve_pause_hook: Arc::new(AsyncPauseHook::default()),
         })
     }
 
@@ -1945,8 +1930,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
             #[cfg(test)]
             live_hull_pause_hook: self.live_hull_pause_hook.clone(),
-            #[cfg(test)]
-            cold_reserve_pause_hook: self.cold_reserve_pause_hook.clone(),
         }
     }
 
@@ -1963,21 +1946,6 @@ impl PartitionDocuments {
     #[cfg(test)]
     pub(crate) fn live_hull_pause_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.live_hull_pause_hook.0.lock().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_cold_reserve_pause_hook(
-        &self,
-        hook: Option<futures::future::BoxFuture<'static, ()>>,
-    ) {
-        *self.cold_reserve_pause_hook.0.lock().unwrap() = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_cold_reserve_pause_hook(
-        &self,
-    ) -> Option<futures::future::BoxFuture<'static, ()>> {
-        self.cold_reserve_pause_hook.0.lock().unwrap().take()
     }
 
     pub(crate) fn len(&self) -> usize {
