@@ -44,6 +44,7 @@ use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
+use super::fullzip_decode::{MAX_TILE_FILL_BYTES_PER_READ, ZippedCachePolicy};
 use super::structure::StructuralProjection;
 use super::{
     CachedPage, CachedPageData, ComplexAllNullScheduler, FullZipScheduler, LevelCodec,
@@ -60,6 +61,7 @@ use fullzip_prefetch::FullZipIndexBlock;
 struct StructuralPrimitiveFieldSchedulingJob<'a> {
     scheduler: &'a StructuralPrimitiveFieldScheduler,
     mappings: std::vec::IntoIter<PageRangeMapping>,
+    tile_fill_budget: Arc<AtomicU64>,
 }
 
 impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
@@ -71,6 +73,7 @@ impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
         Ok(Self {
             scheduler,
             mappings,
+            tile_fill_budget: Arc::new(AtomicU64::new(MAX_TILE_FILL_BYTES_PER_READ)),
         })
     }
 }
@@ -100,9 +103,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&first_mapping.ranges_in_page, context.io())?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &first_mapping.ranges_in_page,
+                context.io(),
+                Some(&self.tile_fill_budget),
+            )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
                 let page_load_task = page_decoders.into_iter().next().unwrap();
@@ -163,9 +168,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&cur_mapping.ranges_in_page, &batch_io)?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &cur_mapping.ranges_in_page,
+                &batch_io,
+                Some(&self.tile_fill_budget),
+            )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
                 let cur_path = cur_path.clone();
@@ -236,6 +243,7 @@ struct PooledPageSchedulerCacheKey {
     column_index: u32,
     page_index: u32,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
     list_read_mode: Option<ListReadMode>,
     target_data_type_hash: u64,
 }
@@ -255,10 +263,11 @@ impl CacheKey for PooledPageSchedulerCacheKey {
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
         format!(
-            "pooled_page_sched/{}/{}/{}/{}/{:016x}",
+            "pooled_page_sched/{}/{}/{}/{}/{}/{:016x}",
             self.column_index,
             self.page_index,
             u8::from(self.cache_repetition_index),
+            u8::from(self.cache_value_tiles),
             self.list_read_mode_tag(),
             self.target_data_type_hash
         )
@@ -270,13 +279,14 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 3)
+        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 4)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u32(self.column_index);
         builder.write_u32(self.page_index);
         builder.write_u8(u8::from(self.cache_repetition_index));
+        builder.write_u8(u8::from(self.cache_value_tiles));
         builder.write_u8(self.list_read_mode_tag());
         builder.write_u64(self.target_data_type_hash);
     }
@@ -288,6 +298,7 @@ struct PageSchedulerPoolKey {
     target_data_type: DataType,
     list_read_mode: Option<ListReadMode>,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
 }
 
 /// Shared, lazily initialized per-page scheduler storage for one column.
@@ -562,6 +573,8 @@ impl SharedColumnPages {
                     column_index: self.column_index,
                     page_index: page_index_u32,
                     cache_repetition_index: self.page_source.cache_repetition_index,
+                    cache_value_tiles: self.page_source.cache_repetition_index
+                        && self.page_source.target_field.is_blob_v2(),
                     list_read_mode: self.page_source.list_read_mode,
                     target_data_type_hash: self.target_data_type_hash,
                 };
@@ -682,6 +695,7 @@ impl PageSchedulerPool {
             target_data_type: target_field.data_type(),
             list_read_mode,
             cache_repetition_index,
+            cache_value_tiles: cache_repetition_index && target_field.is_blob_v2(),
         };
         if let Some(existing) = self
             .columns
@@ -1037,7 +1051,13 @@ impl StructuralPrimitiveFieldScheduler {
                     full_zip,
                     decompressors,
                 )?;
-                scheduler.enable_cache = cache_repetition_index;
+                scheduler.cache_policy = if !cache_repetition_index {
+                    ZippedCachePolicy::None
+                } else if target_field.is_blob_v2() {
+                    ZippedCachePolicy::IndexAndValueTiles
+                } else {
+                    ZippedCachePolicy::RepIndexOnly
+                };
                 scheduler.allow_simple_sharding = allow_simple_sharding;
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
@@ -1167,11 +1187,10 @@ impl StructuralPrimitiveFieldScheduler {
                         target_field,
                         decompressors,
                     )?
-                    .with_structural_projection(list_read_mode.map(|mode| {
-                        StructuralProjection {
-                            mode,
-                            data_type: target_field.data_type(),
-                        }
+                    .with_value_tile_cache(cache_repetition_index && target_field.is_blob_v2())
+                    .with_structural_projection(list_read_mode.map(|mode| StructuralProjection {
+                        mode,
+                        data_type: target_field.data_type(),
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {

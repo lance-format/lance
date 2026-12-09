@@ -208,7 +208,7 @@ async fn bm25f_json_rejects_non_json_binary(
         )]));
     }
     let input = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
-        lance_core::ROW_ID_FIELD.clone(),
+        lance_core::ROW_ADDR_FIELD.clone(),
         field,
     ]))));
     let error = FlatCombinedFieldsExec::try_new(
@@ -244,7 +244,7 @@ async fn bm25f_quoted_root_reconstruction() {
     )
     .await
     .unwrap();
-    let input_schema = Arc::new(Schema::new(vec![root, lance_core::ROW_ID_FIELD.clone()]));
+    let input_schema = Arc::new(Schema::new(vec![root, lance_core::ROW_ADDR_FIELD.clone()]));
 
     // The query encodes a path, while the decoded input carries its literal root.
     FlatCombinedFieldsExec::try_new(

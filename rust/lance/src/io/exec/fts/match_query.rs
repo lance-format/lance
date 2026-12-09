@@ -29,7 +29,7 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -43,9 +43,9 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    fts_needs_row_addr_translation, fts_row_addr_to_row_id_for_addrs,
-    fts_segments_are_address_domain, matching_segments, open_fts_segments_with_partitions,
-    search_prepared_segments, segments_the_prefilter_may_match,
+    fts_completes_cutoff_ties, fts_segments_are_address_domain, matching_segments,
+    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
+    translate_legacy_row_ids,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -249,7 +249,7 @@ impl MatchQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -315,7 +315,7 @@ impl MatchQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -386,7 +386,7 @@ impl MatchQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -754,6 +754,9 @@ impl ExecutionPlan for MatchQueryExec {
                     external_mask,
                 },
                 &metrics_set,
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
                 address_domain,
             )
             .await?;
@@ -829,7 +832,7 @@ impl ExecutionPlan for MatchQueryExec {
 
             pre_filter.wait_for_ready().await?;
             let requested_limit = prepared.params.limit;
-            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
             let batch = if schema.column_with_name(FTS_DOC_LOCATION).is_some() {
                 let positions = matching_segments(
                     &ds_for_scope,
@@ -841,9 +844,9 @@ impl ExecutionPlan for MatchQueryExec {
                     |position, _| position,
                 )
                 .await;
-                let hits = search_with_tie_completion(
+                let mut hits = search_with_tie_completion(
                     prepared,
-                    translating,
+                    completing_ties,
                     query.boost,
                     |prepared| {
                         search_with_locations(
@@ -859,18 +862,11 @@ impl ExecutionPlan for MatchQueryExec {
                     |hit| &hit.document,
                 )
                 .await?;
-                let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                    &ds_for_scope,
-                    address_domain,
-                    hits.iter().map(|hit| hit.document.row_id),
-                )
-                .await?;
-                located_documents_batch(
-                    hits,
-                    query.boost,
-                    row_addr_to_row_id.as_deref(),
-                    requested_limit,
-                )?
+                if !address_domain {
+                    translate_legacy_row_ids(&ds_for_scope, &mut hits, |hit| &mut hit.document)
+                        .await?;
+                }
+                located_documents_batch(hits, query.boost, completing_ties, requested_limit)?
             } else {
                 let indices = segments_the_prefilter_may_match(
                     &ds_for_scope,
@@ -883,7 +879,7 @@ impl ExecutionPlan for MatchQueryExec {
                 .await;
                 let mut documents = search_with_tie_completion(
                     prepared,
-                    translating,
+                    completing_ties,
                     query.boost,
                     |prepared| {
                         search_prepared_segments(
@@ -901,18 +897,10 @@ impl ExecutionPlan for MatchQueryExec {
                 for document in &mut documents {
                     document.score.0 *= query.boost;
                 }
-                let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                    &ds_for_scope,
-                    address_domain,
-                    documents.iter().map(|doc| doc.row_id),
-                )
-                .await?;
-                scored_documents_batch(
-                    schema,
-                    documents,
-                    row_addr_to_row_id.as_deref(),
-                    requested_limit,
-                )?
+                if !address_domain {
+                    translate_legacy_row_ids(&ds_for_scope, &mut documents, |doc| doc).await?;
+                }
+                scored_documents_batch(schema, documents, completing_ties, requested_limit)?
             };
             metrics.baseline_metrics.record_output(batch.num_rows());
             Ok::<_, DataFusionError>(batch)

@@ -4372,6 +4372,18 @@ impl EncodingsIo for RequestBatch {
     ) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_request_planner(planner)
     }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.shared.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.shared.inner.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.shared.inner.coalesce_gap()
+    }
 }
 
 pub struct SchedulerContext {

@@ -508,3 +508,151 @@ async fn zipped_index_prefetch_retries_and_shares_reads_across_reopens(
     }
     assert_eq!(io.attempts.load(Ordering::Relaxed), 2);
 }
+
+#[rstest]
+#[case::quick(true)]
+#[case::moka(false)]
+#[tokio::test]
+async fn test_blob_v2_mixed_direct_and_tile_take_through_chunked_io(#[case] use_quick: bool) {
+    use arrow_array::{LargeBinaryArray, StructArray, UInt8Array, UInt32Array, UInt64Array};
+    use lance_arrow::{ARROW_EXT_NAME_KEY, BLOB_V2_EXT_NAME};
+    use lance_core::{
+        cache::QuickCacheBackend,
+        datatypes::{BLOB_V2_PREPARED_FIELDS, BlobKind},
+    };
+
+    // 40,960 rows x 16 B fixed-width Blob v2 descriptors = 640 KiB Buffer 0
+    // (> 512 KiB small-page threshold so aligned 64 KiB tiling is active).
+    const NUM_ROWS: usize = 40_960;
+    let kind = Arc::new(UInt8Array::from(vec![BlobKind::Inline as u8; NUM_ROWS]));
+    let data = Arc::new(LargeBinaryArray::from_iter_values(
+        (0..NUM_ROWS).map(|i| vec![(i & 0xff) as u8; 1 + (i % 3)]),
+    ));
+    let uri = Arc::new(StringArray::from(vec![None::<&str>; NUM_ROWS]));
+    let blob_id = Arc::new(UInt32Array::from(vec![None::<u32>; NUM_ROWS]));
+    let blob_size = Arc::new(UInt64Array::from(vec![None::<u64>; NUM_ROWS]));
+    let position = Arc::new(UInt64Array::from(vec![None::<u64>; NUM_ROWS]));
+    let blob_struct = StructArray::try_new(
+        BLOB_V2_PREPARED_FIELDS.clone(),
+        vec![kind, data, uri, blob_id, blob_size, position],
+        None,
+    )
+    .unwrap();
+    let blob_field = Field::new(
+        "blob",
+        DataType::Struct(BLOB_V2_PREPARED_FIELDS.clone()),
+        false,
+    )
+    .with_metadata(HashMap::from([(
+        ARROW_EXT_NAME_KEY.to_string(),
+        BLOB_V2_EXT_NAME.to_string(),
+    )]));
+    let batch = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![blob_field])),
+        vec![Arc::new(blob_struct)],
+    )
+    .unwrap();
+
+    let store = Arc::new(ObjectStore::memory());
+    let path = Path::from("blob_v2_chunked_overlap.lance");
+    let mut writer = Writer::new_lazy(
+        store.create(&path).await.unwrap(),
+        FileWriterOptions {
+            data_cache_bytes: Some(16 * 1024 * 1024),
+            ..Default::default()
+        },
+    );
+    writer.write_batch(&batch).await.unwrap();
+    writer.finish().await.unwrap();
+
+    let scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::new(16 * 1024 * 1024));
+    let size = store.size(&path).await.unwrap();
+    let range_reader = store.open_range_reader(&path, Some(size)).await.unwrap();
+    let file = scheduler.open_reader(range_reader.into());
+    let cache = if use_quick {
+        LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(16 * 1024 * 1024)))
+    } else {
+        LanceCache::with_capacity(16 * 1024 * 1024)
+    };
+    let options = FileReaderOptions {
+        decoder_config: DecoderConfig {
+            cache_repetition_index: true,
+            ..Default::default()
+        },
+        // Match the 64 KiB tile width so the large direct range splits into
+        // chunks that would misorder against an overlapping tile if unmerged.
+        read_chunk_size: 64 * 1024,
+        ..Default::default()
+    };
+    let reader = FileReader::try_open(
+        file,
+        None,
+        Arc::<DecoderPlugins>::default(),
+        &cache,
+        options,
+    )
+    .await
+    .unwrap();
+
+    // Verify the file wrote a single 640 KiB fixed-width descriptor page.
+    let pages = &reader.metadata().column_infos[0].page_infos;
+    assert_eq!(pages.len(), 1);
+    assert_eq!(
+        pages[0].buffer_offsets_and_sizes[0].1,
+        (NUM_ROWS * 16) as u64
+    );
+
+    // Collect reference descriptors via a full scan (which bypasses the tile
+    // cache) so we assert exact equality across every descriptor field.
+    let full_batches = reader
+        .read_tasks(
+            ReadBatchParams::RangeFull,
+            NUM_ROWS as u32,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .map(|task| task.task)
+        .buffered(1)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let full_descriptors =
+        arrow_select::concat::concat_batches(&full_batches[0].schema(), &full_batches).unwrap();
+
+    // Rows 2048..12284 -> bytes 32768..196544 (> 2 tiles, DirectRemote).
+    // Row 12286        -> bytes 196576..196592 (expands to tile 131072..196608,
+    //                     overlapping the direct range).
+    let indices: Vec<u32> = (2048..12_284_u32).chain(std::iter::once(12_286)).collect();
+    let indices_arr = UInt32Array::from(indices.clone());
+    let expected_take =
+        arrow_select::take::take_record_batch(&full_descriptors, &indices_arr).unwrap();
+
+    let batches = reader
+        .read_tasks(
+            ReadBatchParams::Indices(indices.into()),
+            NUM_ROWS as u32,
+            None,
+            FilterExpression::no_filter(),
+        )
+        .await
+        .unwrap()
+        .map(|task| task.task)
+        .buffered(1)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let result = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(result, expected_take);
+
+    // Tile 2 (131072..196608) was cached during the merged read; re-taking row
+    // 12286 must now hit RAM with zero I/O.
+    store.io_stats_incremental();
+    let warm = take_zipped_row(&reader, 12_286).await.unwrap();
+    assert_eq!(warm, full_descriptors.slice(12_286, 1));
+    assert!(
+        read_ranges(&store, &path).is_empty(),
+        "warm point read in tile 2 must not issue storage I/O"
+    );
+}

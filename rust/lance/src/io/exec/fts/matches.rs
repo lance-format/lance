@@ -10,7 +10,7 @@ use arrow::array::{AsArray, ListBuilder, UInt32Builder};
 use arrow::datatypes::{Float32Type, UInt64Type};
 use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
 use arrow_schema::{DataType, Field, SchemaRef};
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
@@ -20,9 +20,7 @@ use lance_index::scalar::inverted::{
     prepare_bm25_query_with_operator,
 };
 
-use super::segments::{
-    RowAddrToRowId, cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank,
-};
+use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
@@ -62,7 +60,7 @@ impl PreparedMatch {
 
 pub(super) async fn search_with_tie_completion<D, SearchFuture>(
     prepared: Arc<PreparedMatch>,
-    translating: bool,
+    completing_ties: bool,
     boost: f32,
     search: impl Fn(Arc<PreparedMatch>) -> SearchFuture,
     document: impl Fn(&D) -> &ScoredDoc,
@@ -71,7 +69,7 @@ where
     SearchFuture: Future<Output = Result<Vec<D>>>,
 {
     let requested_limit = prepared.params.limit;
-    let searched_limit = widen_limit_for_tie_rerank(requested_limit, translating);
+    let searched_limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
     let with_limit = |limit| {
         let mut params = prepared.params.as_ref().clone();
         params.limit = limit;
@@ -93,7 +91,7 @@ where
             .map(|hit| document(hit).score.0 * boost)
             .collect::<Vec<_>>();
         // The search may have skipped its final sort. If a tie still reaches
-        // the widened cutoff, search without a bound before ranking by row ID.
+        // the widened cutoff, search without a bound before ranking by row address.
         scores.sort_unstable_by(|left, right| right.total_cmp(left));
         if cutoff_tie_unresolved(&scores, requested_limit, searched_limit) {
             drop(documents);
@@ -104,28 +102,14 @@ where
     Ok(documents)
 }
 
+/// Keep each hit's optional payload location attached while ranking in address order.
 pub(super) fn finalize_scored_documents<D>(
     documents: &mut Vec<D>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    rerank: bool,
     limit: Option<usize>,
     document: impl Fn(&D) -> &ScoredDoc,
-    document_mut: impl Fn(&mut D) -> &mut ScoredDoc,
 ) {
-    if let Some(translate) = row_addr_to_row_id {
-        documents.retain_mut(|hit| {
-            let document = document_mut(hit);
-            match translate(document.row_id) {
-                Some(row_id) => {
-                    document.row_id = row_id;
-                    true
-                }
-                None => false,
-            }
-        });
-        // Selection ranked ties by stored row address; the plan above orders by
-        // `_rowid`. Restore that order before applying the caller's limit, or
-        // paging a tie skips and repeats rows -- see
-        // `finalize_row_ids_and_scores` for the full account.
+    if rerank {
         documents.sort_by(|left, right| {
             let left = document(left);
             let right = document(right);
@@ -142,19 +126,22 @@ pub(super) fn finalize_scored_documents<D>(
     }
 }
 
+/// The `(identity, score)` batch an FTS node emits, in
+/// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)'s `_rowaddr`
+/// domain.
+///
+/// `rerank` is [`fts_completes_cutoff_ties`](super::segments::fts_completes_cutoff_ties)'
+/// answer for the query: when it is set the search ran wide enough to hold a
+/// tie group at the cutoff whole, and the survivors are put into the plan's own
+/// `(score DESC, _rowaddr ASC)` order before `limit` is applied. Otherwise the
+/// documents are emitted in the order selection ranked them.
 pub(super) fn scored_documents_batch(
     schema: SchemaRef,
     mut documents: Vec<ScoredDoc>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    rerank: bool,
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
-    finalize_scored_documents(
-        &mut documents,
-        row_addr_to_row_id,
-        limit,
-        |document| document,
-        |document| document,
-    );
+    finalize_scored_documents(&mut documents, rerank, limit, |doc| doc);
     let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
     let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
@@ -181,7 +168,7 @@ pub(super) struct DocumentKey {
 }
 
 pub(super) fn batch_document_keys(batch: &RecordBatch) -> Result<Vec<DocumentKey>> {
-    let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+    let row_ids = batch[ROW_ADDR].as_primitive::<UInt64Type>();
     let doc_indices = batch
         .column_by_name(DOC_INDEX_COL)
         .map(|column| column.as_list::<i32>());
@@ -251,11 +238,12 @@ pub(super) fn batch_scored_document_keys_sum_scores(
         .collect()
 }
 
+/// `values` are already in the caller's chosen order and already cut to its
+/// limit (the boolean and multi-match fusers sort and truncate themselves), so
+/// this neither re-ranks nor truncates.
 pub(super) fn document_key_scores_batch(
     schema: SchemaRef,
     values: impl IntoIterator<Item = (DocumentKey, f32)>,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
-    limit: Option<usize>,
 ) -> Result<RecordBatch> {
     scored_documents_batch(
         schema,
@@ -263,8 +251,8 @@ pub(super) fn document_key_scores_batch(
             .into_iter()
             .map(|(key, score)| ScoredDoc::with_doc_index(key.row_id, key.doc_index, score))
             .collect(),
-        row_addr_to_row_id,
-        limit,
+        /*rerank=*/ false,
+        /*limit=*/ None,
     )
 }
 

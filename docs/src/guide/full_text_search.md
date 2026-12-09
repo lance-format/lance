@@ -170,8 +170,8 @@ Earlier snapshots retain their original feature flags.
 
 On datasets with stable row IDs, a newly built FTS index stores physical row
 addresses (index version 4). Lance v15 can open a covered dataset version and
-answer searches by scanning the table. Current readers translate hits back to
-the dataset's stable row IDs.
+answer searches by scanning the table. Current readers rank and fetch hits by
+physical row address and return stable row IDs when the query projects `_rowid`.
 
 ## Run Keyword Searches
 

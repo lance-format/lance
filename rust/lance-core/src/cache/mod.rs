@@ -549,6 +549,17 @@ tokio::task_local! {
     static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
 }
 
+/// Result of a synchronous in-memory cache probe.
+#[derive(Debug)]
+pub enum ImmediateCacheLookup<T> {
+    /// Entry was found synchronously in memory.
+    Hit(Arc<T>),
+    /// Backend confirmed synchronously that the entry is absent.
+    Miss,
+    /// Backend requires an asynchronous lookup (for example Moka or a tiered disk cache).
+    Deferred,
+}
+
 impl LanceCache {
     /// Reuse existing hits and load misses without admitting new entries to this backend.
     /// The operation must await its cache work in the current task.
@@ -776,28 +787,43 @@ impl LanceCache {
         true
     }
 
+    fn source_loader<'a>(
+        &'a self,
+        key: InternalCacheKey,
+        loader: impl Future<Output = Result<(CacheEntry, usize)>> + Send + 'a,
+        context: CacheOperationContext,
+    ) -> CacheLoader<'a> {
+        // Erase the typed loader before the caller awaits cache lookup. The
+        // hook and the second box are needed only if this loader runs.
+        Box::pin(async move {
+            self.state
+                .backend
+                .load_with_context(&key, Box::pin(loader), context)
+                .await
+        })
+    }
+
     async fn load_entry(
         &self,
         key: &InternalCacheKey,
-        typed_loader: CacheLoader<'_>,
+        load: CacheLoader<'_>,
         codec: Option<CacheCodec>,
-        type_name: &'static str,
+        context: CacheOperationContext,
     ) -> Result<(CacheEntry, CacheLoadOutcome)> {
         if self.admission_disabled() {
             return match self.state.backend.get_resident(key).await {
                 Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
-                None => typed_loader
+                None => load
                     .await
                     .map(|(value, _)| (value, CacheLoadOutcome::Loaded)),
             };
         }
-        let context = self.operation_context(type_name);
         if let Some(scope) = ScopedPrewarm::current(&self.state.backend) {
             scope.check_error()?;
             let result = if let Some(value) = self.state.backend.get_resident(key).await {
                 Ok((value, CacheLoadOutcome::ResidentHit))
             } else {
-                let (value, size) = typed_loader.await?;
+                let (value, size) = load.await?;
                 self.state
                     .backend
                     .admit_prewarm(key, value, size, codec, context, &scope.policy)
@@ -811,7 +837,7 @@ impl LanceCache {
         } else {
             self.state
                 .backend
-                .get_or_insert_with_context_outcome(key, typed_loader, codec, context)
+                .get_or_insert_with_context_outcome(key, load, codec, context)
                 .await
         }
     }
@@ -1098,16 +1124,62 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        match self.probe_immediate_with_key_inner(cache_key, false) {
+            ImmediateCacheLookup::Hit(value) => Some(value),
+            ImmediateCacheLookup::Miss | ImmediateCacheLookup::Deferred => None,
+        }
+    }
+
+    /// Synchronous cache probe that distinguishes a confirmed in-memory miss
+    /// from an async-only backend ([`ImmediateCacheLookup::Deferred`]).
+    ///
+    /// Records miss telemetry on confirmed synchronous misses so callers that
+    /// bypass `get_with_key` on `Miss` preserve cache hit/miss accounting.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.probe_immediate_with_key_inner(cache_key, true)
+    }
+
+    fn probe_immediate_with_key_inner<K>(
+        &self,
+        cache_key: &K,
+        record_miss: bool,
+    ) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
         let key = self.sized_key(cache_key);
         let codec = cache_key.codec_for_key();
-        let ImmediateCacheRead::Ready(Some(entry)) = self.state.backend.get_immediate(&key, codec)
-        else {
-            return None;
-        };
-        let by_type = self.state.type_activity.get(K::stable_type_id());
-        self.state.record_warm_attempt(by_type, self.origin);
-        self.record_prewarm_hit(key, true);
-        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+        match self.state.backend.get_immediate(&key, codec) {
+            ImmediateCacheRead::Ready(Some(entry)) => {
+                let by_type = self.state.type_activity.get(K::stable_type_id());
+                self.state.record_warm_attempt(by_type, self.origin);
+                self.record_prewarm_hit(key, true);
+                match self.lookup_result(Some(entry), by_type, K::stable_type_id(), true) {
+                    Some(value) => ImmediateCacheLookup::Hit(value),
+                    None => ImmediateCacheLookup::Miss,
+                }
+            }
+            ImmediateCacheRead::Ready(None) => {
+                if record_miss {
+                    let by_type = self.state.type_activity.get(K::stable_type_id());
+                    self.state.record_warm_attempt(by_type, self.origin);
+                    self.record_prewarm_hit(key, false);
+                    let _ = self.lookup_result::<K::ValueType>(
+                        None,
+                        by_type,
+                        K::stable_type_id(),
+                        true,
+                    );
+                }
+                ImmediateCacheLookup::Miss
+            }
+            ImmediateCacheRead::Deferred => ImmediateCacheLookup::Deferred,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -1193,6 +1265,99 @@ impl LanceCache {
             .map(|(value, _)| value)
     }
 
+    /// Get or load an entry with an advisory estimate for the source loader.
+    ///
+    /// Pass `None` if the estimate is unavailable. Backends that weigh entries
+    /// for admission receive the measured weight separately. Hits and coalesced
+    /// callers skip the source loader and its accounting hook.
+    pub async fn get_or_insert_with_key_and_size<K, F, Fut>(
+        &self,
+        cache_key: K,
+        expected_size_bytes: Option<usize>,
+        loader: F,
+    ) -> Result<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let mut context = self.operation_context(K::stable_type_id());
+        context.expected_size_bytes = expected_size_bytes;
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
+            .await;
+        self.finish_sized_lookup::<K>(result, by_type)
+            .map(|(value, _)| value)
+    }
+
+    /// Run a source loader through the backend's accounting hook without
+    /// looking up or admitting a cache entry.
+    ///
+    /// Use this when another object owns the loaded value, for example a
+    /// dictionary held by its index. The caller owns the returned value and
+    /// any deduplication. `None` means unknown, and `Some(0)` is a known zero
+    /// estimate. The hook covers the load phase. Accounting for the value
+    /// after this call belongs to its owner.
+    ///
+    /// ```
+    /// # use std::borrow::Cow;
+    /// # use lance_core::cache::{CacheKey, LanceCache};
+    /// # struct Dictionary;
+    /// # impl CacheKey for Dictionary {
+    /// #     type ValueType = Vec<u8>;
+    /// #     fn key(&self) -> Cow<'_, str> { Cow::Borrowed("tokens") }
+    /// #     fn type_name() -> &'static str { "example.Dictionary" }
+    /// # }
+    /// # async fn example() -> lance_core::Result<()> {
+    /// let cache = LanceCache::with_capacity(1024);
+    /// let dictionary = cache
+    ///     .load_without_admission_with_key(Dictionary, Some(3), || async { Ok(vec![1, 2, 3]) })
+    ///     .await?;
+    /// assert_eq!(&*dictionary, &[1, 2, 3]);
+    /// assert_eq!(cache.size().await, 0);
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn load_without_admission_with_key<K, F, Fut>(
+        &self,
+        cache_key: K,
+        expected_size_bytes: Option<usize>,
+        loader: F,
+    ) -> Result<Arc<K::ValueType>>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<K::ValueType>> + Send,
+    {
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let mut context = self.operation_context(K::stable_type_id());
+        context.expected_size_bytes = expected_size_bytes;
+        let (entry, _) = self
+            .state
+            .backend
+            .load_with_context(
+                &key,
+                Box::pin(self.load_sized_value(by_type, loader)),
+                context,
+            )
+            .await?;
+        entry.downcast::<K::ValueType>().map_err(|_| {
+            self.state.record_type_mismatch(by_type, self.origin);
+            Error::io(format!(
+                "cache backend returned a value with the wrong concrete type for key type {:?}",
+                K::stable_type_id()
+            ))
+        })
+    }
+
     /// Get or load an entry and report how the backend obtained its value.
     ///
     /// Built-in backends report every distinction their synchronization
@@ -1214,41 +1379,24 @@ impl LanceCache {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(&cache_key);
-        let state = &self.state;
-        let origin = self.origin;
-        let typed_loader = Box::pin(async move {
-            #[cfg(feature = "metrics")]
-            state
-                .type_activity
-                .note_event(by_type, state.cache_kind, state.backend_kind);
-            let guard = state.activity.start_load(
-                state.type_activity.activity(by_type),
-                state.type_activity.event_metric_keys(by_type),
-                origin,
-            );
-            let result = loader().await;
-            guard.finish(result.is_ok());
-            let value = Arc::new(result?);
-            let size = state.entry_size(value.as_ref());
-            if origin == CacheLoadOrigin::Warm {
-                state.activity.record_warm_load_bytes(
-                    state.type_activity.activity(by_type),
-                    state.type_activity.event_metric_keys(by_type),
-                    size.try_into().unwrap_or(u64::MAX),
-                );
-            }
-            Ok((value as CacheEntry, size))
-        });
-
-        let loaded = self
-            .load_entry(
-                &key,
-                typed_loader,
-                cache_key.codec_for_key(),
-                K::stable_type_id(),
-            )
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
             .await;
-        let (entry, outcome) = loaded.inspect_err(|_| {
+        self.finish_sized_lookup::<K>(result, by_type)
+    }
+
+    fn finish_sized_lookup<K>(
+        &self,
+        result: Result<(CacheEntry, CacheLoadOutcome)>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: CacheKey,
+        K::ValueType: Send + Sync + 'static,
+    {
+        let (entry, outcome) = result.inspect_err(|_| {
             self.state.record_lookup_error(by_type, "load", self.origin);
         })?;
         let entry = entry.downcast::<K::ValueType>().map_err(|_| {
@@ -1266,6 +1414,41 @@ impl LanceCache {
             self.state.record_miss(by_type);
         }
         Ok((entry, outcome))
+    }
+
+    async fn load_sized_value<T, F, Fut>(
+        &self,
+        by_type: diagnostics::TypeActivityHandle,
+        loader: F,
+    ) -> Result<(CacheEntry, usize)>
+    where
+        T: DeepSizeOf + Send + Sync + 'static,
+        F: FnOnce() -> Fut + Send,
+        Fut: Future<Output = Result<T>> + Send,
+    {
+        let state = &self.state;
+        let origin = self.origin;
+        #[cfg(feature = "metrics")]
+        state
+            .type_activity
+            .note_event(by_type, state.cache_kind, state.backend_kind);
+        let guard = state.activity.start_load(
+            state.type_activity.activity(by_type),
+            state.type_activity.event_metric_keys(by_type),
+            origin,
+        );
+        let result = loader().await;
+        guard.finish(result.is_ok());
+        let value = Arc::new(result?);
+        let size = state.entry_size(value.as_ref());
+        if origin == CacheLoadOrigin::Warm {
+            state.activity.record_warm_load_bytes(
+                state.type_activity.activity(by_type),
+                state.type_activity.event_metric_keys(by_type),
+                size.try_into().unwrap_or(u64::MAX),
+            );
+        }
+        Ok((value as CacheEntry, size))
     }
 
     /// Same as [`get_or_insert_with_key`](Self::get_or_insert_with_key), but
@@ -1357,7 +1540,7 @@ impl LanceCache {
         let key = self.unsized_key(&cache_key);
         let state = &self.state;
         let origin = self.origin;
-        let typed_loader = Box::pin(async move {
+        let typed_loader = async move {
             #[cfg(feature = "metrics")]
             state
                 .type_activity
@@ -1379,10 +1562,12 @@ impl LanceCache {
                 );
             }
             Ok((Arc::new(value) as CacheEntry, size))
-        });
+        };
 
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, typed_loader, context);
         let (entry, outcome) = self
-            .load_entry(&key, typed_loader, None, K::stable_type_id())
+            .load_entry(&key, load, None, context)
             .await
             .inspect_err(|_| {
                 self.state.record_lookup_error(by_type, "load", self.origin);
@@ -1626,6 +1811,19 @@ impl WeakLanceCache {
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
         self.upgrade()?.try_get_immediate_with_key(cache_key)
+    }
+
+    /// Synchronous cache probe; returns [`ImmediateCacheLookup::Miss`] if the
+    /// underlying cache has already been dropped.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        match self.upgrade() {
+            Some(cache) => cache.probe_immediate_with_key(cache_key),
+            None => ImmediateCacheLookup::Miss,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -2003,6 +2201,92 @@ mod tests {
                 Self::Moka => Arc::new(MokaCacheBackend::with_capacity(capacity)),
                 Self::Quick => Arc::new(QuickCacheBackend::with_capacity(capacity)),
             }
+        }
+    }
+
+    #[derive(Debug)]
+    struct AccountingBackend {
+        inner: Arc<dyn CacheBackend>,
+        estimates: std::sync::Mutex<Vec<Option<usize>>>,
+        active_loads: AtomicUsize,
+    }
+
+    impl AccountingBackend {
+        fn new(kind: TestBackendKind) -> Self {
+            Self {
+                inner: kind.backend(4096),
+                estimates: Default::default(),
+                active_loads: Default::default(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CacheBackend for AccountingBackend {
+        async fn get_resident(&self, key: &InternalCacheKey) -> Option<CacheEntry> {
+            self.inner.get_resident(key).await
+        }
+
+        async fn get(
+            &self,
+            key: &InternalCacheKey,
+            codec: Option<CacheCodec>,
+        ) -> Option<CacheEntry> {
+            self.inner.get(key, codec).await
+        }
+
+        async fn insert(
+            &self,
+            key: &InternalCacheKey,
+            entry: CacheEntry,
+            size_bytes: usize,
+            codec: Option<CacheCodec>,
+        ) {
+            self.inner.insert(key, entry, size_bytes, codec).await;
+        }
+
+        async fn get_or_insert<'a>(
+            &self,
+            key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            codec: Option<CacheCodec>,
+        ) -> Result<(CacheEntry, bool)> {
+            self.inner.get_or_insert(key, loader, codec).await
+        }
+
+        async fn load_with_context<'a>(
+            &self,
+            _key: &InternalCacheKey,
+            loader: CacheLoader<'a>,
+            context: CacheOperationContext,
+        ) -> Result<(CacheEntry, usize)> {
+            struct Reservation<'a>(&'a AtomicUsize);
+
+            impl Drop for Reservation<'_> {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+
+            self.estimates
+                .lock()
+                .unwrap()
+                .push(context.expected_size_bytes());
+            self.active_loads.fetch_add(1, Ordering::Relaxed);
+            let _reservation = Reservation(&self.active_loads);
+            loader.await
+        }
+
+        async fn clear(&self) {
+            self.inner.clear().await;
+        }
+
+        async fn num_entries(&self) -> usize {
+            self.inner.num_entries().await
+        }
+
+        async fn size_bytes(&self) -> usize {
+            self.inner.size_bytes().await
         }
     }
 
@@ -3270,6 +3554,109 @@ mod tests {
         }
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         assert_eq!(cache.size().await, 0);
+    }
+
+    #[test]
+    fn cache_lookup_erases_the_source_future() {
+        const SOURCE_BUFFER_BYTES: usize = 64 * 1024;
+        let cache = LanceCache::with_capacity(4096);
+        let lookup = cache.get_or_insert_with_key_outcome(TestKey::new(1), || async {
+            let buffer = [42u8; SOURCE_BUFFER_BYTES];
+            tokio::task::yield_now().await;
+            Ok(vec![u32::from(std::hint::black_box(&buffer)[0])])
+        });
+        // The source buffer lives across suspension in the loader. The
+        // caller's future should carry a pointer to it, independent of size.
+        assert!(std::mem::size_of_val(&lookup) < SOURCE_BUFFER_BYTES);
+    }
+
+    #[rstest::rstest]
+    #[case::moka(TestBackendKind::Moka)]
+    #[case::quick(TestBackendKind::Quick)]
+    #[tokio::test]
+    async fn estimates_reach_only_the_source_loader(#[case] kind: TestBackendKind) {
+        let backend = Arc::new(AccountingBackend::new(kind));
+        let cache = LanceCache::with_backend(backend.clone());
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut owner = std::pin::pin!(cache.get_or_insert_with_key_and_size(
+            TestKey::new(1),
+            Some(13),
+            || async {
+                assert_eq!(*backend.estimates.lock().unwrap(), vec![Some(13)]);
+                assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                wait.await.unwrap();
+                Ok(vec![42])
+            },
+        ));
+        assert!(futures::poll!(owner.as_mut()).is_pending());
+        let mut waiter = std::pin::pin!(cache.get_or_insert_with_key_and_size(
+            TestKey::new(1),
+            Some(987),
+            || async { panic!("the waiter must share the first load") },
+        ));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let owner_value = owner.await.unwrap();
+        assert_eq!(*waiter.await.unwrap(), *owner_value);
+        let resident = cache
+            .get_or_insert_with_key_and_size(TestKey::new(1), None, || async {
+                panic!("a resident lookup must skip the loader")
+            })
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&resident, &owner_value));
+        assert_eq!(*backend.estimates.lock().unwrap(), vec![Some(13)]);
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn loads_without_admission_release_accounting_and_remain_retryable() {
+        let backend = Arc::new(AccountingBackend::new(TestBackendKind::Quick));
+        let cache = LanceCache::with_backend(backend.clone());
+        let mut load = Box::pin(
+            cache.without_admission(cache.get_or_insert_with_key_and_size(
+                TestKey::new(1),
+                Some(0),
+                || async {
+                    assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                    std::future::pending::<Result<Vec<u32>>>().await
+                },
+            )),
+        );
+        assert!(futures::poll!(load.as_mut()).is_pending());
+        drop(load);
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+
+        let error = cache
+            .load_without_admission_with_key(TestKey::new(1), None, || async {
+                assert_eq!(backend.active_loads.load(Ordering::Relaxed), 1);
+                Err(Error::timeout("uncached source timed out"))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(error.find_root(), Error::Timeout { .. }));
+        assert!(error.to_string().contains("uncached source timed out"));
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
+        assert_eq!(cache.size().await, 0);
+
+        let value = cache
+            .get_or_insert_with_key(TestKey::new(1), || async { Ok(vec![42]) })
+            .await
+            .unwrap();
+        let bypassed = cache
+            .load_without_admission_with_key(TestKey::new(1), Some(50), || async { Ok(vec![99]) })
+            .await
+            .unwrap();
+        assert_eq!(bypassed.as_slice(), &[99]);
+        assert!(Arc::ptr_eq(
+            &cache.get_with_key(&TestKey::new(1)).await.unwrap(),
+            &value
+        ));
+        assert_eq!(
+            *backend.estimates.lock().unwrap(),
+            vec![Some(0), None, None, Some(50)]
+        );
+        assert_eq!(backend.active_loads.load(Ordering::Relaxed), 0);
     }
 
     #[rstest::rstest]

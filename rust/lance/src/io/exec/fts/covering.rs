@@ -20,7 +20,7 @@ use datafusion::physical_plan::{
 use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, InvertedIndex, builder::ScoredDoc, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, InvertedIndex, builder::ScoredDoc, fts_schema,
 };
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
@@ -28,7 +28,7 @@ use uuid::Uuid;
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
     matches::{PreparedMatch, finalize_scored_documents, scored_documents_batch},
-    segments::{RowAddrToRowId, search_ranked_segments},
+    segments::search_ranked_segments,
     selection::FtsIndexMetrics,
 };
 
@@ -36,7 +36,9 @@ pub const FTS_DOC_LOCATION: &str = "__lance_fts_doc_location";
 const WIDTH: usize = 28;
 
 pub(super) fn location_schema() -> SchemaRef {
-    let mut fields = fts_schema(DocumentGranularity::Row).fields().to_vec();
+    let mut fields = fts_schema(DocumentGranularity::Row, FtsIdentityDomain::RowAddr)
+        .fields()
+        .to_vec();
     fields.push(Arc::new(Field::new(
         FTS_DOC_LOCATION,
         DataType::FixedSizeBinary(WIDTH as i32),
@@ -214,26 +216,23 @@ pub(super) async fn search_with_locations(
 pub(super) fn located_documents_batch(
     mut hits: Vec<LocatedMatch>,
     boost: f32,
-    row_addr_to_row_id: Option<&RowAddrToRowId>,
+    completing_ties: bool,
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
     for hit in &mut hits {
         hit.document.score.0 *= boost;
     }
-    // Keep the file ordinal attached while the stored address is replaced
-    // with its live row ID and results are reordered and truncated.
-    finalize_scored_documents(
-        &mut hits,
-        row_addr_to_row_id,
-        limit,
-        |hit| &hit.document,
-        |hit| &mut hit.document,
-    );
+    finalize_scored_documents(&mut hits, completing_ties, limit, |hit| &hit.document);
     let (docs, locations): (Vec<_>, Vec<_>) = hits
         .into_iter()
         .map(|hit| (hit.document, hit.location))
         .unzip();
-    let batch = scored_documents_batch(fts_schema(DocumentGranularity::Row), docs, None, None)?;
+    let batch = scored_documents_batch(
+        fts_schema(DocumentGranularity::Row, FtsIdentityDomain::RowAddr),
+        docs,
+        false,
+        None,
+    )?;
     let mut columns = batch.columns().to_vec();
     columns.push(Arc::new(
         FixedSizeBinaryArray::try_from_sparse_iter_with_size(locations.into_iter(), WIDTH as i32)?,

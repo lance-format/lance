@@ -29,7 +29,7 @@ use datafusion_physical_plan::{
 use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::Projection;
 use lance_core::{
-    ROW_ID,
+    ROW_ADDR,
     cache::{CacheKey, CacheTier, LanceCache},
 };
 use lance_datafusion::exec::RecordBatchExec;
@@ -39,6 +39,7 @@ use lance_index::scalar::{
     lance_format::{BufferedIndexColumn, CoveringFile, LanceIndexStore},
 };
 use lance_table::format::IndexMetadata;
+use lance_table_runtime::{TakeOptions, TakeProjection, TakeSelection};
 use roaring::RoaringBitmap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use uuid::Uuid;
@@ -753,10 +754,10 @@ impl Payload {
         pool: &Arc<dyn MemoryPool>,
         metrics: &Arc<CoveringMetrics>,
     ) -> Result<Option<RecordBatch>> {
-        let logical = batch
-            .column_by_name(ROW_ID)
+        let addresses = batch
+            .column_by_name(ROW_ADDR)
             .and_then(|a| a.as_any().downcast_ref::<UInt64Array>())
-            .ok_or_else(|| Error::internal("FTS source missing row ids"))?;
+            .ok_or_else(|| Error::internal("FTS source missing row addresses"))?;
         if !matches!(pool.memory_limit(), MemoryLimit::Infinite)
             && batch
                 .column_by_name(crate::io::exec::fts::FTS_DOC_LOCATION)
@@ -771,17 +772,18 @@ impl Payload {
             Error::invalid_input("FTS winner batch exceeds addressable memory")
         })?)?;
         let mut groups = HashMap::<Option<(Uuid, u64)>, Vec<(usize, u64, u64)>>::new();
-        for (position, id) in logical.iter().enumerate() {
-            let id = id.ok_or_else(|| Error::internal("null row ID in ranked FTS output"))?;
+        for (position, address) in addresses.iter().enumerate() {
+            let address =
+                address.ok_or_else(|| Error::internal("null row address in ranked FTS output"))?;
             let location = fts_doc_location(&batch, position)?;
             let (group, ordinal) = match location {
                 Some((uuid, part, doc)) => (Some((uuid, part)), u64::from(doc)),
-                None => (None, id),
+                None => (None, address),
             };
             groups
                 .entry(group)
                 .or_default()
-                .push((position, id, ordinal));
+                .push((position, address, ordinal));
         }
         if groups.is_empty() {
             return Ok(Some(RecordBatch::new_empty(schema)));
@@ -793,7 +795,7 @@ impl Payload {
             rows.sort_unstable_by_key(|row| row.2);
             let mut unique = rows
                 .iter()
-                .map(|(_, id, offset)| (*id, *offset))
+                .map(|(_, address, offset)| (*address, *offset))
                 .collect::<Vec<_>>();
             unique.dedup_by_key(|row| row.1);
             let offsets = unique.iter().map(|row| row.1).collect::<Vec<_>>();
@@ -817,9 +819,20 @@ impl Payload {
                     return Ok(None);
                 }
                 let projection = self.dataset.schema().project_by_ids(&[self.id], true);
-                let ids = unique.iter().map(|(id, _)| *id).collect::<Vec<_>>();
-                let taken = self.dataset.take_rows(&ids, projection).await?;
-                if taken.num_rows() != ids.len() {
+                let addresses = unique
+                    .iter()
+                    .map(|(address, _)| *address)
+                    .collect::<Vec<_>>();
+                let table = self.dataset.table_view().to_table();
+                let projection = TakeProjection::try_new(Arc::new(table.clone()), &projection)?;
+                let taken = table
+                    .take_with_options(
+                        TakeSelection::RowAddresses(&addresses),
+                        &projection,
+                        TakeOptions::default(),
+                    )
+                    .await?;
+                if taken.num_rows() != addresses.len() {
                     return Err(Error::internal(
                         "FTS covering materialization lost a live row",
                     ));
@@ -827,7 +840,7 @@ impl Payload {
                 let values = taken.column(0).clone();
                 staging.try_grow(values.get_array_memory_size())?;
                 arrays.push(values);
-                metrics.take_rows.add(ids.len());
+                metrics.take_rows.add(addresses.len());
             }
             for (position, _, ordinal) in rows {
                 let within = offsets
@@ -932,7 +945,7 @@ impl FtsCoveringExec {
         if dataset.manifest().reader_feature_flags
             & lance_table::feature_flags::FLAG_INDEPENDENT_COVERING_FIELDS
             == 0
-            || input.schema().column_with_name(ROW_ID).is_none()
+            || input.schema().column_with_name(ROW_ADDR).is_none()
         {
             return Ok(input);
         }
