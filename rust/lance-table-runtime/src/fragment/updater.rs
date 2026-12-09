@@ -87,7 +87,7 @@ impl Updater {
         reader: FragmentReader,
         deletion_vector: DeletionVector,
         schemas: Option<(Schema, Schema)>,
-        (batch_size, decoded_byte_limit): (Option<u32>, Option<u64>),
+        batch_size: Option<u32>,
         write_version: ConcreteFileVersion,
         default_batch_size: impl FnOnce() -> usize,
     ) -> Result<Self> {
@@ -158,12 +158,7 @@ impl Updater {
             }
         })?;
 
-        let input_stream = match decoded_byte_limit {
-            Some(limit) if legacy_batch_size.is_none() => {
-                reader.read_all_bounded(batch_size.get(), limit).await?
-            }
-            _ => reader.read_all(batch_size.get()).await?,
-        };
+        let input_stream = reader.read_all(batch_size.get()).await?;
 
         Ok(Self {
             fragment,
@@ -951,51 +946,12 @@ impl FileFragment {
         // If there is no projection, we at least need to read the row addresses
         with_row_addr |= !with_row_id && schema.fields.is_empty();
 
-        self.open_updater(
+        let reader = self.open(
             &schema,
-            schemas,
-            (batch_size, None),
-            write_version,
-            default_batch_size,
             read_config
                 .with_row_address(with_row_addr)
                 .with_row_id(with_row_id),
-        )
-        .await
-    }
-
-    /// Patch the projected fields at physical row addresses, preserving retained siblings.
-    #[doc(hidden)]
-    pub async fn updater_for_patch(
-        &self,
-        write_schema: Schema,
-        batch_size: Option<u32>,
-        decoded_byte_limit: Option<u64>,
-        write_version: ConcreteFileVersion,
-        default_batch_size: impl FnOnce() -> usize,
-    ) -> Result<Updater> {
-        let schemas = Some((write_schema.clone(), self.schema().clone()));
-        self.open_updater(
-            &write_schema,
-            schemas,
-            (batch_size, decoded_byte_limit),
-            write_version,
-            default_batch_size,
-            FragReadConfig::default().with_row_address(true),
-        )
-        .await
-    }
-
-    async fn open_updater(
-        &self,
-        projection: &Schema,
-        schemas: Option<(Schema, Schema)>,
-        limits: (Option<u32>, Option<u64>),
-        write_version: ConcreteFileVersion,
-        default_batch_size: impl FnOnce() -> usize,
-        read_config: FragReadConfig,
-    ) -> Result<Updater> {
-        let reader = self.open(projection, read_config);
+        );
         let deletion_vector = self.get_deletion_vector();
         let (reader, deletion_vector) = join!(reader, deletion_vector);
         let reader = reader?;
@@ -1006,7 +962,7 @@ impl FileFragment {
             reader,
             deletion_vector,
             schemas,
-            limits,
+            batch_size,
             write_version,
             default_batch_size,
         )

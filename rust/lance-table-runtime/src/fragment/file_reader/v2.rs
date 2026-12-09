@@ -262,7 +262,6 @@ impl Reader {
         params: ReadBatchParams,
         batch_size: u32,
         output_schema: Arc<Schema>,
-        decoded_byte_limit: Option<u64>,
     ) -> Result<ReadBatchTaskStream> {
         let physical_schema = legacy_blob_read_schema(&output_schema, &self.legacy_blobs);
         let has_legacy_blobs = matches!(&physical_schema, Cow::Owned(_));
@@ -273,12 +272,11 @@ impl Reader {
         )?;
         let legacy_blobs = self.legacy_blobs.clone();
         Ok(reader
-            .read_tasks_with_limit(
+            .read_tasks(
                 params,
                 batch_size,
                 Some(projection),
                 FilterExpression::no_filter(),
-                decoded_byte_limit,
             )
             .await?
             .map(move |task| {
@@ -360,7 +358,6 @@ impl GenericFileReader for Reader {
             ReadBatchParams::Range(range.start as usize..range.end as usize),
             batch_size,
             projection,
-            None,
         )
         .boxed()
     }
@@ -376,7 +373,6 @@ impl GenericFileReader for Reader {
             ReadBatchParams::Ranges(ranges),
             batch_size,
             projection,
-            None,
         )
         .boxed()
     }
@@ -391,23 +387,6 @@ impl GenericFileReader for Reader {
             ReadBatchParams::RangeFull,
             batch_size,
             projection,
-            None,
-        )
-        .boxed()
-    }
-
-    fn read_all_tasks_bounded(
-        &self,
-        batch_size: u32,
-        projection: Arc<Schema>,
-        decoded_byte_limit: u64,
-    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
-        self.read_tasks(
-            &self.reader,
-            ReadBatchParams::RangeFull,
-            batch_size,
-            projection,
-            Some(decoded_byte_limit),
         )
         .boxed()
     }
@@ -436,26 +415,9 @@ impl GenericFileReader for Reader {
                 ReadBatchParams::Indices(indices),
                 batch_size,
                 projection,
-                None,
             )
             .await
         }
-        .boxed()
-    }
-
-    fn take_bounded(
-        &self,
-        indices: &[u32],
-        projection: Arc<Schema>,
-        decoded_byte_limit: u64,
-    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
-        self.read_tasks(
-            &self.reader,
-            ReadBatchParams::Indices(UInt32Array::from(indices.to_vec())),
-            indices.len() as u32,
-            projection,
-            Some(decoded_byte_limit),
-        )
         .boxed()
     }
 

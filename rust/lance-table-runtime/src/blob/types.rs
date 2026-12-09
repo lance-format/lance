@@ -1013,10 +1013,6 @@ pub(super) struct BlobObjectWriter {
 }
 
 impl BlobObjectWriter {
-    pub(super) fn path(&self) -> &Path {
-        &self.path
-    }
-
     pub(crate) async fn try_new(object_store: ObjectStore, path: Path) -> Result<Self> {
         let writer = object_store.create(&path).await?;
         Ok(Self {

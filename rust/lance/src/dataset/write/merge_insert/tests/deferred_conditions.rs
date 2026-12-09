@@ -227,7 +227,6 @@ async fn update_if_rewrite_rows_omitted_column(#[case] condition: &str) {
         record_batch!(("key", Int32, [25, 30]), ("other", UInt32, [1000u32, 1001])).unwrap();
     let job = builder(&ds)
         .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
-        .write_mode(MergeInsertWriteMode::RewriteRows)
         .try_build()
         .unwrap();
     // The filled column is bound in place, not taken again.
@@ -584,7 +583,6 @@ async fn legacy_blob_condition_filled_control() {
         .unwrap()
         .when_matched(WhenMatched::update_if(&ds, "target.payload = X'6F6C64'").unwrap())
         .when_not_matched(WhenNotMatched::DoNothing)
-        .write_mode(MergeInsertWriteMode::RewriteRows)
         .use_index(false)
         .try_build()
         .unwrap();

@@ -34,11 +34,9 @@
 //! deleted row is simply dropped along with the row. This matches the spec with no
 //! special casing.
 
-mod bounded;
 mod selection;
 mod writer;
 
-pub(crate) use bounded::merge_bounded_overlays;
 pub use selection::{OverlayBatchSelection, OverlayReadSelection};
 pub use writer::{OverlayWriter, WriteOverlayError};
 
@@ -68,7 +66,6 @@ use crate::fragment::{FileFragment, FragReadConfig, GenericFileReader};
 /// column is read — so the caller can fetch only the overlay values it will
 /// actually use (its `offsets_in_overlay`) rather than whole columns, then build the
 /// merged column with [`assemble_overlay_column`].
-#[derive(Default)]
 struct OverlayRouting {
     /// One `(source, position)` pair per output row, ready to hand to `interleave`.
     /// Source `0` is the base column, with `position` = the row's `offset_in_batch`;
@@ -911,22 +908,6 @@ pub async fn resolve_overlays(
     Ok(plans)
 }
 
-impl LoadedAtomicField {
-    fn route(&self, selection: &OverlayBatchSelection) -> OverlayRouting {
-        let coverages: Vec<_> = self
-            .overlays_newest_first
-            .iter()
-            .map(|overlay| overlay.coverage.as_ref())
-            .collect();
-        match selection {
-            OverlayBatchSelection::Range(range) => {
-                route_contiguous(range.start, range.len(), &coverages)
-            }
-            OverlayBatchSelection::Indices(indices) => route_overlays(indices.values(), &coverages),
-        }
-    }
-}
-
 /// Resolve overlays for one base batch: route each relevant atomic field against the
 /// batch's compact physical selection, fetch only the overlay values the batch needs
 /// (concurrently with the base read), and collect projected struct validity. For a
@@ -938,7 +919,17 @@ pub async fn merge_overlay_batch(
     plans: &[LoadedAtomicField],
 ) -> Result<RecordBatch> {
     let atomic_field_work = futures::future::try_join_all(plans.iter().map(|plan| async move {
-        let routing = plan.route(selection);
+        let coverages: Vec<&RoaringBitmap> = plan
+            .overlays_newest_first
+            .iter()
+            .map(|overlay| overlay.coverage.as_ref())
+            .collect();
+        let routing = match selection {
+            OverlayBatchSelection::Range(range) => {
+                route_contiguous(range.start, (range.end - range.start) as usize, &coverages)
+            }
+            OverlayBatchSelection::Indices(indices) => route_overlays(indices.values(), &coverages),
+        };
         if !routing.any_overlay {
             return Ok::<_, Error>((plan, None));
         }
@@ -969,18 +960,7 @@ pub async fn merge_overlay_batch(
 
     // The base read and every overlay value read proceed concurrently.
     let (batch, resolved) = futures::future::try_join(base, atomic_field_work).await?;
-    assemble_overlay_batch(batch, resolved)
-}
 
-type ResolvedField<'a> = (
-    &'a LoadedAtomicField,
-    Option<(OverlayRouting, Vec<FetchedAtomicField>)>,
-);
-
-fn assemble_overlay_batch(
-    batch: RecordBatch,
-    resolved: Vec<ResolvedField<'_>>,
-) -> Result<RecordBatch> {
     let schema = batch.schema();
     let mut columns = batch.columns().to_vec();
     let mut struct_validities = StructValidityMap::new();

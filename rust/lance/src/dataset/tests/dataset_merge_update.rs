@@ -15,8 +15,8 @@ use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::schema_evolution::ColumnAlteration;
 use crate::dataset::transaction::{DataReplacementGroup, Operation};
 use crate::dataset::{
-    AutoCleanupParams, MergeInsertBuilder, MergeInsertWriteMode, ProjectionRequest, UpdateBuilder,
-    UpdateJoinOptions, UpdateJoinStrategy,
+    AutoCleanupParams, MergeInsertBuilder, ProjectionRequest, UpdateBuilder, UpdateJoinOptions,
+    UpdateJoinStrategy,
 };
 use crate::index::DatasetIndexExt;
 use crate::{Dataset, Error};
@@ -4007,41 +4007,22 @@ async fn test_fts_index_stale_data_after_merge_insert_compact_optimize() {
     final_dataset.validate().await.unwrap();
 }
 
-/// A stale posting in an old segment must stay invisible when a new segment
-/// reindexes the same physical row address.
-#[rstest]
-#[case::auto(MergeInsertWriteMode::Auto)]
-#[case::rewrite_columns(MergeInsertWriteMode::RewriteColumns)]
+/// Regression test: when rows are updated in-place, the FTS index must
+/// invalidate old entries and allow re-indexing incrementally.
+///
+/// Sequence:
+/// 1. Write fragments 1 and 2.
+/// 2. Create FTS index covering fragments 1 and 2.
+/// 3. Update fragment 1 in-place via merge_insert (DataReplacement path).
+///    This removes fragment 1 from the index's fragment_bitmap.
+/// 4. Call optimize_indices (append) to create a new index segment covering
+///    the updated fragment 1.
+/// 5. Call optimize_indices (merge) to merge both segments. The first segment
+///    contains the old, invalidated values for fragment 1; the second segment
+///    contains the new, valid values. We must keep only the new values.
 #[tokio::test]
-async fn test_fts_index_incremental_reindex_after_in_place_update(
-    #[case] write_mode: MergeInsertWriteMode,
-) {
-    use lance_select::{RowAddrMask, RowAddrTreeMap};
-
-    async fn assert_index_hits(
-        dataset: &Dataset,
-        terms: &[(&str, &[i32])],
-        mask: Option<&RowAddrMask>,
-    ) {
-        for &(term, expected_ids) in terms {
-            let mut scan = dataset.scan();
-            if let Some(mask) = mask {
-                scan.with_row_id_prefilter(mask.clone());
-            }
-            let results = scan
-                .full_text_search(FullTextSearchQuery::new(term.to_owned()))
-                .unwrap()
-                .fast_search()
-                .try_into_batch()
-                .await
-                .unwrap();
-            assert_eq!(
-                results["id"].as_primitive::<Int32Type>().values().as_ref(),
-                expected_ids,
-                "index hits for '{term}'"
-            );
-        }
-    }
+async fn test_fts_index_incremental_reindex_after_in_place_update() {
+    use lance_index::scalar::{FullTextSearchQuery, inverted::InvertedIndexParams};
 
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
@@ -4049,6 +4030,7 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
         ArrowField::new("untouched", DataType::Utf8, true),
     ]));
 
+    // Step 1: Create dataset with 2 rows in separate fragments
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
@@ -4066,22 +4048,42 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
         reader,
         "memory://test_fts_incremental_reindex",
         Some(WriteParams {
-            max_rows_per_file: 1,
+            max_rows_per_file: 1, // Force 2 fragments
             ..Default::default()
         }),
     )
     .await
     .unwrap();
 
+    // Step 2: Create FTS inverted index on 'text'
     let params = InvertedIndexParams::default();
     dataset
         .create_index(&["text"], IndexType::Inverted, None, &params, true)
         .await
         .unwrap();
 
-    assert_index_hits(&dataset, &[("quick", &[0]), ("lazy", &[1])], None).await;
+    // Sanity check: "quick" and "lazy" should each return 1 result
+    let results = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("quick".to_owned()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(results.num_rows(), 1);
+    let results = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("lazy".to_owned()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(results.num_rows(), 1);
 
-    // A partial schema in reversed column order exercises field-id invalidation.
+    // Step 3: merge_insert with a partial schema in reversed column order.
+    // Omitting `untouched` triggers the RewriteColumns/DataReplacement path,
+    // which prunes the index fragment bitmap for the updated fragment.
+    // Update id=1 ("the lazy dog" -> "a speedy cat")
     let reversed_schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("text", DataType::Utf8, true),
         ArrowField::new("id", DataType::Int32, false),
@@ -4097,7 +4099,6 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
 
     let merge_job = MergeInsertBuilder::try_new(Arc::new(dataset.clone()), vec!["id".to_string()])
         .unwrap()
-        .write_mode(write_mode)
         .when_matched(WhenMatched::UpdateAll)
         .when_not_matched(WhenNotMatched::DoNothing)
         .try_build()
@@ -4110,286 +4111,87 @@ async fn test_fts_index_incremental_reindex_after_in_place_update(
     let (dataset, _stats) = merge_job.execute(reader_to_stream(reader)).await.unwrap();
     let mut dataset = dataset.as_ref().clone();
 
-    // The old segment can answer only for id=0. Auto gives id=1 a fresh
-    // address; explicit column replacement keeps its address.
-    let reindexed_fragment = if write_mode == MergeInsertWriteMode::Auto {
-        2
-    } else {
-        1
-    };
-    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
-    assert_eq!(segments.len(), 1);
-    assert_eq!(
-        segments[0]
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
-            .unwrap()
-            .iter()
-            .collect::<Vec<_>>(),
-        [0]
-    );
-
+    // Step 4: First optimize_indices (append) — creates a new index segment
+    // covering the updated (previously unindexed) fragment.
     dataset
         .optimize_indices(&OptimizeOptions::append())
         .await
         .unwrap();
-    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
-    let mut coverages: Vec<Vec<_>> = segments
-        .iter()
-        .map(|s| {
-            s.effective_fragment_bitmap(dataset.fragment_bitmap())
-                .unwrap()
-                .iter()
-                .collect()
-        })
-        .collect();
-    coverages.sort_unstable();
-    assert_eq!(coverages, [vec![0], vec![reindexed_fragment]]);
-    let current_terms: &[(&str, &[i32])] = &[
-        ("quick", &[0]),
-        ("lazy", &[]),
-        ("speedy", &[1]),
-        ("cat", &[1]),
-    ];
-    assert_index_hits(&dataset, current_terms, None).await;
 
-    let updated = dataset
+    // At this point we have two index segments:
+    //  - Segment 1: original index (has old data for fragment with id=1)
+    //  - Segment 2: new delta index (has new data for the updated fragment)
+
+    // Step 5: Second optimize_indices (merge all) — merges both segments.
+    // The merge must discard old invalidated entries from segment 1 for
+    // the updated fragment and keep only the new entries from segment 2.
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+
+    // Step 6: Verify search correctness after merge.
+
+    // "quick" was in the original data for id=0 (not updated), should still be found.
+    let results = dataset
         .scan()
-        .filter("id = 1")
+        .full_text_search(FullTextSearchQuery::new("quick".to_owned()))
         .unwrap()
-        .with_row_id()
         .try_into_batch()
         .await
         .unwrap();
-    let updated_row = updated[ROW_ID].as_primitive::<UInt64Type>().value(0);
-    assert_eq!(updated_row >> 32, u64::from(reindexed_fragment));
-    let updated_only = RowAddrTreeMap::from_iter([updated_row]);
-    assert_index_hits(
-        &dataset,
-        &[("quick", &[]), ("lazy", &[]), ("speedy", &[1])],
-        Some(&RowAddrMask::from_allowed(updated_only.clone())),
-    )
-    .await;
-    assert_index_hits(
-        &dataset,
-        &[("quick", &[0]), ("speedy", &[])],
-        Some(&RowAddrMask::from_block(updated_only)),
-    )
-    .await;
-
-    let options = OptimizeOptions::default().num_indices_to_merge(Some(2));
-    dataset.optimize_indices(&options).await.unwrap();
-    let segments = dataset.load_indices_by_name("text_idx").await.unwrap();
-    assert_eq!(segments.len(), 1);
     assert_eq!(
-        segments[0]
-            .effective_fragment_bitmap(dataset.fragment_bitmap())
-            .unwrap()
-            .iter()
-            .collect::<Vec<_>>(),
-        [0, reindexed_fragment]
+        results.num_rows(),
+        1,
+        "Expected 1 result for 'quick' (id=0 was not updated), got {}",
+        results.num_rows()
     );
-    assert_index_hits(&dataset, current_terms, None).await;
-}
 
-#[rstest]
-#[case::indexed_text(true, false)]
-#[case::withdrawn_text(true, true)]
-#[case::unrelated_field(false, false)]
-#[tokio::test]
-async fn adaptive_merge_moves_every_matched_row_when_a_posting_changed(
-    #[case] change_text: bool,
-    #[case] withdraw: bool,
-) {
-    use crate::blob::BlobArrayBuilder;
-    use arrow_buffer::NullBuffer;
-    use lance_core::datatypes::BlobHandling;
-
-    let value = Arc::new(ArrowField::new("value", DataType::Int32, true));
-    let sibling = Arc::new(ArrowField::new("sibling", DataType::Int32, true));
-    let children: Fields = vec![value.clone(), sibling].into();
-    let cells = |details: StructArray, valid: Vec<bool>| {
-        StructArray::new(
-            vec![ArrowField::new("detail", details.data_type().clone(), true)].into(),
-            vec![Arc::new(details)],
-            Some(NullBuffer::from(valid)),
-        )
-    };
-    let target_cells = cells(
-        StructArray::new(
-            children,
-            vec![
-                Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
-                Arc::new(Int32Array::from(vec![20, 21, 22, 23])),
-            ],
-            None,
-        ),
-        vec![true, true, true, false],
-    );
-    let mut blobs = BlobArrayBuilder::new(4);
-    for id in 0..4u8 {
-        blobs.push_bytes([id; 4]).unwrap();
-    }
-    let schema = Arc::new(ArrowSchema::new(vec![
-        ArrowField::new("id", DataType::Int32, false),
-        ArrowField::new("text", DataType::Utf8, true),
-        ArrowField::new("cells", target_cells.data_type().clone(), true),
-        crate::blob_field("blob", true),
-    ]));
-    let target = RecordBatch::try_new(
-        schema.clone(),
-        vec![
-            Arc::new(Int32Array::from(vec![0, 1, 2, 3])),
-            Arc::new(StringArray::from(vec![
-                "old",
-                "untouched",
-                "other indexed",
-                "unindexed",
-            ])),
-            Arc::new(target_cells),
-            blobs.finish().unwrap(),
-        ],
-    )
-    .unwrap();
-    let read = |batch: RecordBatch| RecordBatchIterator::new([Ok(batch)], schema.clone());
-    let mut dataset = Dataset::write(
-        read(target.slice(0, 2)),
-        "memory://adaptive-postings",
-        Some(WriteParams {
-            data_storage_version: Some(LanceFileVersion::V2_2),
-            ..Default::default()
-        }),
-    )
-    .await
-    .unwrap();
-    dataset
-        .append(read(target.slice(2, 1)), None)
-        .await
-        .unwrap();
-    dataset
-        .create_index(
-            &["text"],
-            IndexType::Inverted,
-            None,
-            &InvertedIndexParams::default(),
-            true,
-        )
-        .await
-        .unwrap();
-    if withdraw {
-        // Withdraw F0 without removing its immutable segment or postings.
-        let source = RecordBatch::try_from_iter([
-            ("id", Arc::new(Int32Array::from(vec![1])) as ArrayRef),
-            ("text", Arc::new(StringArray::from(vec!["untouched"]))),
-        ])
-        .unwrap();
-        let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
-            .unwrap()
-            .write_mode(MergeInsertWriteMode::RewriteColumns)
-            .when_matched(WhenMatched::UpdateAll)
-            .when_not_matched(WhenNotMatched::DoNothing)
-            .try_build()
-            .unwrap();
-        let schema = source.schema();
-        let (updated, _) = job
-            .execute(reader_to_stream(Box::new(RecordBatchIterator::new(
-                [Ok(source)],
-                schema,
-            ))))
-            .await
-            .unwrap();
-        dataset = updated.as_ref().clone();
-        assert_eq!(
-            dataset.load_indices_by_name("text_idx").await.unwrap()[0]
-                .fragment_bitmap
-                .as_ref()
-                .unwrap()
-                .iter()
-                .collect::<Vec<_>>(),
-            [1]
-        );
-    }
-    dataset
-        .append(read(target.slice(3, 1)), None)
-        .await
-        .unwrap();
-
-    let mut columns = vec![
-        ("id", Arc::new(Int32Array::from(vec![0, 3])) as ArrayRef),
-        (
-            "cells",
-            Arc::new(cells(
-                StructArray::new(
-                    vec![value].into(),
-                    vec![Arc::new(Int32Array::from(vec![10, 13]))],
-                    None,
-                ),
-                vec![false, true],
-            )),
-        ),
-    ];
-    if change_text {
-        columns.push((
-            "text",
-            Arc::new(StringArray::from(vec!["changed", "changed"])),
-        ));
-    }
-    let source = RecordBatch::try_from_iter(columns).unwrap();
-    let schema = source.schema();
-    let job = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
-        .unwrap()
-        .when_matched(WhenMatched::UpdateAll)
-        .when_not_matched(WhenNotMatched::DoNothing)
-        .try_build()
-        .unwrap();
-    let (dataset, stats) = job
-        .execute(reader_to_stream(Box::new(RecordBatchIterator::new(
-            [Ok(source)],
-            schema,
-        ))))
-        .await
-        .unwrap();
-    assert_eq!(stats.num_updated_rows, 2);
-    let result = dataset
+    // "lazy" was in the old text for id=1 which was updated to "a speedy cat".
+    // The old posting for "lazy" must have been filtered out during the merge.
+    let results = dataset
         .scan()
-        .with_row_address()
-        .blob_handling(BlobHandling::AllBinary)
+        .full_text_search(FullTextSearchQuery::new("lazy".to_owned()))
+        .unwrap()
         .try_into_batch()
         .await
         .unwrap();
-    assert_eq!(result.num_rows(), 4);
-    let details = result["cells"].as_struct().column(0).as_struct();
-    for (row, &id) in result["id"]
-        .as_primitive::<Int32Type>()
-        .values()
-        .iter()
-        .enumerate()
-    {
-        let expected_addr = match id {
-            // A changed posting forces the whole MERGE to move its rows.
-            0 if change_text => 3u64 << 32,
-            3 if change_text => (3u64 << 32) | 1,
-            0 => 0,
-            1 => 1,
-            2 => 1u64 << 32,
-            3 => 2u64 << 32,
-            _ => panic!("unexpected id {id}"),
-        };
-        assert_eq!(
-            result[ROW_ADDR].as_primitive::<UInt64Type>().value(row),
-            expected_addr
-        );
-        let value = details.column(0).as_primitive::<Int32Type>();
-        let sibling = details.column(1).as_primitive::<Int32Type>();
-        assert_eq!(value.is_null(row), id == 0);
-        if id != 0 {
-            assert_eq!(value.value(row), if id == 3 { 13 } else { id });
-        }
-        assert_eq!(sibling.is_null(row), id == 3);
-        if id != 3 {
-            assert_eq!(sibling.value(row), id + 20);
-        }
-        assert_eq!(result["blob"].as_binary::<i64>().value(row), [id as u8; 4]);
-    }
+    assert_eq!(
+        results.num_rows(),
+        0,
+        "Expected 0 results for 'lazy' (stale data should be filtered), got {}",
+        results.num_rows()
+    );
+
+    // "speedy" is in the new text for id=1, should be found.
+    let results = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("speedy".to_owned()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        results.num_rows(),
+        1,
+        "Expected 1 result for 'speedy' (new text for id=1), got {}",
+        results.num_rows()
+    );
+
+    // "cat" is in the new text for id=1, should be found.
+    let results = dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("cat".to_owned()))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        results.num_rows(),
+        1,
+        "Expected 1 result for 'cat' (new text for id=1), got {}",
+        results.num_rows()
+    );
 }
 
 /// Regression test for https://github.com/lance-format/lance/issues/6338
@@ -5321,11 +5123,8 @@ async fn test_merge_insert_target_bases_include_primary() {
 /// Merge insert attempts discarded by a retryable commit conflict must clean
 /// up the data files they routed to target bases; after concurrent merges the
 /// bases must contain only files referenced by the final manifest.
-#[rstest::rstest]
 #[tokio::test]
-async fn test_merge_insert_conflict_retry_cleans_routed_files(
-    #[values(false, true)] partial: bool,
-) {
+async fn test_merge_insert_conflict_retry_cleans_routed_files() {
     let fixture = multi_base_fixture(false).await;
     let dataset = Arc::new(fixture.dataset);
     let concurrency: u32 = 5;
@@ -5339,30 +5138,20 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files(
         let barrier = barrier.clone();
         handles.push(tokio::spawn(async move {
             barrier.wait().await;
-            let (source, unmatched) = if partial {
-                (
-                    multi_base_batch(&[0, 1, 2], 1000 + i as i32, "dense")
-                        .project(&[0, 1])
-                        .unwrap(),
-                    WhenNotMatched::DoNothing,
-                )
-            } else {
-                (
-                    multi_base_batch(&[1, 100 + i as i32], 1000 + i as i32, "new"),
-                    WhenNotMatched::InsertAll,
-                )
-            };
-            let schema = source.schema();
+            let source = multi_base_batch(&[1, 100 + i as i32], 1000 + i as i32, "new");
             let job = MergeInsertBuilder::try_new(dataset, vec!["id".to_string()])
                 .unwrap()
                 .when_matched(WhenMatched::UpdateAll)
-                .when_not_matched(unmatched)
+                .when_not_matched(WhenNotMatched::InsertAll)
                 .conflict_retries(20)
                 .retry_timeout(Duration::from_secs(60))
                 .target_bases(vec![1, 2])
                 .try_build()
                 .unwrap();
-            let reader = Box::new(RecordBatchIterator::new(vec![Ok(source)], schema));
+            let reader = Box::new(RecordBatchIterator::new(
+                vec![Ok(source)],
+                multi_base_schema(),
+            ));
             job.execute(reader_to_stream(reader)).await.unwrap()
         }));
     }
@@ -5380,7 +5169,7 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files(
     let dataset = Dataset::open(dataset.uri()).await.unwrap();
     assert_eq!(
         dataset.count_rows(None).await.unwrap(),
-        9 + if partial { 0 } else { concurrency as usize }
+        9 + concurrency as usize
     );
 
     let mut referenced: HashSet<(Option<u32>, String)> = HashSet::new();
@@ -5405,30 +5194,6 @@ async fn test_merge_insert_conflict_retry_cleans_routed_files(
             })
             .collect()
     };
-    if partial {
-        let mut history = HashSet::new();
-        for version in 1..=dataset.version_id() {
-            let snapshot = dataset.checkout_version(version).await.unwrap();
-            assert_eq!(
-                snapshot.scan().try_into_batch().await.unwrap().num_rows(),
-                snapshot.count_rows(None).await.unwrap()
-            );
-            history.extend(
-                snapshot
-                    .fragments()
-                    .iter()
-                    .flat_map(|f| &f.files)
-                    .filter(|file| file.base_id.is_none())
-                    .map(|file| file.path.to_string()),
-            );
-        }
-        assert_eq!(
-            list_files(&fixture._tmp.std_path().join("primary/data"))
-                .into_iter()
-                .collect::<HashSet<_>>(),
-            history
-        );
-    }
     for name in list_files(&fixture.base1_dir.join("data")) {
         assert!(
             referenced.contains(&(Some(1), name.clone())),

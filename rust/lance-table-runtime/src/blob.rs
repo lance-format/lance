@@ -18,9 +18,6 @@ mod types;
 mod write;
 mod write_sources;
 
-/// Inventory of newly allocated managed payloads. Uncommitted fragment writers
-/// can opt into tracking their private data files during staging as well.
-pub use crate::write::StagedWriteInventory as BlobPayloadInventory;
 #[doc(hidden)]
 pub use clone::{copy_blob_columns, copy_blob_columns_with_initial_lock};
 pub(crate) use external::ExternalBaseCandidate;
@@ -56,7 +53,7 @@ pub use types::{
     prepared_to_descriptor_blob_schema, prepared_to_logical_blob_schema,
     sidecar_path_for_data_file, validate_prepared_blob_array,
 };
-pub use write::BlobPreprocessor;
+pub use write::{BlobPayloadInventory, BlobPreprocessor};
 pub use write_sources::BlobWriteSources;
 #[cfg(test)]
 mod test_util;

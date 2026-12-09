@@ -20,7 +20,6 @@ use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
 use lance_index::vector::graph::OrderedFloat;
-use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
@@ -144,15 +143,16 @@ async fn open_fts_segment_with_partitions(
         open_inverted_index_partitions(dataset, column, &segment.uuid, partition_ids, metrics);
     let allowed_rows = async {
         match coverage {
-            Some((coverage, index)) => Ok(Some(coverage.search_mask(index).await?)),
+            Some((coverage, index)) => Ok(Some(coverage.allowed_row_mask(index).await?)),
             None => Ok(None),
         }
     };
     let (inverted, allowed_rows) = futures::try_join!(open, allowed_rows)?;
-    Ok(match allowed_rows {
-        Some(allowed_rows) => Arc::new((*inverted).clone().with_search_mask(allowed_rows)),
+    let result = match allowed_rows {
+        Some(allowed_rows) => Arc::new((*inverted).clone().with_allowed_rows(allowed_rows)),
         None => inverted,
-    })
+    };
+    Ok(result)
 }
 
 /// Open all committed FTS segments for a column.
@@ -183,13 +183,26 @@ pub(super) async fn open_fts_segments_with_partitions(
     metrics: &dyn MetricsCollector,
 ) -> Result<Vec<Arc<InvertedIndex>>> {
     let segment_refs = segments.iter().collect::<Vec<_>>();
-    // Row ids are physical addresses on a table without stable row ids. After an
-    // in-place update, only the segment that currently covers the fragment may
-    // serve postings for that address.
-    let row_domain = if fts_segments_are_address_domain(dataset, segments)? {
-        SegmentRowDomain::RowAddress
-    } else {
-        SegmentRowDomain::RowId
+    // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION` stores row
+    // ids, which can remain live in a sibling segment after a stable-row-id
+    // row moves; a segment built since stores row addresses, which do not
+    // (see `SegmentRowDomain`). Opening is the chokepoint every indexed FTS
+    // path funnels through, so this is where a committed index whose segments
+    // disagree fails loudly rather than answering from two numbering systems
+    // at once.
+    fts_segments_are_address_domain(dataset, segments)?;
+    // Deliberately the segment's own declared domain rather than the `true`
+    // the check just returned: that answer is about whether the *results*
+    // need translating, and it is `true` for every segment once stable row
+    // ids are off. This asks the different question of how to read the
+    // identifiers a segment stores, which is what its `index_version` says.
+    // The two agree wherever it matters -- under stable row ids the check
+    // above has already rejected any disagreement, and without them a row id
+    // and a row address are the same value, so coverage resolves identically
+    // either way.
+    let row_domain = match segments.first() {
+        Some(first) if first.results_are_row_addrs() => SegmentRowDomain::RowAddress,
+        _ => SegmentRowDomain::RowId,
     };
     let coverage = SegmentCoverage::resolve(dataset, &segment_refs, row_domain).await?;
     try_join_all(segments.iter().enumerate().map(|(index, segment)| {
@@ -444,17 +457,8 @@ pub(super) async fn segments_the_prefilter_may_match(
     if indices.len() != segments.len() {
         return indices.to_vec();
     }
-    // The segment allow lists already encode resolved coverage. Load fragment
-    // metadata only when the prefilter needs it for a segment without one.
-    let needs_coverage = address_domain
-        && indices.iter().any(|index| {
-            !matches!(
-                index.allowed_rows().map(Arc::as_ref),
-                Some(RowAddrMask::AllowList(_))
-            )
-        });
-    let coverages = if needs_coverage {
-        let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
+    let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
+    let coverages = if address_domain {
         match crate::index::frag_reuse::resolve_query_segment_coverages(dataset, &segment_refs)
             .await
         {

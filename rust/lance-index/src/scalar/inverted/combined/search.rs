@@ -90,7 +90,7 @@ pub async fn combined_fields_search(
     for column in columns {
         let weight = column.weight;
         for index in &column.indices {
-            let mask_seg = index.restrict_mask(mask.clone()).await?;
+            let mask_seg = index.restrict_mask(mask.clone());
             for partition in &index.partitions {
                 let mask_part = mask_seg.clone();
                 let partition = partition.clone();

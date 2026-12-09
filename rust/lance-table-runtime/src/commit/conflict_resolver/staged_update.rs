@@ -55,35 +55,6 @@ pub(super) fn needs_row_history(
 }
 
 impl TransactionRebase<'_> {
-    /// A row move changes only the deletion mask of each retained source.
-    /// Preserve a concurrent overlay's row versions and any new lineage file.
-    pub(super) fn refresh_row_sources(&mut self, latest: &Table) {
-        if self.transaction.read_version == latest.version_id() {
-            return;
-        }
-        let Operation::Update {
-            update_mode: Some(UpdateMode::RewriteRows),
-            updated_fragments,
-            ..
-        } = &mut self.transaction.operation
-        else {
-            return;
-        };
-        let view = latest.view();
-        for written in updated_fragments {
-            if let (Some((original, _)), Some(current)) = (
-                self.initial_fragments.get(&written.id),
-                view.find_fragment(written.id),
-            ) && original.deletion_file != written.deletion_file
-                && same_row_layout(original, written)
-            {
-                let deletions = written.deletion_file.take();
-                written.clone_from(current);
-                written.deletion_file = deletions;
-            }
-        }
-    }
-
     pub(super) fn writes_key_fields(&self, fields: &[u32], keys: &KeyExistenceFilter) -> bool {
         !fields.is_empty()
             && self.row_history.as_ref().is_none_or(|history| {

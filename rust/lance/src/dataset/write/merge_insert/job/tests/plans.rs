@@ -434,7 +434,6 @@ async fn test_source_stats_retry_crosses_target_byte_threshold() {
         source_mode,
         prepared_source: Some(prepared.clone()),
         attempt_count: Arc::new(AtomicU32::new(0)),
-        attempt_payloads: OnceLock::new(),
     };
     let (merged, stats) = execute_with_retry(
         executor,
@@ -1853,7 +1852,6 @@ async fn test_analyze_plan_removes_written_files(
         ),
     };
 
-    dataset.table_state.object_store.io_stats_incremental();
     let analysis = if structured {
         let report = job.analyze_plan_report_batches(vec![source]).await.unwrap();
         assert_eq!(report.execution.outcome, ExecutionOutcome::Complete);
@@ -1877,20 +1875,6 @@ async fn test_analyze_plan_removes_written_files(
     );
 
     assert_eq!(list_dataset_files(&tempdir), files_before);
-    if matches!(write_node, AnalyzedWriteNode::FullSchema) {
-        let stats = dataset.table_state.object_store.io_stats_incremental();
-        let mut deleted = std::collections::HashSet::new();
-        for request in &stats.requests {
-            if request.method == "delete" && request.path.as_ref().ends_with(".lance") {
-                assert!(
-                    deleted.insert(&request.path),
-                    "deleted twice: {}",
-                    request.path
-                );
-            }
-        }
-        assert!(!deleted.is_empty(), "{stats:?}");
-    }
     let mut dataset = (*dataset).clone();
     dataset.checkout_latest().await.unwrap();
     assert_eq!(dataset.version().version, 1);

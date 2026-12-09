@@ -106,8 +106,6 @@ use uuid::Uuid;
 
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
-mod adaptive;
-mod adaptive_groups;
 mod assign_action;
 mod builder;
 mod exec;
@@ -294,15 +292,19 @@ impl InsertedKeyTracker {
 /// A partial-schema update (the source omits some dataset columns) can be
 /// written two ways, and which one writes fewer bytes depends on the fraction of
 /// each fragment's rows the source matches, which is only known once the join
-/// has run. Auto resolves the choice inside the writer.
+/// has run. So the mode is chosen by the caller rather than guessed here.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum MergeInsertWriteMode {
     /// Let the engine choose.
     ///
-    /// For current-format matched updates that change only part of the schema,
-    /// compare the estimated bytes for moving matched rows and patching columns
-    /// in each fragment. A single transaction can use both strategies. Keep
-    /// blob payloads in place when only their sibling columns change.
+    /// Currently always rewrites whole rows, except on the one path that
+    /// predates this enum: a partial-schema update whose join key carries a
+    /// scalar index patches columns, as it has since before there was a way to
+    /// ask for either.
+    // TODO: choose per fragment inside the write sink, where the matched row
+    // count for that fragment is known. That needs a transaction-format change,
+    // because `UpdateMode` is per-commit and the conflict resolver treats
+    // `RewriteColumns` as proof that no row moved.
     #[default]
     Auto,
     /// Delete the matched rows and write whole rows into new fragments.
@@ -487,7 +489,8 @@ struct MergeInsertParams {
     // Controls whether to use indices for the merge operation. Default is true.
     // Setting to false forces a full table scan even if an index exists.
     use_index: bool,
-    // Physical rewrite policy for matched rows.
+    // How the merged rows are written to disk. Default is `Auto`, which today
+    // always rewrites whole rows.
     write_mode: MergeInsertWriteMode,
     // Controls how to handle duplicate source rows that match the same target row.
     source_dedupe_behavior: SourceDedupeBehavior,
@@ -553,8 +556,7 @@ impl MergeInsertParams {
 
 /// What [`MergeInsertJob::update_fragments`] wrote.
 #[derive(Debug)]
-struct PatchedFragments {
-    pub moved: adaptive::MovedRows,
+pub(super) struct PatchedFragments {
     /// Existing fragments with column patches or updated row-version metadata.
     pub updated_fragments: Vec<Fragment>,
     /// Fragments written for rows that carried no target address.
@@ -571,60 +573,6 @@ struct PatchedFragments {
     /// got. Empty when the dataset does not use stable row ids, since nothing
     /// reads the metadata then.
     pub matched_offsets: UpdatedFragmentOffsets,
-}
-
-impl PatchedFragments {
-    fn into_operation(
-        self,
-        params: &MergeInsertParams,
-        inserted_rows_filter: Option<KeyExistenceFilter>,
-    ) -> (
-        crate::dataset::transaction::Operation,
-        Option<RowAddrTreeMap>,
-    ) {
-        use crate::dataset::transaction::{Operation, UpdateMode};
-        let Self {
-            mut moved,
-            mut updated_fragments,
-            mut new_fragments,
-            fields_modified,
-            matched_offsets,
-        } = self;
-        let has_moves = !moved.addresses.is_empty();
-        let mode = if has_moves {
-            UpdateMode::RewriteRows
-        } else {
-            UpdateMode::RewriteColumns
-        };
-        updated_fragments.append(&mut moved.updated);
-        new_fragments.append(&mut moved.new_fragments);
-        let updated_fragment_offsets =
-            (!matches!(mode, UpdateMode::RewriteRows)).then_some(matched_offsets);
-        let operation = Operation::Update {
-            removed_fragment_ids: moved.removed,
-            new_fragments,
-            updated_fragments,
-            fields_modified: if has_moves {
-                Vec::new()
-            } else {
-                fields_modified
-            },
-            fields_for_preserving_frag_bitmap: if has_moves {
-                moved.fields_modified
-            } else {
-                Vec::new()
-            },
-            update_mode: Some(mode),
-            updated_fragment_offsets,
-            inserted_rows_filter,
-            compacted_sstables: params.compacted_sstables.clone(),
-            mem_wal_dir_id: params.mem_wal_dir_id.clone(),
-        };
-        (
-            operation,
-            has_moves.then(|| RowAddrTreeMap::from(moved.addresses)),
-        )
-    }
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
@@ -1174,13 +1122,13 @@ fn uncommitted_transaction(plan: &dyn ExecutionPlan) -> Option<Transaction> {
 }
 
 /// The managed blob payloads a merge insert write node created.
+///
+/// Only the full-schema node can create any. The in-place node refuses a source
+/// that carries a blob column and never inserts rows, and the delete-only node
+/// writes no data.
 fn created_blob_payloads(plan: &dyn ExecutionPlan) -> Option<&BlobPayloadInventory> {
     plan.downcast_ref::<exec::FullSchemaMergeInsertExec>()
-        .map(|node| node.created_blob_payloads())
-        .or_else(|| {
-            plan.downcast_ref::<exec::InPlaceMergeInsertExec>()
-                .map(|node| node.created_blob_payloads())
-        })
+        .map(|full_exec| full_exec.created_blob_payloads())
 }
 
 /// Diagnostics from an uncommitted merge execution.

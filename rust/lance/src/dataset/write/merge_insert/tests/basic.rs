@@ -1423,11 +1423,8 @@ async fn test_repro_3515_partial_schema_fully_indexed(
         .try_build()
         .unwrap();
     let job_disk_manager = job.spill_session_context.runtime_env().disk_manager.clone();
-    let fragment_update_context = fragment_update_session_context(
-        &job.spill_session_context,
-        &job.spill_execution_options,
-        job.spill_session_context.copied_config().batch_size(),
-    );
+    let fragment_update_context =
+        fragment_update_session_context(&job.spill_session_context, &job.spill_execution_options);
     assert!(
         Arc::ptr_eq(
             &job_disk_manager,

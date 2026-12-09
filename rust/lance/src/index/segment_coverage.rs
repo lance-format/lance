@@ -14,7 +14,6 @@ use futures::{StreamExt, TryStreamExt};
 use lance_core::deepsize::Context;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
-use lance_index::prefilter::{FragmentRowCounts, SegmentSearchMask};
 use lance_index::scalar::SearchResult;
 use lance_select::{NullableRowAddrSet, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::IndexMetadata;
@@ -24,26 +23,6 @@ use tokio::sync::OnceCell;
 use crate::Dataset;
 use crate::index::frag_reuse::resolve_query_segment_coverages;
 use crate::index::prefilter::DatasetPreFilter;
-
-#[async_trait::async_trait]
-impl FragmentRowCounts for Dataset {
-    async fn physical_row_count(&self, fragment: u32) -> Result<usize> {
-        let metadata = self.find_fragment(u64::from(fragment)).ok_or_else(|| {
-            Error::internal(format!(
-                "index coverage refers to unknown fragment {fragment}"
-            ))
-        })?;
-        // Match FileFragment::physical_rows: early writers could persist an incorrect count.
-        if self.manifest.writer_version.is_some()
-            && let Some(count) = metadata.physical_rows
-        {
-            return Ok(count);
-        }
-        crate::dataset::fragment::FileFragment::new(Arc::new(self.clone()), metadata.clone())
-            .physical_rows()
-            .await
-    }
-}
 
 /// The row domain produced by an index segment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,7 +57,7 @@ enum Restriction {
     /// Stable row ids: the live rows currently stored in the segment's fragments.
     LiveRowIds(Arc<Dataset>),
     /// Row addresses: the segment's fragments.
-    Fragments(Arc<Dataset>),
+    Fragments,
 }
 
 /// The rows one segment may report.
@@ -118,8 +97,9 @@ impl SegmentCoverage {
     /// Resolve each segment's current coverage when its hits need limiting.
     ///
     /// `None` for a single segment, whose coverage is the union the scan already applies, and
-    /// for row-id hits on a table without stable row ids. Callers use
-    /// [`SegmentRowDomain::RowAddress`] for such tables to restrict hits by fragment.
+    /// for row-id hits on a table without stable row ids. Those ids are addresses:
+    /// `LogicalScalarIndex` resolves them as [`SegmentRowDomain::RowAddress`], while FTS
+    /// still leaves them unrestricted (#6283).
     pub(crate) async fn resolve(
         dataset: &Dataset,
         segments: &[&IndexMetadata],
@@ -129,7 +109,7 @@ impl SegmentCoverage {
             return Ok(None);
         }
         let restriction = match row_domain {
-            SegmentRowDomain::RowAddress => Restriction::Fragments(Arc::new(dataset.clone())),
+            SegmentRowDomain::RowAddress => Restriction::Fragments,
             SegmentRowDomain::RowId if dataset.manifest.uses_stable_row_ids() => {
                 Restriction::LiveRowIds(Arc::new(dataset.clone()))
             }
@@ -143,8 +123,7 @@ impl SegmentCoverage {
         }))
     }
 
-    /// The resolved fragment ownership for a segment, in input order.
-    pub(crate) fn coverage(&self, index: usize) -> Result<&RoaringBitmap> {
+    fn coverage(&self, index: usize) -> Result<&RoaringBitmap> {
         self.fragments.get(index).ok_or_else(|| {
             Error::internal(format!(
                 "segment coverage index {index} is out of bounds for {} segments",
@@ -178,7 +157,7 @@ impl SegmentCoverage {
     /// has already produced, so they can test one row at a time against
     /// [`AllowedRows`]. FTS instead hands the restriction to the segment's own
     /// search to apply while it scores (see
-    /// [`InvertedIndex::with_search_mask`](lance_index::scalar::inverted::InvertedIndex::with_search_mask)),
+    /// [`InvertedIndex::with_allowed_rows`](lance_index::scalar::inverted::InvertedIndex::with_allowed_rows)),
     /// which needs it up front as a mask.
     ///
     /// For row-address hits that mask allows the segment's covered fragments
@@ -186,22 +165,23 @@ impl SegmentCoverage {
     /// Each fragment is one entry carrying no per-row bitmap, so a coverage
     /// spanning the whole table costs one small entry per fragment rather than
     /// one per row.
-    pub(crate) async fn search_mask(&self, index: usize) -> Result<SegmentSearchMask> {
+    pub(crate) async fn allowed_row_mask(&self, index: usize) -> Result<Arc<RowAddrMask>> {
         match &self.restriction {
-            Restriction::LiveRowIds(_) => {
-                Ok(SegmentSearchMask::from_rows(self.live_rows(index).await?))
+            Restriction::LiveRowIds(_) => self.live_rows(index).await,
+            Restriction::Fragments => {
+                let mut allowed = RowAddrTreeMap::new();
+                for fragment in self.coverage(index)? {
+                    allowed.insert_fragment(fragment);
+                }
+                Ok(Arc::new(RowAddrMask::from_allowed(allowed)))
             }
-            Restriction::Fragments(dataset) => Ok(SegmentSearchMask::from_fragments(
-                self.coverage(index)?,
-                dataset.clone(),
-            )),
         }
     }
 
     async fn allowed_rows(&self, index: usize) -> Result<AllowedRows<'_>> {
         Ok(match &self.restriction {
             Restriction::LiveRowIds(_) => AllowedRows::LiveRowIds(self.live_rows(index).await?),
-            Restriction::Fragments(_) => AllowedRows::Fragments(self.coverage(index)?),
+            Restriction::Fragments => AllowedRows::Fragments(self.coverage(index)?),
         })
     }
 
@@ -311,15 +291,6 @@ mod tests {
         .unwrap()
     }
 
-    #[tokio::test]
-    async fn segment_row_count_reads_file_when_writer_version_is_unknown() {
-        let mut dataset = dataset(false).await;
-        let manifest = Arc::make_mut(&mut dataset.manifest);
-        manifest.writer_version = None;
-        Arc::make_mut(&mut manifest.fragments)[0].physical_rows = Some(17);
-        assert_eq!(dataset.physical_row_count(0).await.unwrap(), 1);
-    }
-
     async fn two_fragment_dataset() -> Dataset {
         let batch = record_batch!(("value", Int32, [1, 2])).unwrap();
         let reader = RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema());
@@ -353,8 +324,7 @@ mod tests {
                 .expect("two segments need masking");
 
         for (index, covered, uncovered) in [(0usize, 0u32, 1u32), (1, 1, 0)] {
-            let ownership = coverage.search_mask(index).await.unwrap();
-            let mask = ownership.allowed_rows();
+            let mask = coverage.allowed_row_mask(index).await.unwrap();
             let per_row = coverage.allowed_rows(index).await.unwrap();
             for offset in [0u32, 7, u32::MAX] {
                 let inside = u64::from(RowAddress::new_from_parts(covered, offset));

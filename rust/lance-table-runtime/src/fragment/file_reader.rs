@@ -63,17 +63,6 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         batch_size: u32,
         projection: Arc<lance_core::datatypes::Schema>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
-    /// Read full rows with an allowance for decoded values. A reader without
-    /// a size bound can always return its next row alone.
-    fn read_all_tasks_bounded(
-        &self,
-        _batch_size: u32,
-        projection: Arc<Schema>,
-        _decoded_byte_limit: u64,
-    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
-        self.read_all_tasks(1, projection)
-    }
-
     /// Take specific rows from the file, returning as a stream of tasks
     fn take_all_tasks(
         &self,
@@ -82,16 +71,6 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         projection: Arc<lance_core::datatypes::Schema>,
         take_priority: Option<u32>,
     ) -> BoxFuture<'_, Result<ReadBatchTaskStream>>;
-
-    /// Take sorted overlay ordinals, sizing each decoded task before allocating values.
-    fn take_bounded(
-        &self,
-        indices: &[u32],
-        projection: Arc<Schema>,
-        _decoded_byte_limit: u64,
-    ) -> BoxFuture<'_, Result<ReadBatchTaskStream>> {
-        self.take_all_tasks(indices, 1, projection, None)
-    }
 
     /// Estimates what reading `ranges` (sorted and disjoint) of `projection`
     /// loads. Readers that cannot read ranges (v1) report nothing.

@@ -740,7 +740,7 @@ impl FullSchemaMergeInsertExec {
                         None,
                         false,
                         false,
-                        Some(created_blob_payloads.including_new_data_files()),
+                        Some(created_blob_payloads.clone()),
                         None,
                     )
                     .await?;
@@ -789,7 +789,7 @@ impl FullSchemaMergeInsertExec {
     /// Place only lineage carried by updated rows. With spilling disabled,
     /// fragments may also contain inserts and the final inline sequence is
     /// intentionally partial; commit fills those missing ids and versions.
-    pub(in crate::dataset::write::merge_insert) async fn place_updated_lineage(
+    async fn place_updated_lineage(
         dataset: &Dataset,
         fragments: &mut [Fragment],
         row_ids: &RowIdSequence,

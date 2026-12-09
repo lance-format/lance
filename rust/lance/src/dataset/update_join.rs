@@ -48,9 +48,11 @@ use roaring::RoaringBitmap;
 
 use super::fragment::{FileFragment, FragmentUpdateColumnsResult};
 use super::hash_joiner::HashJoiner;
-use super::utils::{SchemaAdapter, unique_column_name};
+use super::utils::SchemaAdapter;
 use super::{UpdateJoinOptions, UpdateJoinStrategy, WriteParams, blob};
-use late_materialize::{enumerate_stream, materialize_payloads, project_stream};
+use late_materialize::{
+    enumerate_stream, materialize_payloads, project_stream, unique_column_name,
+};
 use skip_null::{interleave_skipping_nulls, null_mask};
 
 /// Row count used by scans, DataFusion operators, and the physical updater.
@@ -1275,7 +1277,7 @@ fn deduplicate_sorted_stream(
     Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
 }
 
-pub(super) struct SortedPatchCursor {
+struct SortedPatchCursor {
     input: SendableRecordBatchStream,
     payload_schema: SchemaRef,
     fragment_id: u32,
@@ -1289,7 +1291,7 @@ pub(super) struct SortedPatchCursor {
 }
 
 impl SortedPatchCursor {
-    pub(super) async fn try_new(
+    async fn try_new(
         input: SendableRecordBatchStream,
         fragment_id: u32,
         skip_null: bool,
@@ -1378,7 +1380,7 @@ impl SortedPatchCursor {
         }
     }
 
-    pub(super) async fn merge_batch(
+    async fn merge_batch(
         &mut self,
         original: &RecordBatch,
         matched_offsets: &mut RoaringBitmap,
@@ -1496,7 +1498,7 @@ impl SortedPatchCursor {
         Ok((merged, matched_rows, updated_rows_each_column))
     }
 
-    pub(super) fn ensure_exhausted(&self) -> Result<()> {
+    fn ensure_exhausted(&self) -> Result<()> {
         if let Some(batch) = self.current_batch.as_ref() {
             let addresses = batch
                 .column(0)

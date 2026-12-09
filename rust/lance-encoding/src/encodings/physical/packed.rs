@@ -666,48 +666,6 @@ impl FieldAccumulator {
 }
 
 impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
-    fn decompressed_size(&self, data: &[u8], offsets: &[u8], bits_per_offset: u8) -> Option<u64> {
-        let width = match bits_per_offset {
-            32 => 4,
-            64 => 8,
-            _ => return None,
-        };
-        if !offsets.len().is_multiple_of(width) {
-            return None;
-        }
-        let offsets = u64::try_from(offsets.len() / width).ok()?;
-        let rows = offsets.checked_sub(1)?;
-        if rows == 0 {
-            return Some(0);
-        }
-        let packed = u64::try_from(data.len()).ok()?;
-        self.fields.iter().try_fold(0u64, |sum, field| {
-            let bytes = match &field.kind {
-                VariablePackedStructFieldKind::Fixed {
-                    bits_per_value,
-                    decompressor,
-                } if bits_per_value.is_multiple_of(8) => {
-                    // The accumulator inserts a placeholder even for an empty packed row.
-                    let stored = rows.checked_mul(bits_per_value / 8)?;
-                    stored.checked_add(decompressor.decoded_size_bytes(rows)?)?
-                }
-                VariablePackedStructFieldKind::Variable {
-                    bits_per_length,
-                    decompressor,
-                } if matches!(bits_per_length, 32 | 64) => {
-                    // Each variable accumulator reserves the entire packed input.
-                    // Bound its output before individual child frames are available.
-                    let values = decompressor.decoded_size_upper_bound(packed)?;
-                    packed
-                        .checked_add(values)?
-                        .checked_add(offsets.checked_mul(bits_per_length / 8)?)?
-                }
-                _ => return None,
-            };
-            sum.checked_add(bytes)
-        })
-    }
-
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock> {
         let num_values = data.num_values;
         let offsets_u64 = match data.bits_per_offset {
@@ -2118,16 +2076,6 @@ mod tests {
             },
         ]);
 
-        // FullZip passes offsets sliced from the page. A zero-length (null)
-        // packed row still needs a fixed child placeholder and a string offset.
-        let offsets = [12u32, 12, 20].map(u32::to_le_bytes).concat();
-        let size = decompressor
-            .decompressed_size(&[0; 8], &offsets, 32)
-            .unwrap();
-        assert!(size >= 2 * 4 + 3 * 4 + 8 * 8);
-        assert_eq!(decompressor.decompressed_size(&[], &offsets[..1], 32), None);
-        assert_eq!(decompressor.decompressed_size(&[], &offsets, 16), None);
-        assert_eq!(decompressor.decompressed_size(&[], &[0; 8], 64), Some(0));
         let est = decompressor.estimated_size_bytes();
         let min_expected = std::mem::size_of::<PackedStructVariablePerValueDecompressor>()
             + 2 * std::mem::size_of::<VariablePackedStructFieldDecoder>()

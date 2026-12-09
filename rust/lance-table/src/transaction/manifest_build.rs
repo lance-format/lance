@@ -1165,16 +1165,6 @@ impl Transaction {
                         }
                         if let Some(&updated) = updated_by_id.get(&f.id) {
                             let mut updated = updated.clone();
-                            // A concurrent overlay can stamp an unmatched row after this
-                            // update was staged. Restamp matched offsets on the latest
-                            // sequence, including the current snapshot's spilled sequence.
-                            if updated_fragment_offsets
-                                .as_ref()
-                                .is_some_and(|map| map.0.contains_key(&f.id))
-                            {
-                                updated.last_updated_at_version_meta =
-                                    f.last_updated_at_version_meta.clone();
-                            }
                             // Carry forward the fragment's current overlays (which
                             // may include ones added by a concurrent commit). An
                             // in-place column rewrite then tombstones the overlaid
@@ -1233,22 +1223,23 @@ impl Transaction {
                         // rewritten. validate_operation enforces this invariant before
                         // build_manifest is called; this guard catches any path that
                         // bypasses validation.
-                        let Some(staged) = updated_by_id.get(&fragment.id) else {
+                        if !updated_by_id.contains_key(&fragment.id) {
                             continue;
-                        };
+                        }
                         if bitmap.is_empty() {
                             continue;
                         }
-                        // Stable-ID migration leaves existing rows at implicit version 1.
-                        // Preserve that baseline when a writer stamped the matched rows.
-                        let base_version = if fragment.last_updated_at_version_meta.is_some() {
-                            prev_version
-                        } else if staged.last_updated_at_version_meta.is_some() {
-                            1
-                        } else {
+                        // Skip fragments with no existing version metadata: the helper
+                        // would fill unmatched rows with prev_version, fabricating a
+                        // last_updated stamp for rows that never had one.
+                        if fragment.last_updated_at_version_meta.is_none() {
                             continue;
-                        };
-                        let max_allowed = fragment.physical_rows.unwrap_or(1 << 24);
+                        }
+                        let max_allowed = existing_fragments
+                            .iter()
+                            .find(|f| f.id == fragment.id)
+                            .and_then(|f| f.physical_rows)
+                            .unwrap_or(1 << 24);
                         if bitmap.len() as usize > max_allowed {
                             return Err(Error::invalid_input(format!(
                                 "updatedFragmentOffsets cardinality {} exceeds fragment {} limit {}",
@@ -1265,11 +1256,12 @@ impl Transaction {
                                 max_off, fragment.id, max_allowed
                             )));
                         }
-                        crate::rowids::version::refresh_row_latest_update_meta_for_bitmap(
+                        let offsets: Vec<usize> = bitmap.iter().map(|o| o as usize).collect();
+                        crate::rowids::version::refresh_row_latest_update_meta_for_partial_frag_rewrite_cols(
                             fragment,
-                            bitmap,
+                            &offsets,
                             new_version,
-                            base_version,
+                            prev_version,
                             config.spilled_row_lineage(),
                         )?;
                     }

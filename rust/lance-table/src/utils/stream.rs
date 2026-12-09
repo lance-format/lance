@@ -54,9 +54,7 @@ impl std::error::Error for SharedReadError {
     }
 }
 
-/// A read task that can be consumed in order without rerunning its decoder.
-#[doc(hidden)]
-pub struct PendingReadBatch {
+struct PendingReadBatch {
     task: Option<ReadBatchFut>,
     shared_task: Option<SharedReadBatchFut>,
     offset: u32,
@@ -64,8 +62,7 @@ pub struct PendingReadBatch {
 }
 
 impl PendingReadBatch {
-    /// Start consuming a decoder task at its first row.
-    pub fn new(task: ReadBatchTask) -> Self {
+    fn new(task: ReadBatchTask) -> Self {
         Self {
             task: Some(task.task),
             shared_task: None,
@@ -74,20 +71,8 @@ impl PendingReadBatch {
         }
     }
 
-    /// Number of rows available to subsequent slices.
-    pub fn remaining(&self) -> u32 {
-        self.num_rows
-    }
-
-    /// Consume a prefix. Slices from the same task share the decoded batch.
-    pub fn take(&mut self, num_rows: u32) -> ReadBatchFut {
-        if num_rows > self.num_rows {
-            return futures::future::ready(Err(Error::internal(format!(
-                "requested {num_rows} rows from a pending read with {} remaining",
-                self.num_rows
-            ))))
-            .boxed();
-        }
+    fn take(&mut self, num_rows: u32) -> ReadBatchFut {
+        debug_assert!(num_rows <= self.num_rows);
 
         if self.offset == 0 && num_rows == self.num_rows && self.shared_task.is_none() {
             self.num_rows = 0;

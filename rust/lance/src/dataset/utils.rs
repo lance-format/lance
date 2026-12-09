@@ -11,20 +11,6 @@ use lance_arrow::json::{convert_lance_json_to_arrow, has_json_fields, lance_json
 pub use lance_table_runtime::rowids::{CapturedRowIds, make_rowid_capture_stream};
 pub use lance_table_runtime::write::SchemaAdapter;
 
-pub(super) fn unique_column_name(schema: &ArrowSchema, base: &str) -> String {
-    let contains = |name: &str| schema.column_with_name(name).is_some();
-    if !contains(base) {
-        return base.to_string();
-    }
-    for suffix in 1..=schema.fields().len() {
-        let candidate = format!("{base}_{suffix}");
-        if !contains(&candidate) {
-            return candidate;
-        }
-    }
-    unreachable!("a schema with N fields cannot contain more than N distinct candidate names")
-}
-
 fn requires_logical_conversion(schema: &ArrowSchemaRef) -> bool {
     schema.fields().iter().any(|field| has_json_fields(field))
 }
@@ -66,20 +52,4 @@ pub fn to_logical_stream(stream: DataFusionRecordBatchStream) -> DataFusionRecor
         converted_schema,
         converted_stream,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use arrow_schema::{DataType, Field};
-
-    #[test]
-    fn test_unique_column_name_avoids_existing_fields() {
-        let schema = ArrowSchema::new(vec![
-            Field::new("internal", DataType::Int32, false),
-            Field::new("internal_1", DataType::Int32, false),
-        ]);
-        assert_eq!(unique_column_name(&schema, "internal"), "internal_2");
-        assert_eq!(unique_column_name(&schema, "unused"), "unused");
-    }
 }

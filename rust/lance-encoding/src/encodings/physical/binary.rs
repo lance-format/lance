@@ -1501,8 +1501,13 @@ impl VariablePerValueDecompressor for VariableDecoder {
         }
     }
 
-    fn decoded_size_upper_bound(&self, encoded_bytes: u64) -> Option<u64> {
-        Some(encoded_bytes)
+    fn decompressed_size(
+        &self,
+        data: &[u8],
+        _offsets_bytes: &[u8],
+        _bits_per_offset: u8,
+    ) -> Option<u64> {
+        u64::try_from(data.len()).ok()
     }
 }
 

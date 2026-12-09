@@ -207,18 +207,6 @@ impl StructuralMapDecoder {
 }
 
 impl StructuralFieldDecoder for StructuralMapDecoder {
-    fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
-        Ok(self.decoded_repeated_bytes(num_rows)?.bytes)
-    }
-
-    fn decoded_repeated_bytes(
-        &self,
-        num_rows: u64,
-    ) -> Result<crate::decoder::RepeatedSizeEstimate> {
-        // Each map is a list of entries with 32-bit offsets.
-        super::list::repeated_offset_bytes(self.child.as_ref(), num_rows, 4)
-    }
-
     fn accept_page(&mut self, child: crate::decoder::LoadedPageShard) -> Result<()> {
         self.child.accept_page(child)
     }

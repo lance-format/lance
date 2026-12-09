@@ -76,7 +76,7 @@ impl<'a> TransactionRebase<'a> {
                 let is_composite =
                     matches!(transaction.operation, Operation::CompositeOperation(_));
                 let read_fragments = is_create_index.then(|| ReadFragments {
-                    manifest: dataset.manifest.clone(),
+                    fragments: dataset.fragments().clone(),
                     moved_files: None,
                 });
                 let read_schema =
@@ -161,10 +161,6 @@ impl<'a> TransactionRebase<'a> {
                 let initial_fragments =
                     initial_fragments_for_rebase(dataset, &transaction, &modified_fragment_ids)
                         .await?;
-                let read_fragments = is_column_patch(&transaction.operation).then(|| ReadFragments {
-                    manifest: dataset.manifest.clone(),
-                    moved_files: None,
-                });
                 let mut rebase = Self {
                     transaction,
                     row_history,
@@ -177,7 +173,7 @@ impl<'a> TransactionRebase<'a> {
                     untagged_reuse: None,
                     current_live: None,
                     current_schema: None,
-                    read_fragments,
+                    read_fragments: None,
                     read_schema: None,
                     reuse: Default::default(),
                     staged_replay: false,
@@ -325,27 +321,21 @@ impl<'a> TransactionRebase<'a> {
         self
     }
 
-    /// Use the transaction's read snapshot for index builds, column patches,
-    /// and an action set's footprints. The submitting handle may already be newer,
+    /// Use the transaction's read snapshot for every CreateIndex check, and for
+    /// an action set's footprints. The submitting handle may already be newer,
     /// hiding rewritten columns or removed fields when compared with the latest
     /// version.
     pub(crate) fn with_read_version_dataset(mut self, dataset: &Table) -> Self {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
                 self.read_fragments = Some(ReadFragments {
-                    manifest: dataset.manifest.clone(),
+                    fragments: dataset.fragments().clone(),
                     moved_files: None,
                 });
                 self.read_schema = Some(dataset.schema().clone());
             }
             Operation::CompositeOperation(_) => {
                 self.read_schema = Some(dataset.schema().clone());
-            }
-            ref operation if is_column_patch(operation) => {
-                self.read_fragments = Some(ReadFragments {
-                    manifest: dataset.manifest.clone(),
-                    moved_files: None,
-                });
             }
             _ => {}
         }
@@ -360,34 +350,6 @@ impl<'a> TransactionRebase<'a> {
         if !matches!(self.transaction.operation, Operation::CreateIndex { .. }) {
             return Ok(());
         }
-        self.load_index_lineage(dataset).await
-    }
-
-    pub(in crate::commit) async fn load_patch_lineage(
-        &mut self,
-        dataset: &Table,
-        transactions: &[(u64, Arc<Transaction>)],
-    ) -> Result<()> {
-        if dataset.manifest.uses_stable_row_ids() || !is_column_patch(&self.transaction.operation) {
-            return Ok(());
-        }
-        for (_, other) in transactions {
-            if let Operation::CreateIndex { new_indices, .. } = &other.operation
-                && new_indices.iter().any(|index| {
-                    ranks_text_postings(index)
-                        && index
-                            .fragment_bitmap
-                            .as_ref()
-                            .is_some_and(|ids| !ids.is_subset(&dataset.state.fragment_bitmap))
-                })
-            {
-                return self.load_index_lineage(dataset).await;
-            }
-        }
-        Ok(())
-    }
-
-    async fn load_index_lineage(&mut self, dataset: &Table) -> Result<()> {
         let indices = load_all_indices(dataset, None).await?;
         let Some(entry) = indices
             .iter()
@@ -412,10 +374,12 @@ impl<'a> TransactionRebase<'a> {
         dataset: &Table,
         indices: &[IndexMetadata],
     ) -> Result<()> {
-        if let Operation::CreateIndex { new_indices, .. } = &self.transaction.operation
-            && new_indices.iter().any(|index| {
-                index.name == FRAG_REUSE_INDEX_NAME || index.name == MEM_WAL_INDEX_NAME
-            })
+        let Operation::CreateIndex { new_indices, .. } = &self.transaction.operation else {
+            return Ok(());
+        };
+        if new_indices
+            .iter()
+            .any(|index| index.name == FRAG_REUSE_INDEX_NAME || index.name == MEM_WAL_INDEX_NAME)
         {
             return Ok(());
         }

@@ -465,7 +465,6 @@ impl FragmentReader {
         merged: ReadBatchTaskStream,
         params: &ReadBatchParams,
         total_num_rows: u32,
-        overlay_byte_limit: Option<u64>,
     ) -> Result<ReadBatchTaskStream> {
         let Some(overlay) = &self.overlay else {
             return Ok(merged);
@@ -485,11 +484,6 @@ impl FragmentReader {
             return Ok(merged);
         }
         let plans = Arc::new(plans);
-        if let Some(limit) = overlay_byte_limit {
-            return Ok(crate::overlay::merge_bounded_overlays(
-                merged, plans, selection, limit,
-            ));
-        }
 
         // Batches arrive in physical read order, so a running total of the rows seen
         // so far identifies its selection slice. Materialize only the batch's
@@ -520,7 +514,6 @@ impl FragmentReader {
         &'a self,
         params: ReadBatchParams,
         batch_size: u32,
-        overlay_byte_limit: Option<u64>,
         read_fn: F,
     ) -> Result<ReadBatchFutStream>
     where
@@ -605,9 +598,7 @@ impl FragmentReader {
             lance_table::utils::stream::merge_streams(read_streams)
         };
 
-        let merged = self
-            .merge_overlays(merged, &params, total_num_rows, overlay_byte_limit)
-            .await?;
+        let merged = self.merge_overlays(merged, &params, total_num_rows).await?;
 
         // Add the row id column (if needed) and delete rows (if a deletion
         // vector is present).
@@ -675,7 +666,6 @@ impl FragmentReader {
         self.new_read_impl(
             ReadBatchParams::Range(range.start as usize..range.end as usize),
             batch_size,
-            None,
             move |reader| {
                 reader.read_range_tasks(
                     range.start as u64..range.end as u64,
@@ -728,61 +718,10 @@ impl FragmentReader {
     ///
     /// This is async for the same reason as [`Self::read_range`].
     pub async fn read_all(&self, batch_size: u32) -> Result<ReadBatchFutStream> {
-        self.new_read_impl(
-            ReadBatchParams::RangeFull,
-            batch_size,
-            None,
-            move |reader| reader.read_all_tasks(batch_size, reader.projection().clone()),
-        )
+        self.new_read_impl(ReadBatchParams::RangeFull, batch_size, move |reader| {
+            reader.read_all_tasks(batch_size, reader.projection().clone())
+        })
         .await
-    }
-
-    pub(super) async fn read_all_bounded(
-        &self,
-        batch_size: u32,
-        limit: u64,
-    ) -> Result<ReadBatchFutStream> {
-        let (per_file, overlay_limit) = self.split_decoded_limit(limit);
-        self.new_read_impl(
-            ReadBatchParams::RangeFull,
-            batch_size,
-            overlay_limit,
-            move |reader| {
-                reader.read_all_tasks_bounded(batch_size, reader.projection().clone(), per_file)
-            },
-        )
-        .await
-    }
-
-    /// Take a nonempty, sorted sequence of distinct physical offsets in byte-bounded batches.
-    /// An indivisible oversized row is returned alone.
-    #[doc(hidden)]
-    pub async fn take_bounded(&self, indices: &[u32], limit: u64) -> Result<ReadBatchFutStream> {
-        if indices.windows(2).any(|pair| pair[0] >= pair[1]) {
-            return Err(Error::invalid_input(
-                "a bounded fragment take requires sorted, distinct physical row offsets",
-            ));
-        }
-        let (per_file, overlay_limit) = self.split_decoded_limit(limit);
-        self.new_read_impl(
-            ReadBatchParams::Indices(UInt32Array::from(indices.to_vec())),
-            indices.len() as u32,
-            overlay_limit,
-            move |reader| reader.take_bounded(indices, reader.projection().clone(), per_file),
-        )
-        .await
-    }
-
-    fn split_decoded_limit(&self, limit: u64) -> (u64, Option<u64>) {
-        // Reserve part of the window for overlay values interleaved with these files.
-        let overlay_limit = self.overlay.as_ref().map(|_| limit / 2);
-        let files = self
-            .readers
-            .iter()
-            .filter(|reader| !reader.projection().fields.is_empty())
-            .count();
-        let per_file = (limit - overlay_limit.unwrap_or(0)) / files.max(1) as u64;
-        (per_file, overlay_limit)
     }
 
     // This method is a clone of new_read_impl but returns tasks instead of batches
@@ -858,7 +797,7 @@ impl FragmentReader {
         };
 
         let merged_stream = self
-            .merge_overlays(merged_stream, &params, total_num_rows, None)
+            .merge_overlays(merged_stream, &params, total_num_rows)
             .await?;
 
         // Add the row id column (if needed) and delete rows (if a deletion
@@ -924,7 +863,6 @@ impl FragmentReader {
         self.new_read_impl(
             ReadBatchParams::Indices(indices_arr),
             batch_size,
-            None,
             move |reader| {
                 reader.take_all_tasks(
                     indices,

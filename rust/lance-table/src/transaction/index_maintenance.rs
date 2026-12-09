@@ -35,7 +35,7 @@ enum Withdrawal<'a> {
     AllRetired,
     /// An in-place rewrite of the listed fields per live fragment; applies to
     /// the segments indexing one of those fields.
-    Columns(&'a [(u64, Vec<u32>)], Option<&'a Schema>),
+    Columns(&'a [(u64, Vec<u32>)]),
     /// A compaction whose source fragments the listed segments cannot
     /// translate through the deferred history.
     UndeferrableSegments {
@@ -48,7 +48,7 @@ impl Withdrawal<'_> {
     fn reason(&self) -> &'static str {
         match self {
             Self::AllRetired => "transaction cleanup left retired provenance unverified",
-            Self::Columns(..) => "an in-place rewrite of an indexed column",
+            Self::Columns(_) => "an in-place rewrite of an indexed column",
             Self::UndeferrableSegments { .. } => {
                 "its type cannot translate stored addresses through the deferred history \
                  of this compaction"
@@ -177,9 +177,10 @@ impl Transaction {
     /// new index over a committed rewrite (on the index being created).
     ///
     /// `rewrites` comes from [`Self::rewritten_physical_columns`]. With a
-    /// walkable tagged history (`lineage`), coverage is withdrawn along the
-    /// lineage for every dependent index, including an index on a parent
-    /// list of the rewritten leaf or a child of a rewritten packed struct
+    /// walkable tagged history (`lineage`), every rewritten field id is
+    /// expanded to its descendants through `schema` (a packed struct is one
+    /// physical column while an index on `s.x` records the child's id) and
+    /// the coverage is withdrawn along the lineage
     /// ([`Self::withdraw_rewritten_coverage`]). Without a tagged history the
     /// rewritten fragments are pruned from every index that depends on a
     /// rewritten field: the field itself, a field nested under it, or a field
@@ -197,12 +198,8 @@ impl Transaction {
         }
         match lineage {
             Some(lineage) => {
-                Self::withdraw_coverage(
-                    indices,
-                    Some(lineage),
-                    live,
-                    Withdrawal::Columns(&rewrites, Some(schema)),
-                );
+                let rewrites = Self::expand_rewritten_fields(schema, rewrites);
+                Self::withdraw_rewritten_coverage(indices, Some(lineage), live, &rewrites);
             }
             None => {
                 for (fragment, fields) in rewrites {
@@ -234,6 +231,19 @@ impl Transaction {
         })
     }
 
+    /// Expand every rewritten field id in `rewrites` to the field and all
+    /// its descendants through `schema`, the form
+    /// `withdraw_rewritten_coverage` compares against index fields.
+    fn expand_rewritten_fields(
+        schema: &Schema,
+        rewrites: Vec<(u64, Vec<u32>)>,
+    ) -> Vec<(u64, Vec<u32>)> {
+        rewrites
+            .into_iter()
+            .map(|(fragment, fields)| (fragment, Self::with_descendants(schema, fields)))
+            .collect()
+    }
+
     /// `fields` plus every field nested under them, deduplicated.
     pub fn with_descendants(schema: &Schema, fields: Vec<u32>) -> Vec<u32> {
         let mut expanded = Vec::with_capacity(fields.len());
@@ -258,9 +268,9 @@ impl Transaction {
         expanded
     }
 
-    /// `rewrites` lists each rewritten live fragment with the affected index
-    /// field IDs. Use [`Self::withdraw_in_place_rewrites`] to resolve physical
-    /// column IDs against the table schema. For every
+    /// `rewrites` lists each rewritten live fragment with the fields
+    /// rewritten in it (expanded to their descendants, see
+    /// [`Self::withdraw_in_place_rewrites`]). For every
     /// non-system segment that indexes one of those fields (keyed or
     /// carried), with bitmap `B`:
     /// - a rewritten fragment named in `B` is removed, as on an untagged
@@ -305,7 +315,7 @@ impl Transaction {
         live: &RoaringBitmap,
         rewrites: &[(u64, Vec<u32>)],
     ) {
-        Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites, None));
+        Self::withdraw_coverage(indices, lineage, live, Withdrawal::Columns(rewrites));
     }
 
     /// Withdraw, from the listed segments only, their coverage of the
@@ -383,20 +393,15 @@ impl Transaction {
             // selection already applied; `None` leaves the segment alone.
             let rewritten_for_segment: Option<Vec<u32>> = match withdrawal {
                 Withdrawal::AllRetired => None,
-                Withdrawal::Columns(rewrites, schema) => {
-                    let dependencies = index.dependency_fields();
-                    let mut affected = HashMap::new();
-                    let mut affects_index = |field: &u32| {
-                        *affected.entry(*field).or_insert_with(|| {
-                            i32::try_from(*field).is_ok_and(|id| match schema {
-                                Some(schema) => field_affects_index(id, &dependencies, schema),
-                                None => dependencies.contains(&id),
-                            })
-                        })
-                    };
+                Withdrawal::Columns(rewrites) => {
+                    let indexed: HashSet<u32> = index
+                        .dependency_fields()
+                        .iter()
+                        .filter_map(|field| u32::try_from(*field).ok())
+                        .collect();
                     let rewritten: Vec<u32> = rewrites
                         .iter()
-                        .filter(|(_, fields)| fields.iter().any(&mut affects_index))
+                        .filter(|(_, fields)| fields.iter().any(|field| indexed.contains(field)))
                         .filter_map(|(fragment, _)| u32::try_from(*fragment).ok())
                         .collect();
                     if rewritten.is_empty() {

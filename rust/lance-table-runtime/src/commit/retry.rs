@@ -111,12 +111,6 @@ pub trait RetryExecutor<S: RetrySnapshot>: Clone {
     /// Execute the operation logic without committing
     fn execute_impl(&self) -> impl Future<Output = Result<Self::Data>> + Send;
 
-    /// Release an attempt whose deadline expired before commit. A completed
-    /// staging result is supplied if execution finished before the deadline check.
-    fn discard(&self, _data: Option<Self::Data>) -> impl Future<Output = ()> + Send {
-        std::future::ready(())
-    }
-
     /// Commit the operation data
     fn commit(
         &self,
@@ -163,16 +157,7 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
         let execute_fut = executor_clone.execute_impl();
         let execute_fut =
             maybe_timeout(backoff.attempt(), start, config.retry_timeout, execute_fut);
-        // Drop the timed-out future and its writers before waiting for any
-        // outstanding private object publications in the executor's discard hook.
-        let executed = execute_fut.await;
-        let data = match executed {
-            Ok(staged) => staged?,
-            Err(timeout) => {
-                executor_clone.discard(None).await;
-                return Err(timeout);
-            }
-        };
+        let data = execute_fut.await??;
         execute_stage.complete();
 
         // The deadline is checked before the commit starts, never around it.
@@ -181,7 +166,6 @@ pub async fn execute_with_retry_and_stages<S: RetrySnapshot, E: RetryExecutor<S>
         // operation would apply it twice. The commit is still bounded by its
         // own retry limits.
         if backoff.attempt() > 0 && start.elapsed() > config.retry_timeout {
-            executor_clone.discard(Some(data)).await;
             return Err(timeout_error(config.retry_timeout, backoff.attempt() + 1));
         }
 

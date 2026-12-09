@@ -9,52 +9,9 @@ use lance_table::transaction::action::Footprint;
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
+        // Either order: the claim was checked without the write's data.
         let ours = &self.transaction.operation;
         let theirs = &other_transaction.operation;
-        if let Some(read) = &self.read_fragments
-            && !read.manifest.uses_stable_row_ids()
-            && let Some((patch, indices)) = match (ours, theirs) {
-                (Operation::CreateIndex { new_indices, .. }, patch)
-                | (patch, Operation::CreateIndex { new_indices, .. })
-                    if is_column_patch(patch) =>
-                {
-                    Some((patch, new_indices))
-                }
-                _ => None,
-            }
-            && indices.iter().any(ranks_text_postings)
-        {
-            let schema = self
-                .current_schema
-                .as_ref()
-                .unwrap_or(&read.manifest.schema);
-            let rewrites = Transaction::rewritten_physical_columns(patch, schema, &[]);
-            if let Some(segment) = stale_ranked_search_segment(
-                indices,
-                &rewrites,
-                schema,
-                self.current_lineage
-                    .as_ref()
-                    .zip(self.current_live.as_ref()),
-                self.untagged_reuse.as_deref(),
-            ) {
-                let message = format!(
-                    "Index {} segment {} and the column update used the same physical rows. \
-                     Retry the operation from the latest table version",
-                    segment.name, segment.uuid
-                );
-                return Err(Error::retryable_commit_conflict_source(
-                    other_version,
-                    message.into(),
-                ));
-            }
-        }
-        // The transaction envelope remains readable, but an unknown operation
-        // supplies no footprint against which any staged change can be checked.
-        if matches!(theirs, Operation::Unknown { .. }) {
-            return Err(self.incompatible_conflict_err(other_transaction, other_version));
-        }
-        // Either order: the claim was checked without the write's data.
         if (may_alter_nullability(ours) && supplies_values(theirs))
             || (supplies_values(ours) && may_alter_nullability(theirs))
         {

@@ -31,9 +31,11 @@ use object_store::path::Path;
 use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
 use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
-use super::{ExternalBlobMode, StagedWriteInventory, WriteParams};
+use super::{ExternalBlobMode, WriteParams};
 use crate::Table;
-use crate::blob::{BlobPreprocessor, BlobWriteSources, ExternalBaseResolver, SidecarRewrite};
+use crate::blob::{
+    BlobPayloadInventory, BlobPreprocessor, BlobWriteSources, ExternalBaseResolver, SidecarRewrite,
+};
 use crate::fragment::write::generate_random_filename;
 use crate::paths::DATA_DIR;
 
@@ -361,7 +363,7 @@ pub struct WriterOptions {
     pub(super) source_store_params: ObjectStoreParams,
     pub(super) blob_pack_file_size_threshold: Option<usize>,
     pub(super) file_writer_options: FileWriterOptions,
-    pub(super) staged_objects: Option<StagedWriteInventory>,
+    pub(super) created_blob_payloads: Option<BlobPayloadInventory>,
     pub(super) sidecar_rewrite: Option<Arc<SidecarRewrite>>,
 }
 
@@ -516,7 +518,7 @@ where
         source_store_params,
         blob_pack_file_size_threshold,
         file_writer_options,
-        staged_objects,
+        created_blob_payloads,
         sidecar_rewrite,
     } = options;
     let (data_file_key, filename, data_dir, final_path) = prepare_data_file_path(
@@ -563,10 +565,7 @@ where
     {
         preprocessor = preprocessor
             .with_managed_base(base_id, base_dir.clone())
-            .with_created_payloads(staged_objects);
-    } else if preassigned_data_file_name.is_none() {
-        preprocessor = preprocessor
-            .with_created_payloads(staged_objects.filter(StagedWriteInventory::tracks_data_files));
+            .with_created_payloads(created_blob_payloads);
     }
     Ok(Box::new(V2WriterAdapter::new(
         file_writer,

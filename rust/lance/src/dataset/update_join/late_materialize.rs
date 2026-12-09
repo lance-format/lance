@@ -16,6 +16,20 @@ use lance_core::ROW_ADDR;
 
 use crate::io::exec::take::batch::array_size;
 
+pub(super) fn unique_column_name(schema: &SchemaRef, base: &str) -> String {
+    let contains = |name: &str| schema.fields().iter().any(|field| field.name() == name);
+    if !contains(base) {
+        return base.to_string();
+    }
+    for suffix in 1..=schema.fields().len() {
+        let candidate = format!("{base}_{suffix}");
+        if !contains(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("a schema with N fields cannot contain more than N distinct candidate names")
+}
+
 pub(super) fn enumerate_stream(
     input: SendableRecordBatchStream,
     row_id_name: String,
@@ -490,6 +504,16 @@ mod tests {
             schema,
             stream::iter(batches.into_iter().map(Ok)),
         ))
+    }
+
+    #[test]
+    fn test_unique_column_name_avoids_existing_fields() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("internal", DataType::Int32, false),
+            Field::new("internal_1", DataType::Int32, false),
+        ]));
+        assert_eq!(unique_column_name(&schema, "internal"), "internal_2");
+        assert_eq!(unique_column_name(&schema, "unused"), "unused");
     }
 
     #[tokio::test]

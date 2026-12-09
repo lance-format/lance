@@ -14,10 +14,10 @@ use crate::io::deletion::read_table_deletion_file;
 use futures::{StreamExt, TryStreamExt};
 use lance_core::{Error, Result, utils::deletion::DeletionVector};
 use lance_select::{RowAddrTreeMap, RowSetOps};
+use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::pb::fragment_reuse_index_details::{InlineContent, Transition};
-use lance_table::format::{IndexMetadata, Manifest, index_details_use_ranked_text_postings};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_table::system_index::frag_reuse::FragReuseVersion;
 use lance_table::system_index::frag_reuse::lineage::TaggedLineage;
@@ -119,11 +119,11 @@ pub struct TransactionRebase<'a> {
     staged_replay: bool,
 }
 
-/// The snapshot a column patch or an index build read, and data files moved
-/// without changing indexed values since that snapshot.
+/// The fragments a CreateIndex read, and the data files that replacements
+/// which only moved values wrote over them since.
 #[derive(Debug)]
 struct ReadFragments {
-    manifest: Arc<Manifest>,
+    fragments: Arc<Vec<Fragment>>,
     /// The paths of the files `data_change: false` replacements wrote since
     /// the read version, by fragment id. The finish keeps coverage of a field
     /// whose current file is one of these: a change checked before the move
@@ -132,76 +132,6 @@ struct ReadFragments {
     /// went unchecked. `None` when not tracking, and once a `Merge` is
     /// checked, since only the finish catches its in-place rewrites.
     moved_files: Option<HashMap<u64, HashSet<String>>>,
-}
-
-fn is_column_patch(operation: &Operation) -> bool {
-    matches!(
-        operation,
-        Operation::Update {
-            update_mode: Some(UpdateMode::RewriteColumns),
-            ..
-        }
-    )
-}
-
-fn ranks_text_postings(index: &IndexMetadata) -> bool {
-    index
-        .index_details
-        .as_deref()
-        .is_some_and(index_details_use_ranked_text_postings)
-}
-
-/// An old posting and a new value at the same address cannot both be published
-/// by narrowing just the manifest bitmap. A later delta can own the address
-/// again while the original segment still serves other fragments.
-fn stale_ranked_search_segment<'i>(
-    indices: &'i [IndexMetadata],
-    rewrites: &[(u64, Vec<u32>)],
-    schema: &lance_core::datatypes::Schema,
-    tagged: Option<(&TaggedLineage, &RoaringBitmap)>,
-    reuse: Option<&UntaggedReuse>,
-) -> Option<&'i IndexMetadata> {
-    if rewrites.is_empty() {
-        return None;
-    }
-    indices
-        .iter()
-        .filter(|index| ranks_text_postings(index))
-        .find(|index| {
-            let dependencies = index.dependency_fields();
-            let affected: RoaringBitmap = rewrites
-                .iter()
-                .filter(|(_, fields)| {
-                    fields.iter().any(|field| {
-                        i32::try_from(*field)
-                            .is_ok_and(|field| field_affects_index(field, &dependencies, schema))
-                    })
-                })
-                .filter_map(|(id, _)| u32::try_from(*id).ok())
-                .collect();
-            if affected.is_empty() {
-                return false;
-            }
-            let Some(bitmap) = &index.fragment_bitmap else {
-                return true;
-            };
-            if !bitmap.is_disjoint(&affected) {
-                return true;
-            }
-            if let Some((lineage, live)) = tagged {
-                return (bitmap - live).iter().any(|source| {
-                    lineage
-                        .destinations_of(source)
-                        .is_none_or(|reached| reached.iter().any(|id| affected.contains(*id)))
-                });
-            }
-            reuse.is_some_and(|reuse| {
-                !reuse.sources.is_empty()
-                    && affected
-                        .iter()
-                        .any(|id| !bitmap.is_disjoint(&reuse.compacted_from(id)))
-            })
-        })
 }
 
 /// Whether a fragment-reuse index would corrupt `index` rather than repair it.

@@ -2512,7 +2512,6 @@ impl DecodeEngine {
         params: ReadBatchParams,
         batch_size: u32,
         filter: FilterExpression,
-        decoded_byte_limit: Option<u64>,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         let tasks = if let Some(scheduler) = &plan.scheduler {
             let requested_rows = params_to_requested_rows(&params, plan.read_len)?;
@@ -2522,23 +2521,18 @@ impl DecodeEngine {
                 filter
             };
             scheduler
-                .schedule_and_decode_with_limit(
+                .schedule_and_decode(
                     requested_rows,
                     filter,
                     batch_size,
                     self.options.batch_size_bytes,
                     self.scheduler.clone(),
-                    decoded_byte_limit,
                 )
                 .await?
         } else {
             self.read_prepared_tasks(
                 params,
-                if decoded_byte_limit.is_some() {
-                    1
-                } else {
-                    batch_size
-                },
+                batch_size,
                 plan.prepared.clone(),
                 plan.read_len,
                 filter,
@@ -2649,7 +2643,7 @@ impl DecodeEngine {
             ));
         }
         let tasks = self
-            .read_plan_tasks(&plan, params, batch_size, filter, None)
+            .read_plan_tasks(&plan, params, batch_size, filter)
             .await?;
         Ok(tasks_to_record_batch_stream_with_schema(
             plan.arrow_schema.clone(),
@@ -3059,7 +3053,7 @@ impl FileReader {
         Box::pin(async move {
             let plan = self.core.resolve_plan(projection, true).await?;
             self.core
-                .read_plan_tasks(&plan, params, batch_size, filter, None)
+                .read_plan_tasks(&plan, params, batch_size, filter)
                 .await
         })
         .await
@@ -3291,20 +3285,6 @@ impl ProjectedFileReader {
         projection: Option<ReaderProjection>,
         filter: FilterExpression,
     ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
-        self.read_tasks_with_limit(params, batch_size, projection, filter, None)
-            .await
-    }
-
-    /// Read projected rows with an optional limit on decoded bytes per task.
-    /// Encodings without a decoded size bound admit one row per task.
-    pub async fn read_tasks_with_limit(
-        &self,
-        params: ReadBatchParams,
-        batch_size: u32,
-        projection: Option<ReaderProjection>,
-        filter: FilterExpression,
-        decoded_byte_limit: Option<u64>,
-    ) -> Result<Pin<Box<dyn Stream<Item = ReadBatchTask> + Send>>> {
         Box::pin(async move {
             let expand_blobs = matches!(
                 &self.core.metadata_provider,
@@ -3312,7 +3292,7 @@ impl ProjectedFileReader {
             );
             let plan = self.core.resolve_plan(projection, expand_blobs).await?;
             self.core
-                .read_plan_tasks(&plan, params, batch_size, filter, decoded_byte_limit)
+                .read_plan_tasks(&plan, params, batch_size, filter)
                 .await
         })
         .await

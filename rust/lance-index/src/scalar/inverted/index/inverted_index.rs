@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::prefilter::SegmentSearchMask;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
@@ -39,7 +38,7 @@ pub struct InvertedIndex {
     pub(super) deleted_fragments: RoaringBitmap,
     /// Rows this segment may report, intersected into every mask it searches with.
     /// See [`Self::with_allowed_rows`].
-    pub(super) allowed_rows: Option<SegmentSearchMask>,
+    pub(super) allowed_rows: Option<Arc<RowAddrMask>>,
     /// Whether `docs.lance`'s identity column holds physical row addresses
     /// (`true`) or row ids directly (`false`, a segment persisted before
     /// [`INVERTED_ROW_ADDR_DOMAIN_VERSION`]). See
@@ -307,29 +306,23 @@ impl InvertedIndex {
     /// another segment may cover, so the old segment still lists it under its old tokens
     /// and a prefilter built over the union of all segments lets it through. The opener
     /// passes the live rows currently stored in the fragments this segment covers.
-    pub fn with_allowed_rows(self, allowed: Arc<RowAddrMask>) -> Self {
-        self.with_search_mask(SegmentSearchMask::from_rows(allowed))
-    }
-
-    /// Limit searches to the segment's resolved ownership in this snapshot.
-    pub fn with_search_mask(mut self, mask: SegmentSearchMask) -> Self {
-        self.allowed_rows = Some(mask);
+    pub fn with_allowed_rows(mut self, allowed: Arc<RowAddrMask>) -> Self {
+        self.allowed_rows = Some(allowed);
         self
     }
 
     /// The rows this segment may answer for, when the opener restricted it
     /// (see [`Self::with_allowed_rows`]).
     pub fn allowed_rows(&self) -> Option<&Arc<RowAddrMask>> {
-        self.allowed_rows
-            .as_ref()
-            .map(SegmentSearchMask::allowed_rows)
+        self.allowed_rows.as_ref()
     }
 
     /// The mask this segment searches with: `mask` restricted to its allowed rows.
-    pub(crate) async fn restrict_mask(&self, mask: Arc<RowAddrMask>) -> Result<Arc<RowAddrMask>> {
+    pub(crate) fn restrict_mask(&self, mask: Arc<RowAddrMask>) -> Arc<RowAddrMask> {
         match &self.allowed_rows {
-            None => Ok(mask),
-            Some(ownership) => ownership.restrict(mask).await,
+            None => mask,
+            Some(allowed) if mask.is_select_all() => allowed.clone(),
+            Some(allowed) => Arc::new(mask.as_ref().clone() & allowed.as_ref().clone()),
         }
     }
 

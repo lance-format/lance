@@ -776,9 +776,7 @@ fn indexed_field_ids(
 }
 
 /// Drops from each segment's coverage the fragments whose indexed data changed
-/// since it was built. Ranked text postings at reusable physical addresses
-/// require rebuilding the segment when their values can no longer be verified.
-/// `historically_missing_exempt` names fragments compaction
+/// since it was built. `historically_missing_exempt` names fragments compaction
 /// created after the segments were built, whose absence from a segment's
 /// history is expected rather than stale.
 pub(crate) async fn prune_stale_segment_coverage(
@@ -811,10 +809,6 @@ pub(crate) async fn prune_stale_segment_coverage(
         .filter(|version| *version < dataset.manifest.version)
         .collect::<HashSet<_>>();
 
-    let needs_physical_text = |segment: &IndexSegment| {
-        !dataset.manifest.uses_stable_row_ids()
-            && lance_table::format::index_details_use_ranked_text_postings(segment.index_details())
-    };
     for version in historical_versions {
         let historical = match dataset.checkout_version(version).await {
             Ok(historical) => historical,
@@ -825,21 +819,6 @@ pub(crate) async fn prune_stale_segment_coverage(
                     .iter_mut()
                     .filter(|segment| segment.dataset_version() == version)
                 {
-                    if needs_physical_text(segment)
-                        && !segment
-                            .fragment_bitmap()
-                            .is_disjoint(&dataset.table_state.fragment_bitmap)
-                    {
-                        let message = format!(
-                            "Index segment {} was built at cleaned-up version {version}. \
-                             Rebuild it to verify the text at its live physical addresses",
-                            segment.uuid()
-                        );
-                        return Err(Error::retryable_commit_conflict_source(
-                            dataset.version_id(),
-                            message.into(),
-                        ));
-                    }
                     segment.fragment_bitmap_mut().clear();
                 }
                 continue;

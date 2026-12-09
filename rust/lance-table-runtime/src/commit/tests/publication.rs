@@ -4,8 +4,6 @@
 use super::*;
 use crate::commit::{CommitLifecycleHook, ManifestPublication};
 use crate::{InsertBuilder, WriteParams};
-use lance_table::format::{BasePath, pb};
-use prost::Message;
 use std::sync::{Mutex, mpsc};
 use tokio::sync::oneshot;
 
@@ -180,72 +178,4 @@ async fn commit_timeout_reports_unknown_publication() {
         .expect_err("the commit must time out");
     assert!(matches!(error, Error::Timeout { .. }), "{error}");
     assert_eq!(publication, ManifestPublication::Unknown);
-}
-
-#[tokio::test]
-async fn unknown_operation_blocks_a_stale_base_registration() {
-    let initial = test_commit_table(4, 2).await;
-    let mut staged = append_transaction(&initial, "rows.lance", &[4]).await;
-    // Store a separate transaction so we can simulate a future unknown oneof arm.
-    staged.transaction_properties = Some(Arc::new(HashMap::from([(
-        "payload".into(),
-        "x".repeat(crate::commit::MAX_INLINE_TRANSACTION_BYTES + 1),
-    )])));
-    let latest = CommitBuilder::new(Arc::new(initial.clone()))
-        .execute(staged)
-        .await
-        .unwrap();
-    assert!(latest.manifest.transaction_section.is_none());
-    let path = latest
-        .transactions_dir()
-        .join(latest.manifest.transaction_file.as_deref().unwrap());
-    // Prost represents an unrecognized oneof arm as None.
-    let record = pb::Transaction {
-        read_version: initial.version_id(),
-        uuid: Uuid::new_v4().to_string(),
-        operation: None,
-        ..Default::default()
-    };
-    latest
-        .state
-        .object_store
-        .put(&path, &record.encode_to_vec())
-        .await
-        .unwrap();
-    latest.state.metadata_cache.clear().await;
-    let history = latest.get_transactions(2).await.unwrap();
-    assert_eq!(history.len(), 2);
-    let unknown = history[0].as_ref().unwrap();
-    assert_eq!(unknown.uuid, record.uuid);
-    assert_eq!(unknown.read_version, initial.version_id());
-    assert!(matches!(unknown.operation, Operation::Unknown { .. }));
-    let err = pb::Transaction::try_from(unknown).unwrap_err();
-    assert!(matches!(err, Error::NotSupported { .. }), "{err}");
-    assert!(err.to_string().contains(&record.uuid), "{err}");
-    let add_base = Transaction::new(
-        initial.version_id(),
-        Operation::UpdateBases {
-            new_bases: vec![BasePath {
-                id: 1,
-                path: "memory://other".into(),
-                name: None,
-                is_dataset_root: false,
-            }],
-        },
-        None,
-    );
-    let err = CommitBuilder::new(Arc::new(initial))
-        .execute(add_base)
-        .await
-        .unwrap_err();
-    assert!(
-        matches!(err, Error::IncompatibleTransaction { .. }),
-        "{err}"
-    );
-    assert!(err.to_string().contains("Unknown at version 2"), "{err}");
-    assert_eq!(
-        latest.latest_version_id().await.unwrap(),
-        latest.version_id()
-    );
-    assert_eq!(latest.count_rows().await.unwrap(), 5);
 }

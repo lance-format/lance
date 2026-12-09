@@ -270,8 +270,8 @@ public class MergeInsertParams {
    * each row's bytes the source columns occupy: nearly always for a KB-scale update of a MB-per-row
    * table, possibly never for a table of narrow columns.
    *
-   * <p>The default {@link MergeWriteMode#Auto} selects a strategy for each matched fragment of an
-   * eligible partial-schema update and publishes the results in one version.
+   * <p>Default is {@link MergeWriteMode#Auto}: the write mode is chosen by the engine, typically
+   * rewriting whole rows.
    *
    * @param writeMode How the merged rows are written.
    * @return This MergeInsertParams instance
@@ -464,8 +464,8 @@ public class MergeInsertParams {
    */
   public enum MergeWriteMode {
     /**
-     * Estimate the bytes for moving matched rows and patching columns in each fragment of an
-     * eligible partial-schema update. The join may probe a scalar index on its key.
+     * Let the engine choose, typically rewriting whole rows. A partial-schema update whose join key
+     * carries a scalar index may instead patch columns on the indexed path that predates this enum.
      */
     Auto,
 
@@ -473,7 +473,8 @@ public class MergeInsertParams {
      * Delete the matched rows and write whole rows into new fragments. Cost scales with the number
      * of matched rows.
      *
-     * <p>A forced row rewrite uses the full-schema join and writer.
+     * <p>For a partial-schema update this gives up the scalar-index probe on the join key, because
+     * the indexed path only ever patches columns.
      */
     RewriteRows,
 
