@@ -63,6 +63,23 @@ class IdentityTests(unittest.TestCase):
         people = cards.People({}, {}, {"belanhd@outlook.com": "wojiaodoubao", "lijinglun@bytedance.com": "wojiaodoubao"})
         self.assertIs(people.get("Jinglun", "belanhd@outlook.com"), people.get("lijinglun", "lijinglun@bytedance.com"))
 
+    def test_a_commit_name_that_is_a_login_joins_that_person(self):
+        people = cards.People({}, {}, {"me@work.example": "yuqi1129"})
+        account = people.get("Mini Yu", "me@work.example")
+        handle = people.get("yuqi1129", "me@laptop.example")  # an email GitHub can't tie to an account
+        shared = {"sha": "b", "date": "2026-02-01"}
+        account["commits"] += [{"sha": "a", "date": "2026-01-01"}, shared]
+        handle["commits"] += [shared, {"sha": "c", "date": "2026-03-01"}]
+        people.merge_handles()
+        self.assertEqual(people.people, [account])
+        self.assertEqual([c["sha"] for c in account["commits"]], ["a", "b", "c"])
+        self.assertIs(people.get("yuqi1129", "me@laptop.example"), account)
+
+    def test_generated_card_ids_are_unique(self):
+        data = cards.json.loads((cards.COMMUNITY / "contributors.json").read_text())
+        ids = [c["id"] for c in data["cards"]]
+        self.assertEqual(len(ids), len(set(ids)))
+
     def test_cards_yaml_emails_are_valid(self):
         extras = cards.yaml.safe_load((cards.COMMUNITY / "cards.yaml").read_text())
         for login, extra in extras.items():
