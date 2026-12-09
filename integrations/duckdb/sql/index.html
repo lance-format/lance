@@ -1477,7 +1477,27 @@ positive integers and apply across cascaded branches.</p>
   <code>index_files_removed</code> and <code>deletion_files_removed</code>.</p>
 <p>Notes:
 - Cleanup is best-effort: a file that cannot be deleted is counted in <code>failed_deletes</code> and left in place for a later run instead of failing the statement.
-- Executing cleanup with <code>delete_unverified = true</code> removes unreferenced data and index files regardless of age, including those of writes that have not committed. Run it only when nothing else is writing to the dataset. The extension rejects execution while a transaction in this database holds uncommitted Lance writes, though a write or <code>COMMIT</code> that is still running is not detected. The rejection aborts the transaction it runs in, so a following <code>COMMIT</code> rolls that transaction back. A read-only preview with <code>dry_run = true</code> is allowed while writes are pending.</p>
+- Cleanup with <code>delete_unverified = true</code> removes unreferenced data and index
+  files regardless of age, including files from uncommitted writes. Within one
+  DuckDB instance, only one such cleanup can run at a time. While cleanup is
+  running, a Lance write can start only if both targets resolve to different
+  local datasets, even when cleanup specifies its target by path. Local paths,
+  <code>file://</code> URLs, <code>..</code> components, and symlinks that resolve to the same dataset
+  still conflict. Cleanup by path fails if any Lance write is active. Cleanup
+  by catalog table can start alongside active writes only if each write is
+  bound to a catalog table whose local dataset is known to differ from the
+  cleanup target. An active <code>COPY ... (FORMAT lance)</code> therefore blocks
+  table-bound cleanup even when it writes to a different local dataset.
+  Object-store URLs and REST namespace tables have unknown dataset identities
+  for these checks. Cleanup targeting either rejects all Lance writes in the
+  instance. An active write to either, including REST <code>CREATE OR REPLACE TABLE</code>,
+  prevents destructive cleanup anywhere in the instance. These restrictions
+  cover writes in progress and writes awaiting <code>COMMIT</code>, including DML,
+  <code>CREATE TABLE</code> and CTAS, index changes, maintenance writes, and schema changes
+  that rewrite data. A conflict aborts the transaction that encounters it, so a
+  following <code>COMMIT</code> rolls back that transaction. A read-only preview with
+  <code>dry_run = true</code> is allowed while writes are pending. Coordinate separately
+  with Lance writers outside the DuckDB instance.</p>
 <h3 id="alter-index-optimize-and-alter-table-optimize-indexes"><code>ALTER INDEX ... OPTIMIZE</code> and <code>ALTER TABLE ... OPTIMIZE INDEXES</code><a class="headerlink" href="#alter-index-optimize-and-alter-table-optimize-indexes" title="Permanent link">&para;</a></h3>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-41-1"><a id="__codelineno-41-1" name="__codelineno-41-1" href="#__codelineno-41-1"></a><span class="k">ALTER</span><span class="w"> </span><span class="k">INDEX</span><span class="w"> </span><span class="n">vec_idx</span>
 </span><span id="__span-41-2"><a id="__codelineno-41-2" name="__codelineno-41-2" href="#__codelineno-41-2"></a><span class="k">ON</span><span class="w"> </span><span class="s1">'path/to/dataset.lance'</span>

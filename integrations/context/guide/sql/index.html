@@ -996,6 +996,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>Tasks of one staged query running at once; <code>0</code> means one per ready member.</td>
 </tr>
 <tr>
+<td><code>SQL_SCALES_COALESCE_TARGET_BYTES</code></td>
+<td><code>0</code></td>
+<td>Adaptive coalescing (see <a href="#adaptive-coalescing">Adaptive coalescing</a>): a staged stage that reads shuffled outputs runs as fewer tasks than planned, each covering consecutive planned tasks that together read at most this many committed (encoded) bytes. <code>0</code> keeps the planned tasks.</td>
+</tr>
+<tr>
 <td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
 <td><code>86400</code></td>
 <td>Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed <code>SQL_MAX_TIMEOUT_MS</code>.</td>
@@ -1400,6 +1405,37 @@ last stage verifies what it reads before it starts and can start again only
 before it returned rows; an output lost after that fails the query with
 <code>intermediate_missing</code>. Recomputations count against
 <code>SQL_SCALES_TASK_ATTEMPTS</code> like retries, and never extend the deadline.</p>
+<h4 id="adaptive-coalescing">Adaptive coalescing<a class="headerlink" href="#adaptive-coalescing" title="Permanent link">&para;</a></h4>
+<p>With <code>SQL_SCALES_COALESCE_TARGET_BYTES</code> set, the owner decides, just before a
+stage first runs and from the committed outputs of the stages it reads,
+whether it runs as fewer tasks than planned. A stage qualifies when it reads
+only shuffled outputs (and broadcasts), at least one shuffle, and nothing in
+it depends on which or how many tasks run: stages that scan tables (their
+scans are split by task), stages that read an input coalesced by task, and
+stages with task-isolated unions keep their planned tasks. For a qualifying
+stage, the owner sums the committed encoded bytes each planned task would read
+from its shuffles and groups consecutive planned tasks until the next one
+would take the group over the target (a planned task that alone reads more
+runs on its own; empty inputs collapse into one task). Each task then reads,
+for each of its partitions, that partition of every planned task in its
+group, from every shuffle it reads, so rows with equal keys still meet in one
+task partition and joins and aggregates keep their meaning. The decision is
+made once: retries and recomputation of the stage after lost outputs run the
+same groups, so its manifests and lineage stay consistent. Consumers that
+read a coalesced stage through a coalescing exchange (the owner's last stage,
+typically) keep the planned partition layout and read the missing tasks'
+partitions as empty.</p>
+<p>Every decision is reported: the query's <code>stats.adaptive</code> lists, for each
+stage planned as several tasks, the decision (<code>coalesced</code>,
+<code>inputs_at_target</code>, <code>splits_sources</code>, <code>task_dependent</code> or
+<code>no_shuffle_input</code>), its planned and executed tasks and, for a stage that
+qualified, the committed bytes its shuffle reads select in total and for its
+largest task. A coalesced stage's <code>stats.stages</code> entry carries
+<code>planned_tasks</code> next to the <code>tasks</code> it ran as, and the <code>ScalesExec</code> line of
+<code>EXPLAIN ANALYZE</code> shows both. Staged readers carry their groups in plan
+format 2 (<code>codec/2</code> in the worker version, whether or not coalescing is
+enabled), so members of earlier versions and this one refuse each other's
+tasks instead of reading the wrong partitions.</p>
 <p>Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1463,7 +1499,8 @@ fragments each task scans (for <code>scales</code>, under a <code>ScalesExec</co
 intermediate storage). <code>EXPLAIN ANALYZE</code> runs the statement in the chosen
 mode; when it streams, its plan includes the metrics of every stage, when it
 is staged, its <code>ScalesExec</code> line reports the attempts, retries,
-recomputations and every stage's tasks, rows and bytes written, followed by the owner's stage reading
+recomputations, every stage's tasks (and planned tasks when it was
+coalesced), rows and bytes written and every adaptive decision, followed by the owner's stage reading
 the committed outputs with its metrics; its output ends with the <code>routing</code>
 row.</p>
 <p><strong>Failures.</strong> A streaming query whose member fails or becomes unreachable
@@ -1658,7 +1695,11 @@ the query ran:</p>
 </tr>
 <tr>
 <td><code>stages</code></td>
-<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code>, the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew) and its <code>shuffle_bytes</code>.</td>
+<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code> (and <code>planned_tasks</code> when adaptive coalescing ran it as fewer), the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew) and its <code>shuffle_bytes</code>.</td>
+</tr>
+<tr>
+<td><code>adaptive</code></td>
+<td>For a staged query with adaptive coalescing enabled, per stage planned as several tasks: <code>stage</code>, <code>decision</code>, <code>planned_tasks</code>, <code>tasks</code> and, for stages that qualified, <code>input_bytes</code> and <code>max_task_input_bytes</code> (see <a href="#adaptive-coalescing">Adaptive coalescing</a>). Absent otherwise.</td>
 </tr>
 </tbody>
 </table>
