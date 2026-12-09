@@ -123,6 +123,15 @@ def slug(s):
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-") or "anon"
 
 
+def free_id(base, taken):
+    """`base`, or `base-2`, `base-3`, … if taken; the result is then taken too."""
+    cid, n = base, 2
+    while cid in taken:
+        cid, n = f"{base}-{n}", n + 1
+    taken.add(cid)
+    return cid
+
+
 def name_keys(name):
     """Ways a name can be written in commits: "Yang Jie", "YangJie", "Jie Yang"."""
     parts = re.findall(r"[a-z0-9]+", name.lower())
@@ -527,10 +536,7 @@ def build(repo, out, fetch=True, subs=True):
         if cid in EXCLUDE:
             continue
         if not login:
-            base, n = cid, 2
-            while cid in taken:
-                cid, n = f"{base}-{n}", n + 1
-            taken.add(cid)
+            cid = free_id(cid, taken)
         cs = p["commits"]
         areas = collections.Counter(c["area"] for c in cs)
         places = collections.Counter(c["place"] for c in cs if c["place"])

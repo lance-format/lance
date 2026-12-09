@@ -75,10 +75,10 @@ class IdentityTests(unittest.TestCase):
         self.assertEqual([c["sha"] for c in account["commits"]], ["a", "b", "c"])
         self.assertIs(people.get("yuqi1129", "me@laptop.example"), account)
 
-    def test_generated_card_ids_are_unique(self):
-        data = cards.json.loads((cards.COMMUNITY / "contributors.json").read_text())
-        ids = [c["id"] for c in data["cards"]]
-        self.assertEqual(len(ids), len(set(ids)))
+    def test_people_known_only_by_name_get_unique_ids(self):
+        taken = {"jane-doe"}   # a login
+        self.assertEqual([cards.free_id("jane-doe", taken) for _ in range(2)], ["jane-doe-2", "jane-doe-3"])
+        self.assertEqual(cards.free_id("john-roe", taken), "john-roe")
 
     def test_cards_yaml_emails_are_valid(self):
         extras = cards.yaml.safe_load((cards.COMMUNITY / "cards.yaml").read_text())
