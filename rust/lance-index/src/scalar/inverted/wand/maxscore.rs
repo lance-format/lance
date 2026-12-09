@@ -15,7 +15,10 @@ use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
 use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
 
-use super::bounds::{CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound_factor};
+use super::bounds::{
+    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
+    score_sum_upper_bound_factor,
+};
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 use super::posting::PostingIterator;
@@ -232,7 +235,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
         let mut soa_scratch = MaxScoreSoaScratch::new();
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+        );
         let norm_k = self.norm_k_cache();
         let norm_k_ref = norm_k
             .as_ref()
@@ -307,7 +314,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .all(|window| window[0].query_rank <= window[1].query_rank);
                 for (i, clause) in clauses.iter_mut().enumerate() {
                     let next_prefix = prefix + f64::from(clause.bound);
-                    let widened = next_prefix * score_sum_upper_bound_factor(i + 1);
+                    let widened = f64::from(score_sum_upper_bound(
+                        0.0,
+                        next_prefix,
+                        score_sum_upper_bound_factor(i + 1),
+                    ));
                     if !self.floor_mode.rejects_upper_bound(widened, self.threshold) {
                         break;
                     }
@@ -524,9 +535,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                             .into_iter()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
-                                    if self
-                                        .floor_mode
-                                        .accepts_score(canonical_score, self.threshold)
+                                    if self.threshold <= 0.0
+                                        || self
+                                            .floor_mode
+                                            .accepts_score(canonical_score, self.threshold)
                                     {
                                         let doc_length =
                                             self.documents.scoring_num_tokens(doc as u32);
@@ -855,7 +867,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .iter()
                                     .fold(0.0_f32, |sum, contribution| sum + contribution)
                             };
-                            if !self.floor_mode.accepts_score(score, self.threshold) {
+                            if self.threshold > 0.0
+                                && !self.floor_mode.accepts_score(score, self.threshold)
+                            {
                                 acc.clear_slot(slot);
                                 continue;
                             }
@@ -1215,7 +1229,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         essential_chunk: &mut Vec<(u64, u32)>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {
@@ -1336,7 +1350,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {
@@ -1560,7 +1574,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let canonical = by_rank
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution);
-                if !self.floor_mode.accepts_score(canonical, self.threshold)
+                if (self.threshold > 0.0
+                    && !self.floor_mode.accepts_score(canonical, self.threshold))
                     || candidates.rejects_score(canonical)
                 {
                     continue;
@@ -1610,7 +1625,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution)
             };
-            if !self.floor_mode.accepts_score(canonical, self.threshold)
+            if (self.threshold > 0.0 && !self.floor_mode.accepts_score(canonical, self.threshold))
                 || candidates.rejects_score(canonical)
             {
                 continue;

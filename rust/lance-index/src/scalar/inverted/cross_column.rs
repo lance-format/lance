@@ -880,7 +880,7 @@ async fn load_candidate_cross_column_source(
         .select_sorted_addresses(candidates.as_slice())
         .await?;
     let candidate_doc_ids = selected.iter().map(DocId::new).collect::<Vec<_>>();
-    let visibility = DocVisibility::Selected(selected);
+    let visibility = DocVisibility::Selected(Arc::new(selected));
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -1090,7 +1090,7 @@ fn score_generator_candidates(
     for source in sources {
         let mut source_address_owners = HashMap::<u64, u32>::new();
         for leaf in source.leaves {
-            let visibility = DocVisibility::Selected(leaf.candidate_docs.clone());
+            let visibility = DocVisibility::Selected(Arc::new(leaf.candidate_docs.clone()));
             let documents = StagedWandDocuments {
                 num_docs: source.num_docs,
                 visibility: &visibility,

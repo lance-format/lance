@@ -50,7 +50,7 @@ use crate::transaction::validate::{check_field_decoding_unchanged, schema_fragme
 use crate::transaction::{FragReuseUpdate, LogicalIndexSegments, ReadVersionState, Transaction};
 use lance_core::datatypes::{Field, Schema};
 use lance_core::{Error, is_system_column};
-use roaring::RoaringTreemap;
+use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -252,6 +252,8 @@ pub(super) struct ApplyState<'a> {
     /// Segments an [`AddIndexSegment`](super::AddIndexSegment) supplied, whose
     /// details are the set's rather than committed state.
     added_index_segments: HashSet<Uuid>,
+    /// New coverage asserted on an existing segment without rewriting its files.
+    adjusted_index_coverage: HashMap<Uuid, RoaringBitmap>,
 
     /// Every field a [`TombstoneFieldData`](super::TombstoneFieldData) freed,
     /// by fragment and field, so a re-encode can be checked to re-bind what it
@@ -342,6 +344,7 @@ impl<'a> ApplyState<'a> {
             reserved_row_ids: 0,
             touched_index_names: BTreeSet::new(),
             added_index_segments: HashSet::new(),
+            adjusted_index_coverage: HashMap::new(),
             tombstoned_fields: HashMap::new(),
             updates_field_metadata: false,
             value_changed_fragments: BTreeSet::new(),
@@ -683,6 +686,12 @@ impl<'a> ApplyState<'a> {
         };
         self.touched_index_names.insert(name.to_string());
         Ok(&mut self.indices[position])
+    }
+
+    pub(super) fn record_added_index_coverage(&mut self, uuid: Uuid, added: RoaringBitmap) {
+        if !added.is_empty() {
+            *self.adjusted_index_coverage.entry(uuid).or_default() |= added;
+        }
     }
 
     /// Row lineage the caller read ahead of time for fragments whose lineage

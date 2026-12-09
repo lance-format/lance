@@ -7206,15 +7206,21 @@ mod tests {
             .await
             .unwrap();
 
+        // Cleanup counts every object under the retired segment, including its
+        // staged coverage receipt, which is outside the manifest's file list.
+        let retired_files = dataset
+            .table_state
+            .object_store
+            .list(Some(dataset.indices_dir().join(seg_a.to_string())))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
         let removed = fixture
             .run_cleanup(utc_now() - TimeDelta::try_days(7).unwrap())
             .await
             .unwrap();
 
-        assert_eq!(
-            removed.index_files_removed,
-            index_a.files.as_ref().unwrap().len() as u64
-        );
+        assert_eq!(removed.index_files_removed, retired_files.len() as u64);
         assert!(!fixture.local_index_dir(seg_a).exists());
         assert!(
             !dataset
