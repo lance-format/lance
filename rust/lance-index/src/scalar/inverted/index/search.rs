@@ -1139,66 +1139,66 @@ impl InvertedIndex {
                                         <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
                                             .saturating_mul(documents.len() as u128)
                                 });
-                            // Pin any already-resident address projection ONCE so
-                            // cache eviction cannot turn a warm check into an
-                            // unreserved cold decode before scoring. For an
-                            // evictable `Shared` projection that does not already
-                            // share an active query reservation, reserve its `8N`
-                            // retained array bytes for this query's lifetime so
-                            // mid-flight cache eviction cannot leave an active
-                            // reader holding uncharged memory. Also admit the
-                            // worst-case `4N` reverse-lookup buffer when selective
-                            // visibility may materialize `AddressDocIdLookup`.
-                            let resident_proj = documents.resident_address_projection();
-                            let cold_addr_bytes = match &resident_proj {
-                                None => documents.address_projection_decode_bytes(),
-                                Some(proj)
-                                    if memory_pool.is_some() && !proj.has_query_reservation() =>
-                                {
-                                    documents.retained_address_bytes()
-                                }
-                                Some(_) => 0,
-                            };
+                            // Atomically pin any resident address projection and
+                            // acquire/reuse a pool-scoped `8N` reservation for
+                            // evictable `Shared` buffers (never double-charging
+                            // concurrent readers on the same pool, and never
+                            // sharing reservations across distinct pools). Also
+                            // admit the worst-case `4N` reverse-lookup buffer
+                            // BEFORE decoding `ROW_ID` when selective visibility
+                            // may materialize `AddressDocIdLookup`.
+                            let resident = documents
+                                .acquire_resident_address_projection(memory_pool.as_ref())?;
                             let cold_reverse_lookup_bytes =
                                 if materialize_selected && !mask.is_select_all() {
                                     documents.reverse_lookup_build_bytes()
                                 } else {
                                     0
                                 };
-                            let reserve_bytes =
-                                cold_addr_bytes.saturating_add(cold_reverse_lookup_bytes);
                             let addr_bytes = documents
                                 .address_projection_decode_bytes()
                                 .saturating_add(cold_reverse_lookup_bytes);
-                            let addr_reservation = if reserve_bytes > 0
+                            let (resident_proj, addr_reservation) = match resident {
+                                Some((proj, res)) => (Some(proj), res),
+                                None => {
+                                    let cold_addr_bytes =
+                                        documents.address_projection_decode_bytes();
+                                    let res = if cold_addr_bytes > 0
+                                        && let Some(pool) = &memory_pool
+                                    {
+                                        let reservation =
+                                            datafusion_execution::memory_pool::MemoryConsumer::new(
+                                                "FtsSearchAfterAddressProjection",
+                                            )
+                                            .register(pool);
+                                        reservation.try_grow(cold_addr_bytes)?;
+                                        Some(Arc::new(reservation))
+                                    } else {
+                                        None
+                                    };
+                                    (None, res)
+                                }
+                            };
+                            let lookup_reservation = if cold_reverse_lookup_bytes > 0
                                 && let Some(pool) = &memory_pool
                             {
                                 let reservation =
                                     datafusion_execution::memory_pool::MemoryConsumer::new(
-                                        "FtsSearchAfterAddressProjection",
+                                        "FtsSearchAfterReverseLookup",
                                     )
                                     .register(pool);
-                                reservation.try_grow(reserve_bytes)?;
+                                reservation.try_grow(cold_reverse_lookup_bytes)?;
                                 Some(Arc::new(reservation))
                             } else {
                                 None
                             };
                             let address_projection = match resident_proj {
-                                Some(proj) => {
-                                    if let Some(res) = addr_reservation
-                                        .as_ref()
-                                        .filter(|_| !proj.has_query_reservation())
-                                    {
-                                        documents.attach_shared_reservation(proj, Arc::clone(res))
-                                    } else {
-                                        proj
-                                    }
-                                }
+                                Some(proj) => proj,
                                 None => {
+                                    let pool_res =
+                                        memory_pool.as_ref().zip(addr_reservation.clone());
                                     documents
-                                        .address_projection_with_reservation(
-                                            addr_reservation.clone(),
-                                        )
+                                        .address_projection_with_pool_reservation(pool_res)
                                         .await?
                                 }
                             };
@@ -1207,7 +1207,7 @@ impl InvertedIndex {
                                     address_projection.clone(),
                                     mask.clone(),
                                     materialize_selected,
-                                    addr_reservation.clone(),
+                                    lookup_reservation.clone(),
                                 )
                                 .await?;
                             if !visibility
@@ -1246,7 +1246,7 @@ impl InvertedIndex {
                                 postings,
                                 address_projection,
                                 addr_bytes,
-                                addr_reservation,
+                                (addr_reservation, lookup_reservation),
                             )))
                         }
                     });

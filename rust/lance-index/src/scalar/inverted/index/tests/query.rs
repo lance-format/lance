@@ -4247,3 +4247,239 @@ async fn test_bm25_search_prepared_after_warm_cache_hit_eviction_blocks_cold_que
     assert_eq!(hits_c.len(), 4);
     assert_eq!(pool.reserved(), 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_bm25_search_prepared_after_concurrent_warm_readers_same_pool_no_double_charge() {
+    // Gate 2 Step 2B R3 Finding 1: two synchronized warm readers starting
+    // concurrently on the SAME `8N` MemoryPool against the same resident
+    // address array MUST both succeed with peak total reservation == `8N`
+    // (never double-charging `16N` and failing with `Resources exhausted`).
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+    let store = Arc::new(LanceIndexStore::new(
+        object_store,
+        object_store::path::Path::from("concurrent_warm_same_pool"),
+        cache.clone(),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = Arc::new(InvertedIndex::load(store, None, &cache).await.unwrap());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Warm the cache once and release the initial reservation back to 0.
+    let pool = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let warmup = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warmup.len(), 4);
+    assert_eq!(pool.reserved(), 0);
+
+    // Run 16 rounds of two barrier-synchronized concurrent warm readers on the
+    // exact `8N` pool: both MUST succeed every round, never exceeding `8N`.
+    for _ in 0..16 {
+        let start = Arc::new(tokio::sync::Barrier::new(2));
+        let mut handles = Vec::with_capacity(2);
+        for _ in 0..2 {
+            let start = start.clone();
+            let index = index.clone();
+            let prepared = prepared.clone();
+            let params = params.clone();
+            let pool = pool.clone();
+            handles.push(tokio::spawn(async move {
+                start.wait().await;
+                index
+                    .bm25_search_prepared_after(
+                        prepared,
+                        params,
+                        Operator::Or,
+                        Arc::new(NoFilter),
+                        Arc::new(NoOpMetricsCollector),
+                        None,
+                        1.0,
+                        None,
+                        Some(pool),
+                    )
+                    .await
+            }));
+        }
+        for handle in handles {
+            let hits = handle
+                .await
+                .unwrap()
+                .expect("concurrent warm readers on the same exact 8N pool must not double-charge");
+            assert_eq!(hits.len(), 4);
+        }
+        assert_eq!(pool.reserved(), 0);
+    }
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_different_pools_enforce_independent_budgets() {
+    // Gate 2 Step 2B R3 Finding 2: Query A reserves `8N` on `pool_a`. While A
+    // holds the array, Query B on a DIFFERENT `4N` `pool_b` MUST NOT hitchhike
+    // on A's reservation — it MUST be rejected by `pool_b`. Meanwhile Query B2
+    // on a separate `8N` `pool_b2` succeeds, and after cache eviction + A exit,
+    // `pool_a` releases to 0 while `pool_b2` stays charged until B2 drops.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+    let store = Arc::new(LanceIndexStore::new(
+        object_store,
+        object_store::path::Path::from("different_pools_independent"),
+        cache.clone(),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = Arc::new(InvertedIndex::load(store, None, &cache).await.unwrap());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let broad_allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..64u64));
+    let filter_a: Arc<dyn PreFilter> = Arc::new(MaskFilter(broad_allowed));
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let docs = index.partitions[0].docs.modern().unwrap();
+    docs.set_live_hull_pause_hook(Some(Arc::new(move || {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+    })));
+
+    // 1. Query A loads/reserves `8N` on `pool_a` and pauses.
+    let pool_a = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let index_a = index.clone();
+    let prepared_a = prepared.clone();
+    let params_a = params.clone();
+    let pool_a_task = pool_a.clone();
+    let query_a = tokio::spawn(async move {
+        index_a
+            .bm25_search_prepared_after(
+                prepared_a,
+                params_a,
+                Operator::Or,
+                filter_a,
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_a_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("Query A did not reach pause hook")
+        .expect("started_tx dropped");
+    assert_eq!(pool_a.reserved(), addr_bytes);
+
+    // 2. Query B arrives on a DIFFERENT `4N` `pool_b` while A holds `8N` on `pool_a`.
+    //    `pool_b` MUST reject Query B rather than reusing `pool_a`'s reservation!
+    let pool_b_4n = Arc::new(GreedyMemoryPool::new(addr_bytes / 2));
+    let err_b = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool_b_4n.clone()),
+        )
+        .await
+        .unwrap_err();
+    let msg = err_b.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "4N pool_b must reject Query B instead of hitchhiking on pool_a, got: {err_b}"
+    );
+    assert_eq!(pool_b_4n.reserved(), 0);
+    assert_eq!(pool_a.reserved(), addr_bytes);
+
+    // 3. Query B2 on a separate `8N` `pool_b2` acquires its OWN independent `8N`
+    //    reservation; after cache eviction and Query A exiting, `pool_a` drops to 0
+    //    while `pool_b2` stays charged at `8N` until B2 drops!
+    let pool_b2: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let (proj_b2, res_b2) = docs
+        .acquire_resident_address_projection(Some(&pool_b2))
+        .unwrap()
+        .expect("B2 acquires resident projection on its own 8N pool");
+    assert!(res_b2.is_some());
+    assert_eq!(pool_b2.reserved(), addr_bytes);
+    assert_eq!(pool_a.reserved(), addr_bytes);
+
+    cache.clear().await;
+    release_tx.send(()).unwrap();
+    let hits_a = query_a.await.unwrap().unwrap();
+    assert_eq!(hits_a.len(), 4);
+    assert_eq!(
+        pool_a.reserved(),
+        0,
+        "pool_a must release once A finishes; B2 is charged to pool_b2"
+    );
+    assert_eq!(
+        pool_b2.reserved(),
+        addr_bytes,
+        "pool_b2 must stay charged while B2 holds the evicted array"
+    );
+
+    drop((proj_b2, res_b2));
+    assert_eq!(pool_b2.reserved(), 0);
+}
