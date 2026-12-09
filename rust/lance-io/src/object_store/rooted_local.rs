@@ -168,8 +168,9 @@ impl RootedLocal {
             ranges
                 .into_iter()
                 .map(|range| {
-                    // LocalFileSystem's batched reads require complete ranges on
-                    // Unix and Windows. Scalar GETs use the clipping in get_opts.
+                    // The native object_store 0.14.2 batched read rejects short
+                    // reads on Unix and Windows. Scalar GETs clip the requested
+                    // range to the file size in get_opts before reading.
                     let mut bytes = vec![0; crate::traits::buffer_length(&range)?];
                     #[cfg(unix)]
                     let result = file.read_exact_at(&mut bytes, range.start);

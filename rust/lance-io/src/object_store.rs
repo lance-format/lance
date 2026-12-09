@@ -5508,6 +5508,8 @@ mod tests {
             let bytes = store.get_ranges(&path, &[1..3, 6..6]).await.unwrap();
             assert_eq!(bytes, [Bytes::from_static(b"bc"), Bytes::new()]);
             assert!(store.get_ranges(&path, &[1..3, 4..9]).await.is_err());
+            // The native store coalesces these adjacent ranges before reading.
+            assert!(store.get_ranges(&path, &[1..4, 4..9]).await.is_err());
             assert!(store.get_ranges(&path, &[6..9]).await.is_err());
         }
     }
