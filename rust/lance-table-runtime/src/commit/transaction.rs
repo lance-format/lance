@@ -19,6 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::transaction::action::ApplyError;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
@@ -39,7 +40,9 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 use super::retry::{default_commit_retry_timeout, maybe_timeout, timeout_error};
-use super::transactions::{TransactionReadSource, load_and_sort_new_transactions_with_location};
+use super::transactions::{
+    TransactionReadSource, cache_catch_up_transaction, load_and_sort_new_transactions_with_location,
+};
 use super::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
 
 const MANIFEST_COMMIT_LOG_TARGET: &str = "lance::manifest_commit";
@@ -80,6 +83,65 @@ pub(super) async fn build_config_for_attempt(
         config = config.with_spilled_row_lineage(lineage);
     }
     Ok(config)
+}
+
+/// Applies `submitted` to `read`, the version it read, for
+/// [`classify_failed_apply`]. The outer error means the replay could not be
+/// prepared or built.
+async fn replay_at_read_version(
+    read: &Table,
+    submitted: &Transaction,
+    build_config: &ManifestBuildConfig,
+    transaction_file: &str,
+    read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
+    hooks: CommitHooks<'_>,
+) -> Result<std::result::Result<(), ApplyError>> {
+    let build_config = build_config_for_attempt(read, submitted, build_config, hooks).await?;
+    let prepared = prepare_attempt(
+        read,
+        submitted,
+        &build_config,
+        FragReuseUpdate::None,
+        hooks.index,
+    )
+    .await?;
+    let replayed = submitted.build_manifest_prepared_or_apply_error(
+        Some(read.manifest.as_ref()),
+        prepared,
+        transaction_file,
+        &build_config,
+        read_version_state,
+    )?;
+    Ok(replayed.map(|_| ()))
+}
+
+/// Decides how to report `rejected`, the latest version's
+/// [`ApplyError::Rejected`], given `replay`, the result of
+/// [`replay_at_read_version`].
+///
+/// If the read version accepts the set, what committed since broke it, so it
+/// is a retryable conflict. If the read version rejects it too, the set was
+/// malformed and keeps its error. Any other replay failure is reported as
+/// itself, since the set was never judged at its read version.
+fn classify_failed_apply(
+    rejected: Error,
+    replay: Result<std::result::Result<(), ApplyError>>,
+    read_version: u64,
+    latest: u64,
+) -> Error {
+    match replay {
+        Ok(Ok(())) => Error::retryable_commit_conflict_source(
+            latest,
+            format!(
+                "this action set applies to the version it read, {read_version}, but not to \
+                 the latest, {latest}: {rejected}"
+            )
+            .into(),
+        ),
+        Ok(Err(ApplyError::Rejected(_))) => rejected,
+        Ok(Err(replay_error)) => replay_error.into(),
+        Err(replay_error) => replay_error,
+    }
 }
 
 /// What an action-based transaction's attempt supplies for the fragment reuse
@@ -178,6 +240,12 @@ pub(super) async fn prepare_attempt(
     )
 }
 
+struct CachedCommit {
+    transaction: Arc<Transaction>,
+    manifest: Arc<Manifest>,
+    indices: Option<Arc<Vec<IndexMetadata>>>,
+}
+
 /// Cache the publication and run the auto-cleanup hook once the commit succeeds.
 #[allow(clippy::too_many_arguments)]
 async fn record_successful_commit(
@@ -189,13 +257,15 @@ async fn record_successful_commit(
     indices: Vec<IndexMetadata>,
     skip_auto_cleanup: bool,
     lifecycle_hook: Option<&dyn CommitLifecycleHook>,
-) -> Result<()> {
+) -> Result<CachedCommit> {
     dataset.view().ensure_branch_exists().await?;
+    let cached_transaction = Arc::new(transaction.clone());
+    let cached_manifest = Arc::new(manifest.clone());
     if let Some(key) = ManifestTransactionKey::new(object_store, location) {
         dataset
             .state
             .metadata_cache
-            .insert_with_key(&key, Arc::new(transaction.clone()))
+            .insert_with_key(&key, cached_transaction.clone())
             .await;
     }
 
@@ -206,7 +276,7 @@ async fn record_successful_commit(
     dataset
         .state
         .metadata_cache
-        .insert_with_key(&manifest_key, Arc::new(manifest.clone()))
+        .insert_with_key(&manifest_key, cached_manifest.clone())
         .await;
     dataset
         .state
@@ -214,34 +284,43 @@ async fn record_successful_commit(
         .record_cached_manifest_version(&dataset.state.uri, location.version);
     // Leave unreadable timestamps to the manifest reader. The decoder must be
     // able to narrow the stored u64 and reconstruct the timestamp.
-    if !indices.is_empty()
+    let cached_indices = if !indices.is_empty()
         && indices.iter().all(|index| {
             index.created_at.is_none_or(|created_at| {
                 let millis = created_at.timestamp_millis();
                 millis >= 0 && DateTime::from_timestamp_millis(millis).is_some()
             })
-        })
-    {
+        }) {
         let key = IndexMetadataKey {
             version: manifest.version,
             store_identity: &dataset.state.object_store.store_prefix,
             e_tag: location.e_tag.as_deref(),
         };
         let contract = CoveringContract::of(manifest);
-        let indices = indices
-            .into_iter()
-            .map(|index| index.into_stored_shape(contract))
-            .collect::<Vec<_>>();
+        let indices = Arc::new(
+            indices
+                .into_iter()
+                .map(|index| index.into_stored_shape(contract))
+                .collect::<Vec<_>>(),
+        );
         dataset
             .index_cache()
-            .insert_with_key(&key, Arc::new(indices))
+            .insert_with_key(&key, indices.clone())
             .await;
-    }
+        Some(indices)
+    } else {
+        None
+    };
 
     if !skip_auto_cleanup && let Some(hook) = lifecycle_hook {
         hook.after_commit(dataset, manifest).await;
     }
-    dataset.view().ensure_branch_exists().await
+    dataset.view().ensure_branch_exists().await?;
+    Ok(CachedCommit {
+        transaction: cached_transaction,
+        manifest: cached_manifest,
+        indices: cached_indices,
+    })
 }
 
 /// Best-effort removal of `_indices/{uuid}` directories a commit call minted
@@ -983,13 +1062,47 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = attempt_transaction.build_manifest_prepared(
+                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
                 )?;
+                // Only a rejection can come from a concurrent commit; Unsupported
+                // and Internal would recur on retry. At the read version the
+                // replay would repeat this apply.
+                //
+                // Boxed with the failed build's error so neither is held in the
+                // commit future across the await.
+                let built = match built {
+                    Err(ApplyError::Rejected(error))
+                        if dataset.manifest.version != read_version_dataset.manifest.version =>
+                    {
+                        Err(Box::pin(async {
+                            let replay = replay_at_read_version(
+                                &read_version_dataset,
+                                // Judge the set as written, not as rebased
+                                // for this attempt.
+                                submitted_transaction,
+                                build_config,
+                                transaction_file,
+                                read_version_state,
+                                hooks,
+                            )
+                            .await;
+                            classify_failed_apply(
+                                error,
+                                replay,
+                                read_version_dataset.manifest.version,
+                                dataset.manifest.version,
+                            )
+                        })
+                        .await)
+                    }
+                    built => built.map_err(Error::from),
+                };
+                let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }
@@ -1096,7 +1209,7 @@ async fn commit_transaction_inner(
         let error = match result {
             Ok(manifest_location) => {
                 original_dataset.view().ensure_branch_exists().await?;
-                record_successful_commit(
+                let cached = record_successful_commit(
                     &dataset,
                     object_store,
                     &attempt_transaction,
@@ -1108,6 +1221,18 @@ async fn commit_transaction_inner(
                 )
                 .await?;
                 attempt.publication = ManifestPublication::Published(manifest.version);
+                if commit_handler.returns_written_manifest_etag()
+                    && Arc::ptr_eq(&object_store.inner, &dataset.state.object_store.inner)
+                {
+                    cache_catch_up_transaction(
+                        &dataset,
+                        &manifest_location,
+                        cached.transaction,
+                        Some(&cached.manifest),
+                        cached.indices.as_ref(),
+                    )
+                    .await;
+                }
                 return Ok((manifest, manifest_location));
             }
             Err(error) if !submitted => {
@@ -1348,5 +1473,60 @@ mod tests {
         assert_eq!(minted_index_uuids(&operation), vec![created]);
 
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
+    }
+
+    #[test]
+    fn test_a_failed_apply_its_read_version_accepts_is_a_conflict() {
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            Ok(Ok(())),
+            1,
+            2,
+        );
+
+        assert!(
+            matches!(
+                classified,
+                Error::RetryableCommitConflict { version: 2, .. }
+            ),
+            "{classified:?}"
+        );
+        assert!(
+            classified.to_string().contains(
+                "applies to the version it read, 1, but not to the latest, 2: \
+                 Invalid user input: rejected at the latest version"
+            ),
+            "{classified}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::rejected_at_read_too(
+        Ok(Err(ApplyError::Rejected(Error::invalid_input("rejected at the read version")))),
+        "rejected at the latest version"
+    )]
+    #[case::unsupported_at_read(
+        Ok(Err(ApplyError::Unsupported(Error::not_supported("stable row ids")))),
+        "stable row ids"
+    )]
+    #[case::internal_at_read(Ok(Err(ApplyError::Internal(Error::internal("drifted")))), "drifted")]
+    // For example, the read version's external fragment reuse history is missing.
+    #[case::not_prepared(Err(Error::not_found("missing.binpb")), "missing.binpb")]
+    fn test_a_failed_apply_otherwise_reports_its_own_error(
+        #[case] replay: Result<std::result::Result<(), ApplyError>>,
+        #[case] reported: &str,
+    ) {
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            replay,
+            1,
+            2,
+        );
+
+        assert!(
+            !matches!(classified, Error::RetryableCommitConflict { .. })
+                && classified.to_string().contains(reported),
+            "{classified:?}"
+        );
     }
 }

@@ -2078,28 +2078,31 @@ impl StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
+            if take == 0 {
+                continue;
+            }
             // Retained dictionary pages bound both keys and shared values.
             // Other layouts, including all-null pages, may materialize buffers
             // that their page estimate omits. Only inspect selected pages.
-            if take != 0
-                && let Some(value_type) = dictionary_value_type
-            {
-                let dictionary_len = page.dictionary_len().ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num} without a retained dictionary",
+            let page_bytes = if let Some(value_type) = dictionary_value_type {
+                let estimate = page.decoded_dictionary_bytes(take).map_err(|error| match error {
+                    Error::NotSupported { .. } => Error::not_supported(format!(
+                        "Cannot bound materialized buffers for {take} rows of field '{}' ({}) on page {page_num}: {error}",
                         self.field.name(),
                         self.field.data_type()
-                    ))
+                    )),
+                    other => other,
                 })?;
-                let validity = dictionary_concat_validity_bytes(value_type, dictionary_len)?;
+                let validity =
+                    dictionary_concat_validity_bytes(value_type, estimate.dictionary_items)?;
                 dictionary_validity_bytes = dictionary_validity_bytes
                     .checked_add(validity)
                     .ok_or_else(|| {
                         Error::not_supported("Dictionary concatenation validity overflowed u64")
                     })?;
                 dictionary_pages += 1;
-            }
-            let page_bytes = if let Some(offset_width) = offset_width {
+                estimate.bytes
+            } else if let Some(offset_width) = offset_width {
                 let page_bytes = page.decoded_expanded_bytes(take)?;
                 let offset_bytes = take
                     .checked_add(1)
@@ -2276,16 +2279,17 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
             let page = if take != 0
                 && let Some(value_type) = dictionary_value_type
             {
-                let dictionary_len = page.dictionary_len().ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num} without a retained dictionary",
+                let page = page.decoded_repeated_dictionary_size(take).map_err(|error| match error {
+                    Error::NotSupported { .. } => Error::not_supported(format!(
+                        "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num}: {error}",
                         self.field.name(),
-                    ))
+                    )),
+                    other => other,
                 })?;
                 dictionary_validity_bytes = dictionary_validity_bytes
                     .checked_add(dictionary_concat_validity_bytes(
                         value_type,
-                        dictionary_len,
+                        page.dictionary_items,
                     )?)
                     .ok_or_else(|| {
                         Error::not_supported(
@@ -2293,7 +2297,7 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                         )
                     })?;
                 dictionary_pages += 1;
-                page.decoded_repeated_dictionary_bytes(take)?
+                page.repeated
             } else {
                 page.decoded_repeated_bytes(take, bits_per_value)?
             };
@@ -3361,11 +3365,8 @@ mod tests {
         assert!(both.bytes >= 200 + 8 + 3 + 4);
         let error = decoder.decoded_repeated_bytes(5).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("on page 2 without a retained dictionary")
-        );
+        assert!(error.to_string().contains("on page 2"));
+        assert!(error.to_string().contains("without a retained dictionary"));
         assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
     }
 

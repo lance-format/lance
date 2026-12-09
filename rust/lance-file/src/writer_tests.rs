@@ -2663,45 +2663,22 @@ mod tests {
         writer.finish().await.unwrap();
     }
 
-    /// Fixed-size-list child slots under null parent rows are not logically
-    /// encoded, while null structs under valid parent rows remain invalid.
-    #[rstest]
-    #[case::masked_child_null(true, false, true)]
-    #[case::masked_non_nullable_child_null(true, true, true)]
-    #[case::selected_child_null(false, false, false)]
+    /// The 2.0 reader cannot decode a fixed-size list of structs, so the 2.0
+    /// writer must refuse one instead of writing a file that cannot be read.
     #[tokio::test]
-    async fn test_v2_0_writer_validates_logical_fixed_size_list_structs(
-        #[case] mask_child_null: bool,
-        #[case] has_non_nullable_child_null: bool,
-        #[case] should_succeed: bool,
-    ) {
+    async fn test_v2_0_writer_rejects_fixed_size_list_of_structs() {
         let struct_fields: ArrowFields = vec![
-            ArrowField::new("a", DataType::Int32, !has_non_nullable_child_null),
+            ArrowField::new("a", DataType::Int32, true),
             ArrowField::new("b", DataType::Int32, true),
         ]
         .into();
-        let struct_values = if has_non_nullable_child_null {
-            StructArray::new(
-                struct_fields.clone(),
-                vec![
-                    Arc::new(Int32Array::from(vec![None, Some(99), Some(30)])),
-                    Arc::new(Int32Array::from(vec![11, 98, 31])),
-                ],
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        } else {
-            struct_array(
-                struct_fields.clone(),
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        };
+        let struct_values = struct_array(struct_fields.clone(), None);
         let item_field = Arc::new(ArrowField::new(
             "item",
             DataType::Struct(struct_fields),
             true,
         ));
-        let parent_nulls = mask_child_null.then(|| NullBuffer::from(vec![false, true, true]));
-        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), parent_nulls);
+        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), None);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             ArrowField::new("items", list.data_type().clone(), true),
@@ -2714,23 +2691,23 @@ mod tests {
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
         let fs = FsFixture::default();
-        let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
-            lance_schema,
-            ConcreteFileVersion::V2_0,
-            FileWriterOptions::default(),
-        )
-        .unwrap();
-
-        let result = writer.write_batch(&batch).await;
-        if !should_succeed {
-            let error = result.unwrap_err();
-            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-            assert!(error.to_string().contains("struct validity"));
-            return;
+        let result = async {
+            let mut writer = create_writer(
+                fs.object_store.create(&fs.tmp_path).await?,
+                lance_schema,
+                ConcreteFileVersion::V2_0,
+                FileWriterOptions::default(),
+            )?;
+            writer.write_batch(&batch).await?;
+            writer.finish().await
         }
-        result.unwrap();
-        writer.finish().await.unwrap();
+        .await;
+        let error = result.expect_err("a 2.0 fixed-size list of structs was written");
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("FixedSizeList"), "{error}");
     }
 
     /// The public in-memory v2.0 encoder must enforce the invariant for both

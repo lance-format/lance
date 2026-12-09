@@ -1587,8 +1587,11 @@ impl LanceNamespace for DirectoryNamespace {
         tables = self
             .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
             .await?;
-        Self::apply_pagination(&mut tables, request.page_token, request.limit);
-        Ok(ListTablesResponse::new(tables))
+        let next_page_token =
+            Self::apply_pagination(&mut tables, request.page_token, request.limit);
+        let mut response = ListTablesResponse::new(tables);
+        response.page_token = next_page_token;
+        Ok(response)
     }
 
     async fn restore_table(&self, request: RestoreTableRequest) -> Result<RestoreTableResponse> {

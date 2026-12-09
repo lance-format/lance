@@ -1081,6 +1081,26 @@ pub trait OrderedScalarIndex: ScalarIndex {
         options: SortOptions,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream>;
+
+    /// Stream rows satisfying `query` in `options` order, optionally starting at
+    /// or before `resume_after` (an inclusive key-order resume bound, including
+    /// `ScalarValue::is_null()` for null keys).
+    ///
+    /// This is a sound page-pruning optimization orthogonal to `query`: it never
+    /// skips any row whose key is equal to or after `resume_after` in `options`
+    /// order, and callers apply exact row-level tie filtering (e.g. `_rowaddr >
+    /// last_row_addr`) downstream. Implementations that do not support key-based
+    /// seeking default to [`Self::search_ordered`].
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        let _ = resume_after;
+        self.search_ordered(query, options, metrics)
+    }
 }
 
 /// Abstraction over any type that can remap row IDs during index loading.

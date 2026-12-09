@@ -2012,6 +2012,13 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        fragments: Optional[Iterable[LanceFragment]] = None,
+        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        fast_search: Optional[bool] = None,
+        include_deleted_rows: Optional[bool] = None,
+        scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -2051,6 +2058,13 @@ class LanceDataset(pa.dataset.Dataset):
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
+            fragments=fragments,
+            index_segments=index_segments,
+            fast_search=fast_search,
+            include_deleted_rows=include_deleted_rows,
+            scan_stats_callback=scan_stats_callback,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
         ).to_batches()
 
     def sample(
@@ -3741,6 +3755,10 @@ class LanceDataset(pa.dataset.Dataset):
                 field_type = field_type.storage_type
 
             if index_type in ["BTREE", "BITMAP"]:
+                # Dictionary columns (e.g. pandas categoricals) are indexed by
+                # their values, so validate the value type.
+                if pa.types.is_dictionary(field_type):
+                    field_type = field_type.value_type
                 if (
                     not pa.types.is_integer(field_type)
                     and not pa.types.is_floating(field_type)

@@ -3,7 +3,7 @@
 
 //! Alter facets of an existing field in place.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Coordinate, FieldRef, Footprint};
 use crate::format::pb_actions;
@@ -62,10 +62,10 @@ impl AlterField {
         self.nullable
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let field_id = state.resolve_schema_field(self.field, "AlterField")?;
         let missing = || {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "AlterField names field {field_id}, which does not exist"
             ))
         };

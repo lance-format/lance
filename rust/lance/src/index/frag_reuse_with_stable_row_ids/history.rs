@@ -1560,8 +1560,8 @@ pub mod tests {
         };
         assert_eq!(
             read,
-            Some(!separate_sessions),
-            "the rewrite as the late index's commit read it"
+            (!separate_sessions).then_some(true),
+            "catch-up must leave the ordinary transaction cache alone"
         );
 
         if index_first {

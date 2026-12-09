@@ -1453,6 +1453,66 @@ impl PostingIterator {
     }
 }
 
+/// Reusable validator for modern dense-DocId boundaries across many posting
+/// lists (e.g., packed prewarm groups), avoiding per-token buffer allocation
+/// and avoiding constructing full `PostingList` views or `ImpactSkipData`.
+pub(in crate::scalar::inverted) struct ModernPostingValidator {
+    state: CompressedState,
+}
+
+impl ModernPostingValidator {
+    pub(in crate::scalar::inverted) fn new(block_size: usize) -> Self {
+        Self {
+            state: CompressedState::new(block_size),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::scalar::inverted) fn validate_compressed(
+        &mut self,
+        last_block: Option<&[u8]>,
+        block_count: usize,
+        length: u32,
+        posting_tail_codec: crate::scalar::inverted::PostingTailCodec,
+        block_size: usize,
+        token: &str,
+        num_docs: usize,
+    ) -> Result<()> {
+        if length == 0 {
+            return Ok(());
+        }
+        let last_block_idx = block_count.checked_sub(1).ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has length {length} but no blocks"
+            ))
+        })?;
+        let last_block = last_block.ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has length {length} but no blocks"
+            ))
+        })?;
+        self.state.decompress_doc_ids(
+            last_block,
+            last_block_idx,
+            block_count,
+            length,
+            posting_tail_codec,
+            block_size,
+        );
+        let max_doc_id = self.state.doc_ids.last().copied().ok_or_else(|| {
+            Error::index(format!(
+                "modern FTS posting for token {token:?} has an empty final block"
+            ))
+        })?;
+        if max_doc_id as usize >= num_docs {
+            return Err(Error::index(format!(
+                "modern FTS posting for token {token:?} contains DocId {max_doc_id}, outside [0, {num_docs})"
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Validate the dense-DocId boundary before any document-length lookup.
 /// Modern postings are sorted, so decoding only the final physical block is
 /// sufficient to validate their maximum DocId.
@@ -1469,32 +1529,21 @@ pub(in crate::scalar::inverted) fn validate_modern_posting_doc_ids(
     if list.length == 0 {
         return Ok(());
     }
-    let last_block_idx = list.blocks.len().checked_sub(1).ok_or_else(|| {
-        Error::index(format!(
-            "modern FTS posting for token {token:?} has length {} but no blocks",
-            list.length
-        ))
-    })?;
-    let mut state = CompressedState::new(list.block_size);
-    state.decompress_doc_ids(
-        list.blocks.value(last_block_idx),
-        last_block_idx,
+    let last_block = list
+        .blocks
+        .len()
+        .checked_sub(1)
+        .map(|idx| list.blocks.value(idx));
+    let mut validator = ModernPostingValidator::new(list.block_size);
+    validator.validate_compressed(
+        last_block,
         list.blocks.len(),
         list.length,
         list.posting_tail_codec,
         list.block_size,
-    );
-    let max_doc_id = state.doc_ids.last().copied().ok_or_else(|| {
-        Error::index(format!(
-            "modern FTS posting for token {token:?} has an empty final block"
-        ))
-    })?;
-    if max_doc_id as usize >= num_docs {
-        return Err(Error::index(format!(
-            "modern FTS posting for token {token:?} contains DocId {max_doc_id}, outside [0, {num_docs})"
-        )));
-    }
-    Ok(())
+        token,
+        num_docs,
+    )
 }
 
 #[cfg(test)]

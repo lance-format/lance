@@ -465,7 +465,11 @@ where
     );
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
-    let writer = object_store.create(&writer_path).await?;
+    let writer = if promotion_target.is_none() {
+        object_store.create_new_data_file(&writer_path).await?
+    } else {
+        object_store.create(&writer_path).await?
+    };
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,

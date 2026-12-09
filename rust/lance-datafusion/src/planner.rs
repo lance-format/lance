@@ -154,7 +154,7 @@ fn parse_like_escape_char(escape_char: &Option<ValueWithSpan>) -> Result<Option<
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-struct CastListF16Udf {
+pub(crate) struct CastListF16Udf {
     signature: Signature,
 }
 
