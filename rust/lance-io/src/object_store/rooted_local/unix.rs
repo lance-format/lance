@@ -87,8 +87,8 @@ pub(super) fn open_relative(
     ))
 }
 
-pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>> {
-    let mut dir = Dir::from_fd(directory.into())?;
+pub(super) fn entries(directory: &File) -> io::Result<Vec<(OsString, EntryKind)>> {
+    let mut dir = Dir::from_fd(directory.try_clone()?.into())?;
     dir.iter()
         .map(|entry| {
             let entry = entry?;

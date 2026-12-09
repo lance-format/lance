@@ -51,7 +51,11 @@ pub async fn table_identifier_from_dataset_with_manifest(
     Ok(table_id)
 }
 
-/// Open a dataset from a table identifier proto.
+/// Open a dataset from a table identifier proto using its primary table binding.
+///
+/// For a snapshot with external registered bases, the executor must open the
+/// snapshot with [`DatasetBuilder::with_base_store_params`] and pass the
+/// resulting handle to the decoder. The identifier carries no base grants.
 pub async fn open_dataset_from_table_identifier(
     table_id: &pb::TableIdentifier,
 ) -> Result<Arc<Dataset>> {
@@ -87,7 +91,8 @@ pub async fn open_dataset_from_table_identifier(
 /// Resolve a dataset from an optional pre-loaded instance or from a table identifier.
 ///
 /// A supplied handle must match the identifier's URI, version, and branch scope.
-/// With only a handle, use its existing binding. With only an identifier, open it.
+/// With only a handle, use its existing binding. With only an identifier, open
+/// it without external base grants.
 pub async fn resolve_dataset(
     dataset: Option<Arc<Dataset>>,
     table_id: Option<&pb::TableIdentifier>,

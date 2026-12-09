@@ -1066,7 +1066,12 @@ async fn test_copy_of_emptied_table_keeps_stable_row_ids(#[case] copy: CopyKind)
             .checkout_branch("copy")
             .await
             .unwrap(),
-        CopyKind::ShallowClone | CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
+        CopyKind::ShallowClone => DatasetBuilder::from_uri(&copy_uri)
+            .with_base_store_params(source.uri(), Default::default())
+            .load()
+            .await
+            .unwrap(),
+        CopyKind::DeepClone => Dataset::open(&copy_uri).await.unwrap(),
     };
     let mut copied = open_copy().await;
     assert!(copied.manifest.fragments.is_empty());
@@ -1219,11 +1224,14 @@ async fn test_copy_of_detached_version_is_rejected(
     let restored = staged.version().version;
     let copied = match copy {
         CopyKind::ShallowClone => {
-            source
+            let clone = source
                 .shallow_clone(&copy_uri, reference(restored), None)
                 .await
                 .unwrap();
-            Dataset::open(&copy_uri).await.unwrap()
+            crate::utils::test::reopen_with_base_bindings(&clone)
+                .load()
+                .await
+                .unwrap()
         }
         CopyKind::Branch => {
             source
@@ -2310,8 +2318,8 @@ async fn test_create_branch_and_shallow_clone_from_other_branch() {
     // main v1: 50 rows.
     let mut main_ds = write(test_uri.clone(), 0, 50, WriteMode::Create).await;
     // dev: forked at v1, appended 30 rows -> dev v2 has 80 rows.
-    let dev_ds = main_ds.create_branch("dev", 1, None).await.unwrap();
-    write(dev_ds.uri().to_string(), 1000, 30, WriteMode::Append).await;
+    let mut dev_ds = main_ds.create_branch("dev", 1, None).await.unwrap();
+    dev_ds.append(gen_rows(1000, 30), None).await.unwrap();
     // Diverge main to the same version number with a different row count.
     let mut main_ds = write(test_uri.clone(), 5000, 10, WriteMode::Append).await; // main v2: 60 rows
 
@@ -4135,12 +4143,12 @@ async fn test_delete_with_pending_reservation_through_symlink() {
         .unwrap();
     let expected = root.scan().try_into_batch().await.unwrap();
     root.create_branch("a", 1, None).await.unwrap();
+    let reservation = root.reserve_branch("route/b", 1).await.unwrap();
     let tree = dir.std_path().join("tree");
     let destination = dir.std_path().join("destination");
     std::fs::create_dir(&destination).unwrap();
     std::os::unix::fs::symlink(&destination, tree.join("a/gateway")).unwrap();
     std::os::unix::fs::symlink("a/gateway", tree.join("route")).unwrap();
-    let reservation = root.reserve_branch("route/b", 1).await.unwrap();
 
     let error = root.delete_branch("a").await.unwrap_err();
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
@@ -4149,6 +4157,7 @@ async fn test_delete_with_pending_reservation_through_symlink() {
         std::fs::canonicalize(tree.join("route")).unwrap(),
         std::fs::canonicalize(&destination).unwrap()
     );
+    std::fs::remove_file(tree.join("route")).unwrap();
     let completed = root.complete_branch(reservation, None).await.unwrap();
     assert_eq!(completed.scan().try_into_batch().await.unwrap(), expected);
     assert_eq!(
@@ -4187,6 +4196,9 @@ async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] wit
     let error = root.delete_branch("a").await.unwrap_err();
     assert!(matches!(error, Error::RefConflict { .. }), "{error}");
     assert!(error.to_string().contains("_versions"), "{error}");
+    assert!(root.checkout_branch("a").await.is_err());
+    std::fs::remove_file(&versions).unwrap();
+    std::fs::rename(relocated, versions).unwrap();
     assert_eq!(
         root.checkout_branch("a")
             .await
@@ -4197,8 +4209,6 @@ async fn test_delete_with_pending_reservation_and_relocated_versions(#[case] wit
             .unwrap(),
         expected
     );
-    std::fs::remove_file(&versions).unwrap();
-    std::fs::rename(relocated, versions).unwrap();
     root.delete_branch("a").await.unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     let completed = root.complete_branch(reservation, None).await.unwrap();
@@ -4610,7 +4620,13 @@ async fn test_existing_branch_above_creation_limit(
         create_branch_before_name_check(&dataset, &branch_name).await;
         dataset
     } else {
-        Dataset::open(&test_dir.path_str()).await.unwrap()
+        // The released fixture carries the generator's original, unused base
+        // registration. Its branch has independent data files.
+        DatasetBuilder::from_uri(test_dir.path_str())
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap()
     };
 
     assert!(
@@ -4636,6 +4652,7 @@ async fn test_existing_branch_above_creation_limit(
     assert_eq!(branch.scan().try_into_batch().await.unwrap(), expected);
     let reopened = DatasetBuilder::from_uri(dataset.uri())
         .with_session(dataset.session.clone())
+        .with_allow_external_blob_outside_bases(!in_memory)
         .with_branch(&branch_name, None)
         .load()
         .await
@@ -5345,19 +5362,19 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
     let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     let mut deleted = root.create_branch("a", 1, None).await.unwrap();
     deleted.append(id_rows(10, 1), None).await.unwrap();
-    // Exercise physical aliases on case-sensitive hosts as well as Windows.
     #[cfg(unix)]
-    if !tempdir.std_path().join("tree/A").exists() {
-        std::os::unix::fs::symlink(
-            tempdir.std_path().join("tree/a"),
-            tempdir.std_path().join("tree/A"),
-        )
-        .unwrap();
-    }
+    let add_alias = !tempdir.std_path().join("tree/A").exists();
     let mut lower_child = root.create_branch("a/b", 1, None).await.unwrap();
     lower_child.append(id_rows(20, 1), None).await.unwrap();
     let mut case_child = root.create_branch("A/c", 1, None).await.unwrap();
     case_child.append(id_rows(30, 1), None).await.unwrap();
+    #[cfg(unix)]
+    if add_alias {
+        let upper = tempdir.std_path().join("tree/A");
+        let lower = tempdir.std_path().join("tree/a");
+        move_fixture_directory(&upper, &lower);
+        std::os::unix::fs::symlink(lower, upper).unwrap();
+    }
     if is_rooted_store {
         // A provider without native path resolution must preserve ambiguous subtrees.
         let mut store = root.table_state.object_store.as_ref().clone();
@@ -5374,6 +5391,14 @@ async fn test_delete_branch_preserves_case_aliased_shared_directories(
     assert_eq!(branches.len(), 2);
     assert!(branches.contains_key("a/b"));
     assert!(branches.contains_key("A/c"));
+    #[cfg(unix)]
+    if add_alias {
+        assert!(root.checkout_branch("A/c").await.is_err());
+        let upper = tempdir.std_path().join("tree/A");
+        std::fs::remove_file(&upper).unwrap();
+        std::fs::create_dir(&upper).unwrap();
+        std::fs::rename(tempdir.std_path().join("tree/a/c"), upper.join("c")).unwrap();
+    }
 
     for (branch, expected_before, appended, expected_after) in [
         ("a/b", [0, 20], 40, [0, 20, 40]),
@@ -5425,15 +5450,16 @@ async fn test_delete_branch_preserves_aliased_parent_data(
     let mut parent = root.create_branch(parent_branch, 1, None).await.unwrap();
     parent.append(id_rows(10, 1), None).await.unwrap();
     #[cfg(unix)]
-    if has_alias && !tempdir.std_path().join("tree/a").exists() {
-        std::os::unix::fs::symlink(
-            tempdir.std_path().join("tree/A"),
-            tempdir.std_path().join("tree/a"),
-        )
-        .unwrap();
-    }
+    let add_alias = has_alias && !tempdir.std_path().join("tree/a").exists();
     create_branch_before_name_check(&parent, "a/data").await;
     create_branch_before_name_check(&root, "a/data/x").await;
+    #[cfg(unix)]
+    if add_alias {
+        let lower = tempdir.std_path().join("tree/a");
+        let upper = tempdir.std_path().join("tree/A");
+        move_fixture_directory(&lower, &upper);
+        std::os::unix::fs::symlink(upper, lower).unwrap();
+    }
 
     root.delete_branch("a/data").await.unwrap();
 
@@ -5464,9 +5490,7 @@ async fn test_delete_branch_preserves_unicode_aliased_parent_data() {
 
     let versions = tempdir.std_path().join("tree/a/_versions");
     let unicode_alias = tempdir.std_path().join("tree/a/_ver\u{017f}ions");
-    if !unicode_alias.exists() {
-        std::os::unix::fs::symlink(&versions, &unicode_alias).unwrap();
-    }
+    let add_alias = !unicode_alias.exists();
 
     let middle_name = "a/_ver\u{017f}ions";
     let mut middle = root.create_branch(middle_name, 1, None).await.unwrap();
@@ -5476,6 +5500,10 @@ async fn test_delete_branch_preserves_unicode_aliased_parent_data() {
         .await
         .unwrap();
     leaf.append(id_rows(30, 1), None).await.unwrap();
+    if add_alias {
+        move_fixture_directory(&unicode_alias, &versions);
+        std::os::unix::fs::symlink(&versions, &unicode_alias).unwrap();
+    }
 
     root.delete_branch(middle_name).await.unwrap();
 
@@ -5522,21 +5550,9 @@ async fn test_delete_branch_preserves_relocated_parent_data(
     let mut parent = root.create_branch("A", 1, None).await.unwrap();
     parent.append(id_rows(10, 1), None).await.unwrap();
 
-    let owned_path = tempdir.std_path().join("tree/A").join(dataset_dir);
-    let relocated_path = tempdir.std_path().join("relocated");
-    std::fs::rename(&owned_path, &relocated_path).unwrap();
-    std::os::unix::fs::symlink(&relocated_path, &owned_path).unwrap();
-    let alias_path = tempdir.std_path().join("tree/A").join(alias);
-    if !alias_path.exists() {
-        std::os::unix::fs::symlink(&owned_path, &alias_path).unwrap();
-    }
-    if !tempdir.std_path().join("tree/a").exists() {
-        std::os::unix::fs::symlink(
-            tempdir.std_path().join("tree/A"),
-            tempdir.std_path().join("tree/a"),
-        )
-        .unwrap();
-    }
+    let lower = tempdir.std_path().join("tree/a");
+    let upper = tempdir.std_path().join("tree/A");
+    let add_case_alias = !lower.exists();
     let deleted_branch = format!("a/{alias}");
     create_branch_before_name_check(&parent, &deleted_branch).await;
     if has_sibling {
@@ -5547,32 +5563,62 @@ async fn test_delete_branch_preserves_relocated_parent_data(
     if has_child {
         create_branch_before_name_check(&root, &child_branch).await;
     }
+    if add_case_alias {
+        move_fixture_directory(&lower, &upper);
+        std::os::unix::fs::symlink(&upper, &lower).unwrap();
+    }
+    let owned_path = upper.join(dataset_dir);
+    let alias_path = upper.join(alias);
+    let relocated_path = tempdir.std_path().join("relocated");
+    std::fs::rename(&owned_path, &relocated_path).unwrap();
+    if alias_path.exists() {
+        move_fixture_directory(&alias_path, &relocated_path);
+    }
+    std::os::unix::fs::symlink(&relocated_path, &owned_path).unwrap();
+    let add_owned_alias = !alias_path.exists();
+    if add_owned_alias {
+        std::os::unix::fs::symlink(&owned_path, &alias_path).unwrap();
+    }
+    match root.checkout_branch("A").await {
+        Ok(parent) => assert!(parent.scan().try_into_batch().await.is_err()),
+        Err(_) => assert_eq!(dataset_dir, "_versions"),
+    }
 
-    for after_deletion in [false, true] {
-        if after_deletion {
-            root.delete_branch(&deleted_branch).await.unwrap();
-            let branches = root.list_branches().await.unwrap();
-            assert!(!branches.contains_key(&deleted_branch));
-            assert!(branches.contains_key("A"));
-            assert_eq!(branches.contains_key("a/sibling"), has_sibling);
-            assert_eq!(branches.contains_key(&child_branch), has_child);
-        }
-        let mut parent = Dataset::open(&uri)
-            .await
-            .unwrap()
-            .checkout_branch("A")
-            .await
-            .unwrap();
-        let batch = parent.scan().try_into_batch().await.unwrap();
-        assert_eq!(
-            batch["id"].as_primitive::<Int32Type>().values().as_ref(),
-            &[0, 10]
-        );
-        if after_deletion {
-            parent.append(id_rows(20, 1), None).await.unwrap();
-            assert_eq!(parent.count_rows(None).await.unwrap(), 3);
+    root.delete_branch(&deleted_branch).await.unwrap();
+    let branches = root.list_branches().await.unwrap();
+    assert!(!branches.contains_key(&deleted_branch));
+    assert!(branches.contains_key("A"));
+    assert_eq!(branches.contains_key("a/sibling"), has_sibling);
+    assert_eq!(branches.contains_key(&child_branch), has_child);
+
+    // Restore ordinary paths and verify that cleanup retained their actual data.
+    if add_case_alias {
+        std::fs::remove_file(&lower).unwrap();
+        std::fs::create_dir(&lower).unwrap();
+        if has_sibling {
+            std::fs::rename(upper.join("sibling"), lower.join("sibling")).unwrap();
         }
     }
+    if add_owned_alias {
+        std::fs::remove_file(&alias_path).unwrap();
+    }
+    if has_child && (add_case_alias || add_owned_alias) {
+        let route = lower.join(alias);
+        std::fs::create_dir(&route).unwrap();
+        std::fs::rename(relocated_path.join("x"), route.join("x")).unwrap();
+    }
+    std::fs::remove_file(&owned_path).unwrap();
+    std::fs::rename(relocated_path, owned_path).unwrap();
+    let mut parent = root.checkout_branch("A").await.unwrap();
+    assert_eq!(
+        parent.scan().try_into_batch().await.unwrap()["id"]
+            .as_primitive::<Int32Type>()
+            .values()
+            .as_ref(),
+        &[0, 10]
+    );
+    parent.append(id_rows(20, 1), None).await.unwrap();
+    assert_eq!(parent.count_rows(None).await.unwrap(), 3);
     for branch in [
         has_sibling.then_some("a/sibling"),
         has_child.then_some(child_branch.as_str()),
@@ -5644,6 +5690,14 @@ async fn test_delete_branch_preserves_nested_dataset_data(
             .checkout_branch("retained")
             .await
             .unwrap();
+        if relocate_into_deleted {
+            assert!(parent.scan().try_into_batch().await.is_err());
+            if !after_deletion {
+                continue;
+            }
+            std::fs::remove_file(&parent_data).unwrap();
+            std::fs::rename(&nested_data, &parent_data).unwrap();
+        }
         let batch = parent.scan().try_into_batch().await.unwrap();
         assert_eq!(
             batch["id"].as_primitive::<Int32Type>().values().as_ref(),
@@ -5689,16 +5743,14 @@ async fn test_delete_branch_preserves_aliased_main_dataset(
     };
     let mut root = Dataset::write(id_rows(0, 1), &uri, None).await.unwrap();
     root.append(id_rows(10, 1), None).await.unwrap();
-    std::fs::create_dir_all(tempdir.std_path().join("tree")).unwrap();
-    std::os::unix::fs::symlink(
-        tempdir.std_path().join(dataset_dir),
-        tempdir.std_path().join("tree/a"),
-    )
-    .unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     if has_child {
         root.create_branch("a/b", 1, None).await.unwrap();
     }
+    let route = tempdir.std_path().join("tree/a");
+    let owned_directory = tempdir.std_path().join(dataset_dir);
+    move_fixture_directory(&route, &owned_directory);
+    std::os::unix::fs::symlink(&owned_directory, &route).unwrap();
 
     for after_deletion in [false, true] {
         if after_deletion {
@@ -5721,6 +5773,10 @@ async fn test_delete_branch_preserves_aliased_main_dataset(
         }
     }
     if has_child {
+        assert!(root.checkout_branch("a/b").await.is_err());
+        std::fs::remove_file(&route).unwrap();
+        std::fs::create_dir(&route).unwrap();
+        std::fs::rename(owned_directory.join("b"), route.join("b")).unwrap();
         let mut child = root.checkout_branch("a/b").await.unwrap();
         child.append(id_rows(30, 1), None).await.unwrap();
         let batch = child.scan().try_into_batch().await.unwrap();
@@ -5829,16 +5885,15 @@ async fn test_delete_branch_preserves_shared_refs(
         .replace_metadata("checkpoint", metadata)
         .await
         .unwrap();
-    if !deep_alias {
-        std::os::unix::fs::symlink(
-            tempdir.std_path().join("_refs"),
-            tempdir.std_path().join("tree/a"),
-        )
-        .unwrap();
-    }
     root.create_branch("a", 1, None).await.unwrap();
     if has_child {
         root.create_branch("a/b", 1, None).await.unwrap();
+    }
+    if !deep_alias {
+        let route = tempdir.std_path().join("tree/a");
+        let refs = tempdir.std_path().join("_refs");
+        move_fixture_directory(&route, &refs);
+        std::os::unix::fs::symlink(refs, route).unwrap();
     }
     if deep_alias {
         let container = tempdir.std_path().join("tree/a/container");
@@ -5893,13 +5948,12 @@ async fn test_gatekeeper_case_spelled_shared_refs(
     root.tags().create("checkpoint", 1).await.unwrap();
     let mut survivor = root.create_branch("retained", 1, None).await.unwrap();
     survivor.append(id_rows(10, 1), None).await.unwrap();
-    std::os::unix::fs::symlink(
-        tempdir.std_path().join("_refs"),
-        tempdir.std_path().join("tree/a"),
-    )
-    .unwrap();
     root.create_branch("a", 1, None).await.unwrap();
     root.create_branch("a/b", 1, None).await.unwrap();
+    let route = tempdir.std_path().join("tree/a");
+    let refs = tempdir.std_path().join("_refs");
+    move_fixture_directory(&route, &refs);
+    std::os::unix::fs::symlink(refs, route).unwrap();
     let mut expected_branches = root.list_branches().await.unwrap();
     expected_branches.remove("a").unwrap();
     let expected_tags = root.tags().list().await.unwrap();
@@ -6015,11 +6069,21 @@ async fn test_delete_branch_preserves_nested_blob_target(
     for after_deletion in [false, true] {
         if after_deletion {
             root.delete_branch("a").await.unwrap();
+            if relocate_owned_child {
+                std::fs::remove_file(&owned_path).unwrap();
+                std::fs::rename(&target, &owned_path).unwrap();
+            }
         }
         let fresh = Arc::new(Dataset::open(&uri).await.unwrap());
-        let handles = fresh.take_blobs_by_indices(&[0], "blob").await.unwrap();
-        let bytes = handles[0].as_ref().unwrap().read().await.unwrap();
-        assert_eq!(bytes.as_ref(), b"payload");
+        let bytes = match fresh.take_blobs_by_indices(&[0], "blob").await {
+            Ok(handles) => handles[0].as_ref().unwrap().read().await,
+            Err(error) => Err(error),
+        };
+        if relocate_owned_child && !after_deletion {
+            assert!(bytes.is_err());
+        } else {
+            assert_eq!(bytes.unwrap().as_ref(), b"payload");
+        }
     }
 }
 
@@ -6034,20 +6098,26 @@ async fn test_delete_branch_preserves_symlink_routed_child_namespace() {
     let mut removed = root.create_branch("a", 1, None).await.unwrap();
     removed.append(id_rows(20, 1), None).await.unwrap();
 
+    let mut child = root.create_branch("a/b/x", 1, None).await.unwrap();
+    child.append(id_rows(30, 1), None).await.unwrap();
     let data_path = tempdir.std_path().join("tree/p/data");
     let relocated_data = tempdir.std_path().join("relocated-data");
     std::fs::rename(&data_path, &relocated_data).unwrap();
     std::os::unix::fs::symlink(&relocated_data, &data_path).unwrap();
     let route = tempdir.std_path().join("tree/a/b");
+    move_fixture_directory(&route, &relocated_data);
     std::os::unix::fs::symlink(&relocated_data, &route).unwrap();
-
-    let mut child = root.create_branch("a/b/x", 1, None).await.unwrap();
-    child.append(id_rows(30, 1), None).await.unwrap();
 
     root.delete_branch("a").await.unwrap();
 
     assert!(route.is_symlink(), "the surviving branch route was removed");
     assert!(root.list_branches().await.unwrap().contains_key("a/b/x"));
+    assert!(root.checkout_branch("a/b/x").await.is_err());
+    std::fs::remove_file(&route).unwrap();
+    std::fs::create_dir(&route).unwrap();
+    std::fs::rename(relocated_data.join("x"), route.join("x")).unwrap();
+    std::fs::remove_file(&data_path).unwrap();
+    std::fs::rename(relocated_data, data_path).unwrap();
     let parent = Dataset::open(&uri)
         .await
         .unwrap()
@@ -7318,6 +7388,26 @@ fn id_rows(start: i32, rows: u64) -> impl RecordBatchReader + Send + 'static {
         .into_reader_rows(RowCount::from(rows), BatchCount::from(1))
 }
 
+// Move a fixture's ordinary files before replacing a branch route with an alias.
+#[cfg(unix)]
+fn move_fixture_directory(from: &std::path::Path, to: &std::path::Path) {
+    if !to.exists() {
+        std::fs::rename(from, to).unwrap();
+        return;
+    }
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            move_fixture_directory(&entry.path(), &target);
+        } else {
+            assert!(!target.exists(), "fixture file already exists: {target:?}");
+            std::fs::rename(entry.path(), target).unwrap();
+        }
+    }
+    std::fs::remove_dir(from).unwrap();
+}
+
 // Simulate a branch created before the new name validation.
 async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
     let version = source.version().version;
@@ -7348,7 +7438,8 @@ async fn create_branch_before_name_check(source: &Dataset, branch: &str) {
                 .cloned()
                 .unwrap_or_default(),
         )
-        .with_object_store(Arc::new(source.table_state.object_store.as_ref().clone()))
+        .with_object_store(source.table_state.object_store.clone())
+        .with_clone_source(source)
         .with_commit_handler(source.table_state.commit_handler.clone())
         .with_exact_storage_format(source.manifest.data_storage_format.lance_file_format())
         .execute(Transaction::new(version, clone, None))

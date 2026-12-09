@@ -579,7 +579,7 @@ mod tests {
     /// Checks cold range GETs and a zero-GET repeat of a single-row take on a small
     /// descriptor page, and verifies the blob payload read.
     async fn assert_descriptor_take_iops(
-        uri: &str,
+        dataset: &Dataset,
         row_idx: u64,
         expected: &[u8],
         expected_cold_iops: u64,
@@ -591,7 +591,7 @@ mod tests {
 
         let session = Arc::new(Session::new(0, 0, Default::default()));
         let ds = Arc::new(
-            crate::dataset::builder::DatasetBuilder::from_uri(uri)
+            crate::utils::test::reopen_with_base_bindings(dataset)
                 .with_read_params(ReadParams {
                     session: Some(session),
                     ..Default::default()
@@ -732,7 +732,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&dir, 2, payloads[2], 1).await;
+            assert_descriptor_take_iops(&ds, 2, payloads[2], 1).await;
 
             // Out-of-order batch take and full scan.
             let taken = ds
@@ -797,7 +797,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(128));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&dir, 1, &payloads[1], 1).await;
+            assert_descriptor_take_iops(&ds, 1, &payloads[1], 1).await;
         }
 
         // 3. Multi-pack Managed (pack threshold = 40B -> 2 rows per 48B pack file so both
@@ -845,7 +845,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(512));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&dir, 3, &payloads[3], 1).await;
+            assert_descriptor_take_iops(&ds, 3, &payloads[3], 1).await;
         }
 
         // 4. Dedicated Managed (48B UUID) WITH NULLs:
@@ -899,7 +899,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&dir, 2, &p2, 1).await;
+            assert_descriptor_take_iops(&ds, 2, &p2, 1).await;
 
             let taken = ds
                 .take_blobs_by_indices(&[4, 1, 0, 3, 2], "blob")
@@ -976,7 +976,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Constant(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&eq_dir, 1, b"ext_zero_payload_11", 1).await;
+            assert_descriptor_take_iops(&ds, 1, b"ext_zero_payload_11", 1).await;
 
             // 5b: Variable-length external URIs -> kind=Constant(External), outer BitsPerOffset.
             let flong = ext_dir.join("img_much_longer_filename_0004.bin");
@@ -1311,7 +1311,7 @@ mod tests {
                 2,
                 "v2.2 writer must remain unchanged with 2 buffers (values + rep_index)"
             );
-            assert_descriptor_take_iops(&dir, 1, &[2_u8; 40], 2).await;
+            assert_descriptor_take_iops(&ds, 1, &[2_u8; 40], 2).await;
         }
     }
 }

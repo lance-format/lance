@@ -135,7 +135,7 @@ async fn test_zone_map_seed_harvest_after_repeated_column_replacement(
             .unwrap();
     }
     let clone_dir = TempStrDir::default();
-    let uri = if shallow_clone {
+    if shallow_clone {
         dataset = dataset
             .shallow_clone(clone_dir.as_str(), dataset.version_id(), None)
             .await
@@ -146,15 +146,15 @@ async fn test_zone_map_seed_harvest_after_repeated_column_replacement(
                 .iter()
                 .all(|file| file.base_id.is_some())
         );
-        clone_dir.as_str()
-    } else {
-        dir.as_str()
-    };
+    }
     dataset
         .optimize_indices(&OptimizeOptions::default())
         .await
         .unwrap();
-    let dataset = Dataset::open(uri).await.unwrap();
+    let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     for filter in ["val = 100", "val IS NULL", "val < 10"] {
         let mut flat = dataset.scan();
         flat.use_scalar_index(false).filter(filter).unwrap();
@@ -2783,22 +2783,13 @@ async fn test_binary_copy_translates_remapped_seed_fields() {
         for file in &mut fragment.files {
             assert!(seed_in_file(&source, &file.path, "id").await.is_some());
             assert!(seed_in_file(&source, &file.path, "val").await.is_some());
-            destination
+            source
                 .table_state
                 .object_store
-                .copy(
-                    &source
-                        .table_state
-                        .base
-                        .clone()
-                        .join(DATA_DIR)
-                        .join(file.path.as_str()),
-                    &destination
-                        .table_state
-                        .base
-                        .clone()
-                        .join(DATA_DIR)
-                        .join(file.path.as_str()),
+                .copy_bulk(
+                    &source.table_state.data_dir().join(file.path.as_str()),
+                    &destination.table_state.object_store,
+                    &destination.table_state.data_dir().join(file.path.as_str()),
                 )
                 .await
                 .unwrap();

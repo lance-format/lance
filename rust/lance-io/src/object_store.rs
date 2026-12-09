@@ -1375,9 +1375,15 @@ impl ObjectStore {
         // The native local guard replaces OS reads in the physical store so
         // user-configured wrappers still observe operations through `inner`.
         if confine_to_table && is_local_storage_scheme(url.scheme()) {
-            let store = registry
-                .new_store_with_scope(url, params, Some(&path))
-                .await?;
+            let store = if use_registry_cache {
+                registry
+                    .get_store_with_scope(url, params, Some(&path))
+                    .await?
+            } else {
+                registry
+                    .new_store_with_scope(url, params, Some(&path))
+                    .await?
+            };
             return Ok((store, path));
         }
         let store = if use_registry_cache {
@@ -1452,6 +1458,19 @@ impl ObjectStore {
         self.table_scope
             .as_ref()
             .and_then(|scope| scope.local.clone())
+    }
+
+    /// List candidate file names in an authorized native directory, without
+    /// opening every file. Callers must verify a selected file through the store.
+    #[doc(hidden)]
+    pub async fn scoped_local_file_names(&self, path: &Path) -> Result<Option<Vec<String>>> {
+        if self.has_wrapper() {
+            return Ok(None);
+        }
+        let Some(root) = self.rooted_local() else {
+            return Ok(None);
+        };
+        Ok(Some(root.file_names(path).await?))
     }
 
     fn has_native_local_reader(&self) -> bool {
@@ -5513,6 +5532,42 @@ mod tests {
         assert_eq!(
             store.read_dir(base.join("nested")).await.unwrap(),
             ["sample"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn scoped_local_reader_keeps_open_file_when_table_root_is_replaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let table = directory.path().join("table");
+        let uri = Url::from_directory_path(&table).unwrap();
+        std::fs::create_dir(&table).unwrap();
+        std::fs::write(table.join("value"), b"old").unwrap();
+        let (store, root) = ObjectStore::from_uri_and_params_for_table(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri.as_str(),
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let path = root.join("value");
+        let old_reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(
+            old_reader.get_range_u64(0..3).await.unwrap(),
+            b"old".as_slice()
+        );
+
+        std::fs::rename(&table, directory.path().join("prior-table")).unwrap();
+        std::fs::create_dir(&table).unwrap();
+        std::fs::write(table.join("value"), b"new").unwrap();
+        let new_reader = store.open_range_reader(&path, None).await.unwrap();
+        assert_eq!(
+            new_reader.get_range_u64(0..3).await.unwrap(),
+            b"new".as_slice()
+        );
+        assert_eq!(
+            old_reader.get_range_u64(0..3).await.unwrap(),
+            b"old".as_slice()
         );
     }
 

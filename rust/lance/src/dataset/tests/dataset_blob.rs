@@ -4228,8 +4228,8 @@ async fn test_blob_v2_revision_pinned_hf_bases_isolate_reads() {
         Some(WriteParams {
             data_storage_version: Some(LanceFileVersion::V2_2),
             initial_bases: Some(vec![
-                BasePath::new(1, base_a, None, false),
-                BasePath::new(2, base_b, None, false),
+                BasePath::new(1, base_a.clone(), None, false),
+                BasePath::new(2, base_b.clone(), None, false),
             ]),
             store_params: Some(store_params.clone()),
             session: Some(session.clone()),
@@ -4270,7 +4270,8 @@ async fn test_blob_v2_revision_pinned_hf_bases_isolate_reads() {
     let dataset = Arc::new(
         DatasetBuilder::from_uri(&dataset_dir)
             .with_session(session)
-            .with_store_params(store_params)
+            .with_base_store_params(&base_a, store_params.scoped_to_base(Some(1)).into_owned())
+            .with_base_store_params(&base_b, store_params.scoped_to_base(Some(2)).into_owned())
             .load()
             .await
             .unwrap(),
@@ -5459,7 +5460,13 @@ async fn copy_without_source(source: Arc<Dataset>, target_uri: &str) -> Arc<Data
     assert!(logical.column_by_name(lance_core::ROW_ADDR).is_none());
     write_blob_dataset(target_uri, logical, vec![]).await;
     std::fs::remove_dir_all(source.uri()).unwrap();
-    Arc::new(Dataset::open(target_uri).await.unwrap())
+    Arc::new(
+        DatasetBuilder::from_uri(target_uri)
+            .with_allow_external_blob_outside_bases(true)
+            .load()
+            .await
+            .unwrap(),
+    )
 }
 
 /// Every blob of `dataset`'s column picked by `column`, read as bytes.

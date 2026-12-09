@@ -258,7 +258,13 @@ async fn test_blob_v1_files_read_source_base_after_shallow_clone() {
         .shallow_clone(clone_dir.as_ref(), source.version_id(), None)
         .await
         .unwrap();
-    let cloned = Arc::new(Dataset::open(clone_dir.as_ref()).await.unwrap());
+    let cloned = Arc::new(
+        crate::DatasetBuilder::from_uri(clone_dir.as_ref())
+            .with_base_store_params(source.uri(), Default::default())
+            .load()
+            .await
+            .unwrap(),
+    );
     assert_eq!(cloned.get_fragments().len(), 3);
     let data_file = cloned.get_fragments()[0].metadata().files[0].clone();
     assert!(

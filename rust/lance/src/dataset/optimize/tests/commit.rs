@@ -1450,6 +1450,10 @@ async fn commit_with_injected_rewrite_failure(dataset: &mut Dataset) -> Box<Comp
 /// without the index, and that the answer is non-empty.
 async fn assert_indexed_query_matches(uri: &str, filter: &str) {
     let dataset = Dataset::open(uri).await.unwrap();
+    assert_indexed_query_matches_on(&dataset, filter).await;
+}
+
+async fn assert_indexed_query_matches_on(dataset: &Dataset, filter: &str) {
     let indexed = dataset
         .scan()
         .filter(filter)
@@ -1569,7 +1573,11 @@ async fn grouped_compaction_reclaims_output_base_after_commit_conflict() {
         files_before,
         "the rejected rewrite must reclaim its files in the registered output base"
     );
-    assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
+    assert_indexed_query_matches_on(&reopened, "i >= 20 AND i < 40").await;
 }
 
 #[tokio::test]
@@ -1590,13 +1598,16 @@ async fn grouped_compaction_preserves_output_base_after_unknown_commit_status() 
         "unexpected error: {error}"
     );
 
-    let reopened = Dataset::open(uri).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     let fragments = reopened.fragments();
     assert_eq!(fragments.len(), 1);
     let file = &fragments[0].files[0];
     assert_eq!(file.base_id, Some(1));
     assert!(list_data_files(target.as_str()).contains(&file.path));
-    assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
+    assert_indexed_query_matches_on(&reopened, "i >= 20 AND i < 40").await;
 }
 
 #[tokio::test]
@@ -1672,7 +1683,10 @@ async fn grouped_compaction_reclaims_completed_outputs_after_task_failure() {
             .is_none(),
         "the completed task's output must be reclaimed"
     );
-    let reopened = Dataset::open(uri.as_str()).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.version_id(), version_before);
     assert_eq!(reopened.fragments(), &fragments_before);
 }

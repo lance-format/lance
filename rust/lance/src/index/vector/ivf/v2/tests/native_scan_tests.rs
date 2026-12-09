@@ -623,6 +623,7 @@ async fn test_rabit_raw_cache_survives_fragment_reuse(
     // Shallow cloning creates a new session. Reopen in the same cache pool
     // before checking whether physical file entries are shared.
     let mut cloned = crate::DatasetBuilder::from_uri(clone_dir.as_str())
+        .with_base_store_params(source.uri(), Default::default())
         .with_session(source.session.clone())
         .load()
         .await

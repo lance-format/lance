@@ -992,6 +992,10 @@ mod tests {
         // A shallow clone reads the source files in place, so it stays allowed.
         let shallow_dir = TempStrDir::default();
         let shallow = CommitBuilder::new(shallow_dir.as_str())
+            .with_base_store_params(Some(HashMap::from([(
+                source.uri().to_string(),
+                Default::default(),
+            )])))
             .execute(clone_txn(true))
             .await
             .unwrap();

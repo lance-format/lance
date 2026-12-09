@@ -55,8 +55,7 @@ pub(super) fn open_relative(
     _direct: bool,
 ) -> io::Result<File> {
     if path == Path::new(".") {
-        // Keep the bound directory object. A root listing resets and serializes
-        // the enumeration cursor shared by duplicates of this handle.
+        // The root was opened for this operation, with directory access.
         return root.try_clone();
     }
     let mut name: Vec<u16> = path
@@ -125,7 +124,7 @@ pub(super) fn open_relative(
     Ok(unsafe { File::from_raw_handle(file) })
 }
 
-pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>> {
+pub(super) fn entries(directory: &File) -> io::Result<Vec<(OsString, EntryKind)>> {
     let mut result = Vec::new();
     // FILE_FULL_DIR_INFO starts at an aligned offset in each batch.
     let mut buffer = [0u64; 4096];

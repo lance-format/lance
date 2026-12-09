@@ -7,9 +7,7 @@ use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path as FsPath, PathBuf};
-#[cfg(windows)]
-use std::sync::Mutex;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use bytes::Bytes;
 use futures::stream::{self, BoxStream};
@@ -35,12 +33,6 @@ pub struct RootedLocal {
     prefix: Path,
     directory: PathBuf,
     parent: Option<Arc<Self>>,
-    // Opening and listing a table that has not been created yet must report
-    // NotFound. The first successful read pins its directory for this binding.
-    root: OnceLock<File>,
-    // Duplicates of the Windows root handle share a directory enumeration cursor.
-    #[cfg(windows)]
-    root_listing: Mutex<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,9 +50,6 @@ impl RootedLocal {
             prefix,
             directory,
             parent,
-            root: OnceLock::new(),
-            #[cfg(windows)]
-            root_listing: Mutex::new(()),
         }
     }
 
@@ -102,16 +91,14 @@ impl RootedLocal {
 
     fn open(&self, path: &Path, directory: bool, direct: bool) -> io::Result<File> {
         let relative = self.relative_path(path)?;
-        let root = if let Some(root) = self.root.get() {
-            root
-        } else {
-            let opened = match &self.parent {
-                Some(parent) => parent.open(&self.prefix, true, false)?,
-                None => platform::open_root(&self.directory)?,
-            };
-            self.root.get_or_init(|| opened)
+        // Resolve the authorized root afresh. A table directory can be replaced
+        // at the same URI. Each open still uses a directory descriptor for the
+        // rest of the lookup, and open readers retain their own file descriptors.
+        let root = match &self.parent {
+            Some(parent) => parent.open(&self.prefix, true, false)?,
+            None => platform::open_root(&self.directory)?,
         };
-        platform::open_relative(root, relative, directory, direct)
+        platform::open_relative(&root, relative, directory, direct)
     }
 
     pub(crate) fn open_file(&self, path: &Path, direct: bool) -> io::Result<File> {
@@ -222,15 +209,8 @@ impl RootedLocal {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
                 Err(error) => return Err(local_error(&path, error)),
             };
-            let entries = {
-                #[cfg(windows)]
-                let _root_listing = (path == root.prefix).then(|| {
-                    root.root_listing
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                });
-                platform::entries(directory).map_err(|error| local_error(&path, error))?
-            };
+            let entries =
+                platform::entries(&directory).map_err(|error| local_error(&path, error))?;
             for (name, kind) in entries {
                 let Some(name) = name.to_str() else { continue };
                 if matches!(name, "." | "..") || kind == EntryKind::Other {
@@ -246,11 +226,12 @@ impl RootedLocal {
                 }
                 // Read metadata from a safe open. A directory entry may have
                 // been replaced since enumeration, and some filesystems omit d_type.
-                let file = match root.open(&child, false, false) {
-                    Ok(file) => file,
-                    Err(error) if platform::entry_was_replaced(&error) => continue,
-                    Err(error) => return Err(local_error(&child, error)),
-                };
+                let file =
+                    match platform::open_relative(&directory, FsPath::new(name), false, false) {
+                        Ok(file) => file,
+                        Err(error) if platform::entry_was_replaced(&error) => continue,
+                        Err(error) => return Err(local_error(&child, error)),
+                    };
                 let metadata = file
                     .metadata()
                     .map_err(|error| local_error(&child, error))?;
@@ -261,6 +242,26 @@ impl RootedLocal {
                 }
             }
             Ok(result)
+        })
+        .await
+    }
+
+    pub(super) async fn file_names(self: &Arc<Self>, path: &Path) -> Result<Vec<String>> {
+        let root = self.clone();
+        let path = path.clone();
+        blocking(move || {
+            let directory = match root.open(&path, true, false) {
+                Ok(directory) => directory,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(error) => return Err(local_error(&path, error)),
+            };
+            Ok(platform::entries(&directory)
+                .map_err(|error| local_error(&path, error))?
+                .into_iter()
+                .filter(|(_, kind)| *kind != EntryKind::Directory && *kind != EntryKind::Other)
+                .filter_map(|(name, _)| name.into_string().ok())
+                .filter(|name| !is_staged_upload(name))
+                .collect())
         })
         .await
     }

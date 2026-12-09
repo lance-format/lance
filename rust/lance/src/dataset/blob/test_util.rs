@@ -159,10 +159,20 @@ pub async fn create_multi_base_blob_v2_fixture(
     is_dataset_root: bool,
 ) -> MultiBaseBlobFixture {
     let test_dir = TempDir::default();
-    let primary_uri = test_dir.path_str();
+    // A separate dataset root exercises an independently bound store. A
+    // data-only base can share the primary table store.
+    let primary_uri = if is_dataset_root {
+        url::Url::from_directory_path(test_dir.std_path().join("primary"))
+            .unwrap()
+            .to_string()
+    } else {
+        test_dir.path_str()
+    };
     let base_dir = test_dir.std_path().join("blob_base");
     std::fs::create_dir_all(&base_dir).unwrap();
-    let base_uri = format!("file://{}", base_dir.display());
+    let base_uri = url::Url::from_directory_path(&base_dir)
+        .unwrap()
+        .to_string();
 
     let mut blob_builder = BlobArrayBuilder::new(2);
     blob_builder.push_bytes(payload.clone()).unwrap();

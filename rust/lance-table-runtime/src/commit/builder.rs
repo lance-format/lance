@@ -763,6 +763,11 @@ impl<'a> CommitBuilder<'a> {
                     )
                     .await?
                 };
+                let object_store = if object_store.table_root().is_none() {
+                    object_store.scoped_to(&base_path)?
+                } else {
+                    object_store
+                };
                 let commit_handler = match commit_handler {
                     Some(handler) => handler,
                     None => {
@@ -811,25 +816,25 @@ impl<'a> CommitBuilder<'a> {
                 }
             }
             CommitDestination::Uri(uri) => {
-                // Check if it already exists.
-                let mut builder = TableBuilder::from_uri(uri)
-                    .with_store_params(self.store_params.clone().unwrap_or_default())
-                    .with_session(session.clone());
-                if let Some(handler) = &self.commit_handler {
-                    builder = builder.with_commit_handler(handler.clone());
-                }
-                for (prefix, params) in &new_bindings {
-                    builder = builder.with_base_store_params(prefix, params.clone());
-                }
-
-                // If we are using a detached version, we need to load the dataset.
-                // Otherwise, we are writing to the main history, and need to check
-                // out the latest version.
-                if is_detached_version(transaction.read_version) {
-                    builder = builder.with_version(transaction.read_version)
-                }
-
-                match builder.load().await {
+                // Use the same binding for the destination probe and commit so
+                // the transaction cache recognizes the committed manifest.
+                let version = is_detached_version(transaction.read_version)
+                    .then_some(transaction.read_version);
+                match TableBuilder::load_by_uri_with_read_options(
+                    session.clone(),
+                    None,
+                    None,
+                    uri.to_string(),
+                    version,
+                    object_store.clone(),
+                    base_path.clone(),
+                    commit_handler.clone(),
+                    Some(self.store_params.clone().unwrap_or_default()),
+                    (!new_bindings.is_empty()).then(|| Arc::new(new_bindings.clone())),
+                    false,
+                )
+                .await
+                {
                     Ok(dataset) => CommitDestination::Table(Arc::new(dataset)),
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
                         CommitDestination::Uri(uri)

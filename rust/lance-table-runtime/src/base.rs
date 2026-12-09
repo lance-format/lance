@@ -301,11 +301,7 @@ impl TableView<'_> {
                 let default_params = ObjectStoreParams::default();
                 let params = params.unwrap_or(&default_params);
                 let registry = self.state.session.store_registry();
-                let (store, path) = if params.object_store_wrapper.is_some() {
-                    ObjectStore::from_uri_and_params_uncached(registry, uri, params).await?
-                } else {
-                    ObjectStore::from_uri_and_params(registry, uri, params).await?
-                };
+                let (store, path) = ObjectStore::from_uri_and_params(registry, uri, params).await?;
                 Ok((store.for_external_blobs(), path))
             }
         }

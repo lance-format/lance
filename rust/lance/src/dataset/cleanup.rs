@@ -4180,10 +4180,17 @@ mod tests {
             branch_name: &str,
             source_ref: V,
         ) -> Result<Dataset> {
-            let branch_ds = from_dataset
+            let branch = from_dataset
                 .create_branch(branch_name, source_ref, Some(self.os_params()))
                 .await?;
-            self.load_dataset(&branch_ds.table_state.uri).await
+            crate::utils::test::reopen_with_base_bindings(&branch)
+                .with_read_params(ReadParams {
+                    store_options: Some(self.os_params()),
+                    ..Default::default()
+                })
+                .with_branch(branch_name, Some(branch.version_id()))
+                .load()
+                .await
         }
 
         async fn count_files(&self) -> Result<FileCounts> {
@@ -5536,17 +5543,13 @@ mod tests {
     }
 
     async fn clean_every_old_version(uri: &str) {
-        clean_every_old_version_with_session(uri, Arc::new(Session::default())).await;
+        let dataset = Dataset::open(uri).await.unwrap();
+        clean_every_old_version_in(&dataset).await;
     }
 
-    async fn clean_every_old_version_with_session(uri: &str, session: Arc<Session>) {
-        let dataset = DatasetBuilder::from_uri(uri)
-            .with_session(session)
-            .load()
-            .await
-            .unwrap();
+    async fn clean_every_old_version_in(dataset: &Dataset) {
         cleanup_old_versions(
-            &dataset,
+            dataset,
             CleanupPolicy {
                 before_version: Some(dataset.version_id()),
                 // The mocked clock puts every commit before the real file
@@ -5561,7 +5564,12 @@ mod tests {
 
     async fn assert_cleanup_keeps_branch_parent_objects(recorded: &str, cleaned: &str) {
         fork_branch_holding_parent_objects(recorded).await;
-        clean_every_old_version(cleaned).await;
+        let cleaner = DatasetBuilder::from_uri(cleaned)
+            .with_base_store_params(recorded, Default::default())
+            .load()
+            .await
+            .unwrap();
+        clean_every_old_version_in(&cleaner).await;
 
         let branch = Arc::new(
             Dataset::open(recorded)
@@ -5616,8 +5624,8 @@ mod tests {
         assert_cleanup_keeps_branch_parent_objects(uri.as_str(), &respelled).await;
     }
 
-    // Lance keeps a local path as spelled, but the filesystem follows the
-    // link, so both spellings commit to and list the branches of one dataset.
+    // Ordinary reads and cleanup resolve the caller's authorized path. A
+    // symlink spelling requires the caller to resolve it explicitly.
     #[cfg(unix)]
     #[rstest]
     #[case::branch_recorded_through_symlink("link", "dataset")]
@@ -5645,7 +5653,21 @@ mod tests {
         };
         std::fs::create_dir(spelling("dataset")).unwrap();
         std::os::unix::fs::symlink(spelling("dataset"), spelling("link")).unwrap();
-        assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned)).await;
+        if recorded == "link" || cleaned == "link" {
+            let parent = fork_branch_holding_parent_objects(&spelling("dataset")).await;
+            assert!(Dataset::open(&spelling("link")).await.is_err());
+            clean_every_old_version_in(&parent).await;
+            let branch = Arc::new(parent.checkout_branch("branch").await.unwrap());
+            assert_eq!(branch.scan().try_into_batch().await.unwrap().num_rows(), 1);
+            let values = branch.take_blobs_by_indices(&[0], "blob").await.unwrap();
+            assert_eq!(
+                values[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+                b"second"
+            );
+        } else {
+            assert_cleanup_keeps_branch_parent_objects(&spelling(recorded), &spelling(cleaned))
+                .await;
+        }
     }
 
     async fn data_objects(dataset: &Dataset) -> Vec<Path> {
@@ -5693,13 +5715,9 @@ mod tests {
             nested.clone()
         };
         let base_uri = if local_alias {
-            let alias = format!("{}/archive-link", temp.as_str());
-            std::fs::create_dir_all(&nested).unwrap();
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&nested, &alias).unwrap();
-            alias
+            format!("{}/archive-link", temp.as_str())
         } else {
-            nested
+            nested.clone()
         };
         let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
         let mut dataset = Dataset::write(
@@ -5707,13 +5725,25 @@ mod tests {
             uri.as_str(),
             Some(
                 WriteParams::default()
-                    .with_initial_bases(vec![BasePath::new(7, base_uri, None, is_dataset_root)])
+                    .with_initial_bases(vec![BasePath::new(
+                        7,
+                        base_uri.clone(),
+                        None,
+                        is_dataset_root,
+                    )])
                     .with_target_bases(vec![7]),
             ),
         )
         .await
         .unwrap();
 
+        #[cfg(unix)]
+        if local_alias {
+            std::fs::create_dir_all(format!("{uri}/data")).unwrap();
+            std::fs::rename(&base_uri, &nested).unwrap();
+            std::os::unix::fs::symlink(&nested, &base_uri).unwrap();
+            assert!(dataset.scan().try_into_batch().await.is_err());
+        }
         let file = &dataset.fragments()[0].files[0];
         assert_eq!(file.base_id, Some(7));
         let live_path = format!("{data_dir}/{}", file.path);
@@ -5727,16 +5757,23 @@ mod tests {
         assert_eq!(stats.data_files_removed, 1);
         assert!(!std::path::Path::new(&orphan_path).exists());
         assert!(std::path::Path::new(&live_path).is_file());
-        let reopened = Dataset::open(uri.as_str()).await.unwrap();
-        assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
+        if local_alias {
+            assert!(reopened.scan().try_into_batch().await.is_err());
+        } else {
+            assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+        }
 
         dataset
             .create_branch("archive", dataset.version_id(), None)
             .await
             .unwrap();
-        Dataset::write(
+        let overwritten = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            uri.as_str(),
+            Arc::new(dataset),
             Some(WriteParams {
                 mode: WriteMode::Overwrite,
                 ..Default::default()
@@ -5744,13 +5781,17 @@ mod tests {
         )
         .await
         .unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&overwritten).await;
         assert!(std::path::Path::new(&live_path).is_file());
 
-        let branch = Dataset::open(uri.as_str())
-            .await
-            .unwrap()
-            .checkout_branch("archive")
+        #[cfg(unix)]
+        if local_alias {
+            std::fs::remove_file(&base_uri).unwrap();
+            std::fs::rename(&nested, &base_uri).unwrap();
+        }
+        let branch = crate::utils::test::reopen_with_base_bindings(&overwritten)
+            .with_branch("archive", None)
+            .load()
             .await
             .unwrap();
         assert_eq!(branch.scan().try_into_batch().await.unwrap(), batch);
@@ -5776,7 +5817,11 @@ mod tests {
         let link = format!("{uri}/data/archive-link");
         std::fs::create_dir_all(&real).unwrap();
         std::fs::create_dir_all(format!("{uri}/data")).unwrap();
-        std::os::unix::fs::symlink(&real, &link).unwrap();
+        if use_link {
+            std::fs::create_dir(&link).unwrap();
+        } else {
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+        }
 
         let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3, 4])).unwrap();
         let mut dataset = Dataset::write(
@@ -5815,7 +5860,14 @@ mod tests {
         assert_eq!(dataset.fragments().len(), 1);
         let file = &dataset.fragments()[0].files[0];
         assert_eq!(file.base_id, Some(7));
-        let live = std::path::Path::new(&real).join(&file.path);
+        let file_name = file.path.clone();
+        let live = std::path::Path::new(&real).join(&file_name);
+        if use_link {
+            std::fs::rename(std::path::Path::new(&link).join(&file_name), &live).unwrap();
+            std::fs::remove_dir(&link).unwrap();
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert!(dataset.scan().try_into_batch().await.is_err());
+        }
         let orphan = format!("{uri}/data/orphan.lance");
         assert!(live.is_file());
         std::fs::write(&orphan, b"unreferenced").unwrap();
@@ -5826,7 +5878,15 @@ mod tests {
         assert_eq!(stats.data_files_removed, 3);
         assert!(!std::path::Path::new(&orphan).exists());
         assert!(live.is_file());
-        let reopened = Dataset::open(uri.as_str()).await.unwrap();
+        if use_link {
+            std::fs::remove_file(&link).unwrap();
+            std::fs::create_dir(&link).unwrap();
+            std::fs::rename(&live, std::path::Path::new(&link).join(&file_name)).unwrap();
+        }
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
     }
 
@@ -5873,9 +5933,9 @@ mod tests {
             .unwrap();
 
         let rows = arrow_array::record_batch!(("id", Int32, [0])).unwrap();
-        Dataset::write(
+        let parent = Dataset::write(
             RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
-            uri.as_str(),
+            Arc::new(parent),
             Some(WriteParams {
                 mode: WriteMode::Overwrite,
                 ..Default::default()
@@ -5883,14 +5943,9 @@ mod tests {
         )
         .await
         .unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&parent).await;
 
-        let branch = Dataset::open(uri.as_str())
-            .await
-            .unwrap()
-            .checkout_branch("branch")
-            .await
-            .unwrap();
+        let branch = parent.checkout_branch("branch").await.unwrap();
         let values = Arc::new(branch)
             .take_blobs_by_indices(&[0], "blob")
             .await
@@ -5900,7 +5955,10 @@ mod tests {
             payload
         );
 
-        let mut parent = Dataset::open(uri.as_str()).await.unwrap();
+        let mut parent = crate::utils::test::reopen_with_base_bindings(&parent)
+            .load()
+            .await
+            .unwrap();
         let receipt = parent
             .table_state
             .base
@@ -5908,7 +5966,7 @@ mod tests {
             .join("_blobs")
             .join("receipt.blob");
         parent.delete_branch("branch").await.unwrap();
-        clean_every_old_version(uri.as_str()).await;
+        clean_every_old_version_in(&parent).await;
         assert!(
             !parent
                 .table_state
@@ -5986,7 +6044,7 @@ mod tests {
         let child = Arc::new(
             Dataset::write(
                 RecordBatchIterator::new([Ok(batch)], schema),
-                child.uri(),
+                Arc::new(child),
                 Some(WriteParams {
                     mode: WriteMode::Overwrite,
                     data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
@@ -6004,7 +6062,13 @@ mod tests {
         );
         parent.update_config([("revision", "2")]).await.unwrap();
         parent.update_config([("revision", "3")]).await.unwrap();
-        clean_every_old_version_with_session(uri.as_str(), session.clone()).await;
+        let mut parent = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(session.clone())
+            .with_base_store_params(format!("{blob_scheme}://{blob_dir}"), Default::default())
+            .load()
+            .await
+            .unwrap();
+        clean_every_old_version_in(&parent).await;
         let receipt = parent
             .table_state
             .base
@@ -6020,29 +6084,15 @@ mod tests {
                 .unwrap(),
             "parent cleanup deleted a live blob registered only on its child"
         );
-        let child = Arc::new(
-            DatasetBuilder::from_uri(uri.as_str())
-                .with_session(session.clone())
-                .load()
-                .await
-                .unwrap()
-                .checkout_branch("child")
-                .await
-                .unwrap(),
-        );
+        let child = Arc::new(parent.checkout_branch("child").await.unwrap());
         let blob = child.take_blobs_by_indices(&[0], "blob").await.unwrap();
         assert_eq!(
             blob[0].as_ref().unwrap().read().await.unwrap().as_ref(),
             b"receipt"
         );
 
-        let mut parent = DatasetBuilder::from_uri(uri.as_str())
-            .with_session(session.clone())
-            .load()
-            .await
-            .unwrap();
         parent.delete_branch("child").await.unwrap();
-        clean_every_old_version_with_session(uri.as_str(), session).await;
+        clean_every_old_version_in(&parent).await;
         assert!(
             !parent
                 .table_state
@@ -6108,18 +6158,23 @@ mod tests {
         ]);
         Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
-            child.uri(),
-            Some(WriteParams {
-                mode: WriteMode::Overwrite,
-                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
-                store_params: Some(ObjectStoreParams {
-                    storage_options_accessor: Some(Arc::new(
-                        StorageOptionsAccessor::with_static_options(storage_options.clone()),
-                    )),
+            Arc::new(child),
+            Some(
+                WriteParams {
+                    mode: WriteMode::Overwrite,
+                    data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
                     ..Default::default()
-                }),
-                ..Default::default()
-            }),
+                }
+                .with_base_store_params(
+                    "s3://bucket-b/orders",
+                    ObjectStoreParams {
+                        storage_options_accessor: Some(Arc::new(
+                            StorageOptionsAccessor::with_static_options(storage_options.clone()),
+                        )),
+                        ..Default::default()
+                    },
+                ),
+            ),
         )
         .await
         .unwrap();
@@ -6127,7 +6182,15 @@ mod tests {
         parent.update_config([("revision", "3")]).await.unwrap();
 
         let parent = DatasetBuilder::from_uri(uri.as_str())
-            .with_storage_options(storage_options)
+            .with_base_store_params(
+                "s3://bucket-b/orders",
+                ObjectStoreParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(storage_options),
+                    )),
+                    ..Default::default()
+                },
+            )
             .load()
             .await
             .unwrap();
@@ -6428,21 +6491,32 @@ mod tests {
                 ..Default::default()
             };
             let registry = dataset.session.store_registry();
-            let (owner, owner_base) = ObjectStore::from_uri_and_params(
+            let owner_uri = "az://container@account-a/orders";
+            let (owner, owner_base) = ObjectStore::from_uri_and_params_for_table(
                 registry,
-                "az://container/orders",
+                owner_uri,
                 &params.scoped_to_base(None),
             )
             .await
             .unwrap();
-            let mut dataset = dataset.with_object_store(owner, Some(params));
-            dataset.table_state.base = owner_base;
-            let base = BasePath::new(
-                7,
-                "az://container/orders".to_string(),
-                Some("other".to_string()),
-                false,
+            let mut dataset = dataset.with_object_store(owner.clone(), Some(params.clone()));
+            dataset.table_state.base = owner_base.clone();
+            dataset.table_state.uri = owner_uri.to_string();
+            dataset.refs = crate::dataset::refs::Refs::new(
+                owner,
+                dataset.commit_handler(),
+                crate::dataset::refs::BranchLocation {
+                    path: owner_base,
+                    uri: owner_uri.to_string(),
+                    branch: None,
+                },
             );
+            let base_uri = format!("az://container@{base_account}/orders");
+            dataset.table_state.base_store_params = Some(Arc::new(HashMap::from([(
+                base_uri.clone(),
+                params.scoped_to_base(Some(7)).into_owned(),
+            )])));
+            let base = BasePath::new(7, base_uri, Some("other".to_string()), false);
             Arc::make_mut(&mut dataset.manifest)
                 .base_paths
                 .insert(7, base);

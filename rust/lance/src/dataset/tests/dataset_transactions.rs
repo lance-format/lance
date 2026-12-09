@@ -205,10 +205,19 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 1);
+    assert!(
+        stores[0]
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(&dataset2.table_state.base))
+    );
+    drop(stores);
+    assert_ne!(
+        dataset.table_state.object_store.table_root(),
+        dataset2.table_state.object_store.table_root()
     );
 
     // If we create another with **different parameters**, it should create a new store.
@@ -226,10 +235,7 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
     assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
-    );
+    assert_eq!(dataset3.table_state.object_store.block_size(), 10_000);
 
     // Remove both datasets
     drop(dataset3);
@@ -615,8 +621,7 @@ async fn test_inline_transaction() {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use std::sync::Arc;
 
-    async fn create_dataset(rows: i32) -> Arc<Dataset> {
-        let dir = TempDir::default();
+    async fn create_dataset(dir: &TempDir, rows: i32) -> Arc<Dataset> {
         let uri = dir.path_str();
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "i",
@@ -657,7 +662,8 @@ async fn test_inline_transaction() {
     let session = Arc::new(Session::default());
 
     // Case 1: Default write_flag=true, delete external transaction file, read should use inline transaction
-    let ds = create_dataset(5).await;
+    let inline_dir = TempDir::default();
+    let ds = create_dataset(&inline_dir, 5).await;
     let read_version = ds.manifest().version;
     let tx = make_tx(read_version);
     let ds2 = CommitBuilder::new(ds.clone())
@@ -693,7 +699,8 @@ async fn test_inline_transaction() {
     assert_eq!(inline_tx, tx);
 
     // Case 3: manifest does not contain inline transaction, read should fall back to external transaction file
-    let ds = create_dataset(2).await;
+    let external_dir = TempDir::default();
+    let ds = create_dataset(&external_dir, 2).await;
     let tx = make_tx(ds.manifest().version);
     let tx_file = crate::io::commit::write_transaction_file(
         ds.table_state.object_store.as_ref(),
@@ -1361,7 +1368,8 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     // A transferred manifest can predate the registration and location bound at open.
     let serialized = lance_table::format::pb::Manifest::from(cached.manifest()).encode_to_vec();
-    let transferred = DatasetBuilder::from_uri(fresh.uri())
+    let transferred = DatasetBuilder::from_uri(root.uri())
+        .with_branch("dev", Some(2))
         .with_serialized_manifest(&serialized)
         .unwrap()
         .load()

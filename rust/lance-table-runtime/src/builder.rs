@@ -782,7 +782,7 @@ impl TableBuilder {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn load_by_uri_with_read_options(
+    pub(crate) async fn load_by_uri_with_read_options(
         session: Arc<TableSession>,
         manifest: Option<Manifest>,
         file_reader_options: Option<FileReaderOptions>,

@@ -3474,7 +3474,7 @@ impl Dataset {
                 params
             }
         };
-        let (target_store, _) = ObjectStore::from_uri_and_params(
+        let (target_store, target_base) = ObjectStore::from_uri_and_params_for_table(
             self.session.store_registry(),
             target_path,
             &store_params,
@@ -3488,9 +3488,6 @@ impl Dataset {
         // dataset. The check goes through the same store and commit handler
         // the commit below writes through. Only a definitive "no dataset
         // here" permits the clone; see `ensure_clone_target_absent`.
-        // CommitBuilder extracts its path from the URI when given an explicit store.
-        let target_base =
-            ObjectStore::extract_path_from_uri(self.session.store_registry(), target_path)?;
         Self::ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
             &target_base,
@@ -3521,11 +3518,15 @@ impl Dataset {
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format());
         let mut cloned = builder.execute(transaction).await?;
-        // Destination credentials must not replace the bindings for shared
-        // source files, including bases inherited through earlier shallow clones.
-        cloned.table_state.base_store_params = Some(Arc::new(
-            cloned
-                .manifest
+        cloned.bind_clone_reads(&source)?;
+        Ok(cloned)
+    }
+
+    fn bind_clone_reads(&mut self, source: &Self) -> Result<()> {
+        // Both clone kinds can retain references to registered source bases.
+        // Bind them with the source's authority, independently of the target.
+        self.table_state.base_store_params = Some(Arc::new(
+            self.manifest
                 .base_paths
                 .values()
                 .map(|base| {
@@ -3534,9 +3535,11 @@ impl Dataset {
                 })
                 .collect::<Result<_>>()?,
         ));
-        cloned.table_state.allow_external_blob_outside_bases =
-            source.table_state.allow_external_blob_outside_bases;
-        Ok(cloned)
+        self.table_state.allow_external_blob_outside_bases =
+            source.table_state.allow_external_blob_outside_bases
+                && (lance_io::object_store::is_local_storage_uri(source.uri())
+                    || !lance_io::object_store::is_local_storage_uri(self.uri()));
+        Ok(())
     }
 
     /// Deep clone the target version into a new dataset at target_path.
@@ -3579,7 +3582,7 @@ impl Dataset {
         let src_paths = src_ds.collect_paths().await?;
 
         // Prepare target object store and base path
-        let (target_store, target_base) = ObjectStore::from_uri_and_params(
+        let (target_store, target_base) = ObjectStore::from_uri_and_params_for_table(
             self.session.store_registry(),
             target_path,
             &store_params.clone().unwrap_or_default(),
@@ -3684,12 +3687,14 @@ impl Dataset {
             .with_store_params(store_params.clone().unwrap_or_default())
             .with_object_store(target_store.clone())
             .with_clone_source(&src_ds)
+            .with_session(self.session.clone())
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_files_copied();
-        let new_ds = builder
+        let mut new_ds = builder
             .execute_with_initial_history_lock(txn, initial_history_lock)
             .await?;
+        new_ds.bind_clone_reads(&src_ds)?;
         Ok(new_ds)
     }
 

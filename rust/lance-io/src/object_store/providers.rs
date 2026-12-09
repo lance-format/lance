@@ -191,6 +191,7 @@ impl std::hash::Hash for ProviderIdentity {
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
+    table_root: Option<Path>,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
@@ -200,6 +201,7 @@ impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
         cache_path: String,
+        table_root: Option<&Path>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
@@ -211,6 +213,7 @@ impl ObjectStoreCacheKey {
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
+            table_root: table_root.cloned(),
             params,
             accessor_id,
             scheduler_error_mode,
@@ -520,6 +523,15 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.get_store_with_scope(base_path, params, None).await
+    }
+
+    pub(super) async fn get_store_with_scope(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        root: Option<&Path>,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building or
         // caching a store for this location. Params already resolved for a
@@ -559,8 +571,13 @@ impl ObjectStoreRegistry {
         };
         #[cfg(not(feature = "huggingface"))]
         let cache_identity = cache_path.clone();
-        let cache_key =
-            ObjectStoreCacheKey::new(&provider, cache_identity, params, scheduler_error_mode);
+        let cache_key = ObjectStoreCacheKey::new(
+            &provider,
+            cache_identity,
+            root,
+            params,
+            scheduler_error_mode,
+        );
 
         // Check if we have a cached store for this base path and params
         {
@@ -630,7 +647,7 @@ impl ObjectStoreRegistry {
                 params,
                 &cache_path,
                 scheduler_error_mode,
-                None,
+                root,
             )
             .await?;
 

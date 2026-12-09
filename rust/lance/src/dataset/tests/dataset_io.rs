@@ -382,16 +382,28 @@ async fn test_store_params_for_base_resolves_base_scoped_options() {
     let base = BasePath::new(1, base_uri, Some("base".to_string()), true);
     dataset.add_bases(vec![base.clone()], None).await.unwrap();
 
-    // Reopen with a single flat storage options map carrying base-scoped
-    // entries (`base_<id>.<key>`) next to shared defaults.
+    // External bases receive the caller's independently scoped options.
+    let scoped_params = ObjectStoreParams {
+        storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+            HashMap::from([
+                ("shared_option".to_string(), "shared".to_string()),
+                (
+                    "base_1.scoped_option".to_string(),
+                    "base1-value".to_string(),
+                ),
+            ]),
+        ))),
+        ..Default::default()
+    };
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_storage_options(HashMap::from([
-            ("shared_option".to_string(), "shared".to_string()),
-            (
-                "base_1.scoped_option".to_string(),
-                "base1-value".to_string(),
-            ),
-        ]))
+        .with_storage_options(HashMap::from([(
+            "shared_option".to_string(),
+            "shared".to_string(),
+        )]))
+        .with_base_store_params(
+            &base.path,
+            scoped_params.scoped_to_base(Some(1)).into_owned(),
+        )
         .load()
         .await
         .unwrap();
@@ -2665,16 +2677,17 @@ async fn test_deep_clone(
     let branch_root = branch.table_state.base.clone();
     let dst_root = cloned_dataset.table_state.base.clone();
 
+    let destination_store = &cloned_dataset.table_state.object_store;
     let src_data = count_files(store, &src_root, "data").await;
-    let dst_data = count_files(store, &dst_root, "data").await;
+    let dst_data = count_files(destination_store, &dst_root, "data").await;
     assert_eq!(src_data, dst_data);
 
     let src_idx = count_files(store, &branch_root, "_indices").await;
-    let dst_idx = count_files(store, &dst_root, "_indices").await;
+    let dst_idx = count_files(destination_store, &dst_root, "_indices").await;
     assert_eq!(src_idx, dst_idx);
 
     let src_del = count_files(store, &branch_root, "_deletions").await;
-    let dst_del = count_files(store, &dst_root, "_deletions").await;
+    let dst_del = count_files(destination_store, &dst_root, "_deletions").await;
     assert_eq!(src_del, dst_del);
 
     // Validate index exists in cloned dataset
@@ -2716,7 +2729,7 @@ async fn test_deep_clone(
         )
         .await
         .unwrap();
-    let store = branch.table_state.object_store.as_ref();
+    let store = cloned_dataset.table_state.object_store.as_ref();
     let dst_root = cloned_dataset.table_state.base.clone();
 
     // Validate target dataset rows

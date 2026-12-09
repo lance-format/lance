@@ -3755,7 +3755,7 @@ mod tests {
             let map_dirs = list_fri_map_dirs(&parent).await;
             assert_eq!(map_dirs.len(), 1);
 
-            let child_uri = if with_branch {
+            let child = if with_branch {
                 let version = parent.manifest.version;
                 let child = parent.create_branch("child", version, None).await.unwrap();
                 // The branch's relocated entry reads the parent's row map in
@@ -3767,7 +3767,7 @@ mod tests {
                 assert_eq!(entry.base_id, None);
                 let ledger = decode_entry(&child, &entry).await;
                 assert_eq!(stable_partition_bases(&ledger), vec![Some(0)]);
-                Some(child.uri().to_string())
+                Some(child)
             } else {
                 None
             };
@@ -3806,11 +3806,14 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(child_uri) = child_uri {
+            if let Some(child) = child {
                 // The branch pins the row map, and the child (opened fresh,
                 // no warm caches) still translates through it.
                 assert_eq!(list_fri_map_dirs(&parent).await, map_dirs);
-                let child = Dataset::open(child_uri.as_str()).await.unwrap();
+                let child = crate::utils::test::reopen_with_base_bindings(&child)
+                    .load()
+                    .await
+                    .unwrap();
                 assert_eq!(sorted_values(&child).await, before);
                 assert_eq!(filtered_values(&child, "i = 3").await, vec![3]);
                 assert_eq!(filtered_values(&child, "i >= 4").await, vec![4, 5, 6, 7]);
@@ -4020,8 +4023,8 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
-                None,
+                &clone.table_state.object_store,
+                Some(&dataset.table_state.object_store),
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
                 clone.uri(),

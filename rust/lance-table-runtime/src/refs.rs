@@ -1101,6 +1101,29 @@ impl Branches<'_> {
                     // A shared directory must remain, but the deleted branch's own
                     // files (especially its manifests) must not remain accessible.
                     let entries = self.object_store().list_with_delimiter(Some(&path)).await?;
+                    let canonical_path = if has_local_paths {
+                        self.object_store().canonicalize_local_path(&path).await?
+                    } else {
+                        None
+                    };
+                    if is_pending_root && let Some(canonical_path) = &canonical_path {
+                        // The read listing omits symlinks. An owned directory
+                        // routed elsewhere still makes pending cleanup unsafe.
+                        for name in DATASET_DIRS {
+                            let child = path.clone().join(*name);
+                            if !entries.common_prefixes.contains(&child)
+                                && let Some(resolved) =
+                                    self.object_store().canonicalize_local_path(&child).await?
+                                && resolved != canonical_path.join(name)
+                            {
+                                return Err(Error::RefConflict {
+                                    message: format!(
+                                        "Cannot safely clean up branch {branch}: local subtree {child} is aliased while another branch is reserved"
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     if mode == CleanupMode::Remove {
                         futures::stream::iter(entries.objects.into_iter().map(Ok))
                             .try_for_each_concurrent(
@@ -1110,11 +1133,6 @@ impl Branches<'_> {
                             .await?;
                     }
                     // Hierarchical stores may include the listed directory's marker.
-                    let canonical_path = if has_local_paths {
-                        self.object_store().canonicalize_local_path(&path).await?
-                    } else {
-                        None
-                    };
                     for child in entries
                         .common_prefixes
                         .into_iter()
@@ -1211,7 +1229,16 @@ impl Branches<'_> {
                 .chain(std::iter::once(REFS_DIR))
                 .map(|name| path.clone().join(name)),
         );
-        for name in self.object_store().read_dir(path.clone()).await? {
+        let names = match self.object_store().read_dir(path.clone()).await {
+            Ok(names) => names,
+            Err(error) => {
+                log::warn!(
+                    "Keeping branch directories after deleting {deleted_branch}: cannot list retained storage under {path}: {error}"
+                );
+                return Ok(None);
+            }
+        };
+        for name in names {
             if is_mem_wal_dir_name(&name) {
                 owned_paths.push(path.clone().join(name));
             }
