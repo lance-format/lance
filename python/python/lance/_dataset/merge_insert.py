@@ -11,6 +11,7 @@ import pyarrow as pa
 
 from ..lance import _MergeInsertBuilder
 from ..types import _coerce_source
+from .scanner import _check_non_negative
 
 if TYPE_CHECKING:
     from datetime import timedelta
@@ -238,6 +239,8 @@ class MergeInsertBuilder(_MergeInsertBuilder):
         be updated.  The SQL filter should use the prefix `target.` to refer to
         columns in the target table and the prefix `source.` to refer to columns
         in the source table.  For example, `source.last_update < target.last_update`.
+        An unqualified column refers to the target table when the source table
+        does not have it, and is rejected as ambiguous when it does.
 
         If a condition is specified and rows do not satisfy the condition then these
         rows will not be updated.  Failure to satisfy the filter does not cause
@@ -300,6 +303,7 @@ class MergeInsertBuilder(_MergeInsertBuilder):
 
         Default is 10.
         """
+        _check_non_negative("max_retries", max_retries)
         return super(MergeInsertBuilder, self).conflict_retries(max_retries)
 
     def retry_timeout(self, timeout: timedelta) -> "MergeInsertBuilder":

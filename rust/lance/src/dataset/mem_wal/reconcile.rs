@@ -628,11 +628,10 @@ mod relabel_tests {
     }
 
     fn stamped(name: &str, data_type: DataType, id: i32) -> ArrowField {
-        ArrowField::new(name, data_type, true).with_metadata(
-            [(LANCE_FIELD_ID_KEY.to_string(), id.to_string())]
-                .into_iter()
-                .collect(),
-        )
+        ArrowField::new(name, data_type, true).with_metadata(HashMap::from([(
+            LANCE_FIELD_ID_KEY.to_string(),
+            id.to_string(),
+        )]))
     }
 
     /// Relabel `column` to its own type with the field ids stripped, and check

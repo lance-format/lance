@@ -855,8 +855,6 @@ async fn blob_payloads(dataset: &Arc<Dataset>, column: &str, rows: usize) -> Vec
     payloads
 }
 
-/// The full struct in the dataset's own child order is the shape every
-/// in-crate caller builds, and it keeps each child's payload.
 #[tokio::test]
 async fn a_full_dataset_ordered_struct_keeps_every_child_payload() {
     let dir = TempStrDir::default();

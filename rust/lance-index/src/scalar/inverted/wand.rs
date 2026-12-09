@@ -39,7 +39,7 @@ pub(super) use bounds::{
     CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
-pub(super) use cursor::WandCursor;
+pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build
@@ -50,7 +50,9 @@ pub(super) use doc_source::{
     FlatDocuments, LegacyWandDocuments, ModernWandDocuments, WandDocuments,
 };
 pub use posting::PostingIterator;
-pub(super) use posting::{GroupedTermScorer, validate_modern_posting_doc_ids};
+pub(super) use posting::{
+    GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
+};
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
 use collector::TopKCollector;
@@ -158,10 +160,7 @@ struct HeadPosting {
 
 impl HeadPosting {
     fn new(posting: Box<PostingIterator>) -> Self {
-        let doc_id = posting
-            .doc()
-            .map(|doc| doc.doc_id())
-            .unwrap_or(TERMINATED_DOC_ID);
+        let doc_id = posting.current_doc_id().unwrap_or(TERMINATED_DOC_ID);
         Self { doc_id, posting }
     }
 
@@ -266,7 +265,13 @@ impl Ord for TailPosting {
 
 pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     threshold: f32, // multiple of factor and the minimum score of the top-k documents
+    /// The floor comparison in force right now. Equals `requested_floor_mode`
+    /// except while the pruning threshold is held up by a *sibling* partition's
+    /// floor rather than this partition's own k-th, when it goes inclusive.
     floor_mode: CompetitiveFloorMode,
+    /// The mode the caller asked for, restored whenever the local cutoff
+    /// overtakes the shared floor again.
+    requested_floor_mode: CompetitiveFloorMode,
     operator: Operator,
     num_terms: usize,
     // Posting iterators whose current doc id is >= the next target doc.
@@ -419,6 +424,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // downstream collector applies the final document-key tie-breaker.
             threshold: 0.0,
             floor_mode: CompetitiveFloorMode::Exclusive,
+            requested_floor_mode: CompetitiveFloorMode::Exclusive,
             operator,
             num_terms: if operator == Operator::And {
                 lead.len()
@@ -507,6 +513,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     fn with_floor_mode(mut self, mode: CompetitiveFloorMode) -> Self {
         self.floor_mode = mode;
+        self.requested_floor_mode = mode;
         self
     }
 
@@ -544,13 +551,27 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     /// Set the pruning threshold from this partition's k-th best, raised to the
     /// shared cross-partition floor when one is attached.
+    ///
+    /// A threshold standing at this partition's own k-th prunes exclusively: a
+    /// candidate tying it arrives later in doc id order and so loses to the
+    /// incumbent under `(score DESC, doc id ASC)`. A threshold held up by a
+    /// *sibling's* floor cannot say that. The sibling only proves some other
+    /// partition holds k candidates at that score, and whether a tie beats them
+    /// is decided by partition ordinal in the cross-partition merge -- which
+    /// never gets the chance if the candidate is pruned before it is scored.
+    /// So the floor goes inclusive for exactly as long as a sibling is holding
+    /// it up, and reverts the moment the local cutoff overtakes it.
     fn update_threshold(&mut self, local_kth: f32, wand_factor: f32) {
         let mut t = local_kth * wand_factor;
+        self.floor_mode = self.requested_floor_mode;
         if let Some(shared) = self.shared_threshold.as_ref() {
             atomic_store_max_f32(shared, local_kth);
             let g = f32::from_bits(shared.load(Ordering::Relaxed)) * wand_factor;
             if g > t {
                 t = g;
+                // Held up by a sibling, not by our own k-th: admit equal scores
+                // so the merge can rank them on the partition ordinal.
+                self.floor_mode = CompetitiveFloorMode::Inclusive;
             }
         }
         if self.score_first_and_enabled && self.threshold <= 0.0 && t > 0.0 {
@@ -573,6 +594,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     self.invalidate_score_first_and_window();
                 }
                 self.threshold = g;
+                // This floor is a sibling's, so it cannot rule out a tie here;
+                // see `update_threshold`.
+                self.floor_mode = CompetitiveFloorMode::Inclusive;
             }
         }
     }

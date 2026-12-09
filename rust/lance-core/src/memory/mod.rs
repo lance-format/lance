@@ -86,6 +86,23 @@ pub fn cgroup_memory_limit_bytes() -> Option<u64> {
     }
 }
 
+/// Process cgroup memory limits strictly below this threshold are treated as
+/// constrained by internal decode and vector-index memory bounds.
+const CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Returns `memory_limit` when it represents a constrained cgroup memory limit
+/// (strictly below 2 GiB), or `None` when uncapped or at/above the threshold.
+///
+/// A reported `Some(0)` limit is treated as constrained (`0 < 2 GiB`); callers
+/// apply their own byte ratios and minimum/maximum bounds.
+#[doc(hidden)]
+pub const fn constrained_cgroup_limit_bytes(memory_limit: Option<u64>) -> Option<u64> {
+    match memory_limit {
+        Some(limit) if limit < CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES => Some(limit),
+        _ => None,
+    }
+}
+
 /// Taken by every test that emits memory events. Tracing caches a callsite's
 /// interest when it is first hit, and while only one scoped subscriber exists
 /// it asks just the thread that hits it: a test emitting without a subscriber
@@ -93,3 +110,26 @@ pub fn cgroup_memory_limit_bytes() -> Option<u64> {
 /// parallel.
 #[cfg(test)]
 static EMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use rstest::rstest;
+
+    use super::{CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, constrained_cgroup_limit_bytes};
+
+    #[rstest]
+    #[case::uncapped(None, None)]
+    #[case::zero(Some(0), Some(0))]
+    #[case::below_threshold(
+        Some(CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES - 1),
+        Some(CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES - 1)
+    )]
+    #[case::exact_threshold(Some(CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES), None)]
+    #[case::above_threshold(Some(CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES + 1), None)]
+    fn test_constrained_cgroup_limit_bytes(
+        #[case] memory_limit: Option<u64>,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(constrained_cgroup_limit_bytes(memory_limit), expected);
+    }
+}

@@ -129,12 +129,24 @@ fn export_unsigned_longs<'a>(
 impl IntoJava for &IndexFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let path = env.new_string(&self.path)?;
+        let metadata_size = match self.file_metadata_size_bytes {
+            Some(size) => env.new_object(
+                "java/lang/Long",
+                "(J)V",
+                &[JValue::Long(u64_to_jlong(
+                    "newIndexFiles.fileMetadataSizeBytes",
+                    size.get(),
+                )?)],
+            )?,
+            None => JObject::null(),
+        };
         Ok(env.new_object(
             "org/lance/index/IndexFile",
-            "(Ljava/lang/String;J)V",
+            "(Ljava/lang/String;JLjava/lang/Long;)V",
             &[
                 JValue::Object(&path),
                 JValue::Long(u64_to_jlong("newIndexFiles.sizeBytes", self.size_bytes)?),
+                JValue::Object(&metadata_size),
             ],
         )?)
     }
@@ -142,13 +154,25 @@ impl IntoJava for &IndexFile {
 
 impl FromJObjectWithEnv<IndexFile> for JObject<'_> {
     fn extract_object(&self, env: &mut JNIEnv<'_>) -> Result<IndexFile> {
+        let file_metadata_size_bytes =
+            env.get_optional_from_method(self, "getFileMetadataSizeBytes", |env, value| {
+                let raw = nonnegative_jlong_to_u64(
+                    "newIndexFiles.fileMetadataSizeBytes",
+                    env.call_method(&value, "longValue", "()J", &[])?.j()?,
+                )?;
+                std::num::NonZeroU64::new(raw).ok_or_else(|| {
+                    Error::input_error(
+                        "newIndexFiles.fileMetadataSizeBytes must be positive".to_string(),
+                    )
+                })
+            })?;
         Ok(IndexFile {
             path: env.get_string_from_method(self, "getPath")?,
             size_bytes: nonnegative_jlong_to_u64(
                 "newIndexFiles.sizeBytes",
                 env.call_method(self, "getSizeBytes", "()J", &[])?.j()?,
             )?,
-            file_metadata_size_bytes: None,
+            file_metadata_size_bytes,
         })
     }
 }
@@ -344,6 +368,7 @@ impl FromJObjectWithEnv<RewrittenIndex> for JObject<'_> {
                 ))
             })?,
             new_index_files,
+            new_minor_version: None,
         })
     }
 }
