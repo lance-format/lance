@@ -30,7 +30,7 @@ use datafusion::execution::TaskContext;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use futures::TryStreamExt;
 use lance_core::utils::tokio::get_num_compute_intensive_cpus;
-use lance_core::{Error, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::exec::{LanceExecutionOptions, execute_plan_with_context};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::query::{
@@ -42,7 +42,6 @@ use lance_index::scalar::inverted::{
 use lance_index::vector::graph::OrderedFloat;
 
 use crate::dataset::SnapshotIdentity;
-use crate::dataset::rowids::get_row_id_index;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
@@ -506,12 +505,6 @@ impl Scanner {
             flat_plan = Arc::new(CoalescePartitionsExec::new(flat_plan));
         }
 
-        let row_id_index = if self.dataset.manifest.uses_stable_row_ids() {
-            get_row_id_index(&self.dataset).await?
-        } else {
-            None
-        };
-
         let mut heap: BinaryHeap<Reverse<(OrderedFloat, Reverse<u64>)>> =
             BinaryHeap::with_capacity(probe_limit.min(4096));
         let mut flat_stream = execute_plan_with_context(flat_plan, options, context.clone())?;
@@ -519,23 +512,18 @@ impl Scanner {
             if batch.num_rows() == 0 {
                 continue;
             }
-            let row_ids = batch
-                .column_by_name(ROW_ID)
-                .ok_or_else(|| Error::internal("FTS flat plan batch missing _rowid column"))?
+            // The cursor is keyed by row address, which is what an FTS plan
+            // already emits, so nothing is looked up to get one.
+            let row_addrs = batch
+                .column_by_name(ROW_ADDR)
+                .ok_or_else(|| Error::internal("FTS flat plan batch missing _rowaddr column"))?
                 .as_primitive::<UInt64Type>();
             let scores = batch
                 .column_by_name(SCORE_COL)
                 .ok_or_else(|| Error::internal("FTS flat plan batch missing _score column"))?
                 .as_primitive::<Float32Type>();
             for i in 0..batch.num_rows() {
-                let raw_id = row_ids.value(i);
-                let row_addr = match &row_id_index {
-                    Some(idx) => match idx.get(raw_id)? {
-                        Some(ra) => u64::from(ra),
-                        None => continue,
-                    },
-                    None => raw_id,
-                };
+                let row_addr = row_addrs.value(i);
                 let norm = normalize_fts_score(scores.value(i));
                 if !norm.is_finite() {
                     return Err(Error::internal(format!(
@@ -645,12 +633,6 @@ impl Scanner {
             plan = Arc::new(CoalescePartitionsExec::new(plan));
         }
 
-        let row_id_index = if self.dataset.manifest.uses_stable_row_ids() {
-            get_row_id_index(&self.dataset).await?
-        } else {
-            None
-        };
-
         let mut stream = execute_plan_with_context(plan, options, context)?;
         let mut heap: BinaryHeap<Reverse<(OrderedFloat, Reverse<u64>)>> =
             BinaryHeap::with_capacity(probe_limit.min(4096));
@@ -659,9 +641,10 @@ impl Scanner {
             if batch.num_rows() == 0 {
                 continue;
             }
-            let row_ids = batch
-                .column_by_name(ROW_ID)
-                .ok_or_else(|| Error::internal("FTS plan batch missing _rowid column"))?
+            // As above: the plan's identity already is the cursor's key.
+            let row_addrs = batch
+                .column_by_name(ROW_ADDR)
+                .ok_or_else(|| Error::internal("FTS plan batch missing _rowaddr column"))?
                 .as_primitive::<UInt64Type>();
             let scores = batch
                 .column_by_name(SCORE_COL)
@@ -669,14 +652,7 @@ impl Scanner {
                 .as_primitive::<Float32Type>();
 
             for i in 0..batch.num_rows() {
-                let raw_id = row_ids.value(i);
-                let row_addr = match &row_id_index {
-                    Some(idx) => match idx.get(raw_id)? {
-                        Some(ra) => u64::from(ra),
-                        None => continue,
-                    },
-                    None => raw_id,
-                };
+                let row_addr = row_addrs.value(i);
                 let score = normalize_fts_score(scores.value(i));
                 if !score.is_finite() {
                     return Err(Error::internal(format!(
@@ -719,8 +695,8 @@ mod tests {
     };
     use arrow_schema::{DataType, Field, Schema};
     use futures::TryStreamExt;
-    use lance_core::ROW_ADDR;
     use lance_core::datatypes::BlobHandling;
+    use lance_core::{ROW_ADDR, ROW_ID};
     use lance_index::IndexType;
     use lance_index::scalar::inverted::DocumentGranularity;
     use lance_index::scalar::inverted::query::{

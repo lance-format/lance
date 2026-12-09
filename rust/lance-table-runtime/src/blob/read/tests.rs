@@ -894,3 +894,128 @@ async fn table_reads_blob_v2_handles_and_rejects_missing_rows() {
         "{error}"
     );
 }
+
+#[rstest]
+#[case::v2_2_dense(ConcreteFileVersion::V2_2, None)]
+#[case::v2_3_dense(ConcreteFileVersion::V2_3, None)]
+#[case::v2_3_sparse_multi(ConcreteFileVersion::V2_3, Some(16))]
+#[case::v2_3_sparse_single_valid(ConcreteFileVersion::V2_3, Some(512))]
+#[tokio::test]
+async fn table_blob_v2_warm_point_reads_skip_descriptor_io(
+    #[case] version: ConcreteFileVersion,
+    #[case] sparse_stride: Option<usize>,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let uri = dir.path().to_str().unwrap();
+    let base = Path::from_absolute_path(dir.path()).unwrap();
+    let store = ObjectStore::local();
+    let sparse_nulls = sparse_stride.is_some();
+    let num_rows = if sparse_nulls { 512usize } else { 64usize };
+    let metadata = HashMap::from([(ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string())]);
+    let prepared_field = Field::new(
+        "blob",
+        DataType::Struct(BLOB_V2_PREPARED_FIELDS.clone()),
+        true,
+    )
+    .with_metadata(metadata.clone());
+    let is_valid = |row: usize| match sparse_stride {
+        None => true,
+        Some(stride) => row.is_multiple_of(stride),
+    };
+    let expected_payloads: Vec<Option<Vec<u8>>> = (0..num_rows)
+        .map(|row| {
+            is_valid(row).then(|| {
+                format!("inline-blob-payload-{row:04}-{}", "x".repeat(64 + row)).into_bytes()
+            })
+        })
+        .collect();
+    let prepared = StructArray::try_new(
+        BLOB_V2_PREPARED_FIELDS.clone(),
+        vec![
+            Arc::new(UInt8Array::from_iter(
+                (0..num_rows).map(|row| is_valid(row).then_some(BlobKind::Inline as u8)),
+            )),
+            Arc::new(LargeBinaryArray::from_iter(
+                expected_payloads.iter().map(|p| p.as_deref()),
+            )),
+            Arc::new(StringArray::from(vec![None::<&str>; num_rows])),
+            Arc::new(UInt32Array::from(vec![None::<u32>; num_rows])),
+            Arc::new(UInt64Array::from(vec![None::<u64>; num_rows])),
+            Arc::new(UInt64Array::from(vec![None::<u64>; num_rows])),
+        ],
+        sparse_nulls.then(|| NullBuffer::from_iter((0..num_rows).map(is_valid))),
+    )
+    .unwrap();
+    let batch = RecordBatch::try_new(
+        Arc::new(ArrowSchema::new(vec![prepared_field])),
+        vec![Arc::new(prepared)],
+    )
+    .unwrap();
+    let mut data_file = write_file(&store, &base, "blobs.lance", &batch, version).await;
+    let schema = Schema::try_from(&ArrowSchema::new(vec![
+        Field::new("blob", BLOB_V2_LOGICAL_TYPE.clone(), true).with_metadata(metadata),
+    ]))
+    .unwrap();
+    data_file.fields = Arc::from([schema.fields[0].id]);
+    let mut manifest = Manifest::new(
+        schema,
+        Arc::new(vec![Fragment {
+            files: vec![data_file],
+            physical_rows: Some(num_rows),
+            ..Fragment::new(0)
+        }]),
+        DataStorageFormat::new(version),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+
+    let table = Table::open(uri).await.unwrap();
+    let table_store = table.object_store(None).await.unwrap();
+    // Warm the file reader and the small descriptor page tile with one point take.
+    let warm = table.take_blobs_by_indices(&[0], "blob").await.unwrap();
+    assert_eq!(
+        warm[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+        expected_payloads[0].as_deref().unwrap()
+    );
+
+    // Subsequent single-row handle takes must hit cached Buffer 0 tiles with 0 I/O.
+    let _ = table_store.io_stats_incremental();
+    let sample_rows: Vec<u64> = match sparse_stride {
+        None => vec![1, 7, 15, 23, 31, 42, 50, 58, 63, 12],
+        Some(16) => vec![16, 48, 96, 160, 240, 320, 400, 496],
+        Some(_) => vec![0, 0, 0, 0],
+    };
+    for &row in &sample_rows {
+        let handles = table.take_blobs_by_indices(&[row], "blob").await.unwrap();
+        assert_eq!(
+            handles[0].as_ref().unwrap().size(),
+            expected_payloads[row as usize].as_deref().unwrap().len() as u64
+        );
+    }
+    let handle_stats = table_store.io_stats_incremental();
+    assert_eq!(
+        handle_stats.read_iops, 0,
+        "warm single-row take_blobs_by_indices should perform 0 descriptor I/O on {version:?} (sparse_stride={sparse_stride:?})"
+    );
+
+    // Single-row read_blobs must perform exactly 1 GET per row (payload only, 0 descriptor GETs).
+    for &row in &sample_rows {
+        let blobs = table
+            .read_blobs("blob")
+            .unwrap()
+            .with_row_indices([row])
+            .execute()
+            .await
+            .unwrap();
+        assert_eq!(
+            blobs[0].data.as_deref(),
+            expected_payloads[row as usize].as_deref()
+        );
+    }
+    let read_stats = table_store.io_stats_incremental();
+    assert_eq!(
+        read_stats.read_iops as usize,
+        sample_rows.len(),
+        "warm single-row read_blobs should perform exactly 1 payload GET per row on {version:?} (sparse_stride={sparse_stride:?})"
+    );
+}
