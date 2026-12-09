@@ -398,6 +398,18 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.a == 1 || $.b == 2"#,
             vec![r#"null"#],
         ),
+        // Converting the integer to f64 would round it to the filter value.
+        (
+            r#"{"items":[{"n":9007199254740992},{"n":9007199254740993}]}"#,
+            r#"$.items[*]?(@.n == 9007199254740992.0)"#,
+            vec![r#"{"n":9007199254740992}"#],
+        ),
+        // The float's exact integer value differs from its shortest rendering.
+        (
+            r#"{"items":[{"n":1000000000000000100},{"n":1000000000000000128}]}"#,
+            r#"$.items[*]?(@.n == 1000000000000000128.0)"#,
+            vec![r#"{"n":1000000000000000128}"#],
+        ),
         // unknown || false is still unknown, and true && unknown is too.
         (
             r#"{"a":0,"b":"y"}"#,
