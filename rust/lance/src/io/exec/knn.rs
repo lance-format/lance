@@ -4269,6 +4269,8 @@ mod tests {
     #[case::two_partitions_at_a_time(1, false, IvfPoolCase::TwoPartitions)]
     #[case::unsized_segments(2, false, IvfPoolCase::Unsized)]
     #[tokio::test]
+    // The builder's colocation test temporarily changes the process override.
+    #[serial_test::serial]
     async fn ivf_partition_search_uses_the_task_pool(
         #[case] query_parallelism: i32,
         #[case] has_cutoff_tie: bool,
@@ -4319,10 +4321,19 @@ mod tests {
                 .unwrap(),
         );
         let num_partitions = centroids.len();
-        let params = VectorIndexParams::with_ivf_flat_params(
-            MetricType::L2,
-            IvfBuildParams::try_with_centroids(num_partitions, centroids).unwrap(),
-        );
+        let ivf = IvfBuildParams::try_with_centroids(num_partitions, centroids).unwrap();
+        let params = if matches!(pool_case, IvfPoolCase::Unsized) {
+            VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf)
+        } else {
+            // IVF_PQ flushes the auxiliary pages at partition boundaries.
+            // The 8-bit codebook represents every test residual exactly, so
+            // scoring it yields the same squared distances as IVF_FLAT.
+            let codebook = Float32Array::from_iter_values(
+                (i8::MIN..=i8::MAX).flat_map(|residual| [f32::from(residual), 0.0]),
+            );
+            let pq = PQBuildParams::with_codebook(1, 8, Arc::new(codebook));
+            VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq)
+        };
         dataset
             .create_index(&["vector"], IndexType::Vector, None, &params, false)
             .await
@@ -4345,8 +4356,7 @@ mod tests {
         let indices = dataset.load_indices().await.unwrap();
         assert_eq!(indices.len(), 2);
         let mut segments = Vec::new();
-        let mut largest_partition = 0;
-        let mut smallest_partition = usize::MAX;
+        let mut partition_bytes = Vec::new();
         for segment in indices.iter() {
             let index = dataset
                 .open_vector_index("vector", &segment.uuid, &NoOpMetricsCollector)
@@ -4357,14 +4367,16 @@ mod tests {
             if matches!(pool_case, IvfPoolCase::Unsized) {
                 assert!(bytes.is_none());
             } else {
-                let bytes = bytes.unwrap();
+                let bytes = bytes.expect("IVF_PQ fixture must have partition-owned pages");
                 assert_eq!(bytes.len(), num_partitions);
                 assert!(bytes.iter().all(|&size| size > 0));
-                largest_partition = largest_partition.max(*bytes.iter().max().unwrap() as usize);
-                smallest_partition = smallest_partition.min(*bytes.iter().min().unwrap() as usize);
+                partition_bytes
+                    .extend(bytes.into_iter().map(|size| usize::try_from(size).unwrap()));
             }
             segments.push(index);
         }
+        partition_bytes.sort_unstable();
+        let largest_partition = partition_bytes.last().copied().unwrap_or(0);
 
         let query = Query {
             column: "vector".to_owned(),
@@ -4400,8 +4412,12 @@ mod tests {
             IvfPoolCase::TwoPartitions => {
                 // Any two probes fit. A third probe needs memory back from
                 // scoring, regardless of which segment supplies each probe.
-                let capacity = 2 * largest_partition;
-                assert!(capacity < 3 * smallest_partition);
+                let capacity = partition_bytes.iter().rev().take(2).sum::<usize>();
+                let smallest_three = partition_bytes.iter().take(3).sum::<usize>();
+                assert!(
+                    capacity < smallest_three,
+                    "partition bytes: {partition_bytes:?}"
+                );
                 capacity
             }
             IvfPoolCase::Unsized => 1,

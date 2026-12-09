@@ -19,7 +19,7 @@ use lance_index::vector::VectorIndex;
 /// even a full task pool must let an idle search start one probe. Recorded
 /// payload bytes measure encoded storage, so the admission estimate must also
 /// allow for decoding and scoring scratch.
-pub(crate) struct PartitionSearchMemory {
+pub struct PartitionSearchMemory {
     consumer: MemoryReservation,
     admissions: Mutex<()>,
     in_flight: AtomicUsize,
@@ -92,7 +92,7 @@ impl PartitionSearchMemory {
 }
 
 /// Kept by the prepared buffers, including work already sent to the CPU pool.
-pub(crate) struct PartitionReservation {
+pub struct PartitionReservation {
     search: Arc<PartitionSearchMemory>,
     reserved: MemoryReservation,
     is_unknown_size: bool,
@@ -112,7 +112,7 @@ impl Drop for PartitionReservation {
 
 /// A segment's size metadata paired with the common search reservation.
 #[derive(Clone)]
-pub(crate) struct SegmentSearchMemory {
+pub struct SegmentSearchMemory {
     search: Arc<PartitionSearchMemory>,
     partition_bytes: Option<Arc<[u64]>>,
 }
@@ -158,29 +158,29 @@ tokio::task_local! {
     static PARTITION_MEMORY: Option<Arc<PartitionReservation>>;
 }
 
-pub(crate) async fn with_search_memory<F: Future>(
+pub async fn with_search_memory<F: Future>(
     memory: Option<SegmentSearchMemory>,
     search: F,
 ) -> F::Output {
     SEARCH_MEMORY.scope(memory, search).await
 }
 
-pub(crate) fn search_memory() -> Option<SegmentSearchMemory> {
+pub fn search_memory() -> Option<SegmentSearchMemory> {
     SEARCH_MEMORY.try_with(Clone::clone).ok().flatten()
 }
 
-pub(crate) async fn with_partition_memory<F: Future>(
+pub async fn with_partition_memory<F: Future>(
     reservation: Option<Arc<PartitionReservation>>,
     search: F,
 ) -> F::Output {
     PARTITION_MEMORY.scope(reservation, search).await
 }
 
-pub(crate) fn partition_memory() -> Option<Arc<PartitionReservation>> {
+pub fn partition_memory() -> Option<Arc<PartitionReservation>> {
     PARTITION_MEMORY.try_with(Clone::clone).ok().flatten()
 }
 
-pub(crate) struct AdmittedPartition<T> {
+pub struct AdmittedPartition<T> {
     pub(crate) probe: T,
     pub(crate) reservation: Option<Arc<PartitionReservation>>,
 }
@@ -188,7 +188,7 @@ pub(crate) struct AdmittedPartition<T> {
 /// Admit partitions in the order they will be consumed. If a chunk cannot
 /// obtain its next reservation, emit `None` before waiting. This lets the
 /// consumer score its partially prepared chunk and release its own capacity.
-pub(crate) fn admit_partitions<T, St, F>(
+pub fn admit_partitions<T, St, F>(
     partitions: St,
     memory: Option<SegmentSearchMemory>,
     partition_id: F,
