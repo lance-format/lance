@@ -494,9 +494,12 @@ enum ResidentAddressValues {
 #[derive(Debug, Default)]
 struct SharedAddressSlot {
     values: Weak<UInt64Array>,
+    /// Weak pointer to the cache-owned [`CachedDocRowIds`] wrapper. While the
+    /// entry remains resident in `index_cache`, `strong_count() > 0`; the
+    /// instant `index_cache` evicts it (even while an active query still holds
+    /// `values`), `strong_count()` drops to `0`.
+    cache_entry: Weak<CachedDocRowIds>,
     reservation: Weak<datafusion_execution::memory_pool::MemoryReservation>,
-    is_cache_backed: bool,
-    has_reservation: bool,
 }
 
 /// A row-granularity projection whose live row addresses are strictly ordered
@@ -1891,18 +1894,27 @@ impl PartitionDocuments {
             //      growth headroom (`2 * size_of::<usize>() * C`), per-hop input
             //      `rows: Vec<u64>` (`8C`), and per-hop output `Vec<Option<u64>>` (`16C`).
             //    - `StablePartitionMapping::remap_row_ids`: `requests: Vec<(u64, usize)>`
-            //      (`16C`) plus held `UInt16Array` label block + validity (`3C`).
-            let batch_scratch = if self.batch_remapper.is_some() {
+            //      (`16C`) plus a full held `RowMapChunk` (`ROW_MAP_CACHE_CHUNK_BLOCKS *
+            //      DEFAULT_BLOCK_ROWS` `u16` labels + Arrow validity bitmap), because even
+            //      a sparse fragment with few non-null indexed docs decodes full row-map
+            //      blocks / chunks.
+            let batch_scratch = if self.batch_remapper.is_some() && self.num_docs > 0 {
                 let chunk = self.num_docs.min(BATCH_REMAP_CHUNK_SIZE);
                 let per_row_scratch = std::mem::size_of::<Option<u64>>()
                     .saturating_mul(4)
                     .saturating_add(std::mem::size_of::<bool>())
                     .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
                     .saturating_add(std::mem::size_of::<u64>())
-                    .saturating_add(std::mem::size_of::<(u64, usize)>())
-                    .saturating_add(std::mem::size_of::<u16>())
-                    .saturating_add(1);
-                chunk.saturating_mul(per_row_scratch)
+                    .saturating_add(std::mem::size_of::<(u64, usize)>());
+                let max_label_chunk_rows = crate::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BLOCKS
+                    .saturating_mul(
+                        lance_core::utils::stable_partition::DEFAULT_BLOCK_ROWS as usize,
+                    );
+                let label_chunk_bytes = crate::frag_reuse::row_map::ROW_MAP_CACHE_CHUNK_BYTES
+                    .saturating_add(max_label_chunk_rows.div_ceil(8));
+                chunk
+                    .saturating_mul(per_row_scratch)
+                    .saturating_add(label_chunk_bytes)
             } else {
                 0
             };
@@ -2046,18 +2058,17 @@ impl PartitionDocuments {
                 },
             )
             .await?;
-        let is_cache_backed = Arc::strong_count(&cached) > 1;
         let row_ids = cached.row_ids.clone();
-        let has_reservation = !is_cache_backed && reservation.is_some();
+        let cache_entry = Arc::downgrade(&cached);
+        // Drop our local `Arc<CachedDocRowIds>` BEFORE publishing the slot so
+        // `cache_entry.strong_count() > 0` reflects solely live `index_cache`
+        // ownership (immediately `0` under `no_cache()` or after eviction).
+        drop(cached);
+        let is_cache_backed = cache_entry.strong_count() > 0;
         let slot = SharedAddressSlot {
             values: Arc::downgrade(&row_ids),
-            reservation: if has_reservation {
-                reservation.map(Arc::downgrade).unwrap_or_default()
-            } else {
-                Weak::new()
-            },
-            is_cache_backed,
-            has_reservation,
+            cache_entry,
+            reservation: reservation.map(Arc::downgrade).unwrap_or_default(),
         };
         self.shared_addresses.store(Arc::new(slot));
         Ok((row_ids, is_cache_backed))
@@ -2124,14 +2135,13 @@ impl PartitionDocuments {
             AddressValues::Shared { .. } => {
                 let slot = self.shared_addresses.load();
                 let values = slot.values.upgrade()?;
-                let reservation = if slot.has_reservation {
-                    // Require the shared query reservation to still be alive so a
-                    // concurrent reader cannot outlive an uncached owner uncharged.
-                    Some(slot.reservation.upgrade()?)
-                } else {
-                    None
-                };
-                (Some(values), reservation, slot.is_cache_backed)
+                // Check LIVE `index_cache` residency (`strong_count() > 0`) rather
+                // than a stale load-time flag, and always share any active owner's
+                // memory reservation so mid-flight cache eviction cannot leave a
+                // concurrent reader holding `values` uncharged after the owner exits.
+                let is_cache_backed = slot.cache_entry.strong_count() > 0;
+                let reservation = slot.reservation.upgrade();
+                (Some(values), reservation, is_cache_backed)
             }
             AddressValues::Owned(_) => (None, None, true),
         };
@@ -2198,8 +2208,8 @@ impl PartitionDocuments {
             .await
             .cloned()?;
         let bound_reservation = match &projection.addresses {
-            AddressValues::Shared { .. } if !is_cache_backed => reservation,
-            _ => None,
+            AddressValues::Shared { .. } => reservation,
+            AddressValues::Owned(_) => None,
         };
         projection
             .resident_with_reservation(Some(row_ids), bound_reservation, is_cache_backed)
@@ -2727,6 +2737,7 @@ impl PartitionDocuments {
                     let cached_row_ids = Arc::new(CachedDocRowIds {
                         row_ids: row_ids.clone(),
                     });
+                    let cache_entry = Arc::downgrade(&cached_row_ids);
                     warm_cache
                         .insert_with_key(
                             &DocRowIdsKey {
@@ -2737,9 +2748,8 @@ impl PartitionDocuments {
                         .await;
                     self.shared_addresses.store(Arc::new(SharedAddressSlot {
                         values: Arc::downgrade(&row_ids),
+                        cache_entry,
                         reservation: Weak::new(),
-                        is_cache_backed: true,
-                        has_reservation: false,
                     }));
 
                     // A concurrent single-column request may win either OnceCell.

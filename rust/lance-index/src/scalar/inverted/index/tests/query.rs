@@ -3173,11 +3173,11 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
     // Independently derive peak production remapping budget for N = 128 without
     // reading `docs.address_projection_decode_bytes()`:
     //   raw u64 (8N) + remapped u64 (8N) + roaring bitmap (<= 2N + 64)
-    //   + QueryRowIdRemapper/remap_row_ids_async scratch (89N)
-    //   + StablePartitionMapping::remap_row_ids scratch (16N requests + 3N HeldLabels = 19N)
-    //   = 126N + 64 bytes.
-    let old_107n_budget = N * (8 + 8 + 2 + 89) + 64; // 107N + 64: missing StablePartitionMapping +19N
-    let independent_sufficient_budget = N * (8 + 8 + 2 + 108) + 64;
+    //   + QueryRowIdRemapper/remap_row_ids_async + StablePartitionMapping requests (105N)
+    //   + full RowMapChunk held labels (32 * 65,536 * 2 + 32 * 65,536 / 8 = 4,456,448 B).
+    let row_map_chunk_bytes = 32usize * 65_536 * 2 + (32usize * 65_536).div_ceil(8);
+    let old_126n_budget = N * (8 + 8 + 2 + 108) + 64; // 126N + 64: missing full RowMapChunk bound
+    let independent_sufficient_budget = N * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
 
     let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
@@ -3193,8 +3193,8 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .unwrap(),
     );
 
-    // A pool sized to the old 107N + 64 estimate must reject before decoding `ROW_ID`.
-    let pool_small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(old_107n_budget));
+    // A pool sized to the old 126N + 64 estimate must reject before decoding `ROW_ID`.
+    let pool_small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(old_126n_budget));
     let err = index
         .bm25_search_prepared_after(
             prepared.clone(),
@@ -3212,11 +3212,11 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
     let msg = err.to_string().to_lowercase();
     assert!(
         msg.contains("resources exhausted") || msg.contains("memory"),
-        "expected memory exhaustion for 107N+64 pool on batch remapping, got: {err}"
+        "expected memory exhaustion for 126N+64 pool on batch remapping, got: {err}"
     );
     assert!(docs.resident_address_projection().is_none());
 
-    // An independently derived sufficient pool (126N + 64) succeeds and frees to 0.
+    // An independently derived sufficient pool (123N + 64 + RowMapChunk) succeeds and frees to 0.
     let ok_pool = Arc::new(GreedyMemoryPool::new(independent_sufficient_budget));
     let hits = index
         .bm25_search_prepared_after(
@@ -3865,4 +3865,179 @@ async fn test_bm25_search_prepared_after_positive_boost_exact_and_invalid_boost_
         after = Some(FtsSearchAfter::new(last_score, last_addr));
     }
     assert_eq!(paged, oracle);
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cached_eviction_concurrent_reader_pins_reservation() {
+    // Gate 2 Step 2B R1 Finding 2: Query A loads a cold partition into a live
+    // `index_cache` (`QuickCacheBackend`), then `cache.clear()` evicts the entry
+    // while Query A is still holding the array. Query B upgrades the weak array
+    // reference, Query A finishes and exits, yet Query B MUST keep the `8N`
+    // memory pool reservation pinned until Query B drops (blocking cold Query C
+    // on a different partition from reusing the same pool budget concurrently).
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+
+    let store0 = Arc::new(LanceIndexStore::new(
+        object_store.clone(),
+        object_store::path::Path::from("cached_evict_shared_res_0"),
+        cache.clone(),
+    ));
+    let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store0, 0, &rows0).await;
+    write_test_metadata(&store0, vec![0], InvertedIndexParams::default()).await;
+
+    let store1 = Arc::new(LanceIndexStore::new(
+        object_store,
+        object_store::path::Path::from("cached_evict_shared_res_1"),
+        cache.clone(),
+    ));
+    let rows1: Vec<(&str, &str, u64)> =
+        (0..N as u64).map(|r| ("alpha", "beta", 2000 + r)).collect();
+    write_pair_partition(&store1, 0, &rows1).await;
+    write_test_metadata(&store1, vec![0], InvertedIndexParams::default()).await;
+
+    let index0 = Arc::new(InvertedIndex::load(store0, None, &cache).await.unwrap());
+    let index1 = Arc::new(InvertedIndex::load(store1, None, &cache).await.unwrap());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared0 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index0.as_ref()),
+            tokens.clone(),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared1 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index1.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let broad_allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..64u64));
+    let filter0: Arc<dyn PreFilter> = Arc::new(MaskFilter(broad_allowed));
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    let docs0 = index0.partitions[0].docs.modern().unwrap();
+    docs0.set_live_hull_pause_hook(Some(Arc::new(move || {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+    })));
+
+    // Pool sized for ONE cold partition (`8N`).
+    let pool = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let index0_task = index0.clone();
+    let prepared0_task = prepared0.clone();
+    let params_task = params.clone();
+    let pool_task = pool.clone();
+    let query_a = tokio::spawn(async move {
+        index0_task
+            .bm25_search_prepared_after(
+                prepared0_task,
+                params_task,
+                Operator::Or,
+                filter0,
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_task),
+            )
+            .await
+    });
+
+    // 1. Query A loads `index0` into `cache` and pauses inside `may_match_with_guard`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("Query A did not reach pause hook")
+        .expect("started_tx dropped");
+    assert_eq!(pool.reserved(), addr_bytes);
+
+    // 2. Cache evicts `index0`'s `CachedDocRowIds` entry while Query A still holds `values`.
+    cache.clear().await;
+
+    // 3. Concurrent Query B upgrades the still-live weak array reference AFTER eviction.
+    let reader_b_projection = docs0
+        .resident_address_projection()
+        .expect("Reader B upgrades A's still-live array after cache eviction");
+    assert!(
+        reader_b_projection.is_accounted(),
+        "Reader B must share Query A's reservation after cache eviction"
+    );
+
+    // 4. Query A finishes and exits cleanly.
+    release_tx.send(()).unwrap();
+    let hits_a = query_a.await.unwrap().unwrap();
+    assert_eq!(hits_a.len(), 4);
+
+    // 5. While Reader B holds the evicted array, `pool` MUST remain charged at `8N`
+    //    and reject cold Query C on `index1`!
+    assert_eq!(
+        pool.reserved(),
+        addr_bytes,
+        "evicted cached array must remain charged while Reader B still holds it"
+    );
+    let err_c = index1
+        .bm25_search_prepared_after(
+            prepared1.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap_err();
+    let msg = err_c.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "cold Query C must be rejected while Reader B pins evicted array, got: {err_c}"
+    );
+
+    // 6. Once Reader B drops, the reservation releases to 0 and Query C succeeds.
+    drop(reader_b_projection);
+    assert_eq!(pool.reserved(), 0);
+    assert!(docs0.resident_address_projection().is_none());
+
+    let hits_c = index1
+        .bm25_search_prepared_after(
+            prepared1,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_c.len(), 4);
+    assert_eq!(pool.reserved(), 0);
 }

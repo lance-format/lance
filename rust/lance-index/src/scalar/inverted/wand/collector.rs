@@ -48,21 +48,21 @@ fn apply_search_after_boost(raw_score: f32, boost: f32) -> f32 {
 /// score is `>= kth_boosted`.
 #[inline]
 fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
-    if !kth_boosted.is_finite() {
+    if !kth_boosted.is_finite() || kth_boosted <= 0.0 || kth_boosted.is_subnormal() {
         return 0.0;
     }
-    if boost == 1.0 || kth_boosted <= 0.0 {
+    if boost == 1.0 {
         return kth_boosted;
     }
     let floor_f64 = f64::from(kth_boosted) / f64::from(boost);
     let mut f = floor_f64 as f32;
-    if !f.is_finite() || f <= 0.0 {
+    if !f.is_finite() || f <= 0.0 || f.is_subnormal() {
         return 0.0;
     }
-    while f > 0.0 && normalize_fts_score(f * boost) >= kth_boosted {
+    while f > 0.0 && !f.is_subnormal() && normalize_fts_score(f * boost) >= kth_boosted {
         f = f.next_down();
     }
-    f
+    if f.is_subnormal() { 0.0 } else { f }
 }
 
 /// Pagination search-after filter configuring exact `(score DESC, _rowaddr ASC)`

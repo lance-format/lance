@@ -2960,14 +2960,14 @@ mod tests {
         let match_query = MatchQuery::new("alpha".to_owned()).with_column(Some("text".to_owned()));
 
         // Independent budgets for N = 128:
-        // - Old 107N + 64 budget (missing `StablePartitionMapping` `+19N` for
-        //   `requests: Vec<(u64, usize)>` + `HeldLabels`) MUST reject.
+        // - Old 126N + 64 budget (missing full RowMapChunk held-label bound) MUST reject.
         // - Independent sufficient budget: raw 8N + remapped 8N + bitmap (2N+64)
-        //   + production remap scratch 108N = 126N + 64 bytes.
-        let old_107n_budget = N * (8 + 8 + 2 + 89) + 64;
-        let independent_sufficient_budget = N * (8 + 8 + 2 + 108) + 64;
+        //   + production remap per-row scratch 105N + full RowMapChunk (32 * 65,536 * 2 + 32 * 65,536 / 8).
+        let row_map_chunk_bytes = 32usize * 65_536 * 2 + (32usize * 65_536).div_ceil(8);
+        let old_126n_budget = N * (8 + 8 + 2 + 108) + 64;
+        let independent_sufficient_budget = N * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
 
-        let tight_pool = Arc::new(GreedyMemoryPool::new(old_107n_budget));
+        let tight_pool = Arc::new(GreedyMemoryPool::new(old_126n_budget));
         let tight_runtime = Arc::new(
             RuntimeEnvBuilder::new()
                 .with_memory_pool(tight_pool.clone())
@@ -3044,73 +3044,73 @@ mod tests {
 
     #[tokio::test]
     async fn test_fts_pagination_cold_stable_partition_fri_memory_admission() {
-        // Gate 2 R5 Finding 2: real `StablePartitionMapping` FRI transition
-        // (`ResolvedRemapping::V1Translate` backed by `RowMap` + `HeldLabels`)
-        // must reject the old `107N + 64` budget and succeed on the independent
-        // `126N + 64` budget, matching the unpaginated oracle bit-for-bit.
+        // Gate 2 Step 2B R1 Finding 1: a 65,536-row sparse fragment where only
+        // 128 rows have non-null text (FTS skips NULLs so `num_docs == 128`)
+        // under a real `StablePartitionMapping` FRI transition with the default
+        // production block size (`DEFAULT_BLOCK_ROWS = 65,536`). Decoding one
+        // default block allocates `131,072 B` for `UInt16` labels alone; both
+        // the old `126N + 64 = 16,192 B` budget AND a `131,072 B` single-block
+        // budget MUST reject before decoding, while the independently derived
+        // full `RowMapChunk` budget succeeds and matches the oracle bit-for-bit.
         use crate::dataset::builder::DatasetBuilder;
-        use crate::index::frag_reuse_reader::tests::{install, prepare_partition};
+        use crate::index::frag_reuse_reader::tests::{install, prepare_partition_with_block_rows};
         use crate::io::exec::PreFilterSource;
         use crate::session::Session;
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use lance_core::utils::stable_partition::DEFAULT_BLOCK_ROWS;
         use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
         use prost::Message;
 
         init_mock_clock();
-        const N: usize = 128;
+        const TOTAL_ROWS: usize = DEFAULT_BLOCK_ROWS as usize; // 65,536 rows (1 full default block)
+        const NON_NULL_DOCS: usize = 128;
         let dir = tempfile::tempdir().unwrap();
         let uri = dir
             .path()
-            .join("stable_partition_fri_fts")
+            .join("stable_partition_sparse_fri_fts")
             .to_string_lossy()
             .to_string();
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
-            Field::new("text", DataType::Utf8, false),
+            Field::new("text", DataType::Utf8, true),
         ]));
-        let make_batch = |start: i32, count: i32| {
-            RecordBatch::try_new(
-                schema.clone(),
-                vec![
-                    Arc::new(Int32Array::from((start..start + count).collect::<Vec<_>>())),
-                    Arc::new(StringArray::from(
-                        (start..start + count)
-                            .map(|i| {
-                                if i % 2 == 0 {
-                                    "alpha common"
-                                } else {
-                                    "alpha beta common"
-                                }
-                            })
-                            .collect::<Vec<_>>(),
-                    )),
-                ],
-            )
-            .unwrap()
-        };
-        let _ = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(make_batch(0, 64))], schema.clone()),
-            &uri,
-            Some(WriteParams {
-                enable_stable_row_ids: false,
-                ..Default::default()
-            }),
+        let ids: Vec<i32> = (0..TOTAL_ROWS as i32).collect();
+        // Spread 128 non-null text rows sparsely across the full 65,536-row fragment.
+        let stride = TOTAL_ROWS / NON_NULL_DOCS;
+        let texts: Vec<Option<&str>> = (0..TOTAL_ROWS)
+            .map(|i| {
+                if i.is_multiple_of(stride) {
+                    if (i / stride).is_multiple_of(2) {
+                        Some("alpha common")
+                    } else {
+                        Some("alpha beta common")
+                    }
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(ids)),
+                Arc::new(StringArray::from(texts)),
+            ],
         )
-        .await
         .unwrap();
         let mut ds = Dataset::write(
-            RecordBatchIterator::new(vec![Ok(make_batch(64, 64))], schema),
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
             &uri,
             Some(WriteParams {
-                mode: WriteMode::Append,
+                max_rows_per_file: TOTAL_ROWS,
                 enable_stable_row_ids: false,
                 ..Default::default()
             }),
         )
         .await
         .unwrap();
-        assert_eq!(ds.fragments().len(), 2);
+        assert_eq!(ds.fragments().len(), 1);
         ds.create_index(
             &["text"],
             IndexType::Inverted,
@@ -3122,9 +3122,10 @@ mod tests {
         .unwrap();
 
         // Install and persist a real `StablePartitionMapping` FRI transition
-        // splitting the 2 source fragments across 2 destination fragments.
+        // using the production default block size (`DEFAULT_BLOCK_ROWS = 65,536`).
         let source_ids: Vec<u64> = ds.fragments().iter().map(|f| f.id).collect();
-        let (transition, destinations) = prepare_partition(&ds, &source_ids, 10).await;
+        let (transition, destinations) =
+            prepare_partition_with_block_rows(&ds, &source_ids, 10, DEFAULT_BLOCK_ROWS).await;
         let content = InlineContent {
             legacy_versions: vec![],
             transitions: vec![transition],
@@ -3189,40 +3190,45 @@ mod tests {
         );
 
         let match_query = MatchQuery::new("alpha".to_owned()).with_column(Some("text".to_owned()));
-        let old_107n_budget = N * (8 + 8 + 2 + 89) + 64;
-        let independent_126n_budget = N * (8 + 8 + 2 + 108) + 64;
+        let old_126n_budget = NON_NULL_DOCS * (8 + 8 + 2 + 108) + 64; // 16,192 B
+        let single_block_u16_budget = TOTAL_ROWS * std::mem::size_of::<u16>(); // 131,072 B
+        let row_map_chunk_bytes = 32usize * 65_536 * 2 + (32usize * 65_536).div_ceil(8);
+        let independent_sufficient_budget =
+            NON_NULL_DOCS * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
 
-        let tight_pool = Arc::new(GreedyMemoryPool::new(old_107n_budget));
-        let tight_ctx = Arc::new(
-            TaskContext::default().with_runtime(Arc::new(
-                RuntimeEnvBuilder::new()
-                    .with_memory_pool(tight_pool.clone())
-                    .build()
-                    .unwrap(),
-            )),
-        );
-        let err = execute_indexed_fts_search_after(
-            cold_ds.clone(),
-            "text",
-            IndexedFtsLeaf::Match(&match_query),
-            &segments,
-            &PreFilterSource::None,
-            4,
-            None,
-            None,
-            None,
-            tight_ctx,
-        )
-        .await
-        .unwrap_err();
-        let msg = err.to_string().to_lowercase();
-        assert!(
-            msg.contains("resources exhausted") || msg.contains("memory"),
-            "107N+64 pool must reject StablePartitionMapping FRI remapping, got: {err}"
-        );
-        assert_eq!(tight_pool.reserved(), 0);
+        for tight_budget in [old_126n_budget, single_block_u16_budget] {
+            let tight_pool = Arc::new(GreedyMemoryPool::new(tight_budget));
+            let tight_ctx = Arc::new(
+                TaskContext::default().with_runtime(Arc::new(
+                    RuntimeEnvBuilder::new()
+                        .with_memory_pool(tight_pool.clone())
+                        .build()
+                        .unwrap(),
+                )),
+            );
+            let err = execute_indexed_fts_search_after(
+                cold_ds.clone(),
+                "text",
+                IndexedFtsLeaf::Match(&match_query),
+                &segments,
+                &PreFilterSource::None,
+                4,
+                None,
+                None,
+                None,
+                tight_ctx,
+            )
+            .await
+            .unwrap_err();
+            let msg = err.to_string().to_lowercase();
+            assert!(
+                msg.contains("resources exhausted") || msg.contains("memory"),
+                "budget {tight_budget} B must reject sparse default-block StablePartition FRI remapping before decoding, got: {err}"
+            );
+            assert_eq!(tight_pool.reserved(), 0);
+        }
 
-        let ok_pool = Arc::new(GreedyMemoryPool::new(independent_126n_budget));
+        let ok_pool = Arc::new(GreedyMemoryPool::new(independent_sufficient_budget));
         let ok_ctx = Arc::new(
             TaskContext::default().with_runtime(Arc::new(
                 RuntimeEnvBuilder::new()
@@ -3253,7 +3259,7 @@ mod tests {
             s.full_text_search(q.clone()).unwrap();
         })
         .await;
-        assert_eq!(oracle.len(), N);
+        assert_eq!(oracle.len(), NON_NULL_DOCS);
         let (paged_batches, _, _) = collect_fts_pages(
             &cold_ds,
             19,
