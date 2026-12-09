@@ -700,6 +700,22 @@ scans, caches and the allocator need room besides. That is why the default
 pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 <code>resources_exhausted</code>, while aggregations and sorts spill to <code>SQL_SPILL_DIR</code>.</p>
+<p>A sort can still fail with <code>resources_exhausted</code> instead of spilling. Before
+each spill, a sorting partition merges the runs it buffered, and that merge
+cannot spill: it holds a batch of every run along with that batch's sort keys.
+The runs give their memory back to the pool as the merge starts, and the merge
+reserves it again, along with 10 MiB the partition set aside for it. When the
+sort has several key columns, long strings among them, and little else in its
+rows, the keys take more memory in DataFusion's row format than the rows
+themselves, so the merge needs more than the runs held: with keys a fifth
+larger than the rows, a partition that buffered roughly 100 MiB before
+spilling fails even alone. Other spilling operators on the node, such as the
+query's other sorting partitions, can also take what a merge needs, or the
+10 MiB a partition sets aside again after spilling. The pool's equal shares
+among spilling operators limit how much one partition takes.
+<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code> defaults to <code>0</code>, the whole pool; set below the
+pool, it has no shares of its own, so within it one sorting partition can take
+all that another's merge needs.</p>
 <p>On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
 from <code>/proc/self/cgroup</code> and its mounts, and includes enforced limits of
@@ -2517,6 +2533,11 @@ admissions until a successful restart. Cancellation still stops work
 immediately; its REST response acknowledges history or returns the recording
 error. Embedded synchronous <code>cancel</code>/<code>shutdown</code> users can await
 <code>flush_query_history</code>/<code>History::flush</code> for that acknowledgement.</p>
+<p>Keep <code>SQL_HISTORY_DIR</code> on a disk of its own, apart from <code>SQL_SPILL_DIR</code>, the
+node's intermediate storage and <code>SQL_RESULT_SPOOL_DIR</code>. Spills, staged outputs
+and spooled results can write gigabytes within seconds, and on a shared disk a
+history snapshot can wait behind them past the five-second bound; the node then
+refuses new SQL until it restarts.</p>
 <p>After a crash, unfinished execution is recorded as <code>owner_lost</code>. An already
 recorded execution success stays successful; if delivery was incomplete, its
 results become <code>discarded</code> and <code>owner_lost</code> is true. A replayable result
