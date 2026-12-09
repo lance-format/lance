@@ -36,6 +36,7 @@ import org.lance.namespace.model.RenameTableRequest;
 import org.lance.namespace.model.RenameTableResponse;
 import org.lance.namespace.model.TableExistsRequest;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.IntVector;
@@ -54,17 +55,23 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -165,6 +172,35 @@ public class RestNamespaceTest {
     String namespaceId = namespace.namespaceId();
     assertNotNull(namespaceId);
     assertTrue(namespaceId.contains("RestNamespace"));
+  }
+
+  @Test
+  void testConcurrentInitialize() throws Exception {
+    Map<String, String> clientConfig = Map.of("uri", "http://127.0.0.1:" + port);
+    CyclicBarrier start = new CyclicBarrier(2);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (RestNamespace client = new RestNamespace()) {
+      Callable<Boolean> initialize =
+          () -> {
+            start.await(5, TimeUnit.SECONDS);
+            try {
+              client.initialize(clientConfig, allocator);
+              return true;
+            } catch (IllegalStateException e) {
+              assertEquals("RestNamespace already initialized", e.getMessage());
+              return false;
+            }
+          };
+      Future<Boolean> first = executor.submit(initialize);
+      Future<Boolean> second = executor.submit(initialize);
+      assertNotEquals(
+          first.get(10, TimeUnit.SECONDS),
+          second.get(10, TimeUnit.SECONDS),
+          "Exactly one initialize call must succeed");
+      assertNotNull(client.namespaceId());
+    } finally {
+      executor.shutdownNow();
+    }
   }
 
   @Test
@@ -372,6 +408,72 @@ public class RestNamespaceTest {
     TableExistsRequest existsReq =
         new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
     assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  }
+
+  @Test
+  void testCloseWaitsForInFlightDescribeTable() throws Exception {
+    byte[] responseBody =
+        "{\"location\":\"memory://workspace/test_table\",\"version\":1}"
+            .getBytes(StandardCharsets.UTF_8);
+    CountDownLatch requestInFlight = new CountDownLatch(1);
+    CountDownLatch releaseResponse = new CountDownLatch(1);
+    HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    server.createContext(
+        "/v1/table/",
+        exchange -> {
+          try {
+            exchange.getRequestBody().transferTo(OutputStream.nullOutputStream());
+            requestInFlight.countDown();
+            if (!releaseResponse.await(15, TimeUnit.SECONDS)) {
+              exchange.sendResponseHeaders(504, -1);
+              return;
+            }
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            exchange.sendResponseHeaders(200, responseBody.length);
+            exchange.getResponseBody().write(responseBody);
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+          } finally {
+            exchange.close();
+          }
+        });
+
+    ExecutorService executor = Executors.newSingleThreadExecutor();
+    try (RestNamespace client = new RestNamespace()) {
+      server.start();
+      client.initialize(
+          Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort()), allocator);
+      DescribeTableRequest request =
+          new DescribeTableRequest().id(Arrays.asList("workspace", "test_table"));
+      Future<DescribeTableResponse> describe = executor.submit(() -> client.describeTable(request));
+      FutureTask<Void> close = new FutureTask<>(client::close, null);
+      Thread closer = new Thread(close);
+      closer.setDaemon(true);
+      try {
+        assertTrue(
+            requestInFlight.await(10, TimeUnit.SECONDS), "Server did not receive describeTable");
+        closer.start();
+        // Observe the closer waiting for the in-flight call before releasing the response.
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (!close.isDone() && closer.getState() != Thread.State.WAITING) {
+          assertTrue(System.nanoTime() < deadline, "close did not wait for describeTable");
+          Thread.yield();
+        }
+        assertFalse(close.isDone(), "close completed while the response was pending");
+      } finally {
+        releaseResponse.countDown();
+      }
+
+      DescribeTableResponse response = describe.get(10, TimeUnit.SECONDS);
+      close.get(10, TimeUnit.SECONDS);
+      assertEquals("memory://workspace/test_table", response.getLocation());
+      assertEquals(Long.valueOf(1), response.getVersion());
+      assertThrows(IllegalStateException.class, () -> client.describeTable(request));
+    } finally {
+      server.stop(0);
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
   }
 
   @Test
