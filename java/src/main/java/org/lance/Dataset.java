@@ -476,23 +476,26 @@ public class Dataset implements Closeable {
     if (effectiveSession == null && options.getSession().isPresent()) {
       effectiveSession = options.getSession().get();
     }
-    long sessionHandle = effectiveSession != null ? effectiveSession.getNativeHandle() : 0;
-
-    Dataset dataset =
-        openNative(
-            path,
-            options.getVersion(),
-            options.getRef(),
-            options.getBlockSize(),
-            options.getIndexCacheSizeBytes(),
-            options.getMetadataCacheSizeBytes(),
-            options.getStorageOptions(),
-            baseStoreParams,
-            options.getSerializedManifest(),
-            sessionHandle,
-            namespaceClient,
-            tableId,
-            namespaceClientManagedVersioning);
+    Dataset dataset;
+    // Pin the session so a concurrent close() cannot free the handle during the native call.
+    try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
+      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      dataset =
+          openNative(
+              path,
+              options.getVersion(),
+              options.getRef(),
+              options.getBlockSize(),
+              options.getIndexCacheSizeBytes(),
+              options.getMetadataCacheSizeBytes(),
+              options.getStorageOptions(),
+              baseStoreParams,
+              options.getSerializedManifest(),
+              sessionHandle,
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning);
+    }
     dataset.separateDerivedAllocators = selfManagedAllocator;
     if (selfManagedAllocator) {
       dataset.ownAllocator(allocator == null ? new RootAllocator(Long.MAX_VALUE) : allocator);
