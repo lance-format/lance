@@ -222,6 +222,7 @@ pub fn build_compaction_options(
     data_storage_version: &JObject,            // Optional<String>
     source_budget_mode: Option<&JObject>,      // Optional<String>
     data_cache_bytes: &JObject,                // Optional<Long>
+    io_buffer_size: &JObject,                  // Optional<Long>
     config: &std::collections::HashMap<String, String>,
 ) -> Result<CompactionOptions> {
     let mut compaction_options = CompactionOptions::from_dataset_config(config)?;
@@ -231,6 +232,12 @@ pub fn build_compaction_options(
             lance::Error::invalid_input(format!(
                 "data_cache_bytes must be non-negative, got {bytes}"
             ))
+        })?);
+    }
+
+    if let Some(bytes) = env.get_long_opt(io_buffer_size)? {
+        compaction_options.io_buffer_size = Some(u64::try_from(bytes).map_err(|_| {
+            lance::Error::invalid_input(format!("io_buffer_size must be non-negative, got {bytes}"))
         })?);
     }
 
