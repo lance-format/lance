@@ -34,6 +34,7 @@ use crate::overlay::{
     OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads, merge_overlay_batch,
     plan_overlays, resolve_overlays,
 };
+use crate::read_budget::DecodedColumnWidths;
 use crate::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
 
 const DEFAULT_BATCH_READ_SIZE: u32 = 1024;
@@ -349,8 +350,20 @@ impl FragmentReader {
         &self,
         ranges: Arc<[Range<u64>]>,
     ) -> Result<ReadEstimates> {
+        self.estimate_read_with_decoded_widths(ranges, None).await
+    }
+
+    pub(crate) async fn estimate_read_with_decoded_widths(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        widths: Option<&DecodedColumnWidths>,
+    ) -> Result<ReadEstimates> {
         let base = futures::future::try_join_all(self.readers.iter().map(|reader| {
-            reader.estimate_read_for_budget(ranges.clone(), reader.projection().clone())
+            reader.estimate_read_with_decoded_widths(
+                ranges.clone(),
+                reader.projection().clone(),
+                widths,
+            )
         }));
         let overlays = async {
             let Some(overlay) = &self.overlay else {
@@ -371,6 +384,7 @@ impl FragmentReader {
                 &self.fragment,
                 &overlay.read_config,
                 overlay.io_stats.as_ref(),
+                widths,
             )
             .await
         };

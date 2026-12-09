@@ -51,6 +51,7 @@ use crate::blob::blob_field;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
+use crate::dataset::scanner::DecodedColumnWidths;
 use crate::dataset::{ColumnAlteration, ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
@@ -248,6 +249,102 @@ async fn decoded_width_requires_a_complete_file_and_survives_append() {
     dataset.append(input(), None).await.unwrap();
     assert_eq!(estimate(&dataset, 0).await, warm);
     assert!(estimate(&dataset, 2).await.with_widths.is_none());
+
+    const CALLER_BYTES_PER_ROW: u64 = 128 * 1024;
+    let mut widths = DecodedColumnWidths::default();
+    widths
+        .insert(
+            dataset.schema().field("value").unwrap(),
+            CALLER_BYTES_PER_ROW as f64,
+        )
+        .unwrap();
+    let budget = dataset.session.read_budget().unwrap();
+    budget.reset_peak();
+    let reread = dataset
+        .scan()
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .with_decoded_column_widths(widths)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        reread["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let peak = budget.stats().peak_reserved_bytes;
+    assert!(
+        peak >= initial.decoded_bytes && peak < CALLER_BYTES_PER_ROW,
+        "{peak}"
+    );
+    assert_released(&dataset);
+}
+
+#[rstest]
+#[case::scanner(false)]
+#[case::row_stream(true)]
+#[tokio::test]
+async fn caller_decoded_width_sizes_first_reservation(#[case] row_stream: bool) {
+    const TEXT_BYTES_PER_ROW: u64 = 128 * 1024;
+    let dir = TempStrDir::default();
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [0, 1, 2, 3]),
+        ("value", Utf8, ["a", "bb", "ccc", "dddd"])
+    )
+    .unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let dataset = open(&dir, Some(16 * 1024 * 1024)).await;
+    let mut widths = DecodedColumnWidths::default();
+    widths
+        .insert(
+            dataset.schema().field("value").unwrap(),
+            TEXT_BYTES_PER_ROW as f64,
+        )
+        .unwrap();
+    widths
+        .insert(dataset.schema().field("id").unwrap(), 8.0 * 1024.0 * 1024.0)
+        .unwrap();
+    let batches = if row_stream {
+        let keys = arrow_array::record_batch!((ROW_ID, UInt64, [0, 1, 2, 3])).unwrap();
+        let keys_schema = keys.schema();
+        let input = MemorySourceConfig::try_new_exec(&[vec![keys]], keys_schema, None).unwrap();
+        let options = FilteredReadOptions::basic_full_read(&dataset).with_batch_size(4);
+        let plan = FilteredReadExec::try_new(dataset.clone(), options, Some(input))
+            .unwrap()
+            .with_decoded_column_widths(widths);
+        collect(&plan).await
+    } else {
+        vec![
+            dataset
+                .scan()
+                .batch_size(4)
+                .with_decoded_column_widths(widths)
+                .try_into_batch()
+                .await
+                .unwrap(),
+        ]
+    };
+    let read = concat_batches(&batches[0].schema(), &batches).unwrap();
+    assert_eq!(
+        read["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let stats = dataset.session.read_budget().unwrap().stats();
+    assert!(
+        stats.peak_reserved_bytes >= 4 * TEXT_BYTES_PER_ROW,
+        "{stats:?}"
+    );
+    assert!(stats.peak_reserved_bytes < 1024 * 1024, "{stats:?}");
+    assert_released(&dataset);
 }
 
 #[tokio::test]
