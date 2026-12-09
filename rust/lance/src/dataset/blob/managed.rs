@@ -576,14 +576,13 @@ mod tests {
         (buf_count, addressing, child_compressions)
     }
 
-    /// Asserts the exact number of cold and warm range GETs on the `.lance` descriptor file for
-    /// single-row takes once metadata is loaded, and verifies the blob payload read.
+    /// Checks cold range GETs and a zero-GET repeat of a single-row take on a small
+    /// descriptor page, and verifies the blob payload read.
     async fn assert_descriptor_take_iops(
         uri: &str,
         row_idx: u64,
         expected: &[u8],
         expected_cold_iops: u64,
-        expected_warm_iops: u64,
     ) {
         use crate::dataset::ReadParams;
         use crate::session::Session;
@@ -654,7 +653,7 @@ mod tests {
         assert_eq!(batches[0].num_rows(), 1);
         assert!(batches[0].column(0).as_struct().is_valid(0));
 
-        // Warm single-row take on the same reader/cache: must issue exactly `expected_warm_iops` GET.
+        // The first take fills the value tile, so the same take needs no descriptor I/O.
         let _ = store.io_stats_incremental();
         let warm_stream = reader
             .read_stream(
@@ -670,13 +669,10 @@ mod tests {
         let warm_batches: Vec<RecordBatch> = warm_stream.try_collect().await.unwrap();
         let warm_stats = store.io_stats_incremental();
         assert_eq!(
-            warm_stats.read_iops, expected_warm_iops,
-            "Warm single-row descriptor take expected {expected_warm_iops} GET(s), got {}: {warm_stats:?}",
-            warm_stats.read_iops
+            warm_stats.read_iops, 0,
+            "Warm single-row descriptor take must hit the value tile cache: {warm_stats:?}"
         );
-        assert_eq!(warm_batches.len(), 1);
-        assert_eq!(warm_batches[0].num_rows(), 1);
-        assert!(warm_batches[0].column(0).as_struct().is_valid(0));
+        assert_eq!(warm_batches, batches);
 
         // Also verify full Blob payload read through Dataset::take_blobs_by_indices.
         let taken = ds.take_blobs_by_indices(&[row_idx], "blob").await.unwrap();
@@ -736,7 +732,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&dir, 2, payloads[2], 1, 1).await;
+            assert_descriptor_take_iops(&dir, 2, payloads[2], 1).await;
 
             // Out-of-order batch take and full scan.
             let taken = ds
@@ -801,7 +797,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(128));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Constant(_)));
-            assert_descriptor_take_iops(&dir, 1, &payloads[1], 1, 1).await;
+            assert_descriptor_take_iops(&dir, 1, &payloads[1], 1).await;
         }
 
         // 3. Multi-pack Managed (pack threshold = 40B -> 2 rows per 48B pack file so both
@@ -849,7 +845,7 @@ mod tests {
             assert_eq!(addressing, Addressing::BitsPerValue(512));
             assert!(matches!(children[0], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&dir, 3, &payloads[3], 1, 1).await;
+            assert_descriptor_take_iops(&dir, 3, &payloads[3], 1).await;
         }
 
         // 4. Dedicated Managed (48B UUID) WITH NULLs:
@@ -903,7 +899,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Flat(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&dir, 2, &p2, 1, 1).await;
+            assert_descriptor_take_iops(&dir, 2, &p2, 1).await;
 
             let taken = ds
                 .take_blobs_by_indices(&[4, 1, 0, 3, 2], "blob")
@@ -980,7 +976,7 @@ mod tests {
             assert!(matches!(children[2], Compression::Constant(_)));
             assert!(matches!(children[3], Compression::Constant(_)));
             assert!(matches!(children[4], Compression::Variable(_)));
-            assert_descriptor_take_iops(&eq_dir, 1, b"ext_zero_payload_11", 1, 1).await;
+            assert_descriptor_take_iops(&eq_dir, 1, b"ext_zero_payload_11", 1).await;
 
             // 5b: Variable-length external URIs -> kind=Constant(External), outer BitsPerOffset.
             let flong = ext_dir.join("img_much_longer_filename_0004.bin");
@@ -1315,7 +1311,7 @@ mod tests {
                 2,
                 "v2.2 writer must remain unchanged with 2 buffers (values + rep_index)"
             );
-            assert_descriptor_take_iops(&dir, 1, &[2_u8; 40], 2, 1).await;
+            assert_descriptor_take_iops(&dir, 1, &[2_u8; 40], 2).await;
         }
     }
 }
