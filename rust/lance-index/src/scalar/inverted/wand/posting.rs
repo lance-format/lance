@@ -41,6 +41,8 @@ pub(super) unsafe fn find_next_geq_scalar(
     end: usize,
     target: u32,
 ) -> usize {
+    // SAFETY: the caller provides end readable u32 values, and this loop
+    // dereferences docs only while pos < end.
     unsafe {
         while pos < end && *docs.add(pos) < target {
             pos += 1;
@@ -61,6 +63,8 @@ pub(super) unsafe fn find_next_geq_avx2(
     target: u32,
 ) -> usize {
     use core::arch::x86_64::*;
+    // SAFETY: the caller provides end readable values and pos <= end. Every
+    // lookahead and unaligned vector load stays within that slice; AVX2 is enabled.
     unsafe {
         // Bias unsigned values around the sign bit so the signed AVX2 compare
         // preserves the ordering of the full u32 domain.
@@ -125,6 +129,11 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(FIND_NEXT_GEQ_LINEAR: FindNextGeqFn)]
     fn find_next_geq_linear(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         // SAFETY: the scalar search reads only `docs[pos..docs.len()]`.
         unsafe { find_next_geq_scalar(docs.as_ptr(), pos, docs.len(), target) }
     }
@@ -134,6 +143,11 @@ lance_core::target_kernel! {
     #[target_features()]
     #[candidate(FIND_NEXT_GEQ_BINARY: FindNextGeqFn)]
     fn find_next_geq_binary(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         pos + docs[pos..].partition_point(|&doc_id| doc_id < target)
     }
 }
@@ -143,6 +157,11 @@ lance_core::target_kernel! {
     #[target_features("avx2")]
     #[candidate(FIND_NEXT_GEQ_LINEAR_AVX2: FindNextGeqFn)]
     fn find_next_geq_linear_avx2(docs: &[u32], pos: usize, target: u32) -> usize {
+        assert!(
+            pos <= docs.len(),
+            "posting position {pos} exceeds document count {}",
+            docs.len()
+        );
         // SAFETY: the AVX2 search reads only `docs[pos..docs.len()]`.
         unsafe { find_next_geq_avx2(docs.as_ptr(), pos, docs.len(), target) }
     }
@@ -664,6 +683,8 @@ impl PostingIterator {
         list: &CompressedPostingList,
         block_idx: usize,
     ) -> *mut CompressedState {
+        // SAFETY: ensure_compressed_doc_ids_ptr returns this iterator's live
+        // state pointer; no other state reference is live while frequencies are added.
         let compressed = unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
         if compressed.frequency_block_idx != Some(block_idx) {
             let block = list.blocks.value(block_idx);
@@ -685,6 +706,8 @@ impl PostingIterator {
         list: &CompressedPostingList,
         block_idx: usize,
     ) -> *mut CompressedState {
+        // SAFETY: the compressed variant owns this live state cell, and the
+        // caller has exclusive logical access while preparing its doc-ID block.
         let compressed = unsafe { &mut *self.compressed_state_ptr() };
         if compressed.block_idx != block_idx || compressed.doc_ids.is_empty() {
             let block = list.blocks.value(block_idx);
@@ -853,6 +876,8 @@ impl PostingIterator {
         if let PostingList::Compressed(ref list) = self.list
             && let Some(impacts) = list.impacts.as_ref()
         {
+            // SAFETY: the compressed variant owns this state cell. The cache
+            // mutation is exclusive for this call and no state reference escapes.
             let compressed = unsafe { &mut *self.compressed_state_ptr() };
             return self.query_weight
                 * impacts.global_max_doc_weight_cached(
@@ -912,6 +937,8 @@ impl PostingIterator {
                 }
                 let block_idx = self.index >> list.block_shift();
                 let block_offset = self.index & list.block_mask();
+                // SAFETY: this iterator owns the live state cell and has
+                // exclusive logical access while reading the current document frequency.
                 let compressed = unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
                 Some(DocInfo::Raw(RawDocInfo {
                     doc_id: current_doc.doc_id() as u32,
@@ -926,6 +953,8 @@ impl PostingIterator {
     pub(super) fn frequency_blocks_decoded(&self) -> usize {
         self.compressed
             .as_ref()
+            // SAFETY: the cell is live for self's lifetime and this shared
+            // counter read has no concurrently borrowed mutable state.
             .map(|compressed| unsafe { &*compressed.get() }.frequency_blocks_decoded)
             .unwrap_or_default()
     }
@@ -934,6 +963,8 @@ impl PostingIterator {
     pub(super) fn impact_bound_computations(&self) -> usize {
         self.compressed
             .as_ref()
+            // SAFETY: the cell is live for self's lifetime and this shared
+            // counter read has no concurrently borrowed mutable state.
             .map(|compressed| unsafe { &*compressed.get() }.impact_bound_computations)
             .unwrap_or_default()
     }
@@ -959,6 +990,8 @@ impl PostingIterator {
                 let block_idx = self.index >> list.block_shift();
                 let block_offset = self.index & list.block_mask();
                 let compressed =
+                    // SAFETY: this iterator owns the live state cell and has exclusive
+                    // logical access while searching its prepared doc-ID block.
                     unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
 
                 // Frequency decoding is deferred until a scoring or position
@@ -1018,6 +1051,8 @@ impl PostingIterator {
                     let block_idx = self.index >> list.block_shift();
                     let block_offset = self.index & list.block_mask();
                     let compressed =
+                        // SAFETY: this iterator owns the live state cell and has exclusive
+                        // logical access while preparing positions for the current block.
                         unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
                     match stream.codec() {
                         PositionStreamCodec::PackedDelta => {
@@ -1146,6 +1181,8 @@ impl PostingIterator {
                     // until `doc()` is called, avoiding wasted PFOR work on
                     // MustNot / miss advances.
                     let compressed =
+                        // SAFETY: this iterator owns the live state cell and has exclusive
+                        // logical access while searching its prepared doc-ID block.
                         unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
                     let new_offset =
                         find_next_geq_in_block(&compressed.doc_ids, block_offset, least_id);
@@ -1196,6 +1233,8 @@ impl PostingIterator {
                     let block_idx = self.index >> shift;
                     let block_offset = self.index & list.block_mask();
                     let compressed =
+                        // SAFETY: this iterator owns the live state cell and has exclusive
+                        // logical access while searching its prepared doc-ID block.
                         unsafe { &mut *self.ensure_compressed_doc_ids_ptr(list, block_idx) };
                     let new_offset = if is_vectorized_search_enabled {
                         find_next_geq_in_block(&compressed.doc_ids, block_offset, least_id)
@@ -1263,6 +1302,8 @@ impl PostingIterator {
         impacts: &ImpactSkipData,
         scorer: &S,
     ) -> (u32, f32) {
+        // SAFETY: the compressed variant owns this state cell. The cache
+        // mutation is exclusive for this call and no state reference escapes.
         let compressed = unsafe { &mut *self.compressed_state_ptr() };
         if let Some((block_idx, doc_up_to, score)) = compressed.level0_cache
             && block_idx == self.block_idx
@@ -1293,6 +1334,8 @@ impl PostingIterator {
         scorer: &S,
     ) -> (u32, f32) {
         let group_idx = self.block_idx / IMPACT_LEVEL1_BLOCKS;
+        // SAFETY: the compressed variant owns this state cell. The cache
+        // mutation is exclusive for this call and no state reference escapes.
         let compressed = unsafe { &mut *self.compressed_state_ptr() };
         if let Some((cached_group_idx, doc_up_to, score)) = compressed.level1_cache
             && cached_group_idx == group_idx
@@ -1375,6 +1418,8 @@ impl PostingIterator {
                         blocks_scanned: 0,
                     };
                 }
+                // SAFETY: the compressed variant owns this state cell. The cache
+                // mutation is exclusive for this call and no state reference escapes.
                 let compressed = unsafe { &mut *self.compressed_state_ptr() };
                 compressed.block_max_window.max_score_up_to(
                     list,

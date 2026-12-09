@@ -500,11 +500,15 @@ fn remap_row_ids_record_batch(
                 row_id_column.data_type()
             ))
         })?;
-    let mut remapped_row_ids = row_ids
-        .values()
-        .iter()
-        .copied()
-        .map(Some)
+    let has_nulls = row_ids.null_count() > 0;
+    let mut remapped_row_ids = (0..row_ids.len())
+        .map(|idx| {
+            if has_nulls && row_ids.is_null(idx) {
+                None
+            } else {
+                Some(row_ids.value(idx))
+            }
+        })
         .collect::<Vec<_>>();
     remap(&mut remapped_row_ids);
     let (val_indices, new_row_ids): (Vec<u64>, Vec<u64>) = remapped_row_ids

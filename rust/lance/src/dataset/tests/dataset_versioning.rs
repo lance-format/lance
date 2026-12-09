@@ -71,16 +71,400 @@ fn assert_all_manifests_use_scheme(test_dir: &TempStdDir, scheme: ManifestNaming
         .read_dir()
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-        // Ignore the version hint file, which is not a manifest.
-        .filter(|name| !name.starts_with("latest_version_hint"))
+        // Ignore the version hint and the persistent local publication lock.
+        .filter(|name| !name.starts_with("latest_version_hint") && name != ".lancedb_v1.lock")
         .collect::<Vec<_>>();
     assert!(
-        entries_names
-            .iter()
-            .all(|name| ManifestNamingScheme::detect_scheme(name) == Some(scheme)),
+        !entries_names.is_empty()
+            && entries_names
+                .iter()
+                .all(|name| ManifestNamingScheme::detect_scheme(name) == Some(scheme)),
         "Entries: {:?}",
         entries_names
     );
+}
+
+#[cfg(target_os = "linux")]
+const INITIAL_CLONE_BARRIER: &str = "LANCE_INITIAL_CLONE_TEST_BARRIER";
+
+#[cfg(target_os = "linux")]
+fn contains_os_error(error: &(dyn std::error::Error + 'static), errno: i32) -> bool {
+    let mut cause = Some(error);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.raw_os_error() == Some(errno))
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_clone_file(path: &std::path::Path) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("Timed out waiting for {}", path.display()));
+}
+
+#[cfg(target_os = "linux")]
+pub(in crate::dataset) async fn pause_initial_deep_clone() {
+    if let Some(path) = std::env::var_os(INITIAL_CLONE_BARRIER) {
+        let path = std::path::PathBuf::from(path);
+        std::fs::write(path.join("ready"), []).unwrap();
+        wait_for_clone_file(&path.join("release")).await;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_mount_inspection_error_worker() {
+    use lance_table::io::commit::{
+        ConditionalPutCommitHandler, InitialManifestPublication, write_manifest_file_to_path,
+    };
+    use std::fs::File;
+
+    static FDS: Mutex<Vec<File>> = Mutex::new(Vec::new());
+
+    let Ok(uri) = std::env::var("LANCE_INITIAL_MOUNT_TEST_TARGET") else {
+        return;
+    };
+    let winner = Dataset::open(&uri).await.unwrap();
+    let mut manifest = winner.manifest.as_ref().clone();
+    let mut publication = InitialManifestPublication::Unverified;
+    let error = ConditionalPutCommitHandler
+        .commit_new_history(
+            &mut manifest,
+            None,
+            &winner.table_state.base,
+            &winner.table_state.object_store,
+            |store, manifest, indices, path, transaction| {
+                Box::pin(async move {
+                    let result =
+                        write_manifest_file_to_path(store, manifest, indices, path, transaction)
+                            .await?;
+                    let mut nofile = libc::rlimit {
+                        rlim_cur: 256,
+                        rlim_max: 256,
+                    };
+                    // SAFETY: The limit only affects the isolated test process.
+                    unsafe {
+                        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut nofile), 0);
+                        nofile.rlim_cur = std::cmp::min(nofile.rlim_cur, 256);
+                        assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &nofile), 0);
+                    }
+                    let mut fds = FDS.lock().unwrap();
+                    loop {
+                        match File::open("/dev/null") {
+                            Ok(file) => fds.push(file),
+                            Err(error) => {
+                                assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
+                                break;
+                            }
+                        }
+                    }
+                    // The staged file can open. Opening mountinfo after it cannot.
+                    drop(fds.pop().unwrap());
+                    Ok(result)
+                })
+            },
+            ManifestNamingScheme::V2,
+            None,
+            "mount-inspection-fault",
+            0,
+            &mut publication,
+            None,
+        )
+        .await
+        .unwrap_err();
+    FDS.lock().unwrap().clear();
+    let CommitError::OtherError(error) = error else {
+        panic!("Unexpected commit result: {error:?}");
+    };
+    assert!(contains_os_error(&error, libc::EMFILE), "{error:?}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_mount_inspection_error_does_not_publish_alternate_manifest() {
+    let target = TempStdDir::default();
+    let uri = target.to_str().unwrap();
+    let batch = gen_batch()
+        .col("key", array::step::<Int32Type>())
+        .into_batch_rows(RowCount::from(32))
+        .unwrap();
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        uri,
+        Some(WriteParams {
+            enable_v2_manifest_paths: false,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "dataset::tests::dataset_versioning::initial_mount_inspection_error_worker",
+            "--nocapture",
+        ])
+        .env("LANCE_INITIAL_MOUNT_TEST_TARGET", uri)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_all_manifests_use_scheme(&target, ManifestNamingScheme::V1);
+    let reopened = Dataset::open(uri).await.unwrap();
+    assert_eq!(reopened.version_id(), 1);
+    let manifests = DatasetBuilder::from_uri(uri)
+        .list_manifest_locations()
+        .await
+        .unwrap();
+    assert_eq!(manifests.len(), 1);
+    assert_eq!(reopened.scan().try_into_batch().await.unwrap(), batch);
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn initial_deep_clone_limited_worker() {
+    extern "C" fn stop_copy(_: libc::c_int) {
+        // SAFETY: raise is async-signal-safe and SIGSTOP pauses this worker.
+        unsafe { libc::raise(libc::SIGSTOP) };
+    }
+
+    let Ok(source_uri) = std::env::var("LANCE_INITIAL_CLONE_TEST_SOURCE") else {
+        return;
+    };
+    let target_uri = std::env::var("LANCE_INITIAL_CLONE_TEST_TARGET").unwrap();
+    let mut source = Dataset::open(&source_uri).await.unwrap();
+    let limit = libc::rlimit {
+        rlim_cur: 4096,
+        rlim_max: 4096,
+    };
+    let handler = if std::env::var_os("LANCE_INITIAL_CLONE_TEST_KILL").is_some() {
+        stop_copy as *const () as libc::sighandler_t
+    } else {
+        libc::SIG_IGN
+    };
+    // SAFETY: The signal disposition and file-size limit affect only this
+    // subprocess. The limit pointer is valid through the system call.
+    unsafe {
+        assert_ne!(libc::signal(libc::SIGXFSZ, handler), libc::SIG_ERR);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+    let error = source.deep_clone(&target_uri, 2, None).await.unwrap_err();
+    if std::env::var_os("LANCE_INITIAL_CLONE_TEST_LOSER").is_some() {
+        assert!(
+            matches!(error, Error::DatasetAlreadyExists { .. }),
+            "{error:?}"
+        );
+    } else {
+        assert!(contains_os_error(&error, libc::EFBIG), "{error:?}");
+        if std::env::var_os("LANCE_INITIAL_CLONE_TEST_MANAGED").is_some() {
+            assert!(error.to_string().contains("/_blobs/"), "{error:?}");
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_stopped_copy(child: &std::process::Child) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is writable and the child PID belongs to our live process.
+            let result = unsafe {
+                libc::waitpid(
+                    child.id() as i32,
+                    &mut status,
+                    libc::WNOHANG | libc::WUNTRACED,
+                )
+            };
+            match result {
+                0 => tokio::time::sleep(Duration::from_millis(5)).await,
+                result if result > 0 => {
+                    assert!(
+                        libc::WIFSTOPPED(status),
+                        "worker exited before stopping: {status}"
+                    );
+                    break;
+                }
+                _ => panic!(
+                    "failed to wait for worker: {}",
+                    std::io::Error::last_os_error()
+                ),
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for worker to stop while copying");
+}
+
+#[cfg(target_os = "linux")]
+#[rstest]
+#[case::winner_before_limited_copy(true, false, false)]
+#[case::retry_after_limited_copy(false, false, false)]
+#[case::winner_before_limited_managed_copy(true, true, false)]
+#[case::retry_after_limited_managed_copy(false, true, false)]
+#[case::retry_after_killed_copy(false, false, true)]
+#[case::retry_after_killed_managed_copy(false, true, true)]
+#[tokio::test]
+async fn initial_deep_clone_keeps_winner_files(
+    #[case] winner_first: bool,
+    #[case] managed: bool,
+    #[case] kill: bool,
+) {
+    use crate::blob::{BlobArrayBuilder, blob_field};
+    use crate::dataset::blob::test_util::managed_blob_schema;
+    use lance_datagen::ByteCount;
+
+    let root = TempStdDir::default();
+    let source = root.join("source.lance");
+    let target = root.join("target alias.lance");
+    let target_alias = Url::from_directory_path(&target).unwrap();
+    let source_uri = source.to_str().unwrap();
+    let target_uri = target.to_str().unwrap();
+    // The devbox can rerun this matrix with destination data on tmpfs.
+    let _data_mount = std::env::var_os("LANCE_INITIAL_CLONE_TEST_DATA_MOUNT").map(|mount| {
+        let data_mount = tempfile::tempdir_in(mount).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let directory = if managed { "_blobs" } else { "data" };
+        std::os::unix::fs::symlink(data_mount.path(), target.join(directory)).unwrap();
+        data_mount
+    });
+    let payload = vec![42; 256 * 1024];
+    let batch = if managed {
+        let mut blobs = BlobArrayBuilder::new(1);
+        blobs.push_bytes(&payload).unwrap();
+        let schema = Arc::new(managed_blob_schema(vec![blob_field("blob", true)]));
+        RecordBatch::try_new(schema, vec![blobs.finish().unwrap()]).unwrap()
+    } else {
+        gen_batch()
+            .col("data", array::rand_fixedbin(ByteCount::from(1024), false))
+            .into_batch_rows(RowCount::from(256))
+            .unwrap()
+    };
+    let reader = || RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+    let mut dataset = Dataset::write(
+        reader(),
+        source_uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.append(reader(), None).await.unwrap();
+    assert_eq!(dataset.version_id(), 2);
+    assert_eq!(dataset.manifest.has_managed_blobs(), managed);
+
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "dataset::tests::dataset_versioning::initial_deep_clone_limited_worker",
+            "--nocapture",
+        ])
+        // The child lowers RLIMIT_FSIZE. Keep its output on pipes even when
+        // the outer test runner sends its output to a regular log file.
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .env("LANCE_INITIAL_CLONE_TEST_SOURCE", source_uri)
+        .env("LANCE_INITIAL_CLONE_TEST_TARGET", target_alias.as_str());
+    if winner_first {
+        command
+            .env(INITIAL_CLONE_BARRIER, root.as_ref())
+            .env("LANCE_INITIAL_CLONE_TEST_LOSER", "1");
+    }
+    if managed {
+        command.env("LANCE_INITIAL_CLONE_TEST_MANAGED", "1");
+    }
+    if kill {
+        command.env("LANCE_INITIAL_CLONE_TEST_KILL", "1");
+    }
+    let mut child = command.spawn().unwrap();
+    if winner_first {
+        wait_for_clone_file(&root.join("ready")).await;
+        dataset.deep_clone(target_uri, 2, None).await.unwrap();
+        std::fs::write(root.join("release"), []).unwrap();
+    }
+    let mut abandoned = None;
+    if kill {
+        use std::os::unix::process::ExitStatusExt;
+
+        wait_for_stopped_copy(&child).await;
+        child.kill().unwrap();
+        assert_eq!(
+            child.wait_with_output().unwrap().status.signal(),
+            Some(libc::SIGKILL)
+        );
+        let stages = target.join("_versions/.tmp-lance-clone");
+        let attempt = std::fs::read_dir(&stages)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert!(
+            std::fs::read_dir(&attempt).unwrap().any(|file| file
+                .unwrap()
+                .metadata()
+                .unwrap()
+                .len()
+                == 4096)
+        );
+        abandoned = Some(attempt);
+    } else {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    if !winner_first {
+        assert!(matches!(
+            Dataset::open(target_uri).await,
+            Err(Error::DatasetNotFound { .. })
+        ));
+        dataset.deep_clone(target_uri, 2, None).await.unwrap();
+    }
+    if let Some(abandoned) = abandoned {
+        assert!(!abandoned.exists());
+    }
+
+    let reopened = Dataset::open(target_alias.as_str()).await.unwrap();
+    assert_eq!(reopened.version_id(), 2);
+    let versions = std::fs::read_dir(target.join("_versions")).unwrap();
+    assert_eq!(
+        versions
+            .filter(|entry| entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|extension| extension == "manifest"))
+            .count(),
+        1
+    );
+    if managed {
+        let blobs = Arc::new(reopened)
+            .take_blobs_by_indices(&[0, 1], "blob")
+            .await
+            .unwrap();
+        for blob in blobs {
+            let blob = blob.unwrap();
+            assert_eq!(blob.kind(), lance_core::datatypes::BlobKind::Managed);
+            assert_eq!(blob.read().await.unwrap().as_ref(), payload.as_slice());
+        }
+    } else {
+        let expected =
+            arrow_select::concat::concat_batches(&batch.schema(), [&batch, &batch]).unwrap();
+        let actual = reopened.scan().try_into_batch().await.unwrap();
+        assert_eq!(actual, expected);
+    }
 }
 
 #[rstest]

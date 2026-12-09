@@ -2476,32 +2476,17 @@ def test_sq_quantized_refinement_empty(index_type, rows):
         pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
         "memory://",
     )
-    if rows:
-        with pytest.raises(
-            RuntimeError, match="cannot train 1 centroids with 0 vectors"
-        ):
-            ds.create_index("vector", index_type=index_type, num_partitions=1)
-        return
     ds.create_index("vector", index_type=index_type, num_partitions=1)
-    result = ds.to_table(
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        }
-    )
+    nearest = {
+        "column": "vector",
+        "q": [0.5] * 8,
+        "k": 5,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest)
     assert result.num_rows == 0
     segment = ds.describe_indices()[0].segments[0].uuid
-    selected = ds.scanner(
-        index_segments=[segment],
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        },
-    ).to_table()
+    selected = ds.scanner(index_segments=[segment], nearest=nearest).to_table()
     assert selected.num_rows == 0
 
 
