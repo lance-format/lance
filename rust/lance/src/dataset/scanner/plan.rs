@@ -1188,13 +1188,18 @@ impl Scanner {
         }
 
         let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
-            Some(ordering) => match self.try_ordered_read(ordering, &mut filter_plan).await {
-                Ok(ordered_read) => (Some(ordered_read), None),
-                Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
-                    return Err(Error::invalid_input_source(decline.into()));
+            Some(ordering) => {
+                match self
+                    .try_ordered_read(ordering, &mut filter_plan, session)
+                    .await
+                {
+                    Ok(ordered_read) => (Some(ordered_read), None),
+                    Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
+                        return Err(Error::invalid_input_source(decline.into()));
+                    }
+                    Err(decline) => (None, Some(decline)),
                 }
-                Err(decline) => (None, Some(decline)),
-            },
+            }
             None => (None, None),
         };
         let mut use_limit_node = true;
