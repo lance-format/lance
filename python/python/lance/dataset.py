@@ -103,7 +103,7 @@ from .lance import (
 from .lance import __version__ as __version__
 from .lance import _Session as Session
 from .query import DocumentGranularity, FullTextQuery, MinHashQuery
-from .types import _coerce_reader, _coerce_source, _WriteSource
+from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
@@ -2674,7 +2674,7 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
 
         self._ds.merge(reader, left_on, right_on)
 

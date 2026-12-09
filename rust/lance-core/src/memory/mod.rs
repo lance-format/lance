@@ -103,6 +103,42 @@ pub const fn constrained_cgroup_limit_bytes(memory_limit: Option<u64>) -> Option
     }
 }
 
+/// Best-effort writeback and OS page-cache eviction for a local file on Linux.
+///
+/// Inside tight Linux cgroup v2 containers (`memory.max` with swap disabled),
+/// sequential multi-hundred-MiB spill or fragment writes can accumulate dirty page
+/// cache faster than kernel writeback and trigger a memcg OOM-kill even while
+/// anonymous RSS is small. Flushing and advising `POSIX_FADV_DONTNEED` bounds
+/// dirty pages and evicts clean pages immediately.
+#[doc(hidden)]
+pub fn release_file_page_cache(path: &std::path::Path) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(handle) = std::fs::File::open(path) {
+            let _ = handle.sync_data();
+            // SAFETY: `handle` is a valid open file descriptor for the duration of the call;
+            // `offset = 0, len = 0` advises the kernel over the entire file and does not affect
+            // memory safety or Rust invariants.
+            let _ =
+                unsafe { libc::posix_fadvise(handle.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = path;
+}
+
+/// Best-effort return of unused glibc arena pages to the OS on GNU/Linux.
+#[doc(hidden)]
+pub fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        // SAFETY: `malloc_trim(0)` is thread-safe in glibc and releases unused free pages
+        // back to the OS without invalidating any live allocation.
+        let _ = unsafe { libc::malloc_trim(0) };
+    }
+}
+
 /// Taken by every test that emits memory events. Tracing caches a callsite's
 /// interest when it is first hit, and while only one scoped subscriber exists
 /// it asks just the thread that hits it: a test emitting without a subscriber

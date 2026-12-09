@@ -190,14 +190,14 @@ impl HashJoiner {
         &self.out_schema
     }
 
-    /// Collecting the data using the index column from left table.
-    ///
-    /// Will run in parallel over columns using all available cores.
-    pub(super) async fn collect(
-        &self,
-        dataset: &Dataset,
-        index_column: ArrayRef,
-    ) -> Result<RecordBatch> {
+    /// Returns the projected right-hand batches retained by this joiner.
+    pub(super) fn batches(&self) -> &[RecordBatch] {
+        &self.batches
+    }
+
+    /// Resolve each row in `index_column` to `(batch_i, row_i)` in [`Self::batches`], or
+    /// `(self.batches().len(), 0)` when no matching RHS key exists.
+    pub(super) fn lookup_indices(&self, index_column: ArrayRef) -> Result<Vec<(usize, usize)>> {
         if index_column.data_type() != &self.index_type {
             return Err(Error::invalid_input(format!(
                 "Index column type mismatch: expected {}, got {}",
@@ -206,13 +206,8 @@ impl HashJoiner {
             )));
         }
 
-        // Index to use for null values
         let null_index = self.batches.len();
-
-        // Indices are a pair of (batch_i, row_i). We'll add a null batch at the
-        // end with one null element, and that's what we resolve when no match is
-        // found.
-        let indices = column_to_rows(index_column)?
+        Ok(column_to_rows(index_column)?
             .into_iter()
             .map(|row| {
                 self.index_map
@@ -220,15 +215,36 @@ impl HashJoiner {
                     .map(|(batch_i, row_i)| (*batch_i, *row_i))
                     .unwrap_or((null_index, 0))
             })
-            .collect::<Vec<_>>();
-        let indices = Arc::new(indices);
+            .collect())
+    }
 
-        // Do this in parallel over the columns
-        let columns = futures::stream::iter(0..self.batches[0].num_columns())
+    /// Materialize a batch of output rows from resolved `(batch_i, row_i)` pairs,
+    /// where `batch_i == self.batches().len()` resolves to a null row.
+    pub(super) async fn collect_indices(
+        &self,
+        dataset: &Dataset,
+        indices: Arc<Vec<(usize, usize)>>,
+    ) -> Result<RecordBatch> {
+        let num_columns = self.batches[0].num_columns();
+        if num_columns == 1 {
+            // Single-column interleave gains no cross-column parallelism from spawning across
+            // the blocking pool and avoids scattering large allocations across many glibc arenas.
+            let mut arrays = Vec::with_capacity(self.batches.len() + 1);
+            for batch in &self.batches {
+                arrays.push(batch.column(0).clone());
+            }
+            arrays.push(Arc::new(new_null_array(arrays[0].data_type(), 1)));
+            let array_refs = arrays.iter().map(|x| x.as_ref()).collect::<Vec<_>>();
+            let array = interleave(array_refs.as_ref(), indices.as_ref())
+                .map_err(|err| Error::invalid_input(format!("HashJoiner: {}", err)))?;
+            let schema = self.batches[0].schema();
+            let column_name = schema.field(0).name();
+            Self::check_lance_support_null(column_name, &array, dataset)?;
+            return Ok(RecordBatch::try_new(schema, vec![array])?);
+        }
+
+        let columns = futures::stream::iter(0..num_columns)
             .map(|column_i| {
-                // Use interleave to get the data
-                // https://docs.rs/arrow/40.0.0/arrow/compute/kernels/interleave/fn.interleave.html
-                // To handle nulls, we'll add an extra null array at the end
                 let mut arrays = Vec::with_capacity(self.batches.len() + 1);
                 for batch in &self.batches {
                     arrays.push(batch.column(column_i).clone());
@@ -236,8 +252,6 @@ impl HashJoiner {
                 arrays.push(Arc::new(new_null_array(arrays[0].data_type(), 1)));
 
                 let column_name = self.batches[0].schema().field(column_i).name().clone();
-
-                // Clone of indices we can send to a new thread
                 let indices = indices.clone();
 
                 async move {
@@ -262,6 +276,18 @@ impl HashJoiner {
             .await?;
 
         Ok(RecordBatch::try_new(self.batches[0].schema(), columns)?)
+    }
+
+    /// Collecting the data using the index column from left table.
+    ///
+    /// Will run in parallel over columns using all available cores.
+    pub(super) async fn collect(
+        &self,
+        dataset: &Dataset,
+        index_column: ArrayRef,
+    ) -> Result<RecordBatch> {
+        let indices = Arc::new(self.lookup_indices(index_column)?);
+        self.collect_indices(dataset, indices).await
     }
 
     pub fn check_lance_support_null(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{num::NonZeroU32, sync::Arc};
+use std::{collections::VecDeque, num::NonZeroU32, sync::Arc};
 
 use arrow_array::RecordBatch;
 use futures::{StreamExt, join};
@@ -20,7 +20,10 @@ use crate::write::{
 use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
 mod blanks;
-use blanks::{BlankPlan, add_blanks, add_blanks_with_plans, blank_plans, compact_blank_source};
+use blanks::{
+    BlankPlan, add_blanks, add_blanks_with_plans, batch_blank_row_bytes, blank_plans,
+    compact_blank_source,
+};
 
 /// Update or insert a new column.
 ///
@@ -72,6 +75,13 @@ pub struct Updater {
     /// A live output row that can supply fixed-width values for later blank-only
     /// batches. This keeps trailing deleted runs bounded without inventing values.
     blank_source: Option<RecordBatch>,
+
+    /// Live rows already written for the current `last_input` via bounded chunk streaming.
+    batch_chunks_rows_written: usize,
+
+    /// Physical rows (live + restored deleted) already emitted for the current `last_input`
+    /// via bounded chunk streaming.
+    batch_chunks_physical_rows: u32,
 }
 
 impl Updater {
@@ -182,6 +192,8 @@ impl Updater {
                 write_version,
             ),
             blank_source: None,
+            batch_chunks_rows_written: 0,
+            batch_chunks_physical_rows: 0,
         })
     }
 
@@ -335,6 +347,317 @@ impl Updater {
     /// than calling `update` or `finish` again.
     pub async fn update(&mut self, batch: RecordBatch) -> Result<()> {
         self.update_batches(vec![batch]).await
+    }
+
+    /// Returns `true` when this updater targets a Legacy V1 fragment whose row groups are
+    /// indivisible.
+    #[doc(hidden)]
+    pub fn is_legacy_v1(&self) -> bool {
+        !self.deletion_restorer.can_defer()
+    }
+
+    /// Non-mutating lookahead returning how many deleted rows will be restored alongside the
+    /// next `num_live_rows` live rows.
+    #[doc(hidden)]
+    pub fn peek_next_deleted_count(&mut self, num_live_rows: u32) -> Result<u32> {
+        self.deletion_restorer
+            .peek_deleted_count_for_live_rows(num_live_rows)
+    }
+
+    /// Estimate the per-deleted-row restored byte cost for `sample_batch` under this
+    /// updater's storage format and write schema.
+    #[doc(hidden)]
+    pub fn estimate_blank_row_bytes(&self, sample_batch: &RecordBatch) -> Result<usize> {
+        if sample_batch.num_rows() == 0 {
+            return Ok(1);
+        }
+        let plans = blank_plans(
+            sample_batch,
+            self.deletion_restorer.storage_version,
+            self.write_schema.as_ref(),
+        )?;
+        Ok(batch_blank_row_bytes(sample_batch, &plans))
+    }
+
+    fn ensure_write_schema(&mut self, output_schema: &arrow_schema::Schema) -> Result<Schema> {
+        if self.write_schema.is_none() {
+            let mut final_schema = self.fragment.schema().merge(output_schema)?;
+            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
+            final_schema.validate()?;
+            let write_schema = final_schema.project_by_schema(
+                output_schema,
+                OnMissing::Error,
+                OnTypeMismatch::Error,
+            )?;
+            self.final_schema = Some(final_schema);
+            self.write_schema = Some(write_schema);
+        }
+        self.write_schema
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| Error::internal("Fragment Updater: missing write schema"))
+    }
+
+    async fn write_blank_run_bounded(
+        &mut self,
+        blank_source: &RecordBatch,
+        plans: &[BlankPlan],
+        mut remaining: u32,
+        max_blank_rows: u32,
+    ) -> Result<()> {
+        let cap = max_blank_rows.max(1);
+        while remaining > 0 {
+            let chunk_rows = remaining.min(cap);
+            let offsets = (0..chunk_rows).collect::<Vec<_>>();
+            let with_source = add_blanks_with_plans(blank_source.clone(), &offsets, plans)?;
+            debug_assert_eq!(with_source.num_rows(), chunk_rows as usize + 1);
+            let blanks = with_source.slice(0, chunk_rows as usize);
+            self.write_batches(&[blanks]).await?;
+            remaining -= chunk_rows;
+        }
+        Ok(())
+    }
+
+    /// Stream one bounded output chunk for the current V2 `next()` batch, splitting any
+    /// leading or previously deferred deleted runs so each restored write stays within
+    /// `max_restored_bytes`.
+    #[doc(hidden)]
+    pub async fn write_batch_chunk_bounded(
+        &mut self,
+        chunk: RecordBatch,
+        max_restored_bytes: usize,
+    ) -> Result<()> {
+        if !self.deletion_restorer.can_defer() {
+            return Err(Error::not_supported(
+                "Fragment Updater: bounded chunk streaming is only supported on V2 fragments"
+                    .to_string(),
+            ));
+        }
+        let expected_rows = self
+            .last_input
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input(
+                    "Fragment Updater: no input data is available before update".to_string(),
+                )
+            })?
+            .num_rows();
+        let next_written = self
+            .batch_chunks_rows_written
+            .checked_add(chunk.num_rows())
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: chunk row count overflow".to_string())
+            })?;
+        if next_written > expected_rows {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: chunk rows {next_written} exceed source batch rows {expected_rows}"
+            )));
+        }
+
+        let write_schema = self.ensure_write_schema(chunk.schema().as_ref())?;
+        let max_restored_bytes = max_restored_bytes.max(1);
+
+        if chunk.num_rows() == 0 {
+            if expected_rows != 0 {
+                return Ok(());
+            }
+            // Fully deleted V2 input batch: defer its deleted rows, then flush immediately
+            // if a blank source is already available from an earlier live batch.
+            let _ = self.deletion_restorer.restore(chunk, Some(&write_schema))?;
+            if let Some(blank_source) = self.blank_source.clone()
+                && self.deletion_restorer.has_pending_blanks()
+            {
+                let plans = blank_plans(
+                    &blank_source,
+                    self.deletion_restorer.storage_version,
+                    Some(&write_schema),
+                )?;
+                let per_blank_bytes = batch_blank_row_bytes(&blank_source, &plans);
+                let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
+                    .unwrap_or(u32::MAX)
+                    .min(self.deletion_restorer.max_output_rows.get());
+                let pending = self.deletion_restorer.take_all_pending_blanks();
+                self.write_blank_run_bounded(&blank_source, &plans, pending, max_blank_rows)
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let plans = blank_plans(
+            &chunk,
+            self.deletion_restorer.storage_version,
+            Some(&write_schema),
+        )?;
+        let per_blank_bytes = batch_blank_row_bytes(&chunk, &plans);
+        let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
+            .unwrap_or(u32::MAX)
+            .min(self.deletion_restorer.max_output_rows.get());
+
+        if self.blank_source.is_none() && !self.deletion_restorer.is_exhausted() {
+            let compacted = compact_blank_source(
+                &chunk.slice(0, 1),
+                self.deletion_restorer.storage_version,
+                Some(&write_schema),
+            )?;
+            self.blank_source = Some(compacted);
+        }
+
+        // Flush any blanks deferred by earlier empty batches in bounded chunks.
+        if self.deletion_restorer.has_pending_blanks() {
+            let blank_source = match self.blank_source.clone() {
+                Some(source) => source,
+                None => compact_blank_source(
+                    &chunk.slice(0, 1),
+                    self.deletion_restorer.storage_version,
+                    Some(&write_schema),
+                )?,
+            };
+            let source_plans = blank_plans(
+                &blank_source,
+                self.deletion_restorer.storage_version,
+                Some(&write_schema),
+            )?;
+            let pending = self.deletion_restorer.take_all_pending_blanks();
+            self.write_blank_run_bounded(&blank_source, &source_plans, pending, max_blank_rows)
+                .await?;
+        }
+
+        // Split any contiguous leading deleted rows before live row 0 of `chunk` into
+        // bounded blank-only chunks.
+        let max_output_rows = self.deletion_restorer.max_output_rows.get();
+        let remaining_physical = max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+        let leading_deleted = self
+            .deletion_restorer
+            .drain_contiguous_deleted_run(remaining_physical)?;
+        if leading_deleted > 0 {
+            let blank_source = match self.blank_source.clone() {
+                Some(source) => source,
+                None => compact_blank_source(
+                    &chunk.slice(0, 1),
+                    self.deletion_restorer.storage_version,
+                    Some(&write_schema),
+                )?,
+            };
+            let source_plans = blank_plans(
+                &blank_source,
+                self.deletion_restorer.storage_version,
+                Some(&write_schema),
+            )?;
+            self.write_blank_run_bounded(
+                &blank_source,
+                &source_plans,
+                leading_deleted,
+                max_blank_rows,
+            )
+            .await?;
+            self.batch_chunks_physical_rows = self
+                .batch_chunks_physical_rows
+                .checked_add(leading_deleted)
+                .ok_or_else(|| {
+                    Error::internal("Fragment Updater: physical row count overflow".to_string())
+                })?;
+        }
+
+        // Now `current_row_id` aligns with live row 0 of `chunk`. Restore only strictly
+        // inter-live deleted rows; any trailing deleted run after the last live row stays
+        // in the restorer to be split cleanly before the next chunk or in `finish_batch_chunks`.
+        let num_live_rows = u32::try_from(chunk.num_rows()).map_err(|_| {
+            Error::internal(format!(
+                "Fragment Updater: chunk has {} rows, exceeding u32 limit",
+                chunk.num_rows()
+            ))
+        })?;
+        let inter_live_deleted = self
+            .deletion_restorer
+            .inter_live_deleted_offsets(num_live_rows)?;
+        let restored_rows = num_live_rows
+            .checked_add(u32::try_from(inter_live_deleted.len()).map_err(|_| {
+                Error::internal("Fragment Updater: inter-live deleted count overflow".to_string())
+            })?)
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: restored row count overflow".to_string())
+            })?;
+        let to_write = if inter_live_deleted.is_empty() {
+            chunk
+        } else {
+            add_blanks_with_plans(chunk, &inter_live_deleted, &plans)?
+        };
+        self.write_batches(&[to_write]).await?;
+        self.deletion_restorer
+            .advance_current_row_id(restored_rows)?;
+        self.batch_chunks_physical_rows = self
+            .batch_chunks_physical_rows
+            .checked_add(restored_rows)
+            .ok_or_else(|| {
+                Error::internal("Fragment Updater: physical row count overflow".to_string())
+            })?;
+        self.batch_chunks_rows_written = next_written;
+
+        Ok(())
+    }
+
+    /// Finish the current V2 `next()` batch after all live chunks have been written,
+    /// emitting any trailing deleted run in bounded chunks within `max_restored_bytes`.
+    #[doc(hidden)]
+    pub async fn finish_batch_chunks(&mut self, max_restored_bytes: usize) -> Result<()> {
+        let expected_rows = self
+            .last_input
+            .as_ref()
+            .ok_or_else(|| {
+                Error::invalid_input(
+                    "Fragment Updater: no input data is available before update".to_string(),
+                )
+            })?
+            .num_rows();
+        if self.batch_chunks_rows_written != expected_rows {
+            return Err(Error::invalid_input(format!(
+                "Fragment Updater: new batch has different size with the source batch: {} != {}",
+                expected_rows, self.batch_chunks_rows_written
+            )));
+        }
+
+        if expected_rows > 0 {
+            let max_restored_bytes = max_restored_bytes.max(1);
+            let max_output_rows = self.deletion_restorer.max_output_rows.get();
+            let remaining_physical =
+                max_output_rows.saturating_sub(self.batch_chunks_physical_rows);
+            let trailing_deleted = self
+                .deletion_restorer
+                .drain_contiguous_deleted_run(remaining_physical)?;
+            if trailing_deleted > 0 {
+                let write_schema = self.write_schema.clone();
+                let blank_source = self.blank_source.clone().ok_or_else(|| {
+                    Error::internal(
+                        "Fragment Updater: missing blank source for trailing deleted run"
+                            .to_string(),
+                    )
+                })?;
+                let plans = blank_plans(
+                    &blank_source,
+                    self.deletion_restorer.storage_version,
+                    write_schema.as_ref(),
+                )?;
+                let per_blank_bytes = batch_blank_row_bytes(&blank_source, &plans);
+                let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
+                    .unwrap_or(u32::MAX)
+                    .min(max_output_rows);
+                self.write_blank_run_bounded(
+                    &blank_source,
+                    &plans,
+                    trailing_deleted,
+                    max_blank_rows,
+                )
+                .await?;
+            }
+        }
+
+        if self.deletion_restorer.is_exhausted() {
+            self.blank_source = None;
+        }
+        self.batch_chunks_rows_written = 0;
+        self.batch_chunks_physical_rows = 0;
+        self.last_input = None;
+        Ok(())
     }
 
     /// Update one input batch with output split across several batches.
@@ -651,7 +974,7 @@ struct DeletionRestorer {
 
     deletion_vector_iter: Option<Box<dyn Iterator<Item = u32> + Send>>,
 
-    last_deleted_row_id: Option<u32>,
+    stashed_deleted: VecDeque<u32>,
 
     /// Blank rows owed to batches that had no live row to copy a placeholder from
     ///
@@ -678,18 +1001,156 @@ impl DeletionRestorer {
             legacy_batch_size,
             max_output_rows,
             deletion_vector_iter,
-            last_deleted_row_id: None,
+            stashed_deleted: VecDeque::new(),
             pending_blank_rows: 0,
             storage_version,
         }
     }
 
     fn is_exhausted(&self) -> bool {
-        self.deletion_vector_iter.is_none() && self.pending_blank_rows == 0
+        self.deletion_vector_iter.is_none()
+            && self.stashed_deleted.is_empty()
+            && self.pending_blank_rows == 0
     }
 
     fn has_pending_blanks(&self) -> bool {
         self.pending_blank_rows != 0
+    }
+
+    fn take_all_pending_blanks(&mut self) -> u32 {
+        let count = self.pending_blank_rows;
+        self.pending_blank_rows = 0;
+        count
+    }
+
+    fn advance_current_row_id(&mut self, rows: u32) -> Result<()> {
+        self.current_row_id = self
+            .current_row_id
+            .checked_add(rows)
+            .ok_or_else(|| Error::internal("Fragment Updater: restored row id overflow"))?;
+        Ok(())
+    }
+
+    fn next_deleted_id(&mut self) -> Option<u32> {
+        if let Some(id) = self.stashed_deleted.pop_front() {
+            return Some(id);
+        }
+        let iter = self.deletion_vector_iter.as_mut()?;
+        match iter.next() {
+            Some(id) => Some(id),
+            None => {
+                self.deletion_vector_iter = None;
+                None
+            }
+        }
+    }
+
+    fn peek_deleted_id(&mut self) -> Option<u32> {
+        if let Some(&id) = self.stashed_deleted.front() {
+            return Some(id);
+        }
+        let id = self.next_deleted_id()?;
+        self.stashed_deleted.push_front(id);
+        Some(id)
+    }
+
+    fn peek_deleted_count_for_live_rows(&mut self, mut num_rows: u32) -> Result<u32> {
+        let first_row_id = self.current_row_id;
+        let max_output_rows = self.max_output_rows.get();
+        let mut last_row_id = first_row_id.checked_add(num_rows).ok_or_else(|| {
+            Error::internal(format!(
+                "Fragment Updater: row range overflow for first row {first_row_id} and {num_rows} live rows"
+            ))
+        })?;
+        let mut count = 0u32;
+        let mut cursor = 0usize;
+        loop {
+            let next_id = if cursor < self.stashed_deleted.len() {
+                Some(self.stashed_deleted[cursor])
+            } else if let Some(iter) = self.deletion_vector_iter.as_mut() {
+                if let Some(id) = iter.next() {
+                    self.stashed_deleted.push_back(id);
+                    Some(id)
+                } else {
+                    self.deletion_vector_iter = None;
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(next_deleted_id) = next_id else {
+                return Ok(count);
+            };
+            if next_deleted_id > last_row_id
+                || (next_deleted_id == last_row_id && num_rows >= max_output_rows)
+            {
+                return Ok(count);
+            }
+            count = count.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row count overflow".to_string())
+            })?;
+            last_row_id = last_row_id.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row range overflow".to_string())
+            })?;
+            num_rows = num_rows.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: restored batch row count overflow".to_string())
+            })?;
+            cursor += 1;
+        }
+    }
+
+    /// Consume up to `max_rows` contiguous deleted row IDs starting at `self.current_row_id`,
+    /// advancing `self.current_row_id` by the consumed count.
+    fn drain_contiguous_deleted_run(&mut self, max_rows: u32) -> Result<u32> {
+        let mut drained = 0u32;
+        while drained < max_rows {
+            let Some(next_id) = self.peek_deleted_id() else {
+                break;
+            };
+            if next_id != self.current_row_id {
+                break;
+            }
+            let _ = self.next_deleted_id();
+            self.advance_current_row_id(1)?;
+            drained = drained.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted run count overflow".to_string())
+            })?;
+        }
+        // Probe once more so an iterator exhausted right on the last drained row clears
+        // `self.deletion_vector_iter` and makes `self.is_exhausted()` accurate immediately.
+        let _ = self.peek_deleted_id();
+        Ok(drained)
+    }
+
+    /// Collect strictly inter-live deleted offsets (`next_deleted_id < last_row_id`) for
+    /// `num_live_rows` live rows starting at `self.current_row_id` (assuming `current_row_id`
+    /// itself is live). Trailing deleted rows (`next_deleted_id == last_row_id`) are left
+    /// unconsumed in the restorer.
+    fn inter_live_deleted_offsets(&mut self, num_live_rows: u32) -> Result<Vec<u32>> {
+        let mut deleted = Vec::new();
+        let first_row_id = self.current_row_id;
+        let mut last_row_id = first_row_id.checked_add(num_live_rows).ok_or_else(|| {
+            Error::internal(format!(
+                "Fragment Updater: row range overflow for first row {first_row_id} and {num_live_rows} live rows"
+            ))
+        })?;
+        loop {
+            let Some(next_deleted_id) = self.peek_deleted_id() else {
+                return Ok(deleted);
+            };
+            if next_deleted_id >= last_row_id {
+                return Ok(deleted);
+            }
+            let _ = self.next_deleted_id();
+            deleted.push(next_deleted_id.checked_sub(first_row_id).ok_or_else(|| {
+                Error::internal(format!(
+                    "Fragment Updater: deletion row id {next_deleted_id} is before the current row {first_row_id}"
+                ))
+            })?);
+            last_row_id = last_row_id.checked_add(1).ok_or_else(|| {
+                Error::internal("Fragment Updater: deleted row range overflow".to_string())
+            })?;
+        }
     }
 
     /// Whether blanks owed by a batch with no live row can be deferred to a later one.
@@ -728,19 +1189,12 @@ impl DeletionRestorer {
             ))
         })?;
         // If there are zero deleted rows then the range covered will be first_row_id..last_row_id
-        let Some(deletion_vector_iter) = self.deletion_vector_iter.as_mut() else {
+        if self.deletion_vector_iter.is_none() && self.stashed_deleted.is_empty() {
             return Ok(deleted);
-        };
+        }
 
         // Now we need to walk through our deletion vector and figure out where to insert blanks
-        // Take the stashed id rather than peeking at it: leaving a consumed id in the
-        // field relies on the early return above to never read it again. `or_else` has
-        // to stay lazy — `or` would pull from the iterator even when a stash is waiting,
-        // silently dropping a deleted row.
-        let mut next_deleted_id = self
-            .last_deleted_row_id
-            .take()
-            .or_else(|| deletion_vector_iter.next());
+        let mut next_deleted_id = self.next_deleted_id();
         loop {
             if let Some(next_deleted_id) = next_deleted_id {
                 if next_deleted_id > last_row_id
@@ -748,7 +1202,7 @@ impl DeletionRestorer {
                 {
                     // Either the next deleted id is out of range or it is the next row but
                     // we are full.  Either way, stash it and return
-                    self.last_deleted_row_id = Some(next_deleted_id);
+                    self.stashed_deleted.push_front(next_deleted_id);
                     return Ok(deleted);
                 }
                 // We only fold an in-range deleted row here, and the reader chunks by
@@ -776,13 +1230,10 @@ impl DeletionRestorer {
                 })?;
             } else {
                 // Deleted row ids iterator is exhausted
-                self.deletion_vector_iter = None;
-                // `is_exhausted` reads these two together, so a stash left behind here
-                // would make it report exhaustion while a deleted row is still owed.
-                debug_assert!(self.last_deleted_row_id.is_none());
+                debug_assert!(self.stashed_deleted.is_empty());
                 return Ok(deleted);
             }
-            next_deleted_id = deletion_vector_iter.next();
+            next_deleted_id = self.next_deleted_id();
         }
     }
 

@@ -1138,3 +1138,156 @@ fn required_write_child_field<'a>(
             ))
         })
 }
+
+/// Estimate the materialized byte cost of copying `len` contiguous rows starting at `start`
+/// out of `array` without allocating a copy.
+pub(super) fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    if len == 0 || start >= array.len() {
+        return 0;
+    }
+    let len = len.min(array.len() - start);
+    let end = start + len;
+    match array.data_type() {
+        DataType::Null => 0,
+        DataType::Boolean => len.div_ceil(8).max(1),
+        dt if dt.primitive_width().is_some() => {
+            len.saturating_mul(dt.primitive_width().unwrap_or(1))
+        }
+        DataType::FixedSizeBinary(width) => len.saturating_mul((*width).max(0) as usize).max(len),
+        DataType::Utf8 => {
+            let offsets = array.as_string::<i32>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeUtf8 => {
+            let offsets = array.as_string::<i64>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Binary => {
+            let offsets = array.as_binary::<i32>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeBinary => {
+            let offsets = array.as_binary::<i64>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Utf8View => {
+            let views = array.as_string_view();
+            let mut total = len.saturating_mul(16);
+            for idx in start..end {
+                if views.is_valid(idx) {
+                    let bytes = views.value(idx).len();
+                    if bytes > 12 {
+                        total = total.saturating_add(bytes);
+                    }
+                }
+            }
+            total
+        }
+        DataType::BinaryView => {
+            let views = array.as_binary_view();
+            let mut total = len.saturating_mul(16);
+            for idx in start..end {
+                if views.is_valid(idx) {
+                    let bytes = views.value(idx).len();
+                    if bytes > 12 {
+                        total = total.saturating_add(bytes);
+                    }
+                }
+            }
+            total
+        }
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            array_range_bytes(
+                fsl.values().as_ref(),
+                start.saturating_mul(stride),
+                len.saturating_mul(stride),
+            )
+            .saturating_add(len.div_ceil(8))
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(list.values().as_ref(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(list.values().as_ref(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(map.entries(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array
+                .columns()
+                .iter()
+                .fold(len.div_ceil(8), |acc, child| {
+                    acc.saturating_add(array_range_bytes(child.as_ref(), start, len))
+                })
+        }
+        DataType::Dictionary(key_type, _) => {
+            len.saturating_mul(key_type.primitive_width().unwrap_or(4))
+        }
+        _ => array.slice(start, len).get_array_memory_size(),
+    }
+}
+
+/// Exact per-deleted-row materialized byte cost for `plan` when restoring from row 0 of `array`.
+pub(super) fn blank_row_bytes(plan: &BlankPlan, array: &dyn Array) -> usize {
+    match plan {
+        BlankPlan::Take => array_range_bytes(array, 0, 1),
+        BlankPlan::Interleave(filler) => array_range_bytes(filler.as_ref(), 0, 1),
+        BlankPlan::List { .. } => match array.data_type() {
+            DataType::LargeList(_) => std::mem::size_of::<i64>() + 1,
+            _ => std::mem::size_of::<i32>() + 1,
+        },
+        BlankPlan::Map { .. } => std::mem::size_of::<i32>() + 1,
+        BlankPlan::FixedSizeList { child, .. } => {
+            let fsl = array.as_fixed_size_list();
+            let stride = fsl.value_length().max(0) as usize;
+            1usize.saturating_add(
+                stride.saturating_mul(blank_row_bytes(child, fsl.values().as_ref())),
+            )
+        }
+        BlankPlan::Struct(child_plans) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().zip(child_plans).fold(
+                1usize,
+                |acc, (child, child_plan)| {
+                    acc.saturating_add(blank_row_bytes(child_plan, child.as_ref()))
+                },
+            )
+        }
+    }
+}
+
+/// Total per-deleted-row materialized byte cost across all columns of `batch` for `plans`.
+pub(super) fn batch_blank_row_bytes(batch: &RecordBatch, plans: &[BlankPlan]) -> usize {
+    debug_assert_eq!(batch.num_columns(), plans.len());
+    batch
+        .columns()
+        .iter()
+        .zip(plans)
+        .fold(0usize, |acc, (col, plan)| {
+            acc.saturating_add(blank_row_bytes(plan, col.as_ref()))
+        })
+        .max(1)
+}

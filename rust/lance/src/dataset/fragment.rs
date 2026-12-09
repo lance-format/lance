@@ -19,7 +19,7 @@ use futures::future::try_join_all;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance_core::datatypes::{BlobHandling, Schema, SchemaCompareOptions};
 use lance_core::utils::deletion::DeletionVector;
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{CachedFileMetadata, FileMetadataIndex};
@@ -762,64 +762,12 @@ impl FileFragment {
         left_on: &str,
         right_on: &str,
     ) -> Result<(Fragment, Schema)> {
-        let stream = Box::new(stream);
-        if self.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the left side fragment",
-                left_on
-            )));
-        };
-        let right_schema = stream.schema();
-        if right_schema.field_with_name(right_on).is_err() {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the right side fragment",
-                right_on
-            )));
-        };
-
-        for field in right_schema.fields() {
-            if field.name() == right_on {
-                // right_on is allowed to exist in the dataset, since it may be
-                // the same as left_on.
-                continue;
-            }
-            if self.schema().field(field.name()).is_some() {
-                return Err(Error::invalid_input(format!(
-                    "Column {} exists in left side fragment and right side dataset",
-                    field.name()
-                )));
-            }
-        }
-        // Hash join
-        let joiner = Arc::new(HashJoiner::try_new(stream, right_on).await?);
-        // Final schema is union of current schema, plus the RHS schema without
-        // the right_on key.
-        let mut new_schema: Schema = self.schema().merge(joiner.out_schema().as_ref())?;
-        // Use the same starting id as the updater so schema and data file ids match.
-        new_schema.try_set_field_id(Some(self.dataset.manifest.max_field_id()))?;
-
-        let new_fragment = self
-            .clone()
-            .merge(left_on, &joiner)
-            .await
-            .map(Fragment::from)?;
-
-        Ok((new_fragment, new_schema))
+        super::merge_join::merge_fragment(self, Box::new(stream), left_on, right_on).await
     }
 
-    pub(crate) async fn merge(mut self, join_column: &str, joiner: &HashJoiner) -> Result<Self> {
-        let mut updater = self.updater(Some(&[join_column]), None, None, None).await?;
-
-        while let Some(batch) = updater.next().await? {
-            let batch = joiner
-                .collect(&self.dataset, batch[join_column].clone())
-                .await?;
-            updater.update(batch).await?;
-        }
-
-        *self.metadata_mut() = updater.finish().await?;
-
-        Ok(self)
+    #[allow(dead_code)]
+    pub(crate) async fn merge(self, join_column: &str, joiner: &HashJoiner) -> Result<Self> {
+        super::merge_join::merge_fragment_with_joiner(self, join_column, joiner).await
     }
 
     /// Same as [`Self::update_columns_with_offsets`] but discards the matched row offsets.
