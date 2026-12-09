@@ -3668,7 +3668,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Append data to cloned dataset
     let updated_cloned = write_dataset(
-        &cloned_dataset,
+        Arc::new(cloned_dataset),
         generate_data("cloned_new", 50, 30),
         WriteMode::Append,
         data_storage_version,

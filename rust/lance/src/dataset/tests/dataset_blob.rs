@@ -5451,7 +5451,7 @@ async fn write_blob_dataset(uri: &str, batch: RecordBatch, bases: Vec<BasePath>)
 /// reopened with the source's directory removed, so every value it reads is
 /// its own.
 async fn copy_without_source(source: Arc<Dataset>, target_uri: &str) -> Arc<Dataset> {
-    let source = crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await;
+    let source = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await);
     let stream = source.scan_blobs_as_logical().await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();

@@ -2690,7 +2690,14 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     .await
     .unwrap();
     let expected = branch.scan().try_into_batch().await.unwrap();
-    let transaction = branch.read_transaction().await.unwrap();
+    let transaction = branch
+        .read_transaction()
+        .await
+        .unwrap()
+        .as_ref()
+        .map(lance_table::format::Transaction::try_from)
+        .transpose()
+        .unwrap();
     let mut local_manifest = branch.manifest().clone();
     // The overwrite is branch-local. Remove its unused inherited base from the
     // fixture so that every registered base stays within the supplied prefix.
