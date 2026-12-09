@@ -268,9 +268,7 @@ impl Footprint {
         for (part, part_steps) in &self.parts {
             if window.changed(part) {
                 steps.extend(part_steps);
-                if changed.is_none_or(|plainest| part < plainest) {
-                    changed = Some(part);
-                }
+                changed.get_or_insert(part);
             }
         }
         let mut collision = None;

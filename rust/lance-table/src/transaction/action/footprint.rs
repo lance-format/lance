@@ -41,7 +41,7 @@ use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use crate::transaction::{Operation, Transaction, UpdateMap};
 use lance_core::datatypes::{Field, Schema};
 use roaring::RoaringTreemap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -271,7 +271,7 @@ impl Forbid {
 pub struct Footprint {
     /// Every part this transaction reads or writes, with the steps that need
     /// it.
-    parts: HashMap<Part, Vec<usize>>,
+    parts: BTreeMap<Part, BTreeSet<usize>>,
     /// What it did that the manifests do not show.
     did: Did,
     /// What the committed transactions must not have done, each with the step
@@ -427,10 +427,7 @@ impl Footprint {
 
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
-        let steps = self.parts.entry(part).or_default();
-        if !steps.contains(&self.step) {
-            steps.push(self.step);
-        }
+        self.parts.entry(part).or_default().insert(self.step);
     }
 
     fn forbid(&mut self, forbid: Forbid) {
