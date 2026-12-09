@@ -456,12 +456,7 @@ pub(super) fn validate_page(
                     if [32, 64].contains(&bits) => {}
                 _ => return Err(Error::invalid_input("Planar zipped addressing is invalid")),
             }
-            1 + usize::from(
-                matches!(
-                    v.addressing,
-                    Some(crate::format::pb23::zipped_values::Addressing::BitsPerOffset(_))
-                ) || v.levels.as_ref().is_some_and(|l| l.bits_repetition > 0),
-            )
+            1 + usize::from(v.has_repetition_index())
         }
         Values::Indexed(v) => {
             if dense {
