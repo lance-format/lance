@@ -4,6 +4,7 @@
 use core::slice;
 
 use crate::Error;
+use crate::blocking_scanner::get_ordered_index_mode;
 use crate::error::Result;
 use crate::utils::{get_query, get_vector_index_params};
 use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString};
@@ -13,13 +14,13 @@ use lance_index::scalar::inverted::query::{Occur, Operator};
 
 /// Extend JNIEnv with helper functions.
 pub trait JNIEnvExt {
-    /// Get integers from Java List<Integer> object.
+    /// Get integers from Java `List<Integer>` object.
     fn get_integers(&mut self, obj: &JObject) -> Result<Vec<i32>>;
 
-    /// Get longs from Java List<Long> object.
+    /// Get longs from Java `List<Long>` object.
     fn get_longs(&mut self, obj: &JObject) -> Result<Vec<i64>>;
 
-    /// Get strings from Java List<String> object.
+    /// Get strings from Java `List<String>` object.
     fn get_strings(&mut self, obj: &JObject) -> Result<Vec<String>>;
 
     /// Converts a Java `String[]` array to a Rust `Vec<String>`.
@@ -35,35 +36,35 @@ pub trait JNIEnvExt {
     #[allow(dead_code)]
     unsafe fn get_strings_array(&mut self, obj: jobjectArray) -> Result<Vec<String>>;
 
-    /// Get Option<String> from Java Optional<String>.
+    /// Get `Option<String>` from Java `Optional<String>`.
     fn get_string_opt(&mut self, obj: &JObject) -> Result<Option<String>>;
 
-    /// Get Option<Vec<String>> from Java Optional<List<String>>.
+    /// Get `Option<Vec<String>>` from Java `Optional<List<String>>`.
     #[allow(dead_code)]
     fn get_strings_opt(&mut self, obj: &JObject) -> Result<Option<Vec<String>>>;
 
-    /// Get Option<i32> from Java Optional<Integer>.
+    /// Get `Option<i32>` from Java `Optional<Integer>`.
     fn get_int_opt(&mut self, obj: &JObject) -> Result<Option<i32>>;
 
-    /// Get Option<Vec<i32>> from Java Optional<List<Integer>>.
+    /// Get `Option<Vec<i32>>` from Java `Optional<List<Integer>>`.
     fn get_ints_opt(&mut self, obj: &JObject) -> Result<Option<Vec<i32>>>;
 
-    /// Get Option<i64> from Java Optional<Long>.
+    /// Get `Option<i64>` from Java `Optional<Long>`.
     fn get_long_opt(&mut self, obj: &JObject) -> Result<Option<i64>>;
 
-    /// Get Option<u64> from Java Optional<Long>.
+    /// Get `Option<u64>` from Java `Optional<Long>`.
     fn get_u64_opt(&mut self, obj: &JObject) -> Result<Option<u64>>;
 
-    /// Get Option<bool> from Java Optional<Boolean>.
+    /// Get `Option<bool>` from Java `Optional<Boolean>`.
     fn get_boolean_opt(&mut self, obj: &JObject) -> Result<Option<bool>>;
 
-    /// Get Option<f32> from Java Optional<Float>.
+    /// Get `Option<f32>` from Java `Optional<Float>`.
     fn get_f32_opt(&mut self, obj: &JObject) -> Result<Option<f32>>;
 
-    /// Get Option<&[u8]> from Java Optional<ByteBuffer>.
+    /// Get `Option<&[u8]>` from Java `Optional<ByteBuffer>`.
     fn get_bytes_opt(&mut self, obj: &JObject) -> Result<Option<&[u8]>>;
 
-    /// Get Option<Vec<T>> from Java Optional<List<T>>
+    /// Get `Option<Vec<T>>` from Java `Optional<List<T>>`.
     fn get_list_opt<T, F>(&mut self, obj: &JObject, f: F) -> Result<Option<Vec<T>>>
     where
         F: Fn(&mut JNIEnv, &JObject) -> Result<T>;
@@ -520,6 +521,15 @@ pub extern "system" fn Java_org_lance_test_JniTestHelper_parseQuery(
     query_opt: JObject, // Optional<TmpQuery>
 ) {
     ok_or_throw_without_return!(env, get_query(&mut env, query_opt));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_test_JniTestHelper_parseOrderedIndexMode(
+    mut env: JNIEnv,
+    _obj: JObject,
+    name: JString, // String
+) {
+    ok_or_throw_without_return!(env, get_ordered_index_mode(&mut env, &name));
 }
 
 #[unsafe(no_mangle)]

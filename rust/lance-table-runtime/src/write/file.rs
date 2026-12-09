@@ -16,7 +16,9 @@ use lance_file::versions::v1::writer::{
 };
 use lance_file::{
     versions as file_versions,
-    writer::{self as current_writer, FileWriteSummary, FileWriter, FileWriterOptions},
+    writer::{
+        self as current_writer, FileWriteResult, FileWriteSummary, FileWriter, FileWriterOptions,
+    },
 };
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreRegistry};
 use lance_io::traits::Writer;
@@ -26,7 +28,8 @@ use lance_table::{
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 
-use super::bases::blob_v2_external_base_resolver;
+use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
+use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
 use super::{ExternalBlobMode, WriteParams};
 use crate::Table;
@@ -60,11 +63,15 @@ pub trait GenericWriter: Send {
     fn prepare_for_flush(&mut self) {}
     /// Get the file path and base ID for the data file being written.
     fn data_file_path(&self) -> (&str, Option<u32>);
-    /// Get the current position in the file
-    ///
-    /// We use this to know when the file is too large and we need to start
-    /// a new file
+    /// Get the current position in the file.
     async fn tell(&mut self) -> Result<u64>;
+
+    /// Get the encoded bytes still pending at a position returned by [`Self::tell`].
+    #[doc(hidden)]
+    fn pending_encoded_bytes(&self, _position: u64) -> u64 {
+        0
+    }
+
     /// Finish writing the file (flush the remaining data and write footer)
     async fn finish(&mut self) -> Result<(u32, DataFile)>;
 
@@ -222,15 +229,19 @@ impl V2WriterAdapter {
 
     /// Finish the blob sidecars and the data file.
     pub(crate) async fn finish_file(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_file_with_metadata_size().await?.summary())
+    }
+
+    async fn finish_file_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         let result = async {
             if let Some(pre) = self.preprocessor.as_mut() {
                 pre.finish().await?;
             }
-            let summary = self.writer.finish().await?;
+            let write_result = self.writer.finish_with_metadata_size().await?;
             if let Some(promotion) = &self.promotion {
                 promotion.promote().await?;
             }
-            Ok(summary)
+            Ok(write_result)
         }
         .await;
         if result.is_err()
@@ -295,6 +306,9 @@ impl GenericWriter for V2WriterAdapter {
     async fn tell(&mut self) -> Result<u64> {
         Ok(self.writer.tell().await?)
     }
+    fn pending_encoded_bytes(&self, position: u64) -> u64 {
+        self.writer.pending_encoded_bytes(position)
+    }
     async fn finish(&mut self) -> Result<(u32, DataFile)> {
         let field_ids = self
             .writer
@@ -308,7 +322,8 @@ impl GenericWriter for V2WriterAdapter {
             .iter()
             .map(|(_, column_index)| *column_index as i32)
             .collect::<Vec<_>>();
-        let write_summary = self.finish_file().await?;
+        let write_result = self.finish_file_with_metadata_size().await?;
+        let write_summary = write_result.summary();
         let mut data_file = self
             .data_file
             .take()
@@ -316,6 +331,7 @@ impl GenericWriter for V2WriterAdapter {
         data_file.fields = field_ids.into();
         data_file.column_indices = column_indices.into();
         data_file.file_size_bytes = NonZero::new(write_summary.size_bytes).into();
+        data_file.file_metadata_size_bytes = Some(write_result.metadata_size_bytes());
         let num_rows = u32::try_from(write_summary.num_rows).map_err(|_| {
             Error::internal(format!(
                 "data file has {} rows, exceeding the fragment capacity of {} rows",
@@ -449,7 +465,11 @@ where
     );
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
-    let writer = object_store.create(&writer_path).await?;
+    let writer = if promotion_target.is_none() {
+        object_store.create_new_data_file(&writer_path).await?
+    } else {
+        object_store.create(&writer_path).await?
+    };
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,
@@ -605,6 +625,7 @@ pub async fn open_writer(
     base_dir: &Path,
     options: WriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    validate_decimal32_and_decimal64(schema, version)?;
     match version {
         ConcreteFileVersion::V1 => open_v1_writer(object_store, schema, base_dir, options).await,
         ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => {
@@ -678,6 +699,50 @@ pub async fn open_update_writer_with_options(
     allow_external_blob_outside_bases: bool,
     file_writer_options: FileWriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    open_update_writer_in_base_with_options(
+        version,
+        dataset,
+        schema,
+        allow_external_blob_outside_bases,
+        file_writer_options,
+        None,
+    )
+    .await
+}
+
+/// Open a data file writer for updating or repacking columns of an existing
+/// fragment, optionally targeting a registered non-primary base.
+pub async fn open_update_writer_in_base_with_options(
+    version: ConcreteFileVersion,
+    dataset: &Table,
+    schema: &Schema,
+    allow_external_blob_outside_bases: bool,
+    file_writer_options: FileWriterOptions,
+    target_base: Option<&TargetBaseInfo>,
+) -> Result<Box<dyn GenericWriter>> {
+    if let Some(base_info) = target_base {
+        if version == ConcreteFileVersion::V1 {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing column files to registered base ID {} requires a V2 file version",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+        if schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_blob_v2())
+        {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing Blob columns to registered base ID {} is unsupported",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+    }
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
@@ -703,20 +768,33 @@ pub async fn open_update_writer_with_options(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
-    let options = WriterOptions::update(
+    let mut options = WriterOptions::update(
         dataset.session().store_registry(),
         external_base_resolver,
         allow_external_blob_outside_bases,
         file_writer_options,
     );
-    open_writer(
-        version,
-        &dataset.state.object_store,
-        schema,
-        &dataset.state.base,
-        options,
-    )
-    .await
+    if let Some(base_info) = target_base {
+        options.add_data_dir = base_info.is_dataset_root;
+        options.base_id = (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id);
+        open_writer(
+            version,
+            &base_info.object_store,
+            schema,
+            &base_info.base_dir,
+            options,
+        )
+        .await
+    } else {
+        open_writer(
+            version,
+            &dataset.state.object_store,
+            schema,
+            &dataset.state.base,
+            options,
+        )
+        .await
+    }
 }
 
 /// Whether `version` writes blob columns in the Blob v2 layout. Earlier

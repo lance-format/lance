@@ -42,3 +42,6 @@ def test_compaction_json_types(tmp_path: Path) -> None:
     assert original_fragments == [
         fragment.metadata for fragment in dataset.get_fragments()
     ]
+
+    cleanup_result: None = dataset.optimize.cleanup_frag_reuse_index()
+    assert cleanup_result is None

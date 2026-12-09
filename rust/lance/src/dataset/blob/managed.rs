@@ -161,7 +161,12 @@ pub(in crate::dataset) fn may_be_same_store(
     if owner.store_prefix == prefix {
         return true;
     }
-    let local = |scheme: &str| matches!(scheme, "file" | "file-object-store" | "file+uring");
+    let local = |scheme: &str| {
+        matches!(
+            scheme,
+            "file" | "file-object-store" | "file+uring" | "file+direct"
+        )
+    };
     if local(owner.scheme()) && local(scheme) {
         return true;
     }
@@ -493,5 +498,824 @@ mod tests {
             scheme_alias.scheme(),
             &scheme_alias.store_prefix
         ));
+    }
+
+    /// Inspects the Lance 2.3 descriptor page of the sole data file for the blob column
+    /// and returns `(page_buffer_count, zipped_addressing, child_compressions)`.
+    async fn inspect_v23_blob_descriptor_page(
+        dataset: &Dataset,
+    ) -> (
+        usize,
+        lance_encoding::format::pb23::zipped_values::Addressing,
+        Vec<lance_encoding::format::metadata::compressive_encoding::Compression>,
+    ) {
+        use lance_encoding::format::{metadata::compressive_encoding::Compression, pb23};
+        use prost::Message;
+        let frag = &dataset.get_fragments()[0];
+        let file = &frag.metadata().files[0];
+        let path = dataset
+            .data_file_dir(file)
+            .unwrap()
+            .join(file.path.as_str());
+        let store = dataset.object_store(file.base_id).await.unwrap();
+        let scheduler = lance_io::scheduler::ScanScheduler::new(
+            store.clone(),
+            lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
+        );
+        let file_scheduler = scheduler
+            .open_file(&path, &lance_io::utils::CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let meta = lance_file::reader::FileReader::read_all_metadata(&file_scheduler)
+            .await
+            .unwrap();
+        let col = &meta.column_metadatas[0];
+        assert_eq!(col.pages.len(), 1, "expected a single descriptor page");
+        let page = &col.pages[0];
+        let buf_count = page.buffer_offsets.len();
+        let encoding_any = page
+            .encoding
+            .as_ref()
+            .and_then(|e| e.location.as_ref())
+            .and_then(|l| match l {
+                lance_file::format::pbfile::encoding::Location::Direct(d) => {
+                    prost_types::Any::decode(d.encoding.as_slice()).ok()
+                }
+                _ => None,
+            })
+            .expect("expected direct planar page encoding");
+        let planar: pb23::PlanarLayout = encoding_any
+            .to_msg()
+            .expect("expected Lance 2.3 PlanarLayout");
+        let pb23::value_plane::Codec::Zipped(zipped) = planar
+            .values
+            .as_ref()
+            .and_then(|v| v.codec.as_ref())
+            .expect("expected ZippedValues")
+        else {
+            panic!("expected ZippedValues on descriptor page, got {planar:?}");
+        };
+        let addressing = zipped.addressing.expect("expected addressing");
+        let Some(Compression::VariablePackedStruct(packed)) = zipped
+            .compression
+            .as_ref()
+            .and_then(|c| c.compression.as_ref())
+        else {
+            panic!("expected VariablePackedStruct compression");
+        };
+        let child_compressions = packed
+            .fields
+            .iter()
+            .map(|f| {
+                f.value
+                    .as_ref()
+                    .and_then(|v| v.compression.clone())
+                    .expect("missing child compression")
+            })
+            .collect();
+        (buf_count, addressing, child_compressions)
+    }
+
+    /// Asserts the exact number of cold and warm range GETs on the `.lance` descriptor file for
+    /// single-row takes once metadata is loaded, and verifies the blob payload read.
+    async fn assert_descriptor_take_iops(
+        uri: &str,
+        row_idx: u64,
+        expected: &[u8],
+        expected_cold_iops: u64,
+        expected_warm_iops: u64,
+    ) {
+        use crate::dataset::ReadParams;
+        use crate::session::Session;
+        use arrow_array::{Array, cast::AsArray};
+        use futures::TryStreamExt;
+
+        let session = Arc::new(Session::new(0, 0, Default::default()));
+        let ds = Arc::new(
+            crate::dataset::builder::DatasetBuilder::from_uri(uri)
+                .with_read_params(ReadParams {
+                    session: Some(session),
+                    ..Default::default()
+                })
+                .load()
+                .await
+                .unwrap(),
+        );
+        let frag = &ds.get_fragments()[0];
+        let data_file = &frag.metadata().files[0];
+        let data_path = ds
+            .data_file_dir(data_file)
+            .unwrap()
+            .join(data_file.path.as_str());
+        let store = ds.object_store(data_file.base_id).await.unwrap();
+        let scheduler = lance_io::scheduler::ScanScheduler::new(
+            store.clone(),
+            lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
+        );
+        // Use open_range_reader directly so tiny test files don't trigger SmallReader's
+        // whole-file memory cache and we observe the real per-range GET count.
+        let range_reader: Arc<dyn lance_io::traits::Reader> =
+            Arc::from(store.open_range_reader(&data_path, None).await.unwrap());
+        let file_scheduler = scheduler.open_reader(range_reader);
+        let page_cache = Arc::new(lance_core::cache::LanceCache::with_capacity(
+            16 * 1024 * 1024,
+        ));
+        let reader = lance_file::reader::FileReader::try_open(
+            file_scheduler,
+            None,
+            Default::default(),
+            &page_cache,
+            lance_file::reader::FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+
+        // Cold single-row take: fixed-width v2.3 needs 1 GET (0 rep_index); v2.2 needs 2 GETs.
+        let _ = store.io_stats_incremental();
+        let stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Indices(arrow_array::UInt32Array::from(vec![
+                    row_idx as u32,
+                ])),
+                1,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = stream.try_collect().await.unwrap();
+        let cold_stats = store.io_stats_incremental();
+        assert_eq!(
+            cold_stats.read_iops, expected_cold_iops,
+            "Cold single-row descriptor take expected {expected_cold_iops} GET(s), got {}: {cold_stats:?}",
+            cold_stats.read_iops
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].num_rows(), 1);
+        assert!(batches[0].column(0).as_struct().is_valid(0));
+
+        // Warm single-row take on the same reader/cache: must issue exactly `expected_warm_iops` GET.
+        let _ = store.io_stats_incremental();
+        let warm_stream = reader
+            .read_stream(
+                lance_io::ReadBatchParams::Indices(arrow_array::UInt32Array::from(vec![
+                    row_idx as u32,
+                ])),
+                1,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap();
+        let warm_batches: Vec<RecordBatch> = warm_stream.try_collect().await.unwrap();
+        let warm_stats = store.io_stats_incremental();
+        assert_eq!(
+            warm_stats.read_iops, expected_warm_iops,
+            "Warm single-row descriptor take expected {expected_warm_iops} GET(s), got {}: {warm_stats:?}",
+            warm_stats.read_iops
+        );
+        assert_eq!(warm_batches.len(), 1);
+        assert_eq!(warm_batches[0].num_rows(), 1);
+        assert!(warm_batches[0].column(0).as_struct().is_valid(0));
+
+        // Also verify full Blob payload read through Dataset::take_blobs_by_indices.
+        let taken = ds.take_blobs_by_indices(&[row_idx], "blob").await.unwrap();
+        assert_eq!(
+            taken[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+            expected
+        );
+    }
+
+    #[tokio::test]
+    async fn blob_v2_v23_adaptive_e2e_layouts_and_single_get_reads() {
+        use crate::dataset::blob::test_util::{complete_blob_v2_array, complete_blob_v2_field};
+        use arrow_array::{ListArray, StructArray};
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use arrow_schema::{DataType, Field as ArrowField};
+        use lance_arrow::BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY;
+        use lance_encoding::format::{
+            metadata::compressive_encoding::Compression, pb23::zipped_values::Addressing,
+        };
+
+        // 1. Pure Inline (4 rows -> BitsPerValue(128) = 16 B/row, 1 buffer, 0 rep_index, 1 GET).
+        {
+            let dir = TempStrDir::default();
+            let mut builder = BlobArrayBuilder::new(4);
+            let payloads = [b"aa".as_slice(), b"bbb", b"cccc", b"ddddd"];
+            for p in payloads {
+                builder.push_bytes(p).unwrap();
+            }
+            let field = blob_field("blob", false).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "64".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![builder.finish().unwrap()]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+
+            let (buf_count, addressing, children) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(buf_count, 1, "Inline page must have 0 rep_index");
+            assert_eq!(addressing, Addressing::BitsPerValue(128));
+            assert!(matches!(children[0], Compression::Constant(_)));
+            assert!(matches!(children[1], Compression::Flat(_)));
+            assert!(matches!(children[2], Compression::Flat(_)));
+            assert!(matches!(children[3], Compression::Constant(_)));
+            assert!(matches!(children[4], Compression::Constant(_)));
+            assert_descriptor_take_iops(&dir, 2, payloads[2], 1, 1).await;
+
+            // Out-of-order batch take and full scan.
+            let taken = ds
+                .take_blobs_by_indices(&[3, 0, 2, 1], "blob")
+                .await
+                .unwrap();
+            for (blob, expected) in
+                taken
+                    .iter()
+                    .zip([payloads[3], payloads[0], payloads[2], payloads[1]])
+            {
+                assert_eq!(
+                    blob.as_ref().unwrap().read().await.unwrap().as_ref(),
+                    expected
+                );
+            }
+            let scanned = ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(scanned.num_rows(), 4);
+        }
+
+        // 2. Single-pack Managed (4 rows -> BitsPerValue(128) = 16 B/row, uri = Constant(48B), 1 GET).
+        {
+            let dir = TempStrDir::default();
+            let mut builder = BlobArrayBuilder::new(4);
+            let payloads: Vec<Vec<u8>> = (0_u8..4).map(|i| vec![i + 10; 16 + i as usize]).collect();
+            for p in &payloads {
+                builder.push_bytes(p).unwrap();
+            }
+            let field = blob_field("blob", false).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "1024".to_string(),
+                ),
+                (
+                    BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4096".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![builder.finish().unwrap()]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+
+            let (buf_count, addressing, children) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(buf_count, 1);
+            assert_eq!(addressing, Addressing::BitsPerValue(128));
+            assert!(matches!(children[0], Compression::Constant(_)));
+            assert!(matches!(children[4], Compression::Constant(_)));
+            assert_descriptor_take_iops(&dir, 1, &payloads[1], 1, 1).await;
+        }
+
+        // 3. Multi-pack Managed (pack threshold = 40B -> 2 rows per 48B pack file so both
+        //    position and pack URI vary -> BitsPerValue(512) = 64 B/row, uri = Variable(Range(32, 0, 48)), 1 GET).
+        {
+            let dir = TempStrDir::default();
+            let mut builder = BlobArrayBuilder::new(4);
+            let payloads: Vec<Vec<u8>> = (0_u8..4).map(|i| vec![i + 20; 16 + i as usize]).collect();
+            for p in &payloads {
+                builder.push_bytes(p).unwrap();
+            }
+            let field = blob_field("blob", false).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "1024".to_string(),
+                ),
+                (
+                    BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "40".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![builder.finish().unwrap()]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+
+            let (buf_count, addressing, children) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(buf_count, 1);
+            assert_eq!(addressing, Addressing::BitsPerValue(512));
+            assert!(matches!(children[0], Compression::Constant(_)));
+            assert!(matches!(children[4], Compression::Variable(_)));
+            assert_descriptor_take_iops(&dir, 3, &payloads[3], 1, 1).await;
+        }
+
+        // 4. Dedicated Managed (48B UUID) WITH NULLs:
+        //    blob.rs zero placeholders must not pollute sampling -> BitsPerValue(448) = 56 B/row, 1 GET.
+        {
+            let dir = TempStrDir::default();
+            let mut builder = BlobArrayBuilder::new(5);
+            let p0 = vec![1_u8; 32];
+            let p2 = vec![2_u8; 40];
+            let p4 = vec![3_u8; 48];
+            builder.push_bytes(&p0).unwrap();
+            builder.push_null().unwrap();
+            builder.push_bytes(&p2).unwrap();
+            builder.push_null().unwrap();
+            builder.push_bytes(&p4).unwrap();
+            let field = blob_field("blob", true).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "16".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![builder.finish().unwrap()]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+
+            let (buf_count, addressing, children) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(
+                buf_count, 1,
+                "Nullable dedicated managed page must have 0 rep_index"
+            );
+            assert_eq!(addressing, Addressing::BitsPerValue(448));
+            assert!(matches!(children[0], Compression::Constant(_)));
+            assert!(matches!(children[1], Compression::Constant(_)));
+            assert!(matches!(children[2], Compression::Flat(_)));
+            assert!(matches!(children[3], Compression::Constant(_)));
+            assert!(matches!(children[4], Compression::Variable(_)));
+            assert_descriptor_take_iops(&dir, 2, &p2, 1, 1).await;
+
+            let taken = ds
+                .take_blobs_by_indices(&[4, 1, 0, 3, 2], "blob")
+                .await
+                .unwrap();
+            assert_eq!(
+                taken[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p4
+            );
+            assert!(taken[1].is_none());
+            assert_eq!(
+                taken[2].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p0
+            );
+            assert!(taken[3].is_none());
+            assert_eq!(
+                taken[4].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p2
+            );
+        }
+
+        // 5. External equal-length URIs (with size == 0, lossless whole-object resolution)
+        //    and External variable-length URIs.
+        {
+            let dir = TempStrDir::default();
+            let ext_dir = std::path::Path::new(dir.as_str()).join("ext");
+            std::fs::create_dir_all(&ext_dir).unwrap();
+            let ext_base_uri = format!("file://{}", ext_dir.display());
+            let f0 = ext_dir.join("img_0001.bin");
+            let f1 = ext_dir.join("img_0002.bin");
+            let f2 = ext_dir.join("img_0003.bin");
+            std::fs::write(&f0, b"ext_zero_payload_0").unwrap();
+            std::fs::write(&f1, b"ext_zero_payload_11").unwrap();
+            std::fs::write(&f2, b"ext_zero_payload_222").unwrap();
+
+            // 5a: Equal-length external URIs mapped to registered base ("img_000X.bin" = 12 B <= 64 B)
+            //     with whole-object size == 0 (`None` position/size in logical input).
+            let eq_arr = complete_blob_v2_array(
+                vec![None, None, None],
+                vec![
+                    Some(format!("file://{}", f0.display())),
+                    Some(format!("file://{}", f1.display())),
+                    Some(format!("file://{}", f2.display())),
+                ],
+                vec![None, None, None],
+                vec![None, None, None],
+                None,
+            );
+            let schema = Arc::new(Schema::new(vec![complete_blob_v2_field("blob", false)]));
+            let batch = RecordBatch::try_new(schema.clone(), vec![eq_arr]).unwrap();
+            let eq_dir = TempStrDir::default();
+            let ds = Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &eq_dir,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::V2_3),
+                    initial_bases: Some(vec![BasePath::new(
+                        1,
+                        ext_base_uri.clone(),
+                        Some("ext".to_string()),
+                        false,
+                    )]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let (buf_count, addressing, children) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(buf_count, 1);
+            // kind=Const(3), position=Const(0), size=Const(0), blob_id=Const(1), uri=Range(32, 0, 12) => 96 bits.
+            assert_eq!(addressing, Addressing::BitsPerValue(96));
+            assert!(matches!(children[0], Compression::Constant(_)));
+            assert!(matches!(children[1], Compression::Constant(_)));
+            assert!(matches!(children[2], Compression::Constant(_)));
+            assert!(matches!(children[3], Compression::Constant(_)));
+            assert!(matches!(children[4], Compression::Variable(_)));
+            assert_descriptor_take_iops(&eq_dir, 1, b"ext_zero_payload_11", 1, 1).await;
+
+            // 5b: Variable-length external URIs -> kind=Constant(External), outer BitsPerOffset.
+            let flong = ext_dir.join("img_much_longer_filename_0004.bin");
+            std::fs::write(&flong, b"ext_var_long").unwrap();
+            let var_arr = complete_blob_v2_array(
+                vec![None, None],
+                vec![
+                    Some(format!("file://{}", f0.display())),
+                    Some(format!("file://{}", flong.display())),
+                ],
+                vec![None, None],
+                vec![None, None],
+                None,
+            );
+            let var_schema = Arc::new(Schema::new(vec![complete_blob_v2_field("blob", false)]));
+            let var_batch = RecordBatch::try_new(var_schema.clone(), vec![var_arr]).unwrap();
+            let var_dir = TempStrDir::default();
+            let var_ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(var_batch)], var_schema),
+                    &var_dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        initial_bases: Some(vec![BasePath::new(
+                            1,
+                            ext_base_uri,
+                            Some("ext".to_string()),
+                            false,
+                        )]),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+            let (var_buf_count, var_addr, var_children) =
+                inspect_v23_blob_descriptor_page(&var_ds).await;
+            assert_eq!(var_buf_count, 2);
+            assert!(matches!(var_addr, Addressing::BitsPerOffset(_)));
+            assert!(matches!(var_children[0], Compression::Constant(_)));
+            let var_taken = var_ds.take_blobs_by_indices(&[1, 0], "blob").await.unwrap();
+            assert_eq!(
+                var_taken[0]
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"ext_var_long"
+            );
+            assert_eq!(
+                var_taken[1]
+                    .as_ref()
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                b"ext_zero_payload_0"
+            );
+        }
+
+        // 6. Multi-Base ManagedWithBase (2 registered bases written across fragments -> fixed-width!).
+        {
+            let dir = TempStrDir::default();
+            let base1_dir = std::path::Path::new(dir.as_str()).join("base1");
+            let base2_dir = std::path::Path::new(dir.as_str()).join("base2");
+            std::fs::create_dir_all(&base1_dir).unwrap();
+            std::fs::create_dir_all(&base2_dir).unwrap();
+            let field = blob_field("blob", false).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "16".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let mut b1 = BlobArrayBuilder::new(2);
+            let p1a = vec![7_u8; 32];
+            let p1b = vec![8_u8; 40];
+            b1.push_bytes(&p1a).unwrap();
+            b1.push_bytes(&p1b).unwrap();
+            let batch1 = RecordBatch::try_new(schema.clone(), vec![b1.finish().unwrap()]).unwrap();
+            let ds = Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch1)], schema.clone()),
+                &dir,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::V2_3),
+                    initial_bases: Some(vec![
+                        BasePath::new(
+                            1,
+                            format!("file://{}", base1_dir.display()),
+                            Some("b1".to_string()),
+                            true,
+                        ),
+                        BasePath::new(
+                            2,
+                            format!("file://{}", base2_dir.display()),
+                            Some("b2".to_string()),
+                            true,
+                        ),
+                    ]),
+                    target_bases: Some(vec![1]),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let (buf_count, addressing, _) = inspect_v23_blob_descriptor_page(&ds).await;
+            assert_eq!(buf_count, 1);
+            assert_eq!(addressing, Addressing::BitsPerValue(448));
+
+            let mut b2 = BlobArrayBuilder::new(2);
+            let p2a = vec![9_u8; 32];
+            let p2b = vec![10_u8; 40];
+            b2.push_bytes(&p2a).unwrap();
+            b2.push_bytes(&p2b).unwrap();
+            let batch2 = RecordBatch::try_new(schema.clone(), vec![b2.finish().unwrap()]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch2)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        mode: crate::dataset::WriteMode::Append,
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        target_bases: Some(vec![2]),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+            let taken = ds
+                .take_blobs_by_indices(&[3, 0, 2, 1], "blob")
+                .await
+                .unwrap();
+            assert_eq!(
+                taken[0].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p2b
+            );
+            assert_eq!(
+                taken[1].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p1a
+            );
+            assert_eq!(
+                taken[2].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p2a
+            );
+            assert_eq!(
+                taken[3].as_ref().unwrap().read().await.unwrap().as_ref(),
+                p1b
+            );
+        }
+
+        // 7. Nested Struct<Blob> and List<Blob> on v2.3.
+        {
+            let dir = TempStrDir::default();
+            let b_field = blob_field("b", true).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "16".to_string(),
+                ),
+            ]));
+            let mut sb = BlobArrayBuilder::new(3);
+            sb.push_bytes(vec![11_u8; 32]).unwrap();
+            sb.push_null().unwrap();
+            sb.push_bytes(vec![12_u8; 40]).unwrap();
+            let nested_struct_fields = arrow_schema::Fields::from(vec![b_field.clone()]);
+            let nested_struct: arrow_array::ArrayRef = Arc::new(
+                StructArray::try_new(
+                    nested_struct_fields.clone(),
+                    vec![sb.finish().unwrap()],
+                    Some(NullBuffer::from(vec![true, false, true])),
+                )
+                .unwrap(),
+            );
+
+            let mut lb = BlobArrayBuilder::new(3);
+            lb.push_bytes(vec![21_u8; 32]).unwrap();
+            lb.push_bytes(vec![22_u8; 40]).unwrap();
+            lb.push_bytes(vec![23_u8; 48]).unwrap();
+            let list_item = Arc::new(b_field);
+            let nested_list: arrow_array::ArrayRef = Arc::new(
+                ListArray::try_new(
+                    list_item.clone(),
+                    OffsetBuffer::new(vec![0_i32, 2, 2, 3].into()),
+                    lb.finish().unwrap(),
+                    Some(NullBuffer::from(vec![true, false, true])),
+                )
+                .unwrap(),
+            );
+
+            let schema = Arc::new(managed_blob_schema(vec![
+                ArrowField::new("s", DataType::Struct(nested_struct_fields), true),
+                ArrowField::new("l", DataType::List(list_item), true),
+            ]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![nested_struct, nested_list]).unwrap();
+            let ds = Arc::new(
+                Dataset::write(
+                    RecordBatchIterator::new(vec![Ok(batch)], schema),
+                    &dir,
+                    Some(WriteParams {
+                        data_storage_version: Some(LanceFileVersion::V2_3),
+                        ..Default::default()
+                    }),
+                )
+                .await
+                .unwrap(),
+            );
+            let scanned = ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(scanned.num_rows(), 3);
+
+            // Verify Struct<Blob> parent validity and valid child descriptors.
+            use arrow_array::{Array, cast::AsArray};
+            let s_col = scanned["s"].as_struct();
+            assert!(s_col.is_valid(0));
+            assert!(s_col.is_null(1));
+            assert!(s_col.is_valid(2));
+            let s_blob = s_col.column_by_name("b").unwrap().as_struct();
+            assert!(s_blob.is_valid(0));
+            assert!(s_blob.is_valid(2));
+            let s_kinds = s_blob
+                .column_by_name("kind")
+                .unwrap()
+                .as_primitive::<arrow_array::types::UInt8Type>();
+            let s_sizes = s_blob
+                .column_by_name("size")
+                .unwrap()
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            let s_uris = s_blob
+                .column_by_name("blob_uri")
+                .unwrap()
+                .as_string::<i32>();
+            assert_eq!(s_kinds.value(0), BlobKind::Managed as u8);
+            assert_eq!(s_kinds.value(2), BlobKind::Managed as u8);
+            assert_eq!(s_sizes.value(0), 32);
+            assert_eq!(s_sizes.value(2), 40);
+            assert_eq!(s_uris.value(0).len(), 48);
+            assert_eq!(s_uris.value(2).len(), 48);
+
+            // Verify List<Blob> validity, offsets, and element descriptors.
+            let l_col = scanned["l"].as_list::<i32>();
+            assert!(l_col.is_valid(0));
+            assert!(l_col.is_null(1));
+            assert!(l_col.is_valid(2));
+            assert_eq!(l_col.value_offsets(), &[0, 2, 2, 3]);
+            let l_vals = l_col.values().as_struct();
+            assert_eq!(l_vals.len(), 3);
+            let l_kinds = l_vals
+                .column_by_name("kind")
+                .unwrap()
+                .as_primitive::<arrow_array::types::UInt8Type>();
+            let l_sizes = l_vals
+                .column_by_name("size")
+                .unwrap()
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            let l_uris = l_vals
+                .column_by_name("blob_uri")
+                .unwrap()
+                .as_string::<i32>();
+            for (idx, expected_size) in [(0, 32_u64), (1, 40), (2, 48)] {
+                assert!(l_vals.is_valid(idx));
+                assert_eq!(l_kinds.value(idx), BlobKind::Managed as u8);
+                assert_eq!(l_sizes.value(idx), expected_size);
+                assert_eq!(l_uris.value(idx).len(), 48);
+            }
+        }
+
+        // 8. v2.2 regression check: dedicated managed blob file written in v2.2 keeps 2 buffers (rep_index).
+        {
+            let dir = TempStrDir::default();
+            let mut builder = BlobArrayBuilder::new(3);
+            builder.push_bytes(vec![1_u8; 32]).unwrap();
+            builder.push_bytes(vec![2_u8; 40]).unwrap();
+            builder.push_bytes(vec![3_u8; 48]).unwrap();
+            let field = blob_field("blob", false).with_metadata(HashMap::from([
+                (ARROW_EXT_NAME_KEY.to_string(), BLOB_V2_EXT_NAME.to_string()),
+                (
+                    BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "4".to_string(),
+                ),
+                (
+                    BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_string(),
+                    "16".to_string(),
+                ),
+            ]));
+            let schema = Arc::new(managed_blob_schema(vec![field]));
+            let batch =
+                RecordBatch::try_new(schema.clone(), vec![builder.finish().unwrap()]).unwrap();
+            let ds = Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                &dir,
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::V2_2),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let frag = &ds.get_fragments()[0];
+            let path = ds
+                .table_state
+                .base
+                .clone()
+                .join(crate::dataset::DATA_DIR)
+                .join(frag.metadata().files[0].path.as_str());
+            let store = ds.table_state.object_store.clone();
+            let scheduler = lance_io::scheduler::ScanScheduler::new(
+                store.clone(),
+                lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
+            );
+            let file_scheduler = scheduler
+                .open_file(&path, &lance_io::utils::CachedFileSize::unknown())
+                .await
+                .unwrap();
+            let meta = lance_file::reader::FileReader::read_all_metadata(&file_scheduler)
+                .await
+                .unwrap();
+            assert_eq!(
+                meta.column_metadatas[0].pages[0].buffer_offsets.len(),
+                2,
+                "v2.2 writer must remain unchanged with 2 buffers (values + rep_index)"
+            );
+            assert_descriptor_take_iops(&dir, 1, &[2_u8; 40], 2, 1).await;
+        }
     }
 }

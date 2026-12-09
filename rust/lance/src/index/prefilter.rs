@@ -6,7 +6,6 @@
 //! Based on the query, we might have information about which fragment ids and
 //! row ids can be excluded from the search.
 
-use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -14,6 +13,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use futures::FutureExt;
@@ -21,12 +21,10 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use futures::future::{BoxFuture, Shared};
 use futures::stream;
-use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_select::{PreparedRowAddrMask, RowAddrMask, RowAddrTreeMap, RowSetOps};
 use lance_table::format::Fragment;
 use lance_table::format::IndexMetadata;
-use lance_table::rowids::RowIdSequence;
 use roaring::RoaringBitmap;
 use tokio::join;
 use tracing::Instrument;
@@ -213,6 +211,7 @@ pub struct DatasetPreFilter {
     // When the tasks are finished this is the combined filter
     pub(super) final_mask: Mutex<OnceCell<Arc<RowAddrMask>>>,
     pub(super) lookup_mask: OnceLock<LookupMask>,
+    pub(super) probed_rows: AtomicUsize,
     // The first guaranteed-work budget, including a rejected None, is query-local.
     // A later delta retains fallback rather than repeating the proof.
     pub(super) query_membership: tokio::sync::OnceCell<MembershipPreparation>,
@@ -279,6 +278,32 @@ impl DatasetPreFilter {
         indices: &[IndexMetadata],
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
     ) -> Self {
+        Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
+    }
+
+    /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
+    /// the caller request a deletion mask keyed by physical row address even
+    /// on a stable-row-id dataset, instead of the stable-row-id allow-list
+    /// [`Self::new_with_filter_future`] would otherwise build.
+    ///
+    /// Most consumers want the stable-row-id mask: it is what
+    /// `ScalarIndexExec` et al. translate an address-domain index's own
+    /// result into before intersecting (see `row_addr_result_to_row_ids`),
+    /// so the two agree. FTS instead pushes this mask straight into its
+    /// index's own search as a live [`PreFilter`], consulted per physical
+    /// posting before any row-id translation happens -- so for an
+    /// address-domain FTS segment (the only kind a fresh build produces; see
+    /// `INVERTED_ROW_ADDR_DOMAIN_VERSION`) it needs the mask in that same
+    /// domain, or a row whose stable id coincidentally collides with another
+    /// row's physical address (or vice versa) is wrongly admitted or
+    /// excluded. A legacy row-id-domain segment still wants the stable-row-id
+    /// mask, which is exactly what its own stored values already are.
+    pub(crate) fn new_with_filter_future_in_domain(
+        dataset: Arc<Dataset>,
+        indices: &[IndexMetadata],
+        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
+        force_address_domain: bool,
+    ) -> Self {
         let mut fragments = RoaringBitmap::new();
         let all_have_bitmaps = indices.iter().all(|idx| idx.fragment_bitmap.is_some());
         if !all_have_bitmaps {
@@ -291,9 +316,9 @@ impl DatasetPreFilter {
             });
         }
         let deleted_ids = if all_have_bitmaps {
-            Self::create_restricted_deletion_mask(dataset, fragments)
+            Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
         } else {
-            Self::create_deletion_mask(dataset, fragments)
+            Self::create_deletion_mask_impl(dataset, fragments, false, force_address_domain)
         }
         .map(SharedPrerequisite::spawn);
         let filtered_ids = filter.map(SharedPrerequisite::spawn);
@@ -304,6 +329,7 @@ impl DatasetPreFilter {
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
         }
     }
@@ -323,8 +349,21 @@ impl DatasetPreFilter {
         fragments: RoaringBitmap,
         filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
     ) -> Self {
-        let deleted_ids = Self::create_restricted_deletion_mask(dataset, fragments)
-            .map(SharedPrerequisite::spawn);
+        Self::new_restricted_to_fragments_in_domain(dataset, fragments, filter, false)
+    }
+
+    /// Like [`Self::new_restricted_to_fragments`], with the same
+    /// `force_address_domain` meaning as
+    /// [`Self::new_with_filter_future_in_domain`].
+    pub(crate) fn new_restricted_to_fragments_in_domain(
+        dataset: Arc<Dataset>,
+        fragments: RoaringBitmap,
+        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
+        force_address_domain: bool,
+    ) -> Self {
+        let deleted_ids =
+            Self::create_deletion_mask_impl(dataset, fragments, true, force_address_domain)
+                .map(SharedPrerequisite::spawn);
         let filtered_ids = filter.map(SharedPrerequisite::spawn);
         Self {
             deleted_ids,
@@ -333,6 +372,7 @@ impl DatasetPreFilter {
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
         }
     }
@@ -423,59 +463,66 @@ impl DatasetPreFilter {
         // twice — once via the BTREE (which holds the row's stable_row_id) and
         // once via the unindexed scan (which holds the fragment the row now
         // lives in). See issue #6877.
-        async fn load_row_ids_and_deletions(
-            dataset: &Dataset,
-            restrict_to: Option<&RoaringBitmap>,
-        ) -> Result<Vec<(Arc<RowIdSequence>, Option<Arc<DeletionVector>>)>> {
-            let frags: Vec<_> = dataset
-                .get_fragments()
-                .into_iter()
-                .filter(|f| {
-                    restrict_to
-                        .map(|allow| allow.contains(f.id() as u32))
-                        .unwrap_or(true)
-                })
-                .collect();
-            stream::iter(frags)
-                .map(|frag| async move {
-                    let row_ids = load_row_id_sequence(dataset, frag.metadata());
-                    let deletion_vector = frag.get_deletion_vector();
-                    let (row_ids, deletion_vector) = join!(row_ids, deletion_vector);
-                    Ok::<_, crate::Error>((row_ids?, deletion_vector?))
-                })
-                .buffer_unordered(dataset.table_state.object_store.as_ref().io_parallelism())
-                .try_collect::<Vec<_>>()
-                .await
-        }
-
         let restrict_hash = restrict_to.as_ref().map(fragment_set_hash);
 
         let dataset_clone = dataset.clone();
         let restrict_for_load = restrict_to.clone();
         let load_mask = move || async move {
-            let row_ids_and_deletions =
-                load_row_ids_and_deletions(&dataset_clone, restrict_for_load.as_ref()).await?;
+            // Process fragments in bounded waves so large spilled `RowIdSequence`s
+            // from earlier fragments are dropped before subsequent waves load.
+            const MAX_VISIBILITY_BATCH_FRAGMENTS: usize = 32;
+            let batch_limit = dataset_clone
+                .table_state
+                .object_store
+                .as_ref()
+                .io_parallelism()
+                .clamp(1, MAX_VISIBILITY_BATCH_FRAGMENTS);
 
-            // The process of computing the final mask is CPU-bound, so we spawn it
-            // on a blocking thread.
-            let allow_list = spawn_cpu(move || {
-                Result::Ok(row_ids_and_deletions.into_iter().fold(
-                    RowAddrTreeMap::new(),
-                    |mut allow_list, (row_ids, deletion_vector)| {
-                        let seq = if let Some(deletion_vector) = deletion_vector {
-                            let mut row_ids = row_ids.as_ref().clone();
-                            row_ids.mask(deletion_vector.to_sorted_iter()).unwrap();
-                            Cow::<RowIdSequence>::Owned(row_ids)
-                        } else {
-                            Cow::<RowIdSequence>::Borrowed(row_ids.as_ref())
-                        };
-                        let treemap = RowAddrTreeMap::from(seq.as_ref());
-                        allow_list |= treemap;
-                        allow_list
-                    },
-                ))
-            })
-            .await?;
+            let mut frags = dataset_clone.get_fragments().into_iter().filter(|f| {
+                restrict_for_load
+                    .as_ref()
+                    .map(|allow| allow.contains(f.id() as u32))
+                    .unwrap_or(true)
+            });
+
+            let mut builder = crate::dataset::rowids::bitmap_builder::RowIdMapBuilder::new();
+            let mut scratch = Vec::new();
+            loop {
+                let wave: Vec<_> = frags.by_ref().take(batch_limit).collect();
+                if wave.is_empty() {
+                    break;
+                }
+                let dataset_ref = &dataset_clone;
+                let batch = stream::iter(wave)
+                    .map(|frag| async move {
+                        let row_ids = load_row_id_sequence(dataset_ref, frag.metadata());
+                        let deletion_vector = frag.get_deletion_vector();
+                        let (row_ids, deletion_vector) = join!(row_ids, deletion_vector);
+                        Ok::<_, crate::Error>((row_ids?, deletion_vector?))
+                    })
+                    .buffer_unordered(batch_limit)
+                    .try_collect::<Vec<_>>()
+                    .await?;
+
+                // Accumulating the visibility mask is CPU-bound, so run each
+                // bounded batch on a blocking thread and drop its `Arc<RowIdSequence>`s
+                // before starting the next wave.
+                let (next_builder, next_scratch) = spawn_cpu(move || {
+                    for (row_ids, deletion_vector) in batch {
+                        builder.add_full_sequence_excluding_deletions(
+                            row_ids.as_ref(),
+                            deletion_vector.as_deref(),
+                            &mut scratch,
+                        );
+                    }
+                    Result::Ok((builder, scratch))
+                })
+                .await?;
+                builder = next_builder;
+                scratch = next_scratch;
+            }
+
+            let allow_list = spawn_cpu(move || Result::Ok(builder.finish(&mut scratch))).await?;
 
             Ok(RowAddrMask::from_allowed(allow_list))
         };
@@ -502,6 +549,7 @@ impl DatasetPreFilter {
             overlay_block,
             final_mask: _,
             lookup_mask: _,
+            probed_rows: _,
             query_membership: _,
         } = self;
         filtered_ids.is_none() && deleted_fragments.is_none() && overlay_block.is_none()
@@ -542,7 +590,7 @@ impl DatasetPreFilter {
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, false)
+        Self::create_deletion_mask_impl(dataset, fragments, false, false)
     }
 
     /// Like [`Self::create_deletion_mask`] but also restricts results to the given
@@ -551,13 +599,15 @@ impl DatasetPreFilter {
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
-        Self::create_deletion_mask_impl(dataset, fragments, true)
+        Self::create_deletion_mask_impl(dataset, fragments, true, false)
     }
 
+    /// `force_address_domain`: see [`Self::new_with_filter_future_in_domain`].
     fn create_deletion_mask_impl(
         dataset: Arc<Dataset>,
         fragments: RoaringBitmap,
         restrict_to_fragments: bool,
+        force_address_domain: bool,
     ) -> Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>> {
         let mut missing_frags = Vec::new();
         let mut frags_with_deletion_files = Vec::new();
@@ -591,7 +641,7 @@ impl DatasetPreFilter {
         }
         if missing_frags.is_empty() && frags_with_deletion_files.is_empty() && !needs_restriction {
             None
-        } else if dataset.manifest.uses_stable_row_ids() {
+        } else if dataset.manifest.uses_stable_row_ids() && !force_address_domain {
             let restrict_to = if restrict_to_fragments {
                 Some(fragments)
             } else {
@@ -651,11 +701,16 @@ impl DatasetPreFilter {
     }
 
     fn prepared_lookup(&self, num_rows_lower_bound: usize) -> Option<&LookupMask> {
-        self.lookup_mask.get().or_else(|| {
-            (num_rows_lower_bound >= 65536).then(|| {
-                self.lookup_mask
-                    .get_or_init(|| LookupMask::for_probe_rows(self.mask(), num_rows_lower_bound))
-            })
+        if let Some(lookup) = self.lookup_mask.get() {
+            return Some(lookup);
+        }
+        let total = self
+            .probed_rows
+            .fetch_add(num_rows_lower_bound, Ordering::Relaxed)
+            .saturating_add(num_rows_lower_bound);
+        (total >= 65536).then(|| {
+            self.lookup_mask
+                .get_or_init(|| LookupMask::for_probe_rows(self.mask(), total))
         })
     }
 }
@@ -832,6 +887,7 @@ mod test {
             overlay_block: None,
             final_mask: Mutex::new(OnceCell::new()),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
         })
     }
@@ -1159,6 +1215,7 @@ mod test {
             overlay_block: Some(mask.clone()),
             final_mask: Mutex::new(OnceCell::from(mask.clone())),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
         };
         let mut offsets = vec![u32::MAX];
@@ -1207,6 +1264,7 @@ mod test {
             overlay_block: Some(mask.clone()),
             final_mask: Mutex::new(OnceCell::from(mask.clone())),
             lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
             query_membership: tokio::sync::OnceCell::new(),
         };
         let mut offsets = Vec::new();
@@ -1610,6 +1668,7 @@ mod test {
                     dataset.clone(),
                     covered.clone(),
                     restrict_to_fragments,
+                    false,
                 )
                 .expect("deletion mask")
             };
@@ -1653,11 +1712,15 @@ mod test {
         let mut other_generation = (*dataset).clone();
         other_generation.table_state.manifest_location.e_tag =
             Some("second-generation".to_string());
-        let other_generation_mask =
-            DatasetPreFilter::create_deletion_mask_impl(Arc::new(other_generation), covered, false)
-                .expect("deletion mask")
-                .await
-                .unwrap();
+        let other_generation_mask = DatasetPreFilter::create_deletion_mask_impl(
+            Arc::new(other_generation),
+            covered,
+            false,
+            false,
+        )
+        .expect("deletion mask")
+        .await
+        .unwrap();
         assert!(!Arc::ptr_eq(&other_generation_mask, &cached[0]));
         assert!(other_generation_mask.selected(0));
 
@@ -1734,5 +1797,33 @@ mod test {
                 .await
                 .unwrap();
         assert_eq!(mask.allow_list().and_then(|x| x.len()), Some(0));
+    }
+
+    #[tokio::test]
+    async fn test_dataset_prefilter_cumulative_probe_triggers_lookup_mask() {
+        // 4 partitions of 20,000 rows each (< 65,536 individually, 80,000 cumulatively).
+        let mut allow = RowAddrTreeMap::new();
+        allow.insert_bitmap(0, (0..200_000u32).filter(|x| x % 5 < 3).collect());
+        let mask = RowAddrMask::from_allowed(allow);
+        let filter = query_filter(Some(mask.clone()));
+        filter.wait_for_ready().await.unwrap();
+
+        let mut offsets = Vec::new();
+        for part in 0..4u64 {
+            let chunk: Vec<u64> = (part * 20_000..(part + 1) * 20_000).collect();
+            filter.filter_row_offsets_into(&chunk, &mut offsets);
+            assert_eq!(
+                offsets.iter().map(|&o| u64::from(o)).collect::<Vec<_>>(),
+                mask.selected_indices(chunk.iter())
+            );
+            if part < 3 {
+                // 20K, 40K, 60K < 65,536 -> not yet initialized.
+                assert!(filter.lookup_mask.get().is_none());
+            } else {
+                // 80K >= 65,536 -> dense LookupMask initialized and reused.
+                let lookup = filter.lookup_mask.get().expect("lookup mask initialized");
+                assert!(lookup.original_mask().is_none());
+            }
+        }
     }
 }

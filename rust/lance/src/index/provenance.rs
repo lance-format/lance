@@ -10,22 +10,34 @@
 // These helpers stay crate-visible so callers do not depend on private parameter types.
 #![allow(clippy::redundant_pub_crate)]
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 
 use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::inverted::builder::is_staged_path;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
-use lance_table::format::{DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
+use lance_table::format::{
+    DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
+};
+use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::dataset::transaction::{Operation, Transaction};
 use crate::index::api::IndexSegment;
 use crate::index::append;
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
+use crate::index::segment::{
+    index_has_supported_field_dependencies, segment_has_btree_details,
+    segment_has_inverted_details, segment_has_zonemap_details,
+};
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
@@ -129,6 +141,7 @@ pub(super) async fn remap_merged_segment_coverage(
                  a flat scan. Rebuild the index to cover them."
             );
         }
+        normalize_staged_coverage(dataset, segments).await?;
         return Ok(None);
     };
 
@@ -224,7 +237,7 @@ fn collect_subtree_field_ids(field: &Field, field_ids: &mut HashSet<i32>) {
 /// This mirrors transaction rewrite validation, additionally resolves a
 /// registered base to its physical binding, and deliberately excludes
 /// `file_size_bytes`, which is a mutable cache rather than file identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PhysicalBaseBinding<'a> {
     Primary,
     Registered {
@@ -233,7 +246,22 @@ enum PhysicalBaseBinding<'a> {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl<'a> PhysicalBaseBinding<'a> {
+    fn resolve(manifest: &'a Manifest, base_id: Option<u32>) -> Option<Self> {
+        match base_id {
+            Some(base_id) => {
+                let base = manifest.base_paths.get(&base_id)?;
+                Some(Self::Registered {
+                    path: &base.path,
+                    is_dataset_root: base.is_dataset_root,
+                })
+            }
+            None => Some(Self::Primary),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PhysicalDataFileIdentity<'a> {
     base_id: Option<u32>,
     base_binding: PhysicalBaseBinding<'a>,
@@ -246,25 +274,27 @@ struct PhysicalDataFileIdentity<'a> {
 
 impl<'a> PhysicalDataFileIdentity<'a> {
     fn try_new(manifest: &'a Manifest, file: &'a DataFile, field_position: usize) -> Option<Self> {
-        let base_binding = match file.base_id {
-            Some(base_id) => {
-                let base = manifest.base_paths.get(&base_id)?;
-                PhysicalBaseBinding::Registered {
-                    path: &base.path,
-                    is_dataset_root: base.is_dataset_root,
-                }
-            }
-            None => PhysicalBaseBinding::Primary,
-        };
         Some(Self {
             base_id: file.base_id,
-            base_binding,
+            base_binding: PhysicalBaseBinding::resolve(manifest, file.base_id)?,
             path: &file.path,
             column_index: file.column_indices.get(field_position).copied(),
             file_major_version: file.file_major_version,
             file_minor_version: file.file_minor_version,
         })
     }
+}
+
+fn row_id_column_identity<'a>(
+    manifest: &'a Manifest,
+    fragment: &'a Fragment,
+) -> Result<Option<PhysicalDataFileIdentity<'a>>> {
+    Ok(fragment
+        .row_lineage_file(ROW_ID_FIELD_ID)?
+        .and_then(|file| {
+            let position = file.fields.iter().position(|id| *id == ROW_ID_FIELD_ID)?;
+            PhysicalDataFileIdentity::try_new(manifest, file, position)
+        }))
 }
 
 /// Where each field `indexed_field_ids` depend on is stored in `fragment`:
@@ -474,29 +504,26 @@ impl<'a, T: TableVersion> History<'a, T> {
     }
 }
 
-/// The overlays on `fragment` over `indexed` fields, as (version, base, path).
+/// The physical overlays on each indexed field, including their commit versions.
 fn indexed_overlays<'a>(
+    manifest: &'a Manifest,
     fragment: &'a Fragment,
     indexed: &HashSet<i32>,
-    schema: &LanceSchema,
-) -> HashSet<(u64, Option<u32>, &'a str)> {
+) -> Option<HashSet<(u64, i32, PhysicalDataFileIdentity<'a>)>> {
     let indexed = indexed.iter().copied().collect::<Vec<_>>();
     fragment
         .overlays
         .iter()
-        .filter(|overlay| {
-            overlay
-                .data_file
-                .fields
+        .flat_map(|overlay| {
+            let file = &overlay.data_file;
+            file.fields
                 .iter()
-                .any(|field_id| field_affects_index(*field_id, &indexed, schema))
-        })
-        .map(|overlay| {
-            (
-                overlay.committed_version,
-                overlay.data_file.base_id,
-                overlay.data_file.path.as_str(),
-            )
+                .enumerate()
+                .filter(|(_, id)| field_affects_index(**id, &indexed, &manifest.schema))
+                .map(|(position, id)| {
+                    PhysicalDataFileIdentity::try_new(manifest, file, position)
+                        .map(|identity| (overlay.committed_version, *id, identity))
+                })
         })
         .collect()
 }
@@ -523,19 +550,801 @@ async fn indexed_data_differs<T: TableVersion>(
     after: &Snapshot<T>,
     fragment: u32,
     indexed: &HashSet<i32>,
+    overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
     };
+    if then.row_id_meta != now.row_id_meta || then.physical_rows != now.physical_rows {
+        return Ok(true);
+    }
+    if matches!(then.row_id_meta, Some(RowIdMeta::Column)) {
+        let row_ids = row_id_column_identity(before.manifest(), then)?;
+        if row_ids.is_none() || row_ids != row_id_column_identity(after.manifest(), now)? {
+            return Ok(true);
+        }
+    }
     let files_then = fragment_field_files(before.manifest(), then, indexed);
-    let schema = &after.manifest().schema;
-    if files_then.is_none()
-        || files_then != fragment_field_files(after.manifest(), now, indexed)
-        || indexed_overlays(then, indexed, schema) != indexed_overlays(now, indexed, schema)
+    if files_then.is_none() || files_then != fragment_field_files(after.manifest(), now, indexed) {
+        return Ok(true);
+    }
+    let (Some(overlays_then), Some(overlays_now)) = (
+        indexed_overlays(before.manifest(), then, indexed),
+        indexed_overlays(after.manifest(), now, indexed),
+    ) else {
+        return Ok(true);
+    };
+    if !overlays_then.is_subset(&overlays_now)
+        || overlays_now
+            .difference(&overlays_then)
+            .any(|(version, _, _)| overlay_watermark.is_none_or(|watermark| *version <= watermark))
     {
         return Ok(true);
     }
+    if let Some(deletion) = then.deletion_file.as_ref()
+        && deletion.inline.is_none()
+        && Some(deletion) == now.deletion_file.as_ref()
+    {
+        let base = PhysicalBaseBinding::resolve(before.manifest(), deletion.base_id);
+        if base.is_none()
+            || base != PhysicalBaseBinding::resolve(after.manifest(), deletion.base_id)
+        {
+            return Ok(true);
+        }
+    }
     revives_rows(&before.table, &after.table, then, now).await
+}
+
+/// Live coverage of a staged segment that cannot be verified. A listing can
+/// name an FRI rewrite destination, and a merge can contain data built later
+/// than the oldest input version it reports.
+pub(crate) async fn unverified_staged_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<RoaringBitmap> {
+    unverified_coverage_at_commit(dataset, segment, None, None).await
+}
+
+pub(crate) async fn unverified_coverage_at_commit(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    read_dataset: Option<&Dataset>,
+    rebased_from: Option<u64>,
+) -> Result<RoaringBitmap> {
+    unverified_coverage(dataset, segment, read_dataset, rebased_from, false).await
+}
+
+async fn unverified_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    read_dataset: Option<&Dataset>,
+    rebased_from: Option<u64>,
+    merging: bool,
+) -> Result<RoaringBitmap> {
+    let Some(coverage) = &segment.fragment_bitmap else {
+        return Ok(RoaringBitmap::new());
+    };
+    if segment.dataset_version >= dataset.manifest.version || coverage.is_empty() {
+        return Ok(RoaringBitmap::new());
+    }
+    let mut coverage = coverage & dataset.fragment_bitmap().as_ref();
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+    let table = dataset.table_view().to_table();
+    let registered = table.load_index_metadata().await?;
+    let preserve_opaque = !merging && !index_has_supported_field_dependencies(segment);
+    if let Some(stored) = registered.iter().find(|stored| {
+        same_physical_segment(stored, segment)
+            // An opaque legacy index can retain the coverage its files
+            // already had, even if this reader cannot resolve its fields.
+            || (preserve_opaque && same_index_storage(stored, segment))
+    }) && let Some(physical) = &stored.fragment_bitmap
+    {
+        coverage -= physical;
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    let rebased_build = rebased_from == Some(segment.dataset_version);
+    if rebased_build
+        && let Some(built) = LOCAL_BUILT_INDICES
+            .try_with(|(uri, indices)| {
+                if uri != dataset.uri() {
+                    return None;
+                }
+                indices
+                    .iter()
+                    .find(|built| same_physical_segment(built, segment))
+                    .and_then(|built| built.fragment_bitmap.clone())
+            })
+            .ok()
+            .flatten()
+    {
+        coverage -= built;
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    let standalone_btree = !merging && segment_has_btree_details(segment);
+    if let Some(record) = read_staged_coverage_record(dataset, segment).await?
+        && (record.0.snapshot_version != segment.dataset_version
+            || rebased_build
+            || standalone_btree)
+    {
+        let direct_build = record.0.snapshot_version == segment.dataset_version;
+        let comparison = if direct_build && rebased_build {
+            CoverageComparison::Rebased
+        } else {
+            CoverageComparison::Endpoints {
+                overlay_watermark: (direct_build && standalone_btree)
+                    .then_some(segment.dataset_version),
+            }
+        };
+        let indexed =
+            indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+        coverage -= check_staged_coverage_record(
+            dataset,
+            segment,
+            &coverage,
+            &indexed,
+            record,
+            read_dataset,
+            comparison,
+        )
+        .await?;
+        if !direct_build || coverage.is_empty() {
+            return Ok(coverage);
+        }
+    }
+
+    let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
+        Some(read) => Some(read.clone()),
+        None => match dataset.checkout_version(segment.dataset_version).await {
+            Ok(built) => Some(built),
+            Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        },
+    };
+    if preserve_opaque && let Some(built) = &built {
+        // Unreadable legacy fields retain direct coverage for maintenance
+        // because query planning cannot use the segment to answer queries.
+        // A bitmap bit outside that snapshot still needs independent proof.
+        coverage -= built.fragment_bitmap().as_ref();
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    // An unstamped index published by a newer transaction needs a freshness
+    // check even if all its fragment IDs existed at the build version.
+    // A restore can hide an intervening value change from endpoint checks.
+    // A standalone BTree masks overlays committed after its build. A restore
+    // can reintroduce an older overlay, and a merge can lose per-input bounds.
+    let overlay_watermark = standalone_btree.then_some(segment.dataset_version);
+    let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
+        &coverage & built.fragment_bitmap().as_ref()
+    });
+    let mut seen = verified.clone();
+    let indexed = indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+    let mut history = History::new(dataset).await?;
+    let versions: Vec<_> = history
+        .retained
+        .iter()
+        .copied()
+        .filter(|&version| version > segment.dataset_version && version <= dataset.manifest.version)
+        .collect();
+    let mut previous = built.map(|built| Arc::new(Snapshot::new(built)));
+    for version in versions {
+        let Some(snapshot) = history.at(version).await? else {
+            verified.clear();
+            previous = None;
+            continue;
+        };
+        // Only adjacent snapshots are needed for this walk.
+        history.snapshots.remove(&version);
+        if let Some(before) = &previous
+            && before.manifest().version + 1 == version
+        {
+            for id in std::mem::take(&mut verified) {
+                if !indexed_data_differs(before, &snapshot, id, &indexed, overlay_watermark).await?
+                {
+                    verified.insert(id);
+                }
+            }
+        } else {
+            verified.clear();
+        }
+        let introduced: RoaringBitmap = (&coverage - &seen)
+            .into_iter()
+            .filter(|&id| snapshot.fragment(id).is_some())
+            .collect();
+        if !introduced.is_empty() {
+            // Append creates new rows. A derived FRI bitmap cannot contain a
+            // fragment from this operation. Use the committed IDs, not the
+            // provisional IDs serialized in the append transaction.
+            if let Some(before) = &previous
+                && before.manifest().version + 1 == version
+                && let Some(transaction) = dataset.read_transaction_by_version(version).await?
+            {
+                match transaction.operation {
+                    Operation::Append { .. } => {
+                        verified |= &introduced;
+                    }
+                    Operation::Rewrite {
+                        rewritten_indices, ..
+                    } if rewritten_indices
+                        .iter()
+                        .any(|rewrite| rewrite.new_id == segment.uuid) =>
+                    {
+                        let stored = snapshot
+                            .table
+                            .table_view()
+                            .to_table()
+                            .load_index_metadata()
+                            .await?;
+                        if let Some(rewritten) = stored.iter().find(|index| {
+                            index.uuid == segment.uuid
+                                && index.base_id == segment.base_id
+                                && index.files == segment.files
+                        }) && let Some(direct) = &rewritten.fragment_bitmap
+                        {
+                            verified |= &introduced & direct;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            seen |= introduced;
+        }
+        previous = Some(snapshot);
+    }
+    if previous.is_none_or(|snapshot| snapshot.manifest().version != dataset.manifest.version) {
+        verified.clear();
+    }
+    coverage -= &verified;
+    if !coverage.is_empty() && segment_has_zonemap_details(segment) {
+        coverage -=
+            super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
+    }
+    Ok(coverage)
+}
+
+fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {
+    same_index_storage(stored, segment)
+        && stored.fields == segment.fields
+        && stored.covering_fields == segment.covering_fields
+}
+
+fn same_index_storage(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {
+    stored.uuid == segment.uuid
+        && stored.base_id == segment.base_id
+        && stored.index_details == segment.index_details
+        && stored.index_version == segment.index_version
+        && stored.dataset_version == segment.dataset_version
+        && (stored.files == segment.files || stored.file_size_map() == segment.file_size_map())
+}
+
+pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
+
+tokio::task_local! {
+    static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
+    static LOCAL_BUILT_INDICES: (String, Vec<IndexMetadata>);
+}
+
+/// Carry proof for files freshly built by this call and committed in the same
+/// task. A rebase can validate changes since that known build snapshot.
+pub(super) fn with_local_built_indices<T>(
+    dataset_uri: String,
+    indices: Vec<IndexMetadata>,
+    commit: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
+}
+
+/// Keep writer evidence through validation and retries in a single optimize call.
+pub(super) fn with_local_optimize_coverage<T>(
+    operation: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    LOCAL_OPTIMIZE_COVERAGE.scope(RefCell::new(HashMap::new()), operation)
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StagedIndexFile {
+    path: String,
+    size: u64,
+    etag: Option<String>,
+    version: Option<String>,
+}
+
+impl StagedIndexFile {
+    fn etag(&self) -> Option<&str> {
+        self.etag.as_deref().filter(|etag| !etag.is_empty())
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.version
+            .as_deref()
+            .filter(|version| !version.is_empty() && *version != "null")
+    }
+
+    fn conflicts_with(&self, actual: &Self) -> bool {
+        self.path != actual.path
+            || self.size != actual.size
+            || self
+                .etag()
+                .zip(actual.etag())
+                .is_some_and(|(left, right)| left != right)
+            || self
+                .version()
+                .zip(actual.version())
+                .is_some_and(|(left, right)| left != right)
+    }
+}
+
+#[derive(Clone)]
+struct LocalCoverageRecord {
+    record: StagedCoverageRecord,
+    snapshot: Arc<Dataset>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct StagedCoverageRecord {
+    uuid: Uuid,
+    fields: Vec<i32>,
+    covering_fields: Vec<i32>,
+    index_version: i32,
+    index_details: Option<String>,
+    snapshot_version: u64,
+    snapshot_path: String,
+    snapshot_etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_digest: Option<String>,
+    files: Vec<StagedIndexFile>,
+    fragments: Vec<u32>,
+}
+
+/// Bind the evidence to the snapshot the worker actually read. Explicit V1
+/// checkouts may lack an ETag even when the underlying object has one.
+fn staged_snapshot_digest(dataset: &Dataset, ids: &[u32]) -> Result<Option<String>> {
+    let manifest = &dataset.manifest;
+    let fragments = ids
+        .iter()
+        .map(|id| {
+            let i = manifest
+                .fragments
+                .binary_search_by_key(&u64::from(*id), |fragment| fragment.id)
+                .ok()?;
+            let mut fragment = manifest.fragments.get(i)?.clone();
+            // Sizing a file mutates this cache on one handle. It is not
+            // part of the snapshot identity shared with another process.
+            for file in fragment.files.iter_mut().chain(
+                fragment
+                    .overlays
+                    .iter_mut()
+                    .map(|overlay| &mut overlay.data_file),
+            ) {
+                file.file_size_bytes = Default::default();
+            }
+            Some(fragment)
+        })
+        .collect::<Option<Vec<_>>>();
+    let Some(fragments) = fragments else {
+        return Ok(None);
+    };
+    let fields = manifest
+        .schema
+        .fields_pre_order()
+        .map(|field| {
+            (
+                field.id,
+                field.parent_id,
+                &field.name,
+                field.logical_type.as_str(),
+                field.nullable,
+                &field.metadata,
+            )
+        })
+        .collect::<Vec<_>>();
+    let bases = manifest
+        .base_paths
+        .iter()
+        .map(|(&id, base)| (id, (&base.path, base.is_dataset_root)))
+        .collect::<BTreeMap<_, _>>();
+    let identity = (
+        manifest.version,
+        manifest.timestamp_nanos.to_le_bytes(),
+        &manifest.branch,
+        manifest.reader_feature_flags,
+        &manifest.schema.metadata,
+        fields,
+        bases,
+        fragments,
+    );
+    let bytes = serde_json::to_value(identity)
+        .and_then(|mut identity| {
+            identity.sort_all_objects();
+            serde_json::to_vec(&identity)
+        })
+        .map_err(|error| Error::internal(format!("Could not encode staged snapshot: {error}")))?;
+    Ok(Some(blake3::hash(&bytes).to_hex().to_string()))
+}
+
+async fn staged_index_file_identities(
+    store: &lance_io::object_store::ObjectStore,
+    directory: &object_store::path::Path,
+    segment: &IndexMetadata,
+) -> Result<Vec<StagedIndexFile>> {
+    let mut files = Vec::new();
+    for file in segment.files.iter().flatten() {
+        if file.path == STAGED_COVERAGE_FILE {
+            continue;
+        }
+        let path = object_store::path::Path::parse(format!("{directory}/{}", file.path))?;
+        let meta = store.inner.head(&path).await?;
+        files.push(StagedIndexFile {
+            path: file.path.clone(),
+            size: meta.size,
+            etag: meta.e_tag,
+            version: meta.version,
+        });
+    }
+    files.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+    Ok(files)
+}
+
+fn hash_index_details(details: &prost_types::Any) -> String {
+    use prost::Message;
+    blake3::hash(&details.encode_to_vec()).to_hex().to_string()
+}
+
+fn index_file_details(segment: &IndexMetadata) -> Option<String> {
+    let details = segment.index_details.as_deref()?;
+    let Some(name) =
+        super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(&details.type_url)
+    else {
+        return Some(hash_index_details(details));
+    };
+    let type_url = format!("/{name}");
+    // Registered aliases describe the same type. Keep the parameter bytes exact.
+    let hash = if type_url == details.type_url {
+        hash_index_details(details)
+    } else {
+        hash_index_details(&prost_types::Any {
+            type_url,
+            value: details.value.clone(),
+        })
+    };
+    Some(hash)
+}
+
+/// Bind a merge's output to the snapshot against which its inputs were
+/// validated. Its metadata can carry the oldest input's version for row
+/// address provenance, which does not describe when its indexed values held.
+pub(crate) async fn record_written_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<()> {
+    if segment.dataset_version >= dataset.manifest.version {
+        return Ok(());
+    }
+    record_built_coverage(dataset, segment).await
+}
+
+/// Also record directly built staged segments, whose publication may be
+/// delayed until cleanup has made their history incomplete.
+pub(super) async fn record_built_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<()> {
+    let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
+    let snapshot_etag = dataset.manifest_location().e_tag.clone();
+    if segment.base_id.is_some() {
+        return Ok(());
+    }
+    let Some(bitmap) = &segment.fragment_bitmap else {
+        return Ok(());
+    };
+    let covered = bitmap & dataset.fragment_bitmap().as_ref();
+    if covered.is_empty() {
+        return Ok(());
+    }
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let files = staged_index_file_identities(&store, &directory, segment).await?;
+    if files.is_empty() {
+        return Ok(());
+    }
+    let fragments = covered.into_iter().collect::<Vec<_>>();
+    let snapshot_digest = if is_local {
+        None
+    } else {
+        staged_snapshot_digest(dataset, &fragments)?
+    };
+    let record = StagedCoverageRecord {
+        uuid: segment.uuid,
+        fields: segment.fields.clone(),
+        covering_fields: segment.covering_fields.clone(),
+        index_version: segment.index_version,
+        index_details: index_file_details(segment),
+        snapshot_version: dataset.manifest.version,
+        snapshot_path: dataset.manifest_location().path.to_string(),
+        snapshot_etag,
+        snapshot_digest,
+        files,
+        fragments,
+    };
+    if is_local {
+        LOCAL_OPTIMIZE_COVERAGE.with(|records| {
+            records.borrow_mut().insert(
+                record.uuid,
+                LocalCoverageRecord {
+                    record,
+                    snapshot: Arc::new(dataset.clone()),
+                },
+            );
+        });
+        return Ok(());
+    }
+    let payload = serde_json::to_vec(&record).map_err(|error| {
+        Error::internal(format!("Could not encode staged index coverage: {error}"))
+    })?;
+    store
+        .put(&directory.join(STAGED_COVERAGE_FILE), &payload)
+        .await?;
+    Ok(())
+}
+
+async fn read_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>> {
+    if let Some(local) = LOCAL_OPTIMIZE_COVERAGE
+        .try_with(|records| records.borrow().get(&segment.uuid).cloned())
+        .ok()
+        .flatten()
+    {
+        return Ok(Some((local.record, Some(local.snapshot))));
+    }
+    let store = dataset.object_store_for_index(segment).await?;
+    let location = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string())
+        .join(STAGED_COVERAGE_FILE);
+    let result = match store.inner.get(&location).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record = serde_json::from_slice(&result.bytes().await?).map_err(|error| {
+        Error::corrupt_file(location, format!("Invalid staged coverage: {error}"))
+    })?;
+    Ok(Some((record, None)))
+}
+
+enum CoverageComparison {
+    Rebased,
+    Endpoints { overlay_watermark: Option<u64> },
+}
+
+async fn check_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    ambiguous: &RoaringBitmap,
+    indexed: &HashSet<i32>,
+    (record, snapshot): (StagedCoverageRecord, Option<Arc<Dataset>>),
+    read_dataset: Option<&Dataset>,
+    comparison: CoverageComparison,
+) -> Result<RoaringBitmap> {
+    let empty = RoaringBitmap::new();
+    if segment.uuid != record.uuid
+        || record.fields != segment.fields
+        || record.covering_fields != segment.covering_fields
+        || record.index_version != segment.index_version
+        || (record.index_details != index_file_details(segment)
+            && record.index_details != segment.index_details.as_deref().map(hash_index_details))
+        || record.snapshot_version > dataset.manifest.version
+        || record.files.is_empty()
+    {
+        return Ok(empty);
+    }
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
+    let built = match snapshot {
+        Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
+        Some(_) => return Ok(empty),
+        None => {
+            let built = match read_dataset.filter(|read| {
+                read.version_id() == record.snapshot_version && read.uri() == dataset.uri()
+            }) {
+                Some(read) => read.clone(),
+                None => match dataset.checkout_version(record.snapshot_version).await {
+                    Ok(built) => built,
+                    Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
+                        return Ok(empty);
+                    }
+                    Err(error) => return Err(error),
+                },
+            };
+            let same_snapshot = match (&built.manifest_location().e_tag, &record.snapshot_etag) {
+                (Some(actual), Some(expected)) => actual == expected,
+                _ => {
+                    record.snapshot_digest.is_some()
+                        && staged_snapshot_digest(&built, &record.fragments)?
+                            == record.snapshot_digest
+                }
+            };
+            if !same_snapshot {
+                return Ok(empty);
+            }
+            built
+        }
+    };
+    if built.manifest_location().path.as_ref() != record.snapshot_path {
+        return Ok(empty);
+    }
+    let actual_files = staged_index_file_identities(&store, &directory, segment).await?;
+    if record.files != actual_files {
+        if segment_has_inverted_details(segment)
+            && record.files.iter().all(|file| !is_staged_path(&file.path))
+            && (record.files.len() != actual_files.len()
+                || record
+                    .files
+                    .iter()
+                    .zip(&actual_files)
+                    .any(|(expected, actual)| expected.conflicts_with(actual)))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
+            )));
+        }
+        return Ok(empty);
+    }
+    if actual_files
+        .iter()
+        .any(|file| file.etag().is_none() && file.version().is_none())
+    {
+        return Ok(empty);
+    }
+    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
+        // The recorded snapshot really supplied these files. Rebase already
+        // dealt with changes after it and cannot enlarge that proven bitmap.
+        return Ok(record
+            .fragments
+            .into_iter()
+            .filter(|id| ambiguous.contains(*id))
+            .collect());
+    };
+    let built = Snapshot::new(built);
+    let current = Snapshot::new(dataset.clone());
+    let mut verified = RoaringBitmap::new();
+    for id in record.fragments {
+        if ambiguous.contains(id)
+            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
+        {
+            verified.insert(id);
+        }
+    }
+    Ok(verified)
+}
+
+pub(crate) async fn normalize_staged_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    for segment in segments {
+        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(())
+}
+
+/// Re-register a legacy listing as source coverage when the same physical
+/// segment was registered before the rewrite and its sources still translate.
+pub(super) async fn normalize_staged_publication(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<Option<Arc<CompactFragReuseIndex>>> {
+    let mut recovered = None;
+    for segment in segments {
+        let mut unverified = unverified_staged_coverage(dataset, segment).await?;
+        if unverified.is_empty() {
+            continue;
+        }
+        if let Some(reuse) = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?
+            && let Some((sources, destinations)) =
+                find_registered_v0_sources(dataset, segment, &reuse, &unverified).await?
+            && let Some(bitmap) = segment.fragment_bitmap.as_mut()
+        {
+            *bitmap -= &destinations;
+            *bitmap |= sources;
+            unverified -= destinations;
+            recovered = Some(reuse);
+        }
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(recovered)
+}
+
+async fn find_registered_v0_sources(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    reuse: &CompactFragReuseIndex,
+    unverified: &RoaringBitmap,
+) -> Result<Option<(RoaringBitmap, RoaringBitmap)>> {
+    let mut history = History::new(dataset).await?;
+    for version in &reuse.details.versions {
+        if version.dataset_version < segment.dataset_version {
+            continue;
+        }
+        let Some(prior) = history.at(version.dataset_version).await? else {
+            continue;
+        };
+        let stored = prior
+            .table
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await?;
+        let Some(original) = stored.iter().find(|original| {
+            original.base_id.is_none() && same_physical_segment(original, segment)
+        }) else {
+            continue;
+        };
+        let Some(physical) = &original.fragment_bitmap else {
+            continue;
+        };
+        let sources = physical - dataset.fragment_bitmap().as_ref();
+        let mut destinations = sources.clone();
+        reuse.remap_fragment_bitmap(&mut destinations)?;
+        destinations &= dataset.fragment_bitmap().as_ref();
+        if destinations.is_empty() || !destinations.is_subset(unverified) {
+            continue;
+        }
+        let fresh = fresh_fragments(dataset, reuse, std::slice::from_ref(original)).await?;
+        if destinations.is_subset(&fresh) {
+            return Ok(Some((sources, destinations)));
+        }
+    }
+    Ok(None)
+}
+
+/// Optimize opens registered sources in the planned snapshot. Its listing
+/// supplies their bounds, including FRI remapping and coverage whose build
+/// snapshot has been cleaned up. Other inputs need independent evidence.
+pub(super) async fn normalize_optimize_source_coverage(
+    dataset: &Dataset,
+    segments: &mut [IndexMetadata],
+) -> Result<()> {
+    let listing = load_all_indices(dataset).await?;
+    for segment in segments
+        .iter_mut()
+        .filter(|segment| !listing.contains(segment))
+    {
+        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
+        withdraw_unverified_coverage(segment, &unverified);
+    }
+    Ok(())
+}
+
+fn withdraw_unverified_coverage(segment: &mut IndexMetadata, unverified: &RoaringBitmap) {
+    if !unverified.is_empty()
+        && let Some(coverage) = &mut segment.fragment_bitmap
+    {
+        tracing::warn!(
+            index = segment.name,
+            segment = %segment.uuid,
+            fragments = ?unverified,
+            "Staged index coverage could not be verified; these fragments will be scanned",
+        );
+        *coverage -= unverified;
+    }
 }
 
 /// The fragments of a segment's build snapshot that the recorded rewrites
@@ -704,7 +1513,8 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                         Some(recorded) => match history.at(recorded).await? {
                             None => true,
                             Some(against) => {
-                                indexed_data_differs(&against, before_commit, old, &indexed).await?
+                                indexed_data_differs(&against, before_commit, old, &indexed, None)
+                                    .await?
                             }
                         },
                     };
@@ -740,7 +1550,7 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                 Some(recorded) => match history.at(recorded).await? {
                     None => true,
                     Some(against) => {
-                        indexed_data_differs(&against, &current, fragment, &indexed).await?
+                        indexed_data_differs(&against, &current, fragment, &indexed, None).await?
                     }
                 },
             };

@@ -90,7 +90,7 @@ impl<S: Send + Sync + 'static> SharedFtsScorer<S> {
         Ok(self.wait_with_prepared().await?.0)
     }
 
-    pub(super) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
+    pub(crate) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
         let mut receiver = self.sender.subscribe();
         loop {
             let result = receiver.borrow_and_update().clone();
@@ -256,6 +256,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<MatchQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query()
                 || producer.document_granularity() != consumer.document_granularity()
             {
@@ -271,6 +272,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<PhraseQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query().terms != consumer.query().terms
                 || producer.query().column != consumer.query().column
                 || producer.query().operator != Operator::And
@@ -290,6 +292,7 @@ impl SharedFtsCorpus {
             consumer.downcast_ref::<CombinedFieldsQueryExec>(),
         ) {
             require_same_snapshot(producer.dataset(), consumer.dataset())?;
+            require_compatible_index_names(producer.index_name(), consumer.index_name())?;
             if producer.query() != consumer.query() {
                 return Err(DataFusionError::Plan(
                     "FTS corpus branches must use the same combined_fields query".to_string(),
@@ -303,6 +306,21 @@ impl SharedFtsCorpus {
             consumer.name(),
         )))
     }
+}
+
+fn require_compatible_index_names(
+    producer: Option<&str>,
+    consumer: Option<&str>,
+) -> DataFusionResult<()> {
+    if let (Some(producer), Some(consumer)) = (producer, consumer)
+        && producer != consumer
+    {
+        return Err(DataFusionError::Plan(format!(
+            "FTS corpus branches must select the same logical index; producer index_name \
+             '{producer}' differs from consumer index_name '{consumer}'"
+        )));
+    }
+    Ok(())
 }
 
 fn require_same_snapshot(producer: &Dataset, consumer: &Dataset) -> DataFusionResult<()> {
@@ -453,7 +471,8 @@ impl SharedFtsScorerExec {
     /// once and reuse it (or a shallow clone) for both leaves. Candidate filters
     /// and limits may differ; their separation from the statistics corpus is
     /// preserved.
-    /// Native segment/fragment scopes and scorer overrides remain authoritative.
+    /// Explicit index names must agree when both branches supply one. Native
+    /// segment/fragment scopes and scorer overrides remain authoritative.
     ///
     /// The two branches must be separate and cannot cross another corpus owner.
     /// Other shared-scorer leaves require their own nested owner. This creates

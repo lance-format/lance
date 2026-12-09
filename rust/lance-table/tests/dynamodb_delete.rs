@@ -6,7 +6,8 @@
 //! The store's paging and batching are only observable in the sequence of
 //! requests it issues, so this serves canned JSON responses to the real SDK and
 //! asserts on what it asked for. It covers multi-page deletes, the 25-request
-//! batch limit, unprocessed-row retries, and empty partitions.
+//! batch limit, unprocessed-row retries, and empty partitions. It also checks
+//! that manifest lookups return the stored path unchanged.
 
 #![cfg(feature = "dynamodb")]
 
@@ -393,4 +394,63 @@ async fn delete_empty_partition_skips_batch(#[case] table: &str, #[case] query_r
         .map(|(target, _)| target.as_str())
         .collect::<Vec<_>>();
     assert_eq!(targets, vec!["DescribeTable", "Query"]);
+}
+
+/// A manifest path whose dataset directory holds characters such as `~` or `[`.
+/// They are valid in an object store path and are stored verbatim by
+/// `put_if_not_exists`, so a lookup must hand back the same path rather than a
+/// percent-encoded copy that names a different object.
+const SPECIAL_PATH: &str = "data~1/t[0].lance/_versions/18446744073709551614.manifest";
+
+#[tokio::test]
+async fn get_manifest_location_keeps_the_stored_path() {
+    let table = "lance_get_special_path";
+    let base_uri = "s3://bucket/data~1/t[0].lance";
+    let (endpoint, _recorded) = scripted_endpoint(vec![
+        describe_table(table),
+        json!({"Item": {
+            "base_uri": {"S": base_uri},
+            "version": {"N": "1"},
+            "path": {"S": SPECIAL_PATH},
+        }}),
+    ]);
+
+    let store = DynamoDBExternalManifestStore::new_external_store(
+        client(&endpoint),
+        table,
+        "test-committer",
+    )
+    .await
+    .unwrap();
+    let location = store.get_manifest_location(base_uri, 1).await.unwrap();
+    assert_eq!(location.path.as_ref(), SPECIAL_PATH);
+}
+
+#[tokio::test]
+async fn get_latest_manifest_location_keeps_the_stored_path() {
+    let table = "lance_latest_special_path";
+    let base_uri = "s3://bucket/data~1/t[0].lance";
+    let (endpoint, _recorded) = scripted_endpoint(vec![
+        describe_table(table),
+        json!({"Items": [{
+            "base_uri": {"S": base_uri},
+            "version": {"N": "1"},
+            "path": {"S": SPECIAL_PATH},
+        }]}),
+    ]);
+
+    let store = DynamoDBExternalManifestStore::new_external_store(
+        client(&endpoint),
+        table,
+        "test-committer",
+    )
+    .await
+    .unwrap();
+    let location = store
+        .get_latest_manifest_location(base_uri)
+        .await
+        .unwrap()
+        .expect("the row names a manifest");
+    assert_eq!(location.version, 1);
+    assert_eq!(location.path.as_ref(), SPECIAL_PATH);
 }

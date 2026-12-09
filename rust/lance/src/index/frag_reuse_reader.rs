@@ -699,7 +699,6 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
         let end = file
             .offset
             .checked_add(file.size)
-            .and_then(|n| usize::try_from(n).ok())
             .ok_or_else(|| corrupt("external FRI range overflow"))?;
         let path = dataset
             .indice_files_dir(index)?
@@ -710,7 +709,7 @@ async fn load_ledger(dataset: &Dataset, index: &IndexMetadata) -> Result<FragReu
             .await?
             .open(&path)
             .await?
-            .get_range(file.offset as usize..end)
+            .get_range_u64(file.offset..end)
             .await
             .map_err(Error::from)
     })
@@ -1038,6 +1037,14 @@ pub mod tests {
     // Maintenance and clone reopen the manifest instead of using the query cache.
     // Persist the assembled fixture without requiring the future rewrite writer.
     pub async fn persist_fixture(dataset: &mut Dataset, indices: Vec<IndexMetadata>) {
+        persist_fixture_with_transaction(dataset, indices, None).await;
+    }
+
+    pub async fn persist_fixture_with_transaction(
+        dataset: &mut Dataset,
+        indices: Vec<IndexMetadata>,
+        transaction: Option<lance_table::format::Transaction>,
+    ) {
         let mut manifest = dataset.manifest.as_ref().clone();
         manifest.version += 1;
         manifest.update_max_fragment_id();
@@ -1051,7 +1058,7 @@ pub mod tests {
             Some(indices),
             &lance_table::format::ManifestBuildConfig::default(),
             dataset.table_state.manifest_location.naming_scheme,
-            None,
+            transaction,
             false,
         )
         .await
@@ -3055,7 +3062,7 @@ pub mod tests {
                 .open(&details_path)
                 .await
                 .unwrap()
-                .get_range(0..content.len())
+                .get_range_u64(0..content.len() as u64)
                 .await
                 .unwrap();
             assert_eq!(bytes.as_ref(), content);

@@ -2,6 +2,9 @@
 
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
+For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
+or the [Apache Spark integration guide](../integrations/spark/index.md).
+
 ## Writing Lance Dataset
 
 Create a new Lance dataset from an Arrow table or record batch reader:
@@ -868,13 +871,12 @@ addresses, deletions, data overlays and index coverage stay as they are.
 Repacking is off by default. Set `max_data_files_per_fragment`, as a
 `compact_files` argument or as the table config key
 `lance.compaction.max_data_files_per_fragment`, to repack a fragment that holds
-its columns in more files than this. The file count is the only thing that
-triggers a repack.
+its columns in more files than this.
 
 `scope` limits a run to one kind of work: `"rewrite_fragments"`,
 `"repack_columns"`, or `"all"` (the default). `scope="repack_columns"` is
-refused without `max_data_files_per_fragment` or with the `force_binary_copy`
-compaction mode, since such a run could plan nothing. Repack tasks come after
+available when `max_data_files_per_fragment` is set or `reclaim_dead_columns=True`
+and the compaction mode allows re-encoding. Repack tasks come after
 the rewrite tasks, so `max_source_fragments`, `max_source_rows` and
 `max_source_bytes` reach them only once the rewrites fit; use
 `scope="repack_columns"` to budget repacks on their own.
@@ -890,10 +892,29 @@ dataset.optimize.compact_files(max_data_files_per_fragment=1, scope="repack_colu
 dataset.stats.column_layout_stats()
 ```
 
-A repack only merges files it can empty. Files holding a blob column, a column
+A file-count repack only merges files it can empty. Files holding a blob column, a column
 only partly present in the fragment, or spilled row lineage stay as they are,
 so a fragment can stay above the limit. Fragments with legacy (V1) data files
 are not repacked.
+
+To reclaim space after dropping or recomputing a column, set
+`reclaim_dead_columns=True`. This repacks up to one eligible primary-storage V2
+file per fragment that contains both dead slots and live columns. All those
+live columns must fit entirely in that source file. Other live files, such as
+one holding a recomputed embedding, keep their paths and column mappings.
+Whole-fragment rewrites take precedence. With both triggers enabled, reclamation
+takes precedence for each fragment eligible for repacking.
+
+```python
+dataset.optimize.compact_files(reclaim_dead_columns=True, scope="repack_columns")
+
+# Keep just the latest version when older versions are no longer needed.
+dataset.cleanup_old_versions(retain_versions=1)
+```
+
+Repacked files remain readable from retained versions until cleanup removes
+their last references. The dead-slot ratio counts slots, so compare actual file
+sizes to measure space reclamation.
 
 ### Cleanup old versions
 

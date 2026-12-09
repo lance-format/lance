@@ -3,8 +3,15 @@
 
 //! Feature flags
 
+use std::collections::{BTreeMap, HashMap};
+
+use crate::format::index_seed::ROWS_PER_ZONE_DEFAULT;
 use crate::format::{IndexMetadata, Manifest};
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{
+    Error, Result,
+    datatypes::{Schema, first_decimal32_or_decimal64_field},
+};
+use lance_file::version::ConcreteFileVersion;
 
 /// Fragments may contain deletion files, which record the tombstones of
 /// soft-deleted rows.
@@ -170,14 +177,34 @@ pub const FLAG_DELETION_FILE_PATHS: u64 = 1 << 21;
 /// `supported_flags_when`, so it refuses to write a table that sets it.
 pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
 /// The schema contains, or a snapshot this one derives from contained, a
-/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Both
-/// feature words must carry it.
+/// `decimal:32` or `decimal:64` field, or a `fixed_size_list` of them. Released
+/// builds cannot parse these logical types, and this bit makes them refuse the
+/// table instead of failing on the schema or appending rows that leave the
+/// fields null. Paired and sticky.
+pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
+/// Some index segment retained by the manifest declares a nonzero
+/// `IndexMetadata.index_feature_flags`, the segment-level word naming the
+/// capabilities a client needs to use that segment.
+///
+/// A client that predates the field ignores it, so it would answer queries from
+/// a segment whose requirements it cannot honor. Both feature words carry this
+/// bit while any retained segment declares flags, and both are cleared when
+/// none do. A client that knows this bit refuses only the individual segments
+/// whose declared flags it does not recognize, falling back to a scan of the
+/// fragments they cover.
 ///
 /// Reserved ahead of its implementation. This build masks the bit out in
 /// `supported_flags_when`, so it refuses to read or write a table that sets it.
-pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
+pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
+/// The table records `IndexMetadata.minor_version`; set only on request, never
+/// cleared. Writer-only: writers that do not record minor versions would drop
+/// or misstate them.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to write a table that sets it.
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 24;
+pub const FLAG_UNKNOWN: u64 = 1 << 26;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -208,11 +235,19 @@ const _: () = assert!(FLAG_BTREE_KEY_LAYOUT < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.5 refuses bit 23 and up.
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 >= 1 << 23);
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
+// The fence only works if every released build already refuses this bit, which
+// the previous `FLAG_UNKNOWN` boundary guarantees.
+const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
     | FLAG_MANAGED_BLOBS
-    | FLAG_ZONE_WRITE_SEEDS;
+    | FLAG_ZONE_WRITE_SEEDS
+    | FLAG_DECIMAL32_AND_DECIMAL64;
 pub(crate) const STICKY_READER_FLAGS: u64 = STICKY_PAIRED_FLAGS;
 pub(crate) const STICKY_WRITER_FLAGS: u64 =
     STICKY_PAIRED_FLAGS | FLAG_NON_REUSABLE_FIELD_IDS | FLAG_DELETION_FILE_PATHS;
@@ -349,6 +384,146 @@ pub(crate) fn validate_written_auto_cleanup_interval(
     Ok(())
 }
 
+/// Prefix of the dataset config keys that control zone write seeds.
+pub const ZONE_WRITE_SEEDS_CONFIG_PREFIX: &str = "lance.zone_write_seeds.";
+/// Dataset config key that enables zone map seeds for columns without a
+/// seeded ZoneMap index (`"true"` / `"false"`).
+pub const ZONE_WRITE_SEEDS_ENABLED_KEY: &str = "lance.zone_write_seeds.enabled";
+/// Dataset config key for the rows per seed zone of those columns.
+pub const ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY: &str = "lance.zone_write_seeds.rows_per_zone";
+/// Dataset config key that makes those seeds record null positions, so they
+/// can serve a ZoneMap index that stores a null bitmap (`"true"` / `"false"`,
+/// absent means `"true"`).
+pub const ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY: &str = "lance.zone_write_seeds.store_null_bitmap";
+
+/// The settings in `config` whose keys start with `prefix`. A commit validates
+/// every setting under a prefix whenever it changes any of them; a commit that
+/// leaves them as they were (including rewriting an inherited value unchanged)
+/// is not blocked by a value that was already invalid.
+pub(crate) fn settings_with_prefix<'a>(
+    config: &'a HashMap<String, String>,
+    prefix: &str,
+) -> BTreeMap<&'a str, &'a str> {
+    config
+        .iter()
+        .filter(|(key, _)| key.starts_with(prefix))
+        .map(|(key, value)| (key.as_str(), value.as_str()))
+        .collect()
+}
+
+/// Validate a change to the zone write seed configuration.
+///
+/// `lance.zone_write_seeds.enabled` and
+/// `lance.zone_write_seeds.store_null_bitmap` must be `"true"` or `"false"`,
+/// and `lance.zone_write_seeds.rows_per_zone` an integer in `1..=u32::MAX`:
+/// per-zone null and NaN counts are 32-bit, as are the row offsets a zone
+/// spans within a fragment. [`ZONE_WRITE_SEEDS_VERSION_KEY`] is checked by
+/// [`validate_zone_write_seeds_version_config`]. Keys under the prefix that
+/// this build does not know are left alone, so settings added by later
+/// releases do not block changes here. Call before publishing a change to
+/// these keys.
+pub fn validate_zone_write_seeds_config(manifest: &Manifest) -> Result<()> {
+    for (key, value) in manifest.config.iter() {
+        if !key.starts_with(ZONE_WRITE_SEEDS_CONFIG_PREFIX) {
+            continue;
+        }
+        match key.as_str() {
+            ZONE_WRITE_SEEDS_ENABLED_KEY | ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY => {
+                if parse_zone_write_seeds_bool(value).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "{key} must be \"true\" or \"false\", got {value:?}"
+                    )));
+                }
+            }
+            ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY => {
+                if parse_zone_write_seeds_rows_per_zone(value).is_none() {
+                    return Err(Error::invalid_input(format!(
+                        "{key} must be an integer between 1 and {}, got {value:?}",
+                        u32::MAX
+                    )));
+                }
+            }
+            ZONE_WRITE_SEEDS_VERSION_KEY => validate_zone_write_seeds_version_config(manifest)?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// A zone write seed boolean value: exactly `"true"` or `"false"`.
+fn parse_zone_write_seeds_bool(value: &str) -> Option<bool> {
+    value.parse::<bool>().ok()
+}
+
+/// A zone write seed `rows_per_zone` value: an integer in `1..=u32::MAX`,
+/// since per-zone counts and in-fragment row offsets are 32-bit.
+fn parse_zone_write_seeds_rows_per_zone(value: &str) -> Option<u64> {
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|rows| (1..=u64::from(u32::MAX)).contains(rows))
+}
+
+/// The dataset-level zone write seed setting, parsed from the dataset config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZoneWriteSeedsConfig {
+    /// Rows per seed zone for columns without a seeded ZoneMap index.
+    pub rows_per_zone: u64,
+    /// Whether those seeds record null positions.
+    pub store_null_bitmap: bool,
+}
+
+impl ZoneWriteSeedsConfig {
+    /// The setting in `config`, or `None` when it is disabled.
+    ///
+    /// Values are validated when they are set
+    /// ([`validate_zone_write_seeds_config`]), so this read is lenient: an
+    /// unparsable `enabled` disables the setting, an invalid `rows_per_zone`
+    /// falls back to [`ROWS_PER_ZONE_DEFAULT`] and an unparsable
+    /// `store_null_bitmap` records null positions, each with a warning. That
+    /// only matters for a manifest written by a build that did not validate
+    /// them.
+    pub fn from_config(config: &HashMap<String, String>) -> Option<Self> {
+        let enabled = config.get(ZONE_WRITE_SEEDS_ENABLED_KEY)?;
+        match parse_zone_write_seeds_bool(enabled) {
+            Some(true) => {}
+            Some(false) => return None,
+            None => {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_ENABLED_KEY}={enabled:?}: expected \"true\" or \
+                     \"false\"; zone write seeds stay disabled"
+                );
+                return None;
+            }
+        }
+        let rows_per_zone = match config.get(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY) {
+            None => ROWS_PER_ZONE_DEFAULT,
+            Some(value) => parse_zone_write_seeds_rows_per_zone(value).unwrap_or_else(|| {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY}={value:?}: expected an \
+                     integer between 1 and {}; using {ROWS_PER_ZONE_DEFAULT}",
+                    u32::MAX
+                );
+                ROWS_PER_ZONE_DEFAULT
+            }),
+        };
+        let store_null_bitmap = match config.get(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY) {
+            None => true,
+            Some(value) => parse_zone_write_seeds_bool(value).unwrap_or_else(|| {
+                log::warn!(
+                    "ignoring {ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY}={value:?}: expected \
+                     \"true\" or \"false\"; zone write seeds record null positions"
+                );
+                true
+            }),
+        };
+        Some(Self {
+            rows_per_zone,
+            store_null_bitmap,
+        })
+    }
+}
+
 /// Validate a change to [`ZONE_WRITE_SEEDS_VERSION_KEY`].
 ///
 /// Accepts absent, `"0"`, or `"1"`. Call before publishing a commit that
@@ -480,6 +655,8 @@ pub fn apply_feature_flags(
     }
     manifest.writer_feature_flags |= deletion_file_paths_writer;
 
+    apply_decimal32_and_decimal64_feature_flag(manifest);
+
     // If any fragment has row ids, they must all have row ids.
     let has_row_ids = manifest
         .fragments
@@ -558,6 +735,25 @@ pub fn apply_feature_flags(
     manifest.writer_feature_flags |= sticky_paired_flags;
 
     Ok(())
+}
+
+/// Set both [`FLAG_DECIMAL32_AND_DECIMAL64`] bits when the schema holds a
+/// `decimal:32` or `decimal:64` field at any depth. The schema spec requires them
+/// on every such commit, so publishing calls this even when it skips the rest of
+/// the flag recomputation. It never clears them: the bits are sticky.
+///
+/// ```
+/// # use lance_table::format::Manifest;
+/// # use lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag;
+/// # fn prepare(manifest: &mut Manifest) {
+/// apply_decimal32_and_decimal64_feature_flag(manifest);
+/// # }
+/// ```
+pub fn apply_decimal32_and_decimal64_feature_flag(manifest: &mut Manifest) {
+    if first_decimal32_or_decimal64_field(&manifest.schema).is_some() {
+        manifest.reader_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags |= FLAG_DECIMAL32_AND_DECIMAL64;
+    }
 }
 
 /// Derive the writer fence from the final index list, including unsupported
@@ -727,7 +923,8 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
-    mark_supported(&mut supported, FLAG_DECIMAL32_AND_DECIMAL64, false);
+    mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, false);
     supported
 }
 
@@ -761,7 +958,7 @@ pub fn ensure_can_read_manifest(manifest: &Manifest) -> Result<()> {
             .into(),
         ));
     }
-    Ok(())
+    validate_decimal32_and_decimal64_manifest(manifest)
 }
 
 /// Refuse writes to manifests whose required writer features this build does
@@ -779,7 +976,59 @@ pub fn ensure_can_write_manifest(manifest: &Manifest) -> Result<()> {
             .into(),
         ));
     }
-    Ok(())
+    validate_decimal32_and_decimal64_manifest(manifest)
+}
+
+/// Reject a manifest whose schema holds a `decimal:32` or `decimal:64` field, at
+/// any depth, unless both feature words carry [`FLAG_DECIMAL32_AND_DECIMAL64`] and
+/// the data storage version is 2.3. The schema spec makes such a manifest invalid.
+///
+/// Reads the stored logical type strings, so the common case of a schema without
+/// these fields costs a few prefix comparisons per field.
+///
+/// ```
+/// # use lance_table::format::Manifest;
+/// # use lance_table::feature_flags::validate_decimal32_and_decimal64_manifest;
+/// # fn check(manifest: &Manifest) -> lance_core::Result<()> {
+/// validate_decimal32_and_decimal64_manifest(manifest)?;
+/// # Ok(())
+/// # }
+/// ```
+pub fn validate_decimal32_and_decimal64_manifest(manifest: &Manifest) -> Result<()> {
+    let Some(field) = first_decimal32_or_decimal64_field(&manifest.schema) else {
+        return Ok(());
+    };
+    let has_both_bits = manifest.reader_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0
+        && manifest.writer_feature_flags & FLAG_DECIMAL32_AND_DECIMAL64 != 0;
+    if !has_both_bits {
+        return Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "Manifest schema has field '{}' of logical type '{}' but does not set both \
+                 FLAG_DECIMAL32_AND_DECIMAL64 bits (reader flags {}, writer flags {})",
+                field.name,
+                field.logical_type.as_str(),
+                manifest.reader_feature_flags,
+                manifest.writer_feature_flags
+            ),
+        ));
+    }
+    let version = manifest.data_storage_format.lance_file_format();
+    match version {
+        ConcreteFileVersion::V2_3 => Ok(()),
+        ConcreteFileVersion::V1
+        | ConcreteFileVersion::V2_0
+        | ConcreteFileVersion::V2_1
+        | ConcreteFileVersion::V2_2 => Err(Error::corrupt_file_named(
+            "manifest",
+            format!(
+                "Manifest schema has field '{}' of logical type '{}', which requires data \
+                 storage version 2.3 or later, got {version}",
+                field.name,
+                field.logical_type.as_str()
+            ),
+        )),
+    }
 }
 
 pub fn has_deprecated_v2_feature_flag(writer_flags: u64) -> bool {
@@ -821,6 +1070,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
         (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
+        (FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag"),
     ] {
         let reader = manifest.reader_feature_flags & flag != 0;
         let writer = manifest.writer_feature_flags & flag != 0;
@@ -876,7 +1126,38 @@ fn validated_sticky_paired_flags(manifest: &Manifest) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::{BasePath, DeletionFile, DeletionFileType, Fragment};
+    use crate::format::{BasePath, DataStorageFormat, DeletionFile, DeletionFileType, Fragment};
+    use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[rstest::rstest]
+    #[case::true_("true", Some(true))]
+    #[case::false_("false", Some(false))]
+    #[case::uppercase("TRUE", None)]
+    #[case::capitalized("False", None)]
+    #[case::number("1", None)]
+    #[case::padded(" true", None)]
+    #[case::empty("", None)]
+    fn test_parse_zone_write_seeds_bool(#[case] value: &str, #[case] expected: Option<bool>) {
+        assert_eq!(parse_zone_write_seeds_bool(value), expected);
+    }
+
+    #[rstest::rstest]
+    #[case::one("1", Some(1))]
+    #[case::typical("8192", Some(8192))]
+    #[case::max("4294967295", Some(u64::from(u32::MAX)))]
+    #[case::zero("0", None)]
+    #[case::above_max("4294967296", None)]
+    #[case::negative("-1", None)]
+    #[case::not_a_number("abc", None)]
+    #[case::empty("", None)]
+    fn test_parse_zone_write_seeds_rows_per_zone(
+        #[case] value: &str,
+        #[case] expected: Option<u64>,
+    ) {
+        assert_eq!(parse_zone_write_seeds_rows_per_zone(value), expected);
+    }
 
     #[rstest::rstest]
     #[case::missing(None, "requires a cleanup policy")]
@@ -1030,29 +1311,41 @@ mod tests {
     }
 
     #[test]
-    fn test_decimal32_and_decimal64_flag_is_reserved() {
-        assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert!(!can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
-        assert!(!can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+    fn test_index_feature_flags_flag_is_reserved_and_paired() {
+        assert_eq!(FLAG_INDEX_FEATURE_FLAGS, 1 << 24);
+        assert!(!can_read_dataset(FLAG_INDEX_FEATURE_FLAGS));
+        assert!(!can_write_dataset(FLAG_INDEX_FEATURE_FLAGS));
         let mut manifest = empty_manifest();
-        manifest.reader_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
-        manifest.writer_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        manifest.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
         let error = ensure_can_read_manifest(&manifest).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
         let error = ensure_can_write_manifest(&manifest).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }), "{error}");
 
-        for (reader, writer) in [
-            (FLAG_DECIMAL32_AND_DECIMAL64, 0),
-            (0, FLAG_DECIMAL32_AND_DECIMAL64),
-        ] {
+        for (reader, writer) in [(FLAG_INDEX_FEATURE_FLAGS, 0), (0, FLAG_INDEX_FEATURE_FLAGS)] {
             let mut manifest = empty_manifest();
             manifest.reader_feature_flags = reader;
             manifest.writer_feature_flags = writer;
             let error = validate_paired_feature_flags(&manifest).unwrap_err();
             assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
-            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+            assert!(
+                error.to_string().contains("index segment feature flag"),
+                "{error}"
+            );
         }
+
+        // Not sticky: the bit follows the retained segments, and a derived
+        // manifest need not retain the ones that required it.
+        let mut source = empty_manifest();
+        source.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        source.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
+        assert_eq!(
+            destination.reader_feature_flags | destination.writer_feature_flags,
+            0
+        );
     }
 
     #[test]
@@ -1076,7 +1369,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1160,6 +1453,278 @@ mod tests {
         inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
         assert_eq!(destination.reader_feature_flags, FLAG_ZONE_WRITE_SEEDS);
         assert_eq!(destination.writer_feature_flags, FLAG_ZONE_WRITE_SEEDS);
+    }
+
+    #[rstest::rstest]
+    #[case::absent(&[])]
+    #[case::enabled(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true")])]
+    #[case::disabled(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "false")])]
+    #[case::size(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "8")])]
+    #[case::size_without_enabled(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "1")])]
+    #[case::largest_size(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "4294967295")])]
+    #[case::null_bitmap(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "true")])]
+    #[case::no_null_bitmap(&[(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "false")])]
+    #[case::unrelated_key(&[("lance.zone_write_seedsx", "1"), ("other.key", "x")])]
+    #[case::version_0(&[(ZONE_WRITE_SEEDS_VERSION_KEY, "0")])]
+    #[case::unknown_key(&[("lance.zone_write_seeds.rows_per_zonee", "8")])]
+    #[case::unknown_key_with_enabled_change(&[
+        ("lance.zone_write_seeds.future_setting", "anything"),
+        (ZONE_WRITE_SEEDS_ENABLED_KEY, "false"),
+    ])]
+    #[case::all_keys_with_version(&[
+        (ZONE_WRITE_SEEDS_ENABLED_KEY, "true"),
+        (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16"),
+        (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "false"),
+        (ZONE_WRITE_SEEDS_VERSION_KEY, "1"),
+    ])]
+    fn test_zone_write_seeds_config_accepts_valid_values(#[case] entries: &[(&str, &str)]) {
+        let mut manifest = empty_manifest();
+        for (key, value) in entries {
+            manifest.config.insert(key.to_string(), value.to_string());
+        }
+        validate_zone_write_seeds_config(&manifest).unwrap();
+    }
+
+    #[rstest::rstest]
+    #[case::enabled_yes(ZONE_WRITE_SEEDS_ENABLED_KEY, "yes")]
+    #[case::enabled_uppercase(ZONE_WRITE_SEEDS_ENABLED_KEY, "TRUE")]
+    #[case::enabled_empty(ZONE_WRITE_SEEDS_ENABLED_KEY, "")]
+    #[case::null_bitmap_yes(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "yes")]
+    #[case::null_bitmap_empty(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "")]
+    #[case::zero_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "0")]
+    #[case::negative_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "-4")]
+    #[case::garbage_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "many")]
+    #[case::too_large_size(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "4294967296")]
+    #[case::version_2(ZONE_WRITE_SEEDS_VERSION_KEY, "2")]
+    #[case::version_bool(ZONE_WRITE_SEEDS_VERSION_KEY, "true")]
+    fn test_zone_write_seeds_config_rejects_invalid_values(#[case] key: &str, #[case] value: &str) {
+        let mut manifest = empty_manifest();
+        manifest.config.insert(key.to_string(), value.to_string());
+        let error = validate_zone_write_seeds_config(&manifest).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        let message = error.to_string();
+        assert!(message.contains(key), "{message}");
+        assert!(message.contains(&format!("{value:?}")), "{message}");
+    }
+
+    #[test]
+    fn test_zone_write_seeds_config_rejects_invalid_value_beside_unknown_key() {
+        let mut manifest = empty_manifest();
+        manifest.config.insert(
+            "lance.zone_write_seeds.future_setting".to_string(),
+            "anything".to_string(),
+        );
+        manifest
+            .config
+            .insert(ZONE_WRITE_SEEDS_ENABLED_KEY.to_string(), "yes".to_string());
+        let error = validate_zone_write_seeds_config(&manifest).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains(ZONE_WRITE_SEEDS_ENABLED_KEY),
+            "{error}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::absent(&[], None)]
+    #[case::disabled(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "false")], None)]
+    #[case::size_without_enabled(&[(ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")], None)]
+    #[case::unparsable_enabled(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "yes"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")],
+        None
+    )]
+    #[case::default_size(&[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true")], Some((ROWS_PER_ZONE_DEFAULT, true)))]
+    #[case::explicit_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "16")],
+        Some((16, true))
+    )]
+    #[case::zero_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "0")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::negative_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "-4")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::unparsable_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "many")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::too_large_size(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY, "4294967296")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "true")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::no_null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "false")],
+        Some((ROWS_PER_ZONE_DEFAULT, false))
+    )]
+    #[case::unparsable_null_bitmap(
+        &[(ZONE_WRITE_SEEDS_ENABLED_KEY, "true"), (ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "yes")],
+        Some((ROWS_PER_ZONE_DEFAULT, true))
+    )]
+    #[case::null_bitmap_without_enabled(&[(ZONE_WRITE_SEEDS_STORE_NULL_BITMAP_KEY, "true")], None)]
+    fn test_zone_write_seeds_config_from_config(
+        #[case] entries: &[(&str, &str)],
+        #[case] expected: Option<(u64, bool)>,
+    ) {
+        let config: HashMap<String, String> = entries
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect();
+        assert_eq!(
+            ZoneWriteSeedsConfig::from_config(&config),
+            expected.map(|(rows_per_zone, store_null_bitmap)| ZoneWriteSeedsConfig {
+                rows_per_zone,
+                store_null_bitmap,
+            })
+        );
+    }
+
+    #[test]
+    fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
+        assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
+        assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+        assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
+
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        manifest.writer_feature_flags = FLAG_DECIMAL32_AND_DECIMAL64;
+        apply_feature_flags(&mut manifest, false, false).unwrap();
+        assert_eq!(manifest.reader_feature_flags, FLAG_DECIMAL32_AND_DECIMAL64);
+        assert_eq!(manifest.writer_feature_flags, FLAG_DECIMAL32_AND_DECIMAL64);
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &manifest).unwrap();
+        assert_eq!(
+            destination.reader_feature_flags,
+            FLAG_DECIMAL32_AND_DECIMAL64
+        );
+        assert_eq!(
+            destination.writer_feature_flags,
+            FLAG_DECIMAL32_AND_DECIMAL64
+        );
+
+        for (reader, writer) in [(true, false), (false, true)] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = if reader {
+                FLAG_DECIMAL32_AND_DECIMAL64
+            } else {
+                0
+            };
+            manifest.writer_feature_flags = if writer {
+                FLAG_DECIMAL32_AND_DECIMAL64
+            } else {
+                0
+            };
+            let error = validate_paired_feature_flags(&manifest).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }));
+            assert!(error.to_string().contains("Decimal32/Decimal64"), "{error}");
+        }
+    }
+
+    fn decimal_manifest(
+        data_type: arrow_schema::DataType,
+        version: lance_file::version::ConcreteFileVersion,
+        flags: u64,
+    ) -> Manifest {
+        let arrow_schema = ArrowSchema::new(vec![
+            ArrowField::new("i", arrow_schema::DataType::Int32, false),
+            ArrowField::new("d", data_type, true),
+        ]);
+        let mut manifest = Manifest::new(
+            Schema::try_from(&arrow_schema).unwrap(),
+            Arc::new(vec![]),
+            DataStorageFormat::new(version),
+            HashMap::new(),
+        );
+        manifest.reader_feature_flags = flags;
+        manifest.writer_feature_flags = flags;
+        manifest
+    }
+
+    /// The schema spec makes readers reject a manifest whose schema holds a
+    /// `decimal:32` or `decimal:64` field, at any depth, without both bits or
+    /// below data storage version 2.3.
+    #[rstest::rstest]
+    #[case::decimal32_with_bits(
+        arrow_schema::DataType::Decimal32(9, 2),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        FLAG_DECIMAL32_AND_DECIMAL64,
+        None
+    )]
+    #[case::decimal32_without_bits(
+        arrow_schema::DataType::Decimal32(9, 2),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::decimal64_below_v2_3(
+        arrow_schema::DataType::Decimal64(18, 2),
+        lance_file::version::ConcreteFileVersion::V2_2,
+        FLAG_DECIMAL32_AND_DECIMAL64,
+        Some("requires data storage version 2.3 or later")
+    )]
+    #[case::nested_fixed_size_list_without_bits(
+        arrow_schema::DataType::FixedSizeList(
+            std::sync::Arc::new(arrow_schema::Field::new(
+                "item",
+                arrow_schema::DataType::FixedSizeList(
+                    std::sync::Arc::new(arrow_schema::Field::new(
+                        "item",
+                        arrow_schema::DataType::Decimal64(18, 2),
+                        true
+                    )),
+                    2
+                ),
+                true
+            )),
+            3
+        ),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::struct_child_without_bits(
+        arrow_schema::DataType::Struct(arrow_schema::Fields::from(vec![
+            arrow_schema::Field::new("price", arrow_schema::DataType::Decimal32(9, 2), true)
+        ])),
+        lance_file::version::ConcreteFileVersion::V2_3,
+        0,
+        Some("does not set both FLAG_DECIMAL32_AND_DECIMAL64 bits")
+    )]
+    #[case::decimal128_on_v2_2(
+        arrow_schema::DataType::Decimal128(10, 2),
+        lance_file::version::ConcreteFileVersion::V2_2,
+        0,
+        None
+    )]
+    fn test_decimal32_and_decimal64_manifest_requires_bits_and_v2_3(
+        #[case] data_type: arrow_schema::DataType,
+        #[case] version: lance_file::version::ConcreteFileVersion,
+        #[case] flags: u64,
+        #[case] expected: Option<&str>,
+    ) {
+        let manifest = decimal_manifest(data_type, version, flags);
+        for (name, result) in [
+            ("read", ensure_can_read_manifest(&manifest)),
+            ("write", ensure_can_write_manifest(&manifest)),
+        ] {
+            match expected {
+                None => result.unwrap(),
+                Some(expected) => {
+                    let error = result.unwrap_err();
+                    assert!(
+                        matches!(error, Error::CorruptFile { .. }),
+                        "{name}: {error}"
+                    );
+                    assert!(error.to_string().contains(expected), "{name}: {error}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -1847,6 +2412,16 @@ mod tests {
         assert_ne!(destination.reader_feature_flags & !(128 - 1), 0);
     }
 
+    #[test]
+    fn test_index_minor_versions_flag_fences_writes_without_blocking_reads() {
+        assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
+        let mut manifest = empty_manifest();
+        manifest.writer_feature_flags = FLAG_INDEX_MINOR_VERSIONS;
+        ensure_can_read_manifest(&manifest).unwrap();
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+    }
+
     fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -1883,7 +2458,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

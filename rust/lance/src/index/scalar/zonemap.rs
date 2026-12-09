@@ -5,26 +5,189 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use arrow_array::{BooleanArray, cast::AsArray, types::UInt64Type};
 use arrow_schema::DataType;
+use arrow_select::filter::filter_record_batch;
 use futures::future::BoxFuture;
 use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use itertools::Itertools;
+use lance_core::cache::LanceCache;
+use lance_index::frag_reuse::CompactFragReuseIndex;
+use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::zonemap::{
-    HarvestedZoneSeed, NULL_BITMAP_POLICY_META_KEY, ReusedZones, ScannedZones, SeedOutcome,
-    ZONEMAP_INDEX_FILENAME, ZoneMapIndex, ZoneMapIndexBuilderParams, ZoneMapSegmentBase,
-    train_zonemap_scan, write_zonemap_segment,
+    HarvestedZoneSeed, ReusedZones, ScannedZones, SeedOutcome, ZoneMapIndex, ZoneMapIndexBuilder,
+    ZoneMapIndexBuilderParams, ZoneMapIndexVersion, ZoneMapSegmentBase, build_zonemap_segment,
+    collect_zonemap_sources, merge_zonemap_indices_with_filters, train_zonemap_scan,
 };
-use lance_index::scalar::{CreatedIndex, IndexStore, ScalarIndex, TrainingCriteria};
+use lance_index::scalar::{
+    CreatedIndex, IndexStore, SargableQuery, ScalarIndex, TrainingCriteria, TrainingOrdering,
+};
+use lance_io::object_store::ObjectStore;
 use lance_select::RowAddrTreeMap;
 use lance_table::format::{Fragment, IndexMetadata};
+use object_store::path::Path;
+use roaring::RoaringBitmap;
 
-use super::segment_merge::{SegmentMerge, downcast_sources, open_dyn_sources};
+use super::segment_merge::{SegmentMerge, downcast_sources, effective_coverage, open_dyn_sources};
 use crate::index::append::SeedHarvester;
-use crate::index::scalar::{TrainingRows, TrainingScanOptions, scan_training_data};
+use crate::index::scalar::{
+    SCALAR_INDEX_PLUGIN_REGISTRY, TrainingRows, TrainingScanOptions, scan_training_data,
+};
 use crate::{Dataset, Error, Result, dataset::index::LanceIndexStoreExt};
+
+/// Recheck only the live fragments whose older staged metadata cannot prove
+/// freshness. Reuse the writer's statistics and null tracking, and compare to
+/// the raw file so that no FRI projection can be mistaken for physical coverage.
+pub(in crate::index) async fn verify_staged_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    fragments: &RoaringBitmap,
+) -> Result<RoaringBitmap> {
+    let Some(details) = segment.index_details.as_ref() else {
+        return Ok(RoaringBitmap::new());
+    };
+    let Some(field) = segment
+        .keyed_field()
+        .and_then(|id| dataset.schema().field_by_id(id))
+    else {
+        return Ok(RoaringBitmap::new());
+    };
+    let index_version = ZoneMapIndexVersion::from_metadata(segment.index_version as u32)?;
+    let store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, segment).await?);
+    let (rows_per_zone, stores_null_bitmap) =
+        ZoneMapIndex::load_merge_parameters(store.as_ref()).await?;
+    let actual = ZoneMapIndex::load_zone_statistics(store.as_ref(), index_version).await?;
+    let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_details(details)?;
+    let cache = LanceCache::no_cache();
+    let actual_nulls = if stores_null_bitmap {
+        let index = plugin
+            .load_index(store, details, segment.index_version as u32, None, &cache)
+            .await?;
+        Some(
+            index
+                .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+                .await?,
+        )
+    } else {
+        None
+    };
+    let column = dataset.schema().field_path(field.id)?;
+    let criteria = TrainingCriteria::new(TrainingOrdering::Addresses).with_row_addr();
+    let mut verified = RoaringBitmap::new();
+    for id in fragments {
+        let Some(fragment) = dataset.get_fragment(id as usize) else {
+            continue;
+        };
+        let selected =
+            BooleanArray::from_unary(actual["fragment_id"].as_primitive::<UInt64Type>(), |frag| {
+                frag == u64::from(id)
+            });
+        let actual = filter_record_batch(&actual, &selected)?;
+        let physical_rows = fragment.physical_rows().await? as u64;
+        let scan = scan_training_data(
+            dataset,
+            &column,
+            &criteria,
+            Some(TrainingRows::Fragments(vec![fragment.metadata().clone()])),
+            TrainingScanOptions {
+                expected_rows: Some(physical_rows),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let expected = Arc::new(LanceIndexStore::new(
+            Arc::new(ObjectStore::memory()),
+            Path::from("zonemap"),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        let created = build_zonemap_segment(
+            ZoneMapSegmentBase::New(
+                ZoneMapIndexBuilderParams::new(rows_per_zone).with_null_bitmap(stores_null_bitmap),
+            ),
+            &field.data_type(),
+            ReusedZones::new(stores_null_bitmap),
+            Some(scan),
+            &HashMap::from([(u64::from(id), physical_rows)]),
+            &[u64::from(id)],
+            expected.as_ref(),
+        )
+        .await?;
+        let rebuilt_version = ZoneMapIndexVersion::from_metadata(created.index_version)?;
+        let rebuilt =
+            ZoneMapIndex::load_zone_statistics(expected.as_ref(), rebuilt_version).await?;
+        if actual.columns() != rebuilt.columns() {
+            continue;
+        }
+        if let Some(actual_nulls) = &actual_nulls {
+            let rebuilt = plugin
+                .load_index(
+                    expected,
+                    &created.index_details,
+                    created.index_version,
+                    None,
+                    &cache,
+                )
+                .await?;
+            let rebuilt_nulls = rebuilt
+                .search(&SargableQuery::IsNull(), &NoOpMetricsCollector)
+                .await?;
+            let deleted = fragment.get_deletion_vector().await?;
+            let mut stored = actual_nulls.row_addrs().selected_rows().clone();
+            stored.retain_fragments([id]);
+            let Some(addresses) = stored.row_addrs() else {
+                continue;
+            };
+            let visible = RowAddrTreeMap::from_iter(
+                addresses
+                    .filter(|addr| {
+                        !deleted
+                            .as_ref()
+                            .is_some_and(|deleted| deleted.contains(addr.row_offset()))
+                    })
+                    .map(u64::from),
+            );
+            if &visible != rebuilt_nulls.row_addrs().selected_rows() {
+                continue;
+            }
+        }
+        verified.insert(id);
+    }
+    Ok(verified)
+}
+
+/// Whether the sources need rebuilding to match the current format and reference settings.
+pub(in crate::index) async fn requires_rebuild_from_metadata(
+    dataset: &Dataset,
+    reference: &IndexMetadata,
+    segments: &[&IndexMetadata],
+) -> Result<bool> {
+    if segments
+        .iter()
+        .any(|segment| segment.index_version != ZoneMapIndexVersion::CURRENT as i32)
+    {
+        return Ok(true);
+    }
+    // A legacy reference outside the sources only supplies append settings.
+    if reference.index_version != ZoneMapIndexVersion::CURRENT as i32
+        || segments
+            .iter()
+            .all(|segment| segment.uuid == reference.uuid)
+    {
+        return Ok(false);
+    }
+    let expected = stored_merge_parameters(dataset, reference).await?;
+    for &segment in segments {
+        if segment.uuid != reference.uuid
+            && stored_merge_parameters(dataset, segment).await? != expected
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
 
 /// Merge one caller-defined group of source ZoneMap segments into a single segment.
 pub(in crate::index) async fn merge_segments(
@@ -33,18 +196,18 @@ pub(in crate::index) async fn merge_segments(
     staged: Option<&crate::index::frag_reuse::StagedRemappingPlans>,
 ) -> Result<IndexMetadata> {
     let merge = SegmentMerge::new(dataset, "ZoneMap", &segments)?;
-    let (fragment_bitmap, _) = merge.coverage_union(dataset)?;
+    let source_coverages = effective_coverage(dataset, merge.segments())?;
+    let mut fragment_bitmap = RoaringBitmap::new();
+    for coverage in &source_coverages {
+        fragment_bitmap |= coverage;
+    }
 
     let opened = open_dyn_sources(dataset, merge.field_path(), merge.segments(), staged).await?;
     let source_indices = downcast_sources::<ZoneMapIndex>(&opened, merge.segments(), "ZoneMap")?;
+    let sources: Vec<_> = source_indices.into_iter().zip(&source_coverages).collect();
 
     let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = lance_index::scalar::zonemap::merge_zonemap_indices(
-        &source_indices,
-        &new_store,
-        &fragment_bitmap,
-    )
-    .await?;
+    let created_index = merge_zonemap_indices_with_filters(&sources, &new_store).await?;
 
     Ok(merge.build_metadata(
         new_uuid,
@@ -52,6 +215,42 @@ pub(in crate::index) async fn merge_segments(
         fragment_bitmap,
         created_index,
     ))
+}
+
+/// Combine existing zones with the ones trained for this task's fragments in one write.
+#[allow(clippy::too_many_arguments)]
+pub(in crate::index) async fn open_and_merge_segments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    reference: &IndexMetadata,
+    column: &str,
+    fragments: &[Fragment],
+    criteria: &TrainingCriteria,
+    harvest: bool,
+    store: &dyn IndexStore,
+    progress: &dyn IndexBuildProgress,
+) -> Result<CreatedIndex> {
+    let refreshed = RoaringBitmap::from_iter(fragments.iter().map(|fragment| fragment.id as u32));
+    let mut coverages = effective_coverage(dataset, segments)?;
+    for coverage in &mut coverages {
+        *coverage -= &refreshed;
+    }
+    let opened = open_dyn_sources(dataset, column, segments, None).await?;
+    let source_indices = downcast_sources::<ZoneMapIndex>(&opened, segments, "ZoneMap")?;
+    let sources: Vec<_> = source_indices.into_iter().zip(&coverages).collect();
+    let builder = collect_zonemap_sources(&sources)?;
+    let harvester = if harvest {
+        reference
+            .keyed_field()
+            .and_then(|field_id| SeedHarvester::for_field_id(dataset, field_id))
+    } else {
+        None
+    };
+
+    assemble_segment(
+        dataset, column, builder, fragments, harvester, criteria, store, progress,
+    )
+    .await
 }
 
 /// What a seed-aware segment build reused and scanned, recorded for tests.
@@ -345,16 +544,16 @@ fn scan_batch<'a>(
 async fn assemble_segment(
     dataset: &Dataset,
     column: &str,
-    base: ZoneMapSegmentBase<'_>,
-    data_type: &DataType,
+    builder: ZoneMapIndexBuilder,
     fragments: &[Fragment],
     harvester: Option<SeedHarvester<'_>>,
     criteria: &TrainingCriteria,
     store: &dyn IndexStore,
     progress: &dyn IndexBuildProgress,
 ) -> Result<CreatedIndex> {
-    let rows_per_zone = base.rows_per_zone();
-    let keep_positions = base.keeps_null_positions();
+    let rows_per_zone = builder.rows_per_zone();
+    let keep_positions = builder.keeps_null_positions();
+    let data_type = builder.value_type();
     let legacy_storage = dataset.manifest.data_storage_format.lance_file_format()
         == lance_file::version::ConcreteFileVersion::V1;
     let counters = HarvestCounters::default();
@@ -449,12 +648,10 @@ async fn assemble_segment(
             masked,
         })
     });
-    let refreshed: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
     progress
         .stage_start("write_zonemap_index", None, "files")
         .await?;
-    let created =
-        write_zonemap_segment(base, data_type, reused, scanned, &refreshed, store).await?;
+    let created = builder.write_with_new_zones(reused, scanned, store).await?;
     progress.stage_complete("write_zonemap_index").await?;
     Ok(created)
 }
@@ -500,8 +697,7 @@ pub(in crate::index) async fn build_segment_with_seeds(
     assemble_segment(
         dataset,
         column,
-        ZoneMapSegmentBase::New(params),
-        data_type,
+        ZoneMapSegmentBase::New(params).into_builder(data_type, &[])?,
         &fragments,
         harvester,
         criteria,
@@ -509,6 +705,38 @@ pub(in crate::index) async fn build_segment_with_seeds(
         progress,
     )
     .await
+}
+
+/// A single-segment update drops refreshed zones by their stored fragment IDs.
+/// Rebuild if older addresses still in the file can translate into the newly
+/// scanned fragments. The manifest coverage may already have withdrawn those
+/// old fragments after a column rewrite.
+pub(in crate::index) async fn refresh_overlaps_remapped_zones(
+    index: &dyn ScalarIndex,
+    reuse: &CompactFragReuseIndex,
+    refreshed: &RoaringBitmap,
+) -> Result<bool> {
+    let mut sources = refreshed.clone();
+    // Walk backwards through compaction so this also finds sources that
+    // reached a refreshed fragment through more than one rewrite.
+    for version in reuse.details.versions.iter().rev() {
+        for group in &version.groups {
+            if !group.changed_row_addrs.is_empty()
+                && group
+                    .new_frags
+                    .iter()
+                    .any(|fragment| sources.contains(fragment.id as u32))
+            {
+                sources.extend(group.old_frags.iter().map(|fragment| fragment.id as u32));
+            }
+        }
+    }
+    sources -= refreshed;
+    Ok(!sources.is_empty()
+        && !index
+            .calculate_included_frags()
+            .await?
+            .is_disjoint(&sources))
 }
 
 /// Append `unindexed` fragments to the ZoneMap segment `reference_index`,
@@ -536,12 +764,13 @@ pub(in crate::index) async fn update_segment(
     } else {
         None
     };
-    let data_type = zone_map.value_type().clone();
+    let refreshed: Vec<u64> = unindexed.iter().map(|fragment| fragment.id).collect();
+    let builder =
+        ZoneMapSegmentBase::Update(zone_map).into_builder(zone_map.value_type(), &refreshed)?;
     assemble_segment(
         dataset,
         column,
-        ZoneMapSegmentBase::Update(zone_map),
-        &data_type,
+        builder,
         unindexed,
         harvester,
         criteria,
@@ -552,17 +781,21 @@ pub(in crate::index) async fn update_segment(
     .map(Some)
 }
 
+/// Read the physical parameters the merger uses, without reading the zones.
+pub(in crate::index) async fn stored_merge_parameters(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+) -> Result<(u64, bool)> {
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    ZoneMapIndex::load_merge_parameters(&store).await
+}
+
 /// The persisted null-position policy of a ZoneMap segment, read from its
 /// index file's schema metadata (one footer read, served from the file
 /// metadata cache afterwards). `true` unless the index was created with
 /// `store_null_bitmap: false`; an index without the key (legacy or default)
 /// keeps the default.
 pub async fn stored_null_bitmap_policy(dataset: &Dataset, index: &IndexMetadata) -> Result<bool> {
-    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
-    let file = store.open_index_file(ZONEMAP_INDEX_FILENAME).await?;
-    Ok(file
-        .schema()
-        .metadata
-        .get(NULL_BITMAP_POLICY_META_KEY)
-        .is_none_or(|value| value != "false"))
+    let (_, store_null_bitmap) = stored_merge_parameters(dataset, index).await?;
+    Ok(store_null_bitmap)
 }

@@ -3,6 +3,10 @@
 
 #![allow(clippy::redundant_pub_crate)]
 
+mod selection;
+pub use selection::load_segments_with_index_name;
+pub(crate) use selection::{ResolvedFtsIndex, resolve_named_fts_index};
+
 use std::{collections::BTreeMap, sync::Arc};
 
 use arrow_array::cast::AsArray;
@@ -16,7 +20,7 @@ use datafusion::execution::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use lance_core::{
-    ROW_ID,
+    ROW_ADDR, ROW_ID,
     datatypes::{Field, LogicalType, Schema, format_field_path, parse_field_path},
 };
 use lance_index::pbold::InvertedIndexDetails;
@@ -24,7 +28,8 @@ use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::inverted::builder::{FinalizeOptions, finalize_staged_index_to};
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, InvertedIndex, InvertedIndexParams, doc_index_storage_column,
+    DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams,
+    doc_index_storage_column,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
@@ -726,10 +731,15 @@ pub(crate) async fn validate_combined_fields_target_column(
     Ok(())
 }
 
-pub(crate) fn fts_document_schema(coordinate_rank: usize) -> Arc<ArrowSchema> {
+/// `row_id_col` is `ROW_ADDR` when training/updating an index (the scan
+/// behind it always yields physical row addresses now) and `ROW_ID` for the
+/// flat/residual query-time path (`FtsDocumentExec`), which must keep
+/// emitting genuine row ids. [`transform_fts_document_stream`] detects which
+/// one its input actually carries and passes it straight through.
+pub(crate) fn fts_document_schema(coordinate_rank: usize, row_id_col: &str) -> Arc<ArrowSchema> {
     let mut fields = vec![
         ArrowField::new(VALUE_COLUMN_NAME, DataType::Utf8, false),
-        ArrowField::new(ROW_ID, DataType::UInt64, false),
+        ArrowField::new(row_id_col, DataType::UInt64, false),
     ];
     fields.extend(
         (0..coordinate_rank)
@@ -808,17 +818,30 @@ pub(crate) fn transform_fts_document_stream(
     resolved: ResolvedFtsField,
 ) -> Result<SendableRecordBatchStream> {
     let input_schema = input.schema();
-    if (input_schema
+    if input_schema
         .column_with_name(&resolved.root_column)
         .is_none()
-        && input_schema.column_with_name(VALUE_COLUMN_NAME).is_none())
-        || input_schema.column_with_name(ROW_ID).is_none()
+        && input_schema.column_with_name(VALUE_COLUMN_NAME).is_none()
     {
         return Err(Error::internal(
-            "FTS document input must contain the root source column and _rowid".to_string(),
+            "FTS document input must contain the root source column".to_string(),
         ));
     }
-    let output_schema = fts_document_schema(resolved.coordinate_rank());
+    // Index training/update scans always yield row addresses now; the
+    // flat/residual query-time path (`FtsDocumentExec`) still scans row ids.
+    // Whichever the input carries, the output keeps the same column so each
+    // consumer gets the domain it needs without this shared transform having
+    // to know which one called it.
+    let row_id_col = if input_schema.column_with_name(ROW_ADDR).is_some() {
+        ROW_ADDR
+    } else if input_schema.column_with_name(ROW_ID).is_some() {
+        ROW_ID
+    } else {
+        return Err(Error::internal(
+            "FTS document input must contain _rowid or _rowaddr".to_string(),
+        ));
+    };
+    let output_schema = fts_document_schema(resolved.coordinate_rank(), row_id_col);
     let stream_schema = output_schema.clone();
     let stream = input.map(move |batch| {
         let batch = batch?;
@@ -829,7 +852,7 @@ pub(crate) fn transform_fts_document_stream(
         let mut documents = resolved
             .documents_from_array(source, batch.num_rows())
             .map_err(DataFusionError::from)?;
-        let input_row_ids = batch[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+        let input_row_ids = batch[row_id_col].as_primitive::<arrow_array::types::UInt64Type>();
         // The row-ID validity bitmap can carry the scan's selection vector.
         if input_row_ids.null_count() > 0 {
             documents.retain(|document| input_row_ids.is_valid(document.row_index));
@@ -857,13 +880,25 @@ pub(crate) fn transform_fts_document_stream(
 
 /// Fill legacy posting-format metadata while leaving protobuf-default row
 /// document granularity untouched.
+///
+/// Below [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] the two were one axis: a segment
+/// that predates `details.posting_format_version` has its posting format
+/// implied by its `index_version`, so that is what the fallback recovers.
+///
+/// From [`INVERTED_ROW_ADDR_DOMAIN_VERSION`] they are independent -- the
+/// version records the identity domain and the posting format is whatever the
+/// parameters asked for, V1 included -- so there is nothing to infer. Every
+/// writer of such a segment records the field, so one arriving without it is
+/// rejected rather than guessed at: guessing would mean readers carrying a
+/// lenient fallback for the life of the format, and silently misreading any
+/// segment the guess got wrong.
 pub(crate) fn normalize_inverted_details(
     index: &IndexMetadata,
     mut details: InvertedIndexDetails,
 ) -> Result<InvertedIndexDetails> {
-    if !matches!(index.index_version, 0..=3) {
+    if !matches!(index.index_version, 0..=4) {
         return Err(Error::invalid_input(format!(
-            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, or 3",
+            "FTS index '{}' has unsupported index_version {}; expected 0, 1, 2, 3, or 4",
             index.name, index.index_version
         )));
     }
@@ -872,7 +907,14 @@ pub(crate) fn normalize_inverted_details(
             0 | 1 => 1,
             2 => 2,
             3 => 3,
-            _ => unreachable!("index version was validated above"),
+            _ => {
+                return Err(Error::invalid_input(format!(
+                    "FTS index '{}' is at index_version {} but records no \
+                     posting_format_version; from version {} the two are independent and \
+                     every writer records it",
+                    index.name, index.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION
+                )));
+            }
         };
         details.posting_format_version = Some(posting_format_version);
     }
@@ -883,7 +925,8 @@ pub(crate) fn normalize_inverted_details(
 ///
 /// `InvertedIndex::merge_segments` is shaped as "merge old segments plus new
 /// rows", so even a pure segment merge needs a stream with the document column
-/// and `_rowid` fields. The stream intentionally contains no batches.
+/// and `_rowaddr` fields (training always scans row addresses now). The
+/// stream intentionally contains no batches.
 fn empty_inverted_update_stream(
     dataset: &Dataset,
     resolved: &ResolvedFtsField,
@@ -898,11 +941,11 @@ fn empty_inverted_update_stream(
             ))
         })?;
     let schema = if resolved.has_lists() {
-        fts_document_schema(resolved.coordinate_rank())
+        fts_document_schema(resolved.coordinate_rank(), ROW_ADDR)
     } else {
         Arc::new(ArrowSchema::new(vec![
             ArrowField::new(VALUE_COLUMN_NAME, field.data_type(), true),
-            ArrowField::new(ROW_ID, arrow_schema::DataType::UInt64, false),
+            ArrowField::new(ROW_ADDR, arrow_schema::DataType::UInt64, false),
         ]))
     };
     Ok(Box::pin(RecordBatchStreamAdapter::new(
@@ -987,7 +1030,7 @@ impl Dataset {
 }
 
 /// Finalize a staged segment in place. Returns the final index files, or
-/// `None` when the segment already had its root metadata.
+/// `None` for an already finalized segment without a staged build receipt.
 pub(crate) async fn finalize_segment_files_if_needed(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -996,13 +1039,11 @@ pub(crate) async fn finalize_segment_files_if_needed(
     let metadata_path = index_dir
         .clone()
         .join(lance_index::scalar::inverted::METADATA_FILE);
-    if dataset
-        .table_state
-        .object_store
-        .as_ref()
-        .exists(&metadata_path)
-        .await?
-    {
+    let object_store = dataset.table_state.object_store.as_ref();
+    let receipt_path = index_dir
+        .clone()
+        .join(crate::index::provenance::STAGED_COVERAGE_FILE);
+    if object_store.exists(&metadata_path).await? && !object_store.exists(&receipt_path).await? {
         return Ok(None);
     }
 
@@ -1011,7 +1052,7 @@ pub(crate) async fn finalize_segment_files_if_needed(
         &segment.uuid,
     )?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
-        dataset.table_state.object_store.as_ref(),
+        object_store,
         &index_dir,
         store,
         lance_index::scalar::inverted::builder::FinalizeOptions::default(),
@@ -1105,40 +1146,53 @@ pub(crate) async fn merge_segments(
         return promote_finalized_segment(dataset, segment, details).await;
     }
 
-    let mut source_indices = Vec::with_capacity(segments.len());
     let fragment_bitmap = merge.stored_coverage_union()?;
     progress
-        .stage_start("open_fts_segments", Some(segments.len() as u64), "segments")
+        .stage_start(
+            "prepare_fts_segments",
+            Some(segments.len() as u64),
+            "segments",
+        )
         .await?;
-    for segment in merge.segments() {
+    for (i, segment) in merge.segments().iter().enumerate() {
         finalize_segment_files_if_needed(dataset, segment).await?;
-        source_indices.push(
-            open_source::<InvertedIndex>(
+        progress
+            .stage_progress("prepare_fts_segments", (i + 1) as u64)
+            .await?;
+    }
+    progress.stage_complete("prepare_fts_segments").await?;
+    // Like the BTree merge, each source keeps only its rows still stored in the
+    // fragments it covers, so a stale posting for a row that moved into another
+    // source's fragment is not carried into the merged segment. The filters are
+    // built in whichever domain the sources actually store, rather than assumed
+    // to be row ids: `shared_segment_domain` resolves the one every segment of
+    // this named index agrees on and refuses a set that disagrees, the same
+    // check NGram's merge makes. (`append.rs`'s `legacy_domain_mismatch` already
+    // forces a rebuild rather than reaching here with a mixed set, so the error
+    // is a backstop.)
+    let segment_refs = segments.iter().collect::<Vec<_>>();
+    let address_domain = super::shared_segment_domain(dataset, "Inverted", &segment_refs)?;
+    let (_, old_data_filters) = merge
+        .per_segment_filters(dataset, staged, address_domain)
+        .await?;
+
+    let (new_uuid, new_store) = merge.new_store(dataset)?;
+    let sources =
+        futures::stream::iter(segments.iter().zip(old_data_filters)).then(|(segment, filter)| {
+            let open = open_source::<InvertedIndex>(
                 dataset,
                 &resolved.canonical_path,
                 segment,
                 staged.and_then(|plans| plans.get(&segment.uuid)),
                 "Inverted",
-            )
-            .await?,
-        );
-        progress
-            .stage_progress("open_fts_segments", source_indices.len() as u64)
-            .await?;
-    }
-    progress.stage_complete("open_fts_segments").await?;
-
-    // Like the BTree merge, each source keeps only its rows still stored in the
-    // fragments it covers, so a stale posting for a row that moved into another
-    // source's fragment is not carried into the merged segment.
-    let (_, old_data_filters) = merge.per_segment_filters(dataset, staged, false).await?;
-
-    let (new_uuid, new_store) = merge.new_store(dataset)?;
-    let created_index = InvertedIndex::merge_segments(
-        &source_indices,
+            );
+            async move { Ok((open.await?, filter)) }
+        });
+    let created_index = InvertedIndex::merge_source_stream(
+        sources.boxed(),
+        None,
         empty_inverted_update_stream(dataset, &resolved)?,
         &new_store,
-        &old_data_filters,
         progress,
     )
     .await?;
@@ -1573,7 +1627,7 @@ mod tests {
     }
 
     #[test]
-    fn normalize_rejects_unreleased_v4_metadata() {
+    fn normalize_keeps_v4_row_addr_domain_metadata() {
         let metadata = IndexMetadata {
             uuid: Uuid::new_v4(),
             fields: vec![1],
@@ -1590,10 +1644,35 @@ mod tests {
             metadata: Default::default(),
         };
         let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
+        let posting_format_version = details.posting_format_version;
+
+        let details = normalize_inverted_details(&metadata, details).unwrap();
+
+        assert_eq!(details.posting_format_version, posting_format_version);
+    }
+
+    #[test]
+    fn normalize_rejects_unsupported_metadata() {
+        let metadata = IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fields: vec![1],
+            covering_fields: vec![],
+            name: "tags_idx".to_string(),
+            dataset_version: 1,
+            fragment_bitmap: None,
+            index_details: None,
+            index_version: 5,
+            created_at: None,
+            base_id: None,
+            files: None,
+            clustering_id: None,
+            metadata: Default::default(),
+        };
+        let details = InvertedIndexDetails::try_from(&InvertedIndexParams::default()).unwrap();
 
         let err = normalize_inverted_details(&metadata, details).unwrap_err();
 
-        assert!(err.to_string().contains("unsupported index_version 4"));
+        assert!(err.to_string().contains("unsupported index_version 5"));
     }
 
     #[test]
@@ -1811,6 +1890,7 @@ mod tests {
     #[case::multiple(2)]
     #[tokio::test]
     async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
+        use crate::index::provenance::STAGED_COVERAGE_FILE;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_index::progress::noop_progress;
         use lance_index::scalar::FullTextSearchQuery;
@@ -1843,7 +1923,13 @@ mod tests {
                 .await
                 .unwrap();
             let files = index_file_contents(&dataset, segment.uuid).await;
-            assert!(!files.is_empty() && files.keys().all(|path| path.starts_with("staging/")));
+            assert!(files.contains_key(STAGED_COVERAGE_FILE));
+            assert!(files.keys().any(|path| path.starts_with("staging/")));
+            assert!(
+                files
+                    .keys()
+                    .all(|path| { path == STAGED_COVERAGE_FILE || path.starts_with("staging/") })
+            );
             originals.push((segment.uuid, files));
             sources.push(segment);
         }
@@ -1892,7 +1978,9 @@ mod tests {
             .flat_map(|(_, files)| {
                 files
                     .iter()
-                    .filter(|(path, _)| !path.ends_with("metadata.lance"))
+                    .filter(|(path, _)| {
+                        path.starts_with("staging/") && !path.ends_with("metadata.lance")
+                    })
                     .map(|(_, data)| data.len() as u64)
             })
             .collect();
@@ -2030,10 +2118,11 @@ mod tests {
                 .all(|meta| !meta.location.as_ref().contains("/staging/")),
             "staging is cleared after the root metadata is published"
         );
-        let listed = final_paths
+        let mut listed = final_paths
             .iter()
             .map(|meta| meta.location.filename().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
+        assert!(listed.remove(crate::index::provenance::STAGED_COVERAGE_FILE));
         let reported = merged
             .files
             .as_ref()

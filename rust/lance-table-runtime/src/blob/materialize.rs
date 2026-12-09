@@ -17,6 +17,7 @@ use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance_io::read_budget::{Admission, Reservation};
 use tokio::sync::Notify;
 
 use super::execution::{BlobEntry, ReadBlobsExecution, execute_blob_entries_with_execution};
@@ -62,12 +63,13 @@ impl BlobMaterializationBudget {
             budget: Some(self.clone()),
             ticket,
             acquired: false,
+            read_budget: None,
         }
     }
 
     #[cfg(test)]
     async fn reserve(self: &Arc<Self>, bytes: u64) -> BlobMaterializationReservation {
-        self.admission().reserve(bytes).await.unwrap()
+        self.admission().reserve_own(bytes).await.unwrap()
     }
 }
 
@@ -75,10 +77,30 @@ pub struct BlobMaterializationAdmission {
     budget: Option<Arc<BlobMaterializationBudget>>,
     ticket: u64,
     acquired: bool,
+    /// The payloads' place in line for the session's read memory budget,
+    /// when the read is under one. The caller has already charged the input
+    /// batch, so only the payloads are reserved here.
+    read_budget: Option<Admission>,
 }
 
 impl BlobMaterializationAdmission {
-    async fn reserve(mut self, bytes: u64) -> Option<BlobMaterializationReservation> {
+    /// Waits for a materialized batch of `bytes` under the scan's own
+    /// readahead limit, and for its `payload_bytes` under the session's read
+    /// memory budget, whichever apply.
+    async fn reserve(mut self, bytes: u64, payload_bytes: u64) -> Vec<Arc<dyn Send + Sync>> {
+        let read_budget = self.read_budget.take();
+        let mut reservations: Vec<Arc<dyn Send + Sync>> = Vec::new();
+        if let Some(own) = self.reserve_own(bytes).await {
+            reservations.push(Arc::new(own));
+        }
+        if let Some(admission) = read_budget {
+            let reservation: Reservation = admission.reserve(payload_bytes).await;
+            reservations.push(Arc::new(reservation));
+        }
+        reservations
+    }
+
+    async fn reserve_own(&mut self, bytes: u64) -> Option<BlobMaterializationReservation> {
         let Some(budget) = self.budget.clone() else {
             self.acquired = true;
             return None;
@@ -170,16 +192,21 @@ impl BlobMaterializationContext {
         })
     }
 
+    /// The next batch's place in line, under the session's read memory
+    /// budget too when `read_budget` is given.
     #[doc(hidden)]
-    pub fn admission(&self) -> BlobMaterializationAdmission {
-        match &self.budget {
+    pub fn admission(&self, read_budget: Option<Admission>) -> BlobMaterializationAdmission {
+        let mut admission = match &self.budget {
             Some(budget) => budget.admission(),
             None => BlobMaterializationAdmission {
                 budget: None,
                 ticket: 0,
                 acquired: false,
+                read_budget: None,
             },
-        }
+        };
+        admission.read_budget = read_budget;
+        admission
     }
 
     #[cfg(any(test, feature = "test-util"))]
@@ -198,7 +225,7 @@ pub struct MaterializedBlobBatch {
     /// Reservations are reference-counted so that splitting a batch into
     /// multiple chunks keeps the original memory reservation alive until the
     /// last chunk is dropped.
-    _reservations: Vec<Arc<BlobMaterializationReservation>>,
+    _reservations: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl MaterializedBlobBatch {
@@ -211,14 +238,24 @@ impl MaterializedBlobBatch {
     }
 
     #[cfg(test)]
-    fn with_reservations(
-        batch: RecordBatch,
-        reservations: Vec<Arc<BlobMaterializationReservation>>,
-    ) -> Self {
+    fn with_reservations(batch: RecordBatch, reservations: Vec<Arc<dyn Send + Sync>>) -> Self {
         Self {
             batch,
             _reservations: reservations,
         }
+    }
+
+    /// Keeps `reservation` until every chunk of this batch is dropped.
+    #[doc(hidden)]
+    pub fn with_reservation(mut self, reservation: Arc<dyn Send + Sync>) -> Self {
+        self._reservations.push(reservation);
+        self
+    }
+
+    /// The batch and the reservations that keep its memory accounted for.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (RecordBatch, Vec<Arc<dyn Send + Sync>>) {
+        (self.batch, self._reservations)
     }
 
     #[doc(hidden)]
@@ -226,6 +263,9 @@ impl MaterializedBlobBatch {
         &self.batch
     }
 
+    /// Replaces the batch, keeping its reservations unchanged. They are not
+    /// resized, so a caller whose new batch retains more memory charges the
+    /// difference.
     #[doc(hidden)]
     pub fn with_batch(self, batch: RecordBatch) -> Self {
         Self {
@@ -270,6 +310,7 @@ impl MaterializedBlobBatch {
             .collect())
     }
 
+    /// The batch, releasing its reservations: called when it is emitted.
     #[doc(hidden)]
     pub fn into_batch(self) -> RecordBatch {
         self.batch
@@ -324,7 +365,7 @@ pub fn schema_has_blob_v2_binary_view(schema: &Schema) -> bool {
 
 fn blob_v2_descriptor_field(mut field: LanceField) -> LanceField {
     if is_blob_v2_binary_view(&field) {
-        field.unloaded_mut();
+        field.unload();
         return field;
     }
 
@@ -422,7 +463,7 @@ pub fn materialize_blob_v2_binary_batch_with_context<'a>(
     batch: RecordBatch,
     context: &'a Arc<BlobMaterializationContext>,
 ) -> BoxFuture<'a, Result<MaterializedBlobBatch>> {
-    let admission = context.admission();
+    let admission = context.admission(None);
     materialize_blob_v2_binary_batch_with_admission(
         dataset,
         output_schema,
@@ -450,7 +491,8 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
             &mut external_sizes,
         )
         .await?;
-        let reservation = admission.reserve(materialized_bytes).await;
+        let payload_bytes = materialized_bytes.saturating_sub(batch.get_array_memory_size() as u64);
+        let reservations = admission.reserve(materialized_bytes, payload_bytes).await;
         let row_addr_idx = batch
             .schema()
             .column_with_name(ROW_ADDR)
@@ -510,7 +552,7 @@ pub fn materialize_blob_v2_binary_batch_with_admission<'a>(
                 )),
                 columns,
             )?,
-            _reservations: reservation.into_iter().map(Arc::new).collect(),
+            _reservations: reservations,
         })
     }
     .boxed()
@@ -977,9 +1019,9 @@ mod tests {
             state: std::sync::Mutex::new(BlobMaterializationBudgetState::default()),
             notify: Notify::new(),
         });
-        let first = budget.admission();
-        let second = budget.admission();
-        let later = tokio::spawn(async move { second.reserve(60).await.unwrap() });
+        let mut first = budget.admission();
+        let mut second = budget.admission();
+        let later = tokio::spawn(async move { second.reserve_own(60).await.unwrap() });
         assert!(
             tokio::time::timeout(Duration::from_millis(20), waiting_budget_wait(&later))
                 .await
@@ -987,7 +1029,7 @@ mod tests {
         );
         assert_eq!(budget.state.lock().unwrap().reserved, 0);
 
-        let earlier = first.reserve(80).await.unwrap();
+        let earlier = first.reserve_own(80).await.unwrap();
         assert_eq!(budget.state.lock().unwrap().reserved, 80);
         drop(earlier);
         let later = later.await.unwrap();

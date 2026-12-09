@@ -323,12 +323,15 @@ async fn fri_query_plan(
     mapping: &Arc<super::frag_reuse_reader::FragmentReuseIndex>,
 ) -> lance_core::Result<Arc<FriQueryPlan>> {
     let cache = dataset
-        .index_cache
-        .with_key_prefix(dataset.table_state.manifest_location.path.as_ref());
+        .table_state
+        .index_listing_cache(&dataset.manifest, &dataset.index_cache)
+        .map(|cache| cache.with_key_prefix(dataset.table_state.manifest_location.path.as_ref()));
     let key = FriQueryPlanKey {
         fri_uuid: &fri.uuid,
     };
-    if let Some(cached) = cache.get_with_key(&key).await {
+    if let Some(cache) = &cache
+        && let Some(cached) = cache.get_with_key(&key).await
+    {
         return Ok(cached);
     }
     // The listing's own `unverifiable` set, not a guess from the plan's
@@ -441,7 +444,8 @@ async fn fri_query_plan(
     // unreadable marker, holds for this call alone: caching the plan would
     // keep the segment unverifiable for the whole snapshot. Return it
     // uncached so the next call re-probes.
-    if unverifiable.is_empty()
+    if let Some(cache) = cache
+        && unverifiable.is_empty()
         && !plan.segments.values().any(|plan| {
             matches!(
                 plan,
@@ -970,7 +974,7 @@ impl CompositionPlanner {
 /// Resolve the FRI remapper shared by scalar and vector index loading, with
 /// its cache identity: [`v0_cache_identity`] for `index_version = 0`, or the
 /// entry UUID for tagged history.
-pub(super) async fn open_row_id_remapping(
+pub(crate) async fn open_row_id_remapping(
     dataset: &Dataset,
     index: &IndexMetadata,
     metrics: &dyn MetricsCollector,
@@ -5785,10 +5789,8 @@ mod tests {
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
 
         // ... and the drained entry is trimmed away (simulated -- trim is
-        // future work): the entry is gone, the sticky flag stays. The
-        // fixture writes no transaction file, so the stand-in for the
-        // trim's transaction is supplied through the session cache for the
-        // retry's transaction walk.
+        // future work): the entry is gone, the sticky flag stays. Store a
+        // no-op transaction for the synthetic trim's catch-up record.
         let indices: Vec<IndexMetadata> = crate::index::loading::load_all_indices(&dataset)
             .await
             .unwrap()
@@ -5796,7 +5798,15 @@ mod tests {
             .filter(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
             .cloned()
             .collect();
-        reader_tests::persist_fixture(&mut dataset, indices).await;
+        let trim = Transaction::new(
+            dataset.manifest.version,
+            Operation::ReserveFragments { num_fragments: 0 },
+            None,
+        );
+        let trim = lance_table::format::pb::Transaction::try_from(&trim)
+            .unwrap()
+            .into();
+        reader_tests::persist_fixture_with_transaction(&mut dataset, indices, Some(trim)).await;
         assert_eq!(dataset.manifest.reader_feature_flags & flag, flag);
         assert!(
             crate::index::loading::load_all_indices(&dataset)
@@ -5805,21 +5815,6 @@ mod tests {
                 .iter()
                 .all(|idx| idx.name != FRAG_REUSE_INDEX_NAME)
         );
-        let trim_version = dataset.manifest.version;
-        dataset
-            .table_state
-            .metadata_cache
-            .insert_with_key(
-                &crate::session::caches::TransactionKey {
-                    version: trim_version,
-                },
-                Arc::new(Transaction::new(
-                    trim_version - 1,
-                    Operation::ReserveFragments { num_fragments: 0 },
-                    None,
-                )),
-            )
-            .await;
 
         // Fresh coverage over the surviving fragments, as after a real
         // (fully drained) trim.

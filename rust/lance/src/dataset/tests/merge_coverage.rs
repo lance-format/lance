@@ -1575,7 +1575,10 @@ async fn test_btree_merge_leaves_out_a_rewritten_packed_parent() {
 
     let children = Fields::from(vec![ArrowField::new("x", DataType::Int32, false)]);
     let mut packed = ArrowField::new("s", DataType::Struct(children.clone()), false);
-    packed.set_metadata([(PACKED_STRUCT_META_KEY.to_string(), "true".to_string())].into());
+    packed.set_metadata(HashMap::from([(
+        PACKED_STRUCT_META_KEY.to_string(),
+        "true".to_string(),
+    )]));
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("spare", DataType::Int32, false),
@@ -2009,6 +2012,17 @@ async fn segment_beside_a_broken_chain(
                 Arc::new(Int32Array::from_iter_values((0..ROWS).map(|_| 999))) as ArrayRef;
             dataset = replace_column(dataset, 8, "val", replaced).await;
             probes.push(999);
+            let error = dataset
+                .drop_index(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("may still need its row-address mappings"),
+                "{error}"
+            );
             dataset.load_indices_by_name("val_idx").await.unwrap()
         }
         Uncovered::Unclaimed => {

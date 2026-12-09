@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET, clone_dataset};
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::blocking_scanner::build_full_text_search_query;
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
@@ -22,10 +23,12 @@ use lance::dataset::Dataset;
 use lance::index::{DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment};
 use lance::table::format::IndexMetadata;
 use lance_index::IndexCriteria as RustIndexCriteria;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::{IndexParams, IndexType};
+use lance_table::io::manifest::read_manifest_indexes;
 use std::collections::HashMap;
 use std::future::IntoFuture;
 use std::sync::Arc;
@@ -36,6 +39,34 @@ impl BlockingDataset {
         let indexes = block_on(self.inner.load_indices())?;
         Ok(indexes)
     }
+}
+
+async fn stored_index_bitmaps(dataset: &Dataset) -> Result<HashMap<Uuid, IndexMetadata>> {
+    if dataset
+        .load_index_by_name(FRAG_REUSE_INDEX_NAME)
+        .await?
+        .is_none()
+    {
+        return Ok(HashMap::new());
+    }
+    let store = dataset.object_store(None).await?;
+    let stored =
+        read_manifest_indexes(&store, dataset.manifest_location(), dataset.manifest()).await?;
+    Ok(stored
+        .into_iter()
+        .map(|index| (index.uuid, index))
+        .collect())
+}
+
+fn use_stored_bitmap(
+    index: &IndexMetadata,
+    stored: &HashMap<Uuid, IndexMetadata>,
+) -> IndexMetadata {
+    let mut index = index.clone();
+    if let Some(stored) = stored.get(&index.uuid) {
+        index.fragment_bitmap = stored.fragment_bitmap.clone();
+    }
+    index
 }
 
 #[unsafe(no_mangle)]
@@ -208,6 +239,7 @@ fn inner_create_index<'local>(
     let batch_reader = if let Some(arrow_stream_addr) = arrow_stream_addr_opt {
         let stream_ptr = arrow_stream_addr as *mut FFI_ArrowArrayStream;
         let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+        reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         Some(reader)
     } else {
         None
@@ -615,12 +647,13 @@ fn inner_commit_existing_index_segments<'local>(
     // never run while the mutable dataset guard is held.
     let dataset = clone_dataset(env, &java_dataset)?;
     let fallback_details = resolve_missing_index_details(&dataset.inner, &committed);
+    let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
     for index_meta in committed.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
+            &use_stored_bitmap(index_meta, &stored),
             fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
         )?;
         env.call_method(
@@ -717,13 +750,14 @@ fn inner_get_indexes<'local>(
     let dataset = clone_dataset(env, &java_dataset)?;
     let indexes = dataset.list_indexes()?;
     let fallback_details = resolve_missing_index_details(&dataset.inner, &indexes);
+    let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
 
     let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
 
     for index_meta in indexes.iter() {
         let java_index = index_metadata_to_java(
             env,
-            index_meta,
+            &use_stored_bitmap(index_meta, &stored),
             fallback_details.get(&index_meta.uuid).map(Arc::as_ref),
         )?;
         env.call_method(
@@ -891,10 +925,11 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetFtsGlobalStatistics(
     mut env: JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> jbyteArray {
     ok_or_throw_with_return!(
         env,
-        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj),
+        inner_get_fts_global_statistics(&mut env, java_dataset, query_obj, index_name_obj),
         std::ptr::null_mut()
     )
 }
@@ -903,6 +938,7 @@ fn inner_get_fts_global_statistics(
     env: &mut JNIEnv,
     java_dataset: JObject,
     query_obj: JObject,
+    index_name_obj: JObject,
 ) -> Result<jbyteArray> {
     let query = build_full_text_search_query(env, query_obj)?;
     let mut scanner = {
@@ -910,6 +946,9 @@ fn inner_get_fts_global_statistics(
         dataset.inner.scan()
     };
     scanner.full_text_search(FullTextSearchQuery::new_query(query))?;
+    if let Some(index_name) = env.get_string_opt(&index_name_obj)? {
+        scanner.with_fts_index_name(index_name)?;
+    }
     let statistics = block_on(scanner.fts_global_statistics())?;
     Ok(**env.byte_array_from_slice(&statistics)?)
 }
@@ -975,9 +1014,10 @@ fn inner_describe_indices<'local>(
     };
 
     if include_metadata {
+        let stored = block_on(stored_index_bitmaps(&dataset.inner))?;
         let array_list = env.new_object("java/util/ArrayList", "()V", &[])?;
         for desc in &descriptions {
-            let java_desc = index_description_to_java(desc, env, true, &fallback_details)?;
+            let java_desc = index_description_to_java(desc, env, true, &fallback_details, &stored)?;
             env.call_method(
                 &array_list,
                 "add",

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
 use crate::traits::import_vec_to_rust;
@@ -99,6 +100,9 @@ fn inner_merge_insert<'local>(
     let job = create_merge_insert_job(env, &jdataset, &jparam)?;
     let stream_ptr = batch_address as *mut FFI_ArrowArrayStream;
     let source_stream = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
+    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(
+        &source_stream,
+    ))?;
 
     match action {
         MergeAction::Commit => {

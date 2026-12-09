@@ -25,8 +25,10 @@ use lance_index::vector::kmeans::KMeansAlgorithm;
 use lance_index::vector::kmeans::emeans::EMeansParams;
 use log::error;
 use object_store::path::Path;
-use pyo3::exceptions::{PyAttributeError, PyStopIteration, PyTypeError};
-use pyo3::types::{PyBytes, PyInt, PyList, PyString, PyTuple};
+use pyo3::exceptions::{
+    PyAttributeError, PyOverflowError, PyRuntimeError, PyStopIteration, PyTypeError,
+};
+use pyo3::types::{PyBool, PyBytes, PyInt, PyList, PyString, PyTuple};
 use pyo3::{IntoPyObjectExt, prelude::*};
 use pyo3::{
     PyResult,
@@ -40,11 +42,11 @@ use tokio::sync::{Notify, oneshot};
 use uuid::Uuid;
 
 use lance::dataset::cleanup::{CleanupFileKind, CleanupPolicyBuilder, parse_cleanup_policy};
-use lance::dataset::refs::{Ref, TagContents};
+use lance::dataset::refs::{BranchLocation, Ref, TagContents};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    MaterializationStyle, RowAddrMask, RowAddrTreeMap,
+    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{ColumnAlteration, ProjectionRequest, validate_dataset_root_for_drop};
@@ -82,7 +84,7 @@ use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
 };
 use lance_linalg::distance::MetricType;
-use lance_table::format::{Fragment, IndexMetadata};
+use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
@@ -92,10 +94,11 @@ use crate::file::object_store_from_uri_or_path;
 use crate::fragment::FileFragment;
 use crate::fts::FtsTokenizerOptions;
 use crate::indices::{
-    PyIndexConfig, PyIndexDescription, PyIndexScanStatistics, PyIndexTermStatistics,
-    extract_index_segments, parse_index_segment_ids,
+    PyIndexConfig, PyIndexDescription, PyIndexLabelStatistics, PyIndexNGramStatistics,
+    PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
+use crate::rowids::extract_take_row_ids;
 use crate::rt;
 use crate::scanner::{
     PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
@@ -138,6 +141,18 @@ const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 type PyBlobBytes = Option<Py<PyBytes>>;
 type PyReadBlob = (u64, PyBlobBytes);
 type PyReadBlobRange = (usize, u64, PyBlobBytes);
+
+/// The table root of a dataset opened at `uri`. A branch dataset is reopened at
+/// its branch uri, so the branch recorded in the serialized manifest is stripped.
+fn table_root_uri(uri: &str, manifest: Option<&[u8]>) -> PyResult<String> {
+    let Some(bytes) = manifest else {
+        return Ok(uri.to_string());
+    };
+    let manifest = <pb::Manifest as prost::Message>::decode(bytes)
+        .map_err(|e| PyValueError::new_err(e.to_string()))
+        .and_then(|m| Manifest::try_from(m).infer_error())?;
+    BranchLocation::root_uri(uri, manifest.branch.as_deref()).infer_error()
+}
 
 fn read_blobs_to_python(py: Python<'_>, blobs: Vec<lance::dataset::ReadBlob>) -> Vec<PyReadBlob> {
     blobs
@@ -528,6 +543,20 @@ fn cleanup_explanation(
     }
 }
 
+/// Extract a version number, raising `ValueError` instead of `OverflowError`
+/// for negative (or too large) integers.
+fn extract_version_number(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    value.extract::<u64>().map_err(|err| {
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!(
+                "version number must be a non-negative integer, got {value}"
+            ))
+        } else {
+            err
+        }
+    })
+}
+
 fn version_to_py(py: Python<'_>, version: &Version) -> PyResult<Py<PyAny>> {
     let dict = PyDict::new(py);
     dict.set_item("version", version.version)?;
@@ -713,9 +742,8 @@ impl Dataset {
         let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
 
         if let Some(ver) = version {
-            if let Ok(i) = ver.cast::<PyInt>() {
-                let v: u64 = i.extract()?;
-                builder = builder.with_version(v);
+            if ver.cast::<PyInt>().is_ok() {
+                builder = builder.with_version(extract_version_number(&ver)?);
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
                 builder = builder.with_tag(t);
@@ -770,10 +798,13 @@ impl Dataset {
             if namespace_client_managed_versioning {
                 // The store derives the branch a request targets from the base
                 // path it is handed, resolved against the table root.
+                // A pickled branch dataset reopens at its branch uri; the store
+                // must be rooted at the table root to target the right branch.
+                let table_uri = table_root_uri(&uri, manifest)?;
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),
-                    &uri,
+                    &table_uri,
                 )
                 .infer_error()?;
                 let commit_handler: Arc<dyn CommitHandler> =
@@ -1046,6 +1077,127 @@ impl Dataset {
         .map(|results| results.into_iter().map(Into::into).collect())
     }
 
+    fn index_label_statistics(
+        &self,
+        py: Python<'_>,
+        index_name: &str,
+        labels: Vec<Py<PyAny>>,
+    ) -> PyResult<Vec<PyIndexLabelStatistics>> {
+        let label_type = scan_statistics_error(
+            rt().block_on(None, self.ds.index_label_statistics_key_type(index_name))?,
+        )?;
+        let arrow = py.import("pyarrow")?;
+        let target = label_type.to_pyarrow(py)?;
+        let scalar_type = arrow.getattr("Scalar")?;
+        let to_scalar_value = |scalar, dtype: &Bound<'_, PyAny>| {
+            let single = PyList::new(py, [scalar])?;
+            let array = arrow.call_method1("array", (single, dtype))?;
+            let data = make_array(ArrayData::from_pyarrow_bound(&array)?);
+            ScalarValue::try_from_array(&data, 0)
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        };
+        let labels = labels
+            .into_iter()
+            .map(|label| -> PyResult<ScalarValue> {
+                let label = label.into_bound(py);
+                let convert = || -> PyResult<ScalarValue> {
+                    let scalar = if label.is_instance(&scalar_type)? {
+                        label.clone()
+                    } else if label_type.is_integer()
+                        && label.is_instance_of::<PyInt>()
+                        && !label.is_instance_of::<PyBool>()
+                    {
+                        arrow.call_method1("scalar", (&label, &target))?
+                    } else {
+                        arrow.call_method1("scalar", (&label,))?
+                    };
+                    let source = DataType::from_pyarrow_bound(&scalar.getattr("type")?)?;
+                    let [source_value_type, target_value_type] =
+                        [&source, &label_type].map(|mut data_type| {
+                            while let DataType::Dictionary(_, value_type) = data_type {
+                                data_type = value_type.as_ref();
+                            }
+                            data_type
+                        });
+                    if target_value_type.is_integer() && !source_value_type.is_integer() {
+                        return Err(PyValueError::new_err("expected an integer label"));
+                    }
+                    if matches!(
+                        target_value_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) && !matches!(
+                        source_value_type,
+                        DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+                    ) {
+                        return Err(PyValueError::new_err("expected a string label"));
+                    }
+                    let converted = if source == label_type {
+                        scalar
+                    } else if (*source_value_type == DataType::Boolean)
+                        != (*target_value_type == DataType::Boolean)
+                    {
+                        return Err(PyValueError::new_err(format!(
+                            "cannot use a {source} key for {label_type} labels"
+                        )));
+                    } else {
+                        let converted = scalar.call_method1("cast", (&target,))?;
+                        let is_exact = match (
+                            source_value_type.is_floating(),
+                            target_value_type.is_floating(),
+                        ) {
+                            (true, true) => {
+                                let mut original = scalar;
+                                let mut data_type = &source;
+                                while let DataType::Dictionary(_, value_type) = data_type {
+                                    original = original.getattr("value")?;
+                                    data_type = value_type.as_ref();
+                                }
+                                // ScalarValue equality checks float bits. as_py() can quiet a NaN.
+                                let original_type = source_value_type.to_pyarrow(py)?;
+                                let roundtrip =
+                                    converted.call_method1("cast", (&original_type,))?;
+                                to_scalar_value(original, &original_type)?
+                                    == to_scalar_value(roundtrip, &original_type)?
+                            }
+                            (true, false) | (false, true) => {
+                                let original = scalar.call_method0("as_py")?;
+                                let result = converted.call_method0("as_py")?;
+                                // Python compares integers and floats without rounding the integer.
+                                original.eq(&result)?
+                            }
+                            (false, false) => true,
+                        };
+                        if !is_exact {
+                            return Err(PyValueError::new_err(format!(
+                                "key cannot be represented exactly as {label_type}"
+                            )));
+                        }
+                        converted
+                    };
+                    to_scalar_value(converted, &target)
+                };
+                convert().map_err(|error| PyValueError::new_err(format!(
+                "LabelList index '{index_name}' expects labels of type {label_type}: {error}"
+            )))
+            })
+            .collect::<PyResult<Vec<_>>>()?;
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_label_statistics(index_name, &labels))?,
+        )
+        .map(|results| results.into_iter().map(PyIndexLabelStatistics).collect())
+    }
+
+    fn index_ngram_statistics(
+        &self,
+        index_name: &str,
+        ngrams: Vec<String>,
+    ) -> PyResult<Vec<PyIndexNGramStatistics>> {
+        scan_statistics_error(
+            rt().block_on(None, self.ds.index_ngram_statistics(index_name, &ngrams))?,
+        )
+        .map(|results| results.into_iter().map(Into::into).collect())
+    }
+
     /// Get index statistics
     fn index_statistics(&self, index_name: String) -> PyResult<String> {
         rt().block_on(None, self.ds.index_statistics(&index_name))?
@@ -1134,7 +1286,7 @@ impl Dataset {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None))]
+    #[pyo3(signature=(columns=None, columns_with_transform=None, filter=None, search_filter=None, prefilter=None, limit=None, offset=None, nearest=None, batch_size=None, batch_size_bytes=None, io_buffer_size=None, batch_readahead=None, fragment_readahead=None, scan_in_order=None, fragments=None, index_segments=None, with_row_id=None, with_row_address=None, use_stats=None, substrait_filter=None, fast_search=None, full_text_query=None, late_materialization=None, blob_handling=None, use_scalar_index=None, ignored_scalar_indices=None, include_deleted_rows=None, scan_stats_callback=None, strict_batch_size=None, order_by=None, disable_scoring_autoprojection=None, substrait_aggregate=None, row_addr_allowlist=None, row_addr_blocklist=None, minhash_query=None, ordered_results=None, ordered_index=None))]
     fn scanner(
         self_: PyRef<'_, Self>,
         columns: Option<Vec<String>>,
@@ -1173,6 +1325,7 @@ impl Dataset {
         row_addr_blocklist: Option<Vec<u8>>,
         minhash_query: Option<&Bound<PyDict>>,
         ordered_results: Option<bool>,
+        ordered_index: Option<String>,
     ) -> PyResult<Scanner> {
         let mut scanner: LanceScanner = self_.ds.scan();
         if let Some(ordered) = ordered_results {
@@ -1220,78 +1373,97 @@ impl Dataset {
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(qf) = search_filter {
+            if let Some(index_name) = qf.index_name {
+                scanner
+                    .with_fts_index_name(index_name)
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            }
             scanner
                 .filter_query(qf.inner)
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(full_text_query) = full_text_query {
             let fts_query = if let Ok(full_text_query) = full_text_query.cast::<PyDict>() {
-                let mut query = full_text_query
+                if let Some(index_name) = full_text_query.get_item("index_name")?
+                    && !index_name.is_none()
+                {
+                    scanner
+                        .with_fts_index_name(index_name.extract::<String>()?)
+                        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                }
+                let query_value = full_text_query
                     .get_item("query")?
-                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?
-                    .to_string();
-                let columns = if let Some(columns) = full_text_query.get_item("columns")? {
-                    if columns.is_none() {
-                        None
-                    } else {
-                        Some(
-                            columns
-                                .cast::<PyList>()?
-                                .iter()
-                                .map(|c| c.extract::<String>())
-                                .collect::<PyResult<Vec<String>>>()?,
-                        )
-                    }
+                    .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;
+                if let Ok(query) = query_value.cast::<PyFullTextQuery>() {
+                    FullTextSearchQuery::new_query(query.borrow().inner.clone())
                 } else {
-                    None
-                };
-
-                let is_phrase = query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
-                let is_multi_match = columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
-                let document_granularity = match full_text_query.get_item("document_granularity")? {
-                    Some(value) if !value.is_none() => Some(
-                        DocumentGranularity::try_from(value.extract::<String>()?.as_str())
-                            .map_err(|err| PyValueError::new_err(err.to_string()))?,
-                    ),
-                    _ => None,
-                };
-
-                if is_phrase {
-                    // Remove the surrounding quotes for phrase queries
-                    query = query[1..query.len() - 1].to_string();
-                }
-
-                let query: FtsQuery = match (is_phrase, is_multi_match) {
-                    (false, _) => {
-                        let mut query = MatchQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+                    let mut query = query_value.extract::<String>()?;
+                    let columns = if let Some(columns) = full_text_query.get_item("columns")? {
+                        if columns.is_none() {
+                            None
+                        } else {
+                            Some(
+                                columns
+                                    .cast::<PyList>()?
+                                    .iter()
+                                    .map(|c| c.extract::<String>())
+                                    .collect::<PyResult<Vec<String>>>()?,
+                            )
                         }
-                        query.into()
+                    } else {
+                        None
+                    };
+
+                    let is_phrase =
+                        query.len() >= 2 && query.starts_with('"') && query.ends_with('"');
+                    let is_multi_match =
+                        columns.as_ref().map(|cols| cols.len() > 1).unwrap_or(false);
+                    let document_granularity =
+                        match full_text_query.get_item("document_granularity")? {
+                            Some(value) if !value.is_none() => Some(
+                                DocumentGranularity::try_from(value.extract::<String>()?.as_str())
+                                    .map_err(|err| PyValueError::new_err(err.to_string()))?,
+                            ),
+                            _ => None,
+                        };
+
+                    if is_phrase {
+                        // Remove the surrounding quotes for phrase queries
+                        query = query[1..query.len() - 1].to_string();
                     }
-                    (true, false) => {
-                        let mut query = PhraseQuery::new(query);
-                        if let Some(document_granularity) = document_granularity {
-                            query = query.with_document_granularity(document_granularity);
+
+                    let query: FtsQuery = match (is_phrase, is_multi_match) {
+                        (false, _) => {
+                            let mut query = MatchQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
                         }
-                        query.into()
+                        (true, false) => {
+                            let mut query = PhraseQuery::new(query);
+                            if let Some(document_granularity) = document_granularity {
+                                query = query.with_document_granularity(document_granularity);
+                            }
+                            query.into()
+                        }
+                        (true, true) => {
+                            return Err(PyValueError::new_err(
+                                "Phrase queries cannot be used with multiple columns.",
+                            ));
+                        }
+                    };
+                    let mut query = FullTextSearchQuery::new_query(query);
+                    if let Some(cols) = columns {
+                        query = query.with_columns(&cols).map_err(|e| {
+                            PyValueError::new_err(format!(
+                                "Failed to set full text search columns: {}",
+                                e
+                            ))
+                        })?;
                     }
-                    (true, true) => {
-                        return Err(PyValueError::new_err(
-                            "Phrase queries cannot be used with multiple columns.",
-                        ));
-                    }
-                };
-                let mut query = FullTextSearchQuery::new_query(query);
-                if let Some(cols) = columns {
-                    query = query.with_columns(&cols).map_err(|e| {
-                        PyValueError::new_err(format!(
-                            "Failed to set full text search columns: {}",
-                            e
-                        ))
-                    })?;
+                    query
                 }
-                query
             } else if let Ok(query) = full_text_query.cast::<PyFullTextQuery>() {
                 let query = query.borrow();
                 FullTextSearchQuery::new_query(query.inner.clone())
@@ -1435,6 +1607,10 @@ impl Dataset {
 
         if let Some(ignored_scalar_indices) = ignored_scalar_indices {
             scanner.with_ignored_scalar_indices(ignored_scalar_indices);
+        }
+
+        if let Some(ordered_index) = ordered_index {
+            scanner.ordered_index(ordered_index.parse::<OrderedIndexMode>().infer_error()?);
         }
 
         if let Some(strict_batch_size) = strict_batch_size {
@@ -1655,11 +1831,12 @@ impl Dataset {
     #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, ignore_deletions = false))]
     fn take_rows<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<u64>,
+        row_indices: &Bound<'py, PyAny>,
         columns: Option<Vec<String>>,
         columns_with_transform: Option<Vec<(String, String)>>,
         ignore_deletions: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let row_ids = extract_take_row_ids(row_indices)?;
         let projection = match (columns, columns_with_transform) {
             (Some(_), Some(_)) => {
                 return Err(PyValueError::new_err(
@@ -1676,7 +1853,7 @@ impl Dataset {
 
         let builder = self_
             .ds
-            .take_builder(&row_indices, projection)
+            .take_builder(&row_ids, projection)
             .infer_error()?
             .with_ignore_deletions(ignore_deletions);
         let batch = rt()
@@ -2278,6 +2455,14 @@ impl Dataset {
         Ok(())
     }
 
+    fn restore_from(&mut self, expected_latest_version: u64) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(None, new_self.restore_from(expected_latest_version))?
+            .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     /// Truncate the dataset by deleting all rows. The schema is preserved and a new version is created.
     fn truncate_table(&mut self) -> PyResult<()> {
         let mut new_self = self.ds.as_ref().clone();
@@ -2688,6 +2873,17 @@ impl Dataset {
         Ok(())
     }
 
+    fn cleanup_frag_reuse_index(&mut self, py: Python<'_>) -> PyResult<()> {
+        let mut new_self = self.ds.as_ref().clone();
+        rt().block_on(
+            Some(py),
+            lance::dataset::index::frag_reuse::cleanup_frag_reuse_index(&mut new_self),
+        )?
+        .infer_error()?;
+        self.ds = Arc::new(new_self);
+        Ok(())
+    }
+
     #[pyo3(signature = (columns, index_type, name = None, replace = None, train = None, storage_options = None, kwargs = None))]
     #[allow(clippy::too_many_arguments)]
     fn create_index(
@@ -2700,6 +2896,18 @@ impl Dataset {
         storage_options: Option<HashMap<String, String>>,
         kwargs: Option<&Bound<PyDict>>,
     ) -> PyResult<PyLance<IndexMetadata>> {
+        // An external encoder can release Python while it reads a pinned snapshot.
+        if let Some(kwargs) = kwargs
+            && let Some(expected) = get_dict_opt::<u64>(kwargs, "_expected_dataset_version")?
+        {
+            let current = self.ds.version_id();
+            if current != expected {
+                return Err(PyRuntimeError::new_err(format!(
+                    "The dataset changed during cuVS index preparation from version {expected} to {current}. Retry create_index on the current dataset."
+                )));
+            }
+        }
+
         let columns: Vec<&str> = columns.iter().map(|s| &**s).collect();
         let index_type = index_type.to_uppercase();
         let idx_type = match index_type.as_str() {
@@ -3095,10 +3303,22 @@ impl Dataset {
             .map_err(|err| PyIOError::new_err(err.to_string()))
     }
 
-    fn data_stats(&self) -> PyResult<PyLance<DataStatistics>> {
-        rt().block_on(None, self.ds.calculate_data_stats())?
-            .infer_error()
-            .map(PyLance)
+    #[pyo3(signature = (*, include_blob_objects = false))]
+    fn data_stats(
+        &self,
+        include_blob_objects: bool,
+    ) -> PyResult<PyLance<(DataStatistics, Option<u64>)>> {
+        rt().block_on(None, async {
+            let fields = self.ds.calculate_data_stats().await?;
+            let bytes = if include_blob_objects {
+                Some(self.ds.referenced_blob_object_bytes().await?)
+            } else {
+                None
+            };
+            Ok::<_, lance::Error>((fields, bytes))
+        })?
+        .infer_error()
+        .map(PyLance)
     }
 
     /// Global `[min, max]` for `column` from its ZoneMap index, without a scan.
@@ -4527,16 +4747,28 @@ impl PyIndexBuildProgress {
         }
     }
 
-    /// Send a lifecycle event (start/complete) with blocking semantics.
+    /// Send a lifecycle event (start/complete), waiting while the queue is full.
     ///
-    /// These events are rare relative to the channel capacity
-    /// (`INDEX_PROGRESS_QUEUE_SIZE`), so blocking here will not stall
-    /// the tokio runtime in practice.  Progress events use the
-    /// non-blocking `try_send_progress_event` instead.
-    fn send_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
-        self.sender.send(event).map_err(|_| {
-            Error::invalid_input("Index progress callback receiver disconnected".to_string())
-        })
+    /// The queue is drained by the thread that also polls the build future,
+    /// so a blocking send made from that future would wait on itself forever
+    /// once progress events fill the queue. Yielding instead lets the
+    /// dispatcher run and make room.
+    async fn send_event(&self, mut event: IndexProgressEvent) -> lance::Result<()> {
+        loop {
+            match self.sender.try_send(event) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(returned)) => {
+                    event = returned;
+                    self.wake.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return Err(Error::invalid_input(
+                        "Index progress callback receiver disconnected".to_string(),
+                    ));
+                }
+            }
+        }
     }
 
     fn try_send_progress_event(&self, event: IndexProgressEvent) -> lance::Result<()> {
@@ -4597,7 +4829,8 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             unit: unit.to_string(),
             memory,
             ack: Some(ack),
-        })?;
+        })
+        .await?;
         self.wake.notify_one();
         acked.await.map_err(|_| {
             Error::invalid_input(format!(
@@ -4654,7 +4887,7 @@ impl IndexBuildProgress for PyIndexBuildProgress {
             }
         };
 
-        self.send_event(event)
+        self.send_event(event).await
     }
 }
 
@@ -4747,16 +4980,18 @@ struct IndexProgressHandler {
 impl Dataset {
     fn transform_ref(&self, reference: Option<Bound<PyAny>>) -> PyResult<Ref> {
         if let Some(reference) = reference {
-            if let Ok(i) = reference.cast::<PyInt>() {
-                let version_number: u64 = i.extract()?;
-                Ok(version_number.into())
+            if reference.cast::<PyInt>().is_ok() {
+                Ok(extract_version_number(&reference)?.into())
             } else if let Ok(tag_name) = reference.cast::<PyString>() {
                 let tag: &str = &tag_name.to_string_lossy();
                 Ok(tag.into())
             } else if let Ok(tuple) = reference.cast::<PyTuple>() {
                 if tuple.len() == 2 {
                     let (branch_name, version_number) =
-                        tuple.extract::<(Option<String>, Option<u64>)>()?;
+                        tuple.extract::<(Option<String>, Option<Bound<PyAny>>)>()?;
+                    let version_number = version_number
+                        .map(|v| extract_version_number(&v))
+                        .transpose()?;
                     Ok((branch_name.as_deref(), version_number).into())
                 } else {
                     Err(PyValueError::new_err(
@@ -4898,6 +5133,23 @@ impl Dataset {
     }
 }
 
+/// Extract `value`, raising `ValueError` naming `key` instead of
+/// `OverflowError` when an integer is out of range for the target type
+/// (e.g. a negative value for an unsigned option).
+pub(crate) fn extract_in_range<'py, T: FromPyObjectOwned<'py>>(
+    key: &str,
+    value: &Bound<'py, PyAny>,
+) -> PyResult<T> {
+    value.extract::<T>().map_err(|err| {
+        let err: PyErr = err.into();
+        if err.is_instance_of::<PyOverflowError>(value.py()) {
+            PyValueError::new_err(format!("{key} is out of range: {value}"))
+        } else {
+            err
+        }
+    })
+}
+
 // Gets a value from the dictionary and attempts to extract it to
 // the desired type.  If the value is None then it treats it as if
 // it were never present in the dictionary.  If the value is not
@@ -4913,7 +5165,7 @@ fn get_dict_opt<'py, D: FromPyObjectOwned<'py>>(
             if v.is_none() {
                 None
             } else {
-                Some(v.extract::<D>().map_err(Into::into))
+                Some(extract_in_range::<D>(key, &v))
             }
         })
         .transpose()
@@ -4943,26 +5195,33 @@ fn prepare_vector_index_params(
 
         // Parse sample rate
         if let Some(sample_rate) = kwargs.get_item("sample_rate")? {
-            let sample_rate: usize = sample_rate.extract()?;
+            let sample_rate: usize = extract_in_range("sample_rate", &sample_rate)?;
             ivf_params.sample_rate = sample_rate;
             pq_params.sample_rate = sample_rate;
             sq_params.sample_rate = sample_rate;
         }
 
         if let Some(max_iters) = kwargs.get_item("max_iters")? {
-            let max_iters: usize = max_iters.extract()?;
+            let max_iters: usize = extract_in_range("max_iters", &max_iters)?;
             ivf_params.max_iters = max_iters;
             pq_params.max_iters = max_iters;
         }
 
         if let Some(streaming_sample_rate) = kwargs.get_item("streaming_sample_rate")? {
-            ivf_params.streaming_sample_rate = Some(streaming_sample_rate.extract()?);
+            ivf_params.streaming_sample_rate = Some(extract_in_range(
+                "streaming_sample_rate",
+                &streaming_sample_rate,
+            )?);
         }
         if let Some(streaming_coreset_rate) = kwargs.get_item("streaming_coreset_rate")? {
-            ivf_params.streaming_coreset_rate = Some(streaming_coreset_rate.extract()?);
+            ivf_params.streaming_coreset_rate = Some(extract_in_range(
+                "streaming_coreset_rate",
+                &streaming_coreset_rate,
+            )?);
         }
         if let Some(streaming_refine_passes) = kwargs.get_item("streaming_refine_passes")? {
-            ivf_params.streaming_refine_passes = streaming_refine_passes.extract()?;
+            ivf_params.streaming_refine_passes =
+                extract_in_range("streaming_refine_passes", &streaming_refine_passes)?;
         }
         if let Some(kmeans_algorithm) = kwargs.get_item("kmeans_algorithm")? {
             let kmeans_algorithm: String = kmeans_algorithm.extract()?;
@@ -4981,15 +5240,16 @@ fn prepare_vector_index_params(
 
         // Parse IVF params
         if let Some(n) = kwargs.get_item("num_partitions")? {
-            ivf_params.num_partitions = Some(n.extract()?)
+            ivf_params.num_partitions = Some(extract_in_range("num_partitions", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("target_partition_size")? {
-            ivf_params.target_partition_size = Some(n.extract()?)
+            ivf_params.target_partition_size = Some(extract_in_range("target_partition_size", &n)?)
         };
 
         if let Some(n) = kwargs.get_item("shuffle_partition_concurrency")? {
-            ivf_params.shuffle_partition_concurrency = n.extract()?
+            ivf_params.shuffle_partition_concurrency =
+                extract_in_range("shuffle_partition_concurrency", &n)?
         };
 
         if let Some(c) = kwargs.get_item("ivf_centroids")? {
@@ -5031,6 +5291,12 @@ fn prepare_vector_index_params(
             ivf_params.precomputed_partitions_file = Some(f.to_string());
         };
 
+        ivf_params.precomputed_partition_artifact_uri =
+            get_dict_opt(kwargs, "precomputed_partition_artifact_uri")?;
+        if ivf_params.precomputed_partition_artifact_uri.is_some() {
+            ivf_params.retrain = get_dict_opt(kwargs, "retrain")?.unwrap_or_default();
+        }
+
         if let Some(storage_options) = storage_options {
             ivf_params.storage_options = Some(storage_options);
         }
@@ -5059,26 +5325,26 @@ fn prepare_vector_index_params(
 
         // Parse HNSW params
         if let Some(max_level) = kwargs.get_item("max_level")? {
-            hnsw_params.max_level = max_level.extract()?;
+            hnsw_params.max_level = extract_in_range("max_level", &max_level)?;
         }
 
         if let Some(m) = kwargs.get_item("m")? {
-            hnsw_params.m = m.extract()?;
+            hnsw_params.m = extract_in_range("m", &m)?;
         }
 
         if let Some(ef_c) = kwargs.get_item("ef_construction")? {
-            hnsw_params.ef_construction = ef_c.extract()?;
+            hnsw_params.ef_construction = extract_in_range("ef_construction", &ef_c)?;
         }
 
         // Parse PQ/RQ params
         if let Some(n) = kwargs.get_item("num_bits")? {
-            let num_bits: u8 = n.extract()?;
+            let num_bits: u8 = extract_in_range("num_bits", &n)?;
             pq_params.num_bits = num_bits as usize;
             rq_params.num_bits = num_bits;
         };
 
         if let Some(n) = kwargs.get_item("num_sub_vectors")? {
-            pq_params.num_sub_vectors = n.extract()?
+            pq_params.num_sub_vectors = extract_in_range("num_sub_vectors", &n)?
         };
 
         if let Some(c) = kwargs.get_item("pq_codebook")? {
@@ -5174,9 +5440,8 @@ fn prepare_vector_index_params(
 mod tests {
     use super::*;
     use std::ffi::CStr;
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
 
-    use pyo3::exceptions::PyRuntimeError;
     use pyo3::types::{PyCFunction, PyDictMethods};
 
     use crate::executor::SIGNAL_CHECK_INTERVAL;
@@ -5227,6 +5492,41 @@ mod tests {
             )
         });
         (handler, tags)
+    }
+
+    /// A build future that overfills the progress queue and then completes a
+    /// stage must not block: the thread polling it is the one that drains the
+    /// queue, so a blocking send there would wait on itself forever.
+    #[test]
+    fn test_index_progress_complete_after_queue_overflow() {
+        let (finished_tx, finished_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut handler, tags) = recording_progress_handler(None);
+            let progress = handler.progress.clone();
+            let result = Dataset::run_index_future(
+                async {
+                    progress
+                        .stage_start("merge_partitions", None, "partitions")
+                        .await?;
+                    for completed in 0..2 * INDEX_PROGRESS_QUEUE_SIZE as u64 {
+                        progress
+                            .stage_progress("merge_partitions", completed)
+                            .await?;
+                    }
+                    progress.stage_complete("merge_partitions").await
+                },
+                Some(&mut handler),
+            );
+            finished_tx.send((result.map(|r| r.is_ok()), tags)).unwrap();
+        });
+        let (result, tags) = finished_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("index build deadlocked after the progress queue overflowed");
+        assert!(matches!(result, Ok(true)));
+        assert_eq!(
+            tags.lock().unwrap().last().map(String::as_str),
+            Some("complete:merge_partitions")
+        );
     }
 
     #[test]

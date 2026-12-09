@@ -73,8 +73,8 @@ use lance_core::datatypes::OnMissing;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
 
-use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
+use super::{TakeExec, with_field_metadata};
 
 /// Decides whether a read may be narrowed. Returning `false` leaves the top-k
 /// over that read unchanged.
@@ -174,6 +174,7 @@ impl TopKLateMaterialization {
         let mut chain = Vec::new();
         let mut dropped_takes = Vec::new();
         let mut augmented_fields = HashSet::new();
+        let mut output_blob_handling = None;
         let mut current = sort.input().clone();
         loop {
             if let Some(read) = current.downcast_ref::<FilteredReadExec>() {
@@ -189,6 +190,10 @@ impl TopKLateMaterialization {
                 // rejects filters, scan ranges, and deleted rows, and the
                 // guard above excludes physical row selections and fragment scopes.
                 record_augmented_fields(&current, &mut augmented_fields);
+                // The scan can use descriptors for filtering while this take produces
+                // payload bytes. Keep the outermost take's requested representation.
+                output_blob_handling
+                    .get_or_insert_with(|| read.options().projection.blob_handling.clone());
                 dropped_takes.push(read.dataset().clone());
             } else if let Some(take) = current.downcast_ref::<TakeExec>() {
                 record_augmented_fields(&current, &mut augmented_fields);
@@ -287,7 +292,7 @@ impl TopKLateMaterialization {
             .empty_projection()
             .union_arrow_schema(&source_schema, OnMissing::Ignore)
             .map_err(|e| e.to_string())?
-            .with_blob_handling(full.blob_handling.clone());
+            .with_blob_handling(output_blob_handling.unwrap_or_else(|| full.blob_handling.clone()));
         let mut narrow = dataset
             .empty_projection()
             .union_columns(read_columns, OnMissing::Ignore)
@@ -302,7 +307,8 @@ impl TopKLateMaterialization {
         for node in chain.iter().rev() {
             input = rebuild(node, input)?;
         }
-        let input = with_field_metadata(input, &sort.input().schema())?;
+        let input =
+            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
 
         let schema = input.schema();
         let mut top: Arc<dyn ExecutionPlan> = Arc::new(
@@ -490,9 +496,11 @@ fn rebuild(
     input: Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>, String> {
     if let Some(projection) = node.downcast_ref::<ProjectionExec>() {
-        // Keep the selected columns the narrowed read still has, plus the row id.
+        // Keep the original order where possible. Narrowing can move sort columns
+        // below a dropped take, so an earlier projection must also carry those
+        // newly available columns through to the sort.
         let schema = input.schema();
-        let kept = projection
+        let mut kept = projection
             .expr()
             .iter()
             .filter_map(|projected| {
@@ -500,13 +508,19 @@ fn rebuild(
                 (column.name() != ROW_ID && schema.index_of(column.name()).is_ok())
                     .then_some((column.name(), projected.alias.as_str()))
             })
-            .chain([(ROW_ID, ROW_ID)]);
+            .chain([(ROW_ID, ROW_ID)])
+            .collect::<Vec<_>>();
+        for field in schema.fields() {
+            if !kept.iter().any(|(_, alias)| *alias == field.name()) {
+                kept.push((field.name(), field.name()));
+            }
+        }
         return project(input, kept);
     }
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
         // Predicates such as arrow_metadata read field metadata from their input.
         let original = filter.input().schema();
-        let input = with_field_metadata(input, &original)?;
+        let input = with_field_metadata(input, &original).map_err(|e| e.to_string())?;
         let narrowed = input.schema();
         for column in collect_columns(filter.predicate()) {
             let before = original.fields().get(column.index());
@@ -548,45 +562,6 @@ fn project<'a>(
     Ok(Arc::new(
         ProjectionExec::try_new(columns, input).map_err(|e| e.to_string())?,
     ))
-}
-
-/// Copy field metadata by name from `original`, leaving unmatched input fields
-/// unchanged.
-fn with_field_metadata(
-    input: Arc<dyn ExecutionPlan>,
-    original: &ArrowSchema,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let schema = input.schema();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| match original.field_with_name(field.name()) {
-            Ok(original_field) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_field.metadata().clone()),
-            ),
-            Err(_) => field.clone(),
-        })
-        .collect::<Fields>();
-    if &fields == schema.fields() {
-        return Ok(input);
-    }
-    select_columns(input, &fields)
-}
-
-/// Select `fields` from `input` by name. Each column keeps its type from
-/// `input` and takes its field metadata from `fields`.
-fn select_columns(
-    input: Arc<dyn ExecutionPlan>,
-    fields: &Fields,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let sources = fields
-        .iter()
-        .map(|field| field.name().clone())
-        .collect::<Vec<_>>();
-    select_columns_from(input, fields, &sources)
 }
 
 fn select_columns_from(
@@ -765,6 +740,18 @@ mod tests {
         }
     }
 
+    /// Select fields by name and use the supplied field metadata.
+    fn select_columns(
+        input: Arc<dyn ExecutionPlan>,
+        fields: &Fields,
+    ) -> Result<Arc<dyn ExecutionPlan>, String> {
+        let sources = fields
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        select_columns_from(input, fields, &sources)
+    }
+
     /// `SELECT names FROM input`.
     fn select(input: Arc<dyn ExecutionPlan>, names: &[&str]) -> Arc<dyn ExecutionPlan> {
         let schema = input.schema();
@@ -854,12 +841,12 @@ mod tests {
                 .iter()
                 .map(|field| {
                     if field.name() == "other" {
-                        Arc::new(
-                            field
-                                .as_ref()
-                                .clone()
-                                .with_metadata([("scope".into(), "query".into())].into()),
-                        )
+                        Arc::new(field.as_ref().clone().with_metadata(
+                            std::collections::HashMap::from([(
+                                "scope".to_string(),
+                                "query".to_string(),
+                            )]),
+                        ))
                     } else {
                         field.clone()
                     }
@@ -1216,7 +1203,10 @@ mod tests {
         let fields = ["key", "wide", ROW_ID].map(|name| {
             let field = schema.field_with_name(name).unwrap().clone();
             if name == ROW_ID {
-                field.with_metadata([("k".into(), "v".into())].into())
+                field.with_metadata(std::collections::HashMap::from([(
+                    "k".to_string(),
+                    "v".to_string(),
+                )]))
             } else {
                 field
             }

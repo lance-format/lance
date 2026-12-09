@@ -15,7 +15,8 @@ use lance_table::format::{
     storage_contract::finalize_manifest_storage_version,
 };
 use lance_table::io::commit::{
-    CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, write_manifest_file_to_path,
+    CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+    write_manifest_file_to_path,
 };
 use lance_table::io::manifest::read_manifest;
 use lance_table::system_index::is_system_index;
@@ -28,6 +29,7 @@ use crate::frag_reuse::{
     apply_frag_reuse_with_stable_row_ids_flag, validate_stable_row_id_fri_shape,
 };
 use crate::paths::TRANSACTIONS_DIR;
+use crate::write::schema::validate_decimal32_and_decimal64;
 
 use super::CommitHooks;
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -125,10 +127,11 @@ pub(super) enum CommitOutcome {
         manifest: Box<Manifest>,
         location: ManifestLocation,
     },
-    /// A manifest exists at the version and belongs to another writer.
+    /// A manifest exists at the attempted key and belongs to another writer.
+    /// Only a write-once handler guarantees that our outstanding write cannot replace it.
     Foreign { duplicate_append: bool },
-    /// No manifest exists at the version: this attempt definitely did not
-    /// land.
+    /// No manifest was visible at verification time. An outstanding write
+    /// may still complete after this observation.
     Absent,
     /// The verification reads themselves kept failing; whether the commit
     /// landed cannot be determined. Callers must not run destructive cleanup
@@ -155,6 +158,7 @@ pub(super) async fn verify_commit_outcome(
     commit_handler: &dyn CommitHandler,
     base_path: &Path,
     version: u64,
+    required_scheme: Option<ManifestNamingScheme>,
     transaction: &Transaction,
     keyed_append: Option<(AppendIdempotencyKey<'_>, &str)>,
 ) -> CommitOutcome {
@@ -176,6 +180,11 @@ pub(super) async fn verify_commit_outcome(
             .await
         {
             Ok(Some((manifest, location))) => {
+                // Only a guarded first publication can rule out a pending write
+                // at the other key before inspecting the winner there.
+                if required_scheme.is_some_and(|scheme| location.naming_scheme != scheme) {
+                    return CommitOutcome::Unknown;
+                }
                 if keyed_append
                     .is_some_and(|(_, file)| manifest.transaction_file.as_deref() == Some(file))
                 {
@@ -259,7 +268,7 @@ async fn read_manifest_transaction(
     if let Some(position) = manifest.transaction_section {
         let reader = if let Some(size) = location.size {
             object_store
-                .open_with_size(&location.path, size as usize)
+                .open_with_size_u64(&location.path, size)
                 .await?
         } else {
             object_store.open(&location.path).await?
@@ -330,6 +339,10 @@ pub const MAX_INLINE_TRANSACTION_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_INLINE_TRANSACTION_BYTES: usize = 64 * 1024;
 
 /// Commit a manifest file and create a copy at the latest manifest path.
+///
+/// The commit handler is called through [`CommitHandler::commit`], so it is
+/// not told which transaction is published. Lance's own commit paths call
+/// [`CommitHandler::commit_with_transaction_id`] instead.
 #[allow(clippy::too_many_arguments)]
 pub async fn write_manifest_file(
     object_store: &ObjectStore,
@@ -340,6 +353,77 @@ pub async fn write_manifest_file(
     config: &ManifestBuildConfig,
     naming_scheme: ManifestNamingScheme,
     transaction: Option<lance_table::format::Transaction>,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        None,
+        may_change_schema,
+        hooks,
+    )
+    .await
+}
+
+/// [`write_manifest_file`] for a publication attempt of `attempted`, whose
+/// uuid and read version reach the handler through
+/// [`CommitHandler::commit_with_transaction_id`] whether or not `transaction`
+/// carries an inline copy.
+/// Sets `submitted` only after the manifest has passed local validation.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn write_manifest_file_for_transaction(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: &Transaction,
+    submitted: &mut bool,
+    initial_publication: Option<&mut InitialManifestPublication>,
+    may_change_schema: bool,
+    hooks: CommitHooks<'_>,
+) -> std::result::Result<ManifestLocation, CommitError> {
+    publish_manifest(
+        object_store,
+        commit_handler,
+        base_path,
+        manifest,
+        indices,
+        config,
+        naming_scheme,
+        transaction,
+        Some((attempted, submitted, initial_publication)),
+        may_change_schema,
+        hooks,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn publish_manifest(
+    object_store: &ObjectStore,
+    commit_handler: &dyn CommitHandler,
+    base_path: &Path,
+    manifest: &mut Manifest,
+    indices: Option<Vec<IndexMetadata>>,
+    config: &ManifestBuildConfig,
+    naming_scheme: ManifestNamingScheme,
+    transaction: Option<lance_table::format::Transaction>,
+    attempted: Option<(
+        &Transaction,
+        &mut bool,
+        Option<&mut InitialManifestPublication>,
+    )>,
     may_change_schema: bool,
     hooks: CommitHooks<'_>,
 ) -> std::result::Result<ManifestLocation, CommitError> {
@@ -398,6 +482,9 @@ pub async fn write_manifest_file(
     if let Some(indices) = &indices {
         lance_table::feature_flags::apply_row_addr_index_feature_flag(manifest, indices);
     }
+    // The schema spec requires both bits on every commit whose schema holds such
+    // a field, so this runs even when the caller skips the flag recomputation.
+    lance_table::feature_flags::apply_decimal32_and_decimal64_feature_flag(manifest);
     // After the flag reset, so it judges the flags being published. Here rather
     // than in `build_manifest`, which restore and clone bypass.
     let index_metadata = indices.as_deref().unwrap_or_default();
@@ -418,6 +505,20 @@ pub async fn write_manifest_file(
 
     validate_non_reusable_field_id_flags(manifest).map_err(CommitError::OtherError)?;
     finalize_manifest_storage_version(manifest)?;
+    // Adding an all-null column writes no data file, so no file writer checks it.
+    // This runs after finalizing, which can raise a legacy default to the files'
+    // version, so it checks the version being published.
+    if may_change_schema {
+        validate_decimal32_and_decimal64(
+            &manifest.schema,
+            manifest.data_storage_format.lance_file_format(),
+        )
+        .map_err(CommitError::OtherError)?;
+    }
+    // After the user-facing check above, so a schema change on an older version
+    // still reports the caller's mistake rather than a corrupt manifest.
+    lance_table::feature_flags::validate_decimal32_and_decimal64_manifest(manifest)
+        .map_err(CommitError::OtherError)?;
 
     manifest.set_timestamp(
         config
@@ -427,15 +528,53 @@ pub async fn write_manifest_file(
 
     manifest.update_max_fragment_id();
 
-    commit_handler
-        .commit(
-            manifest,
-            indices,
-            base_path,
-            object_store,
-            write_manifest_file_to_path,
-            naming_scheme,
-            transaction,
-        )
-        .await
+    match attempted {
+        Some((attempted, submitted, Some(initial_publication))) => {
+            *submitted = true;
+            commit_handler
+                .commit_new_history(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                    &attempted.uuid,
+                    attempted.read_version,
+                    initial_publication,
+                    hooks.lifecycle.and_then(|hook| hook.initial_history_lock()),
+                )
+                .await
+        }
+        Some((attempted, submitted, None)) => {
+            *submitted = true;
+            commit_handler
+                .commit_with_transaction_id(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                    &attempted.uuid,
+                    attempted.read_version,
+                )
+                .await
+        }
+        None => {
+            commit_handler
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    write_manifest_file_to_path,
+                    naming_scheme,
+                    transaction,
+                )
+                .await
+        }
+    }
 }

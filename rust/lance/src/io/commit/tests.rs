@@ -44,6 +44,7 @@ use crate::dataset::{
 };
 use crate::index::vector::VectorIndexParams;
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
+use crate::session::caches::ManifestTransactionKey;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
 #[rstest::rstest]
@@ -968,6 +969,10 @@ struct InjectForeignCommitHandler {
 
 #[async_trait::async_trait]
 impl CommitHandler for InjectForeignCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        RenameCommitHandler.is_manifest_write_once()
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -1429,6 +1434,55 @@ async fn test_load_and_sort_new_transactions() {
     assert_eq!(versions.last(), Some(&101));
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn test_catch_up_reuses_transaction_after_large_local_manifest_read() {
+    let directory = TempStrDir::default();
+    let uri = url::Url::from_directory_path(directory.as_str()).unwrap();
+    let mut writer = Arc::unwrap_or_clone(create_append_test_dataset(uri.as_str()).await);
+    writer
+        .update_config([("padding".to_owned(), "x".repeat(256 * 1024))])
+        .await
+        .unwrap();
+
+    let base = DatasetBuilder::from_uri(uri.as_str())
+        .with_metadata_cache_size_bytes(8 * 1024)
+        .load()
+        .await
+        .unwrap();
+    let store = &base.table_state.object_store;
+    assert!(store.has_direct_local_paths());
+    assert!(!Arc::ptr_eq(&writer.session, &base.session));
+
+    writer.update_config([("outside", "one")]).await.unwrap();
+    let historical = writer.manifest_location().clone();
+    assert!(historical.size.unwrap() > store.block_size() as u64);
+    writer.update_config([("outside", "two")]).await.unwrap();
+
+    for should_read_historical_manifest in [true, false] {
+        store.io_stats_incremental();
+        let (latest, transactions) =
+            load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+                .await
+                .unwrap();
+        assert_eq!(latest.version_id(), writer.version_id());
+        assert_eq!(transactions.len(), 2);
+        assert_eq!(transactions[0].0, historical.version);
+        let reads = store.io_stats_incremental().requests;
+        let historical_bytes = reads
+            .iter()
+            .filter(|read| read.path == historical.path)
+            .filter_map(|read| read.range.as_ref())
+            .map(|range| range.end - range.start)
+            .sum::<u64>();
+        assert_eq!(
+            historical_bytes > 0,
+            should_read_historical_manifest,
+            "{reads:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn test_concurrent_writes() {
     // Test concurrent appends - all should succeed
@@ -1666,9 +1720,7 @@ async fn test_bad_concurrent_config_writes() {
     }
 }
 
-/// A CommitHandler that always fails with OtherError, used to simulate
-/// a manifest write failure so we can verify orphaned transaction files
-/// are cleaned up.
+/// The caller sees an I/O error and an absent target manifest.
 #[derive(Debug)]
 struct FailingCommitHandler;
 
@@ -1702,7 +1754,7 @@ fn count_txn_files(uri: &str) -> usize {
 }
 
 #[tokio::test]
-async fn test_transaction_file_cleanup_on_commit_failure() {
+async fn test_absent_manifest_leaves_transaction_file_for_gc() {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
 
@@ -1732,32 +1784,38 @@ async fn test_transaction_file_cleanup_on_commit_failure() {
     let result = Dataset::write(reader, uri, Some(params)).await;
     assert!(result.is_err(), "expected commit to fail");
 
-    // The failed commit must not leave any extra transaction files behind.
-    let txn_files_after = count_txn_files(uri);
-    assert_eq!(
-        txn_files_after,
-        txn_files_before,
-        "failed commit left {extra} orphaned transaction file(s)",
-        extra = txn_files_after.saturating_sub(txn_files_before),
-    );
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
 }
 
+#[rstest::rstest]
+#[case::create(WriteMode::Create)]
+#[case::append(WriteMode::Append)]
+#[case::overwrite(WriteMode::Overwrite)]
 #[tokio::test]
-async fn test_cos_commit_failure_preserves_error_and_cleans_up_transaction() {
+async fn test_cos_rejection_preserves_error_and_reclaims_insert_files(#[case] mode: WriteMode) {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
     let schema = simple_schema();
     let batch = simple_batch(&schema, vec![1, 2, 3]);
+    let existing = !matches!(mode, WriteMode::Create);
+    if existing {
+        InsertBuilder::new(uri)
+            .execute(vec![batch.clone()])
+            .await
+            .unwrap();
+    }
+    let txn_files_before = count_txn_files(uri);
     let commit_handler = commit_handler_from_url("cos://bucket/dataset", &None)
         .await
         .unwrap();
     let params = WriteParams {
+        mode,
         commit_handler: Some(commit_handler),
         ..Default::default()
     };
 
     let error = Dataset::write(
-        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        RecordBatchIterator::new(vec![Ok(batch.clone())], schema),
         uri,
         Some(params),
     )
@@ -1772,11 +1830,35 @@ async fn test_cos_commit_failure_preserves_error_and_cleans_up_transaction() {
         error.to_string().contains("distributed commit_lock"),
         "unexpected error: {error}"
     );
+    assert_eq!(count_txn_files(uri), txn_files_before);
+    let data_dir = std::path::Path::new(uri).join("data");
     assert_eq!(
-        count_txn_files(uri),
-        0,
-        "a definitively failed COS commit must clean up its transaction file"
+        std::fs::read_dir(data_dir).unwrap().count(),
+        usize::from(existing)
     );
+    if existing {
+        let dataset = Dataset::open(uri).await.unwrap();
+        assert_eq!(dataset.scan().try_into_batch().await.unwrap(), batch);
+    }
+}
+
+#[tokio::test]
+async fn create_with_invalid_column_name_reclaims_staged_files() {
+    let tmp = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "",
+        DataType::Int32,
+        false,
+    )]));
+    let error = InsertBuilder::new(tmp.as_str())
+        .execute(vec![simple_batch(&schema, vec![1])])
+        .await
+        .unwrap_err();
+    assert!(matches!(&error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("empty name"), "{error}");
+    assert_eq!(count_txn_files(tmp.as_str()), 0);
+    let data_dir = std::path::Path::new(tmp.as_str()).join("data");
+    assert_eq!(std::fs::read_dir(data_dir).unwrap().count(), 0);
 }
 
 fn simple_batch(schema: &Arc<ArrowSchema>, values: Vec<i32>) -> RecordBatch {
@@ -1818,10 +1900,17 @@ async fn stage_append(dataset: Arc<Dataset>, value: i32, key: &str) -> Transacti
 }
 
 #[derive(Debug)]
-struct ConcurrentAppendCommitHandler(tokio::sync::Barrier);
+struct ConcurrentCommitHandler {
+    version: u64,
+    barrier: tokio::sync::Barrier,
+}
 
 #[async_trait::async_trait]
-impl CommitHandler for ConcurrentAppendCommitHandler {
+impl CommitHandler for ConcurrentCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        RenameCommitHandler.is_manifest_write_once()
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1832,10 +1921,8 @@ impl CommitHandler for ConcurrentAppendCommitHandler {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        // Both writers must reach publication for version 2 before either
-        // publishes. A distinct-key writer may then retry at version 3.
-        if manifest.version == 2 {
-            self.0.wait().await;
+        if manifest.version == self.version {
+            self.barrier.wait().await;
         }
         RenameCommitHandler
             .commit(
@@ -1873,7 +1960,10 @@ async fn test_append_idempotency_concurrent(
     } else {
         stage_append(dataset.clone(), 2, second_key).await
     };
-    let handler = Arc::new(ConcurrentAppendCommitHandler(tokio::sync::Barrier::new(2)));
+    let handler = Arc::new(ConcurrentCommitHandler {
+        version: 2,
+        barrier: tokio::sync::Barrier::new(2),
+    });
     let same_key = first_key == second_key;
     let retries = if same_key { 0 } else { 4 };
     let commit = |transaction| {
@@ -1978,15 +2068,15 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
 async fn test_append_idempotency_after_recreate_at_same_uri(
     #[case] key: &str,
     #[case] is_duplicate: bool,
+    #[values(false, true)] spill: bool,
 ) {
     let tmp = TempStrDir::default();
     let uri = tmp.as_str();
     let original = create_append_test_dataset(uri).await;
     let old_append = stage_append(original.clone(), -1, "old-job").await;
-    let old_uuid = old_append.uuid.clone();
     let original = CommitBuilder::new(original)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
-        .execute(old_append)
+        .execute(old_append.clone())
         .await
         .unwrap();
     let session = original.session.clone();
@@ -1994,17 +2084,19 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
 
     let recreated = create_append_test_dataset(uri).await;
     let mut new_append = stage_append(recreated.clone(), 1, "new-job").await;
-    // A spilled transaction is not prefetched when version 2 is loaded.
-    // This leaves the original table's cached version 2 in the session.
-    Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
-        .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    if spill {
+        Arc::make_mut(new_append.transaction_properties.as_mut().unwrap())
+            .insert("padding".into(), "x".repeat(MAX_INLINE_TRANSACTION_BYTES));
+    }
+    let new_uuid = new_append.uuid.clone();
+    assert_ne!(old_append.uuid, new_uuid);
     let recreated = CommitBuilder::new(recreated)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
         .execute(new_append)
         .await
         .unwrap();
     assert_eq!(recreated.version().version, 2);
-    assert!(recreated.manifest.transaction_section.is_none());
+    assert_eq!(recreated.manifest.transaction_section.is_none(), spill);
 
     let base = Arc::new(
         DatasetBuilder::from_uri(uri)
@@ -2014,13 +2106,29 @@ async fn test_append_idempotency_after_recreate_at_same_uri(
             .await
             .unwrap(),
     );
-    let (_, cached) = load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
-        .await
-        .unwrap();
+    let (latest, cached) =
+        load_and_sort_new_transactions(&base, TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].0, 2);
-    assert_eq!(cached[0].1.uuid, old_uuid);
+    assert_eq!(cached[0].1.uuid, new_uuid);
+    assert_eq!(latest.version().version, 2);
+    assert_eq!(
+        latest.read_transaction().await.unwrap().unwrap().uuid,
+        new_uuid
+    );
 
+    // Even a conflicting entry under the current generation's key must not
+    // affect idempotency, which makes its decision from the recorded history.
+    let cache_key =
+        ManifestTransactionKey::new(&latest.table_state.object_store, latest.manifest_location())
+            .unwrap();
+    latest
+        .table_state
+        .metadata_cache
+        .insert_with_key(&cache_key, Arc::new(old_append))
+        .await;
     let append = stage_append(base.clone(), 2, key).await;
     let result = CommitBuilder::new(base)
         .with_append_idempotency_property(APPEND_KEY_PROPERTY)
@@ -2279,12 +2387,165 @@ async fn test_commit_verifies_inline_transaction_without_transaction_file() {
     assert!(manifest.transaction_section.is_some());
 }
 
-/// A commit that errors without landing keeps today's behavior:
-/// verification finds no manifest at the target version, the original
-/// error propagates (not status-unknown), and the orphaned transaction
-/// file is cleaned up.
 #[tokio::test]
-async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
+async fn losing_create_reclaims_only_its_own_fragment() {
+    let tmp = TempStrDir::default();
+    let params = WriteParams {
+        commit_handler: Some(Arc::new(ConcurrentCommitHandler {
+            version: 1,
+            barrier: tokio::sync::Barrier::new(2),
+        })),
+        ..Default::default()
+    };
+    let builder = InsertBuilder::new(tmp.as_str()).with_params(&params);
+    let first = simple_batch(&simple_schema(), vec![1]);
+    let second = simple_batch(&simple_schema(), vec![2]);
+    let results = tokio::join!(
+        builder.execute(vec![first.clone()]),
+        builder.execute(vec![second.clone()])
+    );
+    let expected = match results {
+        (Ok(_), Err(Error::DatasetAlreadyExists { .. })) => first,
+        (Err(Error::DatasetAlreadyExists { .. }), Ok(_)) => second,
+        other => panic!("expected one successful create and one conflict: {other:?}"),
+    };
+    let dataset = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(dataset.scan().try_into_batch().await.unwrap(), expected);
+    let files = std::fs::read_dir(std::path::Path::new(tmp.as_str()).join("data")).unwrap();
+    assert_eq!(files.count(), 1);
+}
+
+#[rstest::rstest]
+#[case::other_manifest_key(false)]
+#[case::same_key_after_lock_release(true)]
+#[tokio::test]
+async fn foreign_create_keeps_files_when_a_delayed_write_can_still_land(#[case] lock_backed: bool) {
+    use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
+
+    #[derive(Debug)]
+    struct CompetingCreate {
+        uri: String,
+        pending: Arc<dyn CommitHandler>,
+        lock_backed: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl CommitHandler for CompetingCreate {
+        fn is_manifest_write_once(&self) -> bool {
+            self.pending.is_manifest_write_once()
+        }
+
+        async fn commit(
+            &self,
+            manifest: &mut Manifest,
+            indices: Option<Vec<IndexMetadata>>,
+            base_path: &Path,
+            object_store: &ObjectStore,
+            manifest_writer: ManifestWriter,
+            naming_scheme: ManifestNamingScheme,
+            transaction: Option<lance_table::format::Transaction>,
+        ) -> std::result::Result<ManifestLocation, CommitError> {
+            assert_eq!(naming_scheme, ManifestNamingScheme::V2);
+            let result = self
+                .pending
+                .commit(
+                    manifest,
+                    indices,
+                    base_path,
+                    object_store,
+                    manifest_writer,
+                    naming_scheme,
+                    transaction,
+                )
+                .await;
+            InsertBuilder::new(self.uri.as_str())
+                .with_params(&WriteParams {
+                    enable_v2_manifest_paths: self.lock_backed,
+                    commit_handler: self
+                        .lock_backed
+                        .then(|| Arc::new(ConflictOnFailedWrite) as Arc<dyn CommitHandler>),
+                    ..Default::default()
+                })
+                .execute(vec![simple_batch(&simple_schema(), vec![1])])
+                .await?;
+            result
+        }
+    }
+
+    let tmp = TempStrDir::default();
+    let uri = tmp.as_str();
+    let conditional = Arc::new(AmbiguousCommitHandler::default());
+    conditional.fail_next(AmbiguousFailure::LandAfterError);
+    let handler = Arc::new(CompetingCreate {
+        uri: uri.to_owned(),
+        pending: if lock_backed {
+            Arc::new(LockWithDelayedManifestWrite)
+        } else {
+            conditional.clone()
+        },
+        lock_backed,
+    });
+    let v2_batch = simple_batch(&simple_schema(), vec![2]);
+    let error = InsertBuilder::new(uri)
+        .with_params(&WriteParams {
+            enable_v2_manifest_paths: true,
+            commit_handler: Some(handler),
+            transaction_properties: Some(Arc::new(HashMap::from([(
+                "padding".into(),
+                "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+            )]))),
+            ..Default::default()
+        })
+        .execute(vec![v2_batch.clone()])
+        .await
+        .unwrap_err();
+    if lock_backed {
+        assert!(
+            matches!(error, Error::DatasetAlreadyExists { .. }),
+            "{error}"
+        );
+    } else {
+        assert!(error.is_commit_status_unknown(), "{error}");
+    }
+    let open_version_one = || {
+        DatasetBuilder::from_uri(uri)
+            .with_session(Arc::default())
+            .with_version(1)
+            .load()
+    };
+    let competitor = open_version_one().await.unwrap();
+    assert_eq!(
+        competitor.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![1])
+    );
+    if lock_backed {
+        let target = &competitor.table_state.manifest_location.path;
+        competitor
+            .table_state
+            .object_store
+            .copy(&delayed_manifest_path(target), target)
+            .await
+            .unwrap();
+    } else {
+        conditional.land_delayed_write().await;
+    }
+    let delayed = open_version_one().await.unwrap();
+    assert!(delayed.manifest.transaction_section.is_none());
+    let transaction = delayed.read_transaction().await.unwrap().unwrap();
+    assert_eq!(
+        transaction.transaction_properties.unwrap()["padding"].len(),
+        MAX_INLINE_TRANSACTION_BYTES
+    );
+    assert_eq!(delayed.scan().try_into_batch().await.unwrap(), v2_batch);
+}
+
+/// A delayed PUT can publish a manifest whose only transaction copy lives
+/// in a sidecar, after verification has already returned NotFound.
+#[rstest::rstest]
+#[case::create(WriteMode::Create)]
+#[case::append(WriteMode::Append)]
+#[tokio::test]
+async fn test_late_manifest_keeps_external_transaction_and_original_error(#[case] mode: WriteMode) {
     use crate::utils::test::{AmbiguousCommitHandler, AmbiguousFailure};
 
     let tmp = TempStrDir::default();
@@ -2300,13 +2561,19 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
         vec![Ok(simple_batch(&schema, vec![1, 2, 3]))],
         schema.clone(),
     );
-    Dataset::write(reader, uri, Some(params)).await.unwrap();
+    if matches!(mode, WriteMode::Append) {
+        Dataset::write(reader, uri, Some(params)).await.unwrap();
+    }
     let txn_files_before = count_txn_files(uri);
 
-    handler.fail_next(AmbiguousFailure::FailOutright);
+    handler.fail_next(AmbiguousFailure::LandAfterError);
     let params = WriteParams {
-        mode: WriteMode::Append,
+        mode,
         commit_handler: Some(handler.clone()),
+        transaction_properties: Some(Arc::new(HashMap::from([(
+            "padding".into(),
+            "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+        )]))),
         ..Default::default()
     };
     let reader = RecordBatchIterator::new(
@@ -2314,17 +2581,367 @@ async fn test_commit_definite_failure_cleans_up_and_keeps_error() {
         schema.clone(),
     );
     let result = Dataset::write(reader, uri, Some(params)).await;
-    let err = result.expect_err("commit that did not land must fail");
-    assert!(
-        !err.is_commit_status_unknown(),
-        "a verified-absent commit is a definite failure, got: {:?}",
-        err
+    let err = result.expect_err("the original timeout must propagate");
+    assert!(err.to_string().contains("simulated manifest write timeout"));
+    assert_eq!(count_txn_files(uri), txn_files_before + 1);
+    let location = handler.land_delayed_write().await;
+    let committed = DatasetBuilder::from_uri(uri)
+        .with_session(Arc::default())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(committed.version_id(), location.version);
+    assert!(committed.manifest.transaction_section.is_none());
+    let transaction = committed.read_transaction().await.unwrap().unwrap();
+    let expected = match mode {
+        WriteMode::Append => {
+            assert!(matches!(transaction.operation, Operation::Append { .. }));
+            vec![1, 2, 3, 4, 5, 6]
+        }
+        WriteMode::Create => {
+            assert!(matches!(transaction.operation, Operation::Overwrite { .. }));
+            vec![4, 5, 6]
+        }
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        committed.scan().try_into_batch().await.unwrap(),
+        simple_batch(&schema, expected)
     );
     assert_eq!(
-        count_txn_files(uri),
-        txn_files_before,
-        "orphaned transaction file of a definitely-failed commit must be cleaned up"
+        transaction.transaction_properties.unwrap()["padding"].len(),
+        MAX_INLINE_TRANSACTION_BYTES
     );
+}
+
+/// What a commit handler was told about one publication attempt.
+#[derive(Clone, Debug, PartialEq)]
+struct RecordedTransactionId {
+    transaction_uuid: String,
+    read_version: u64,
+    inline: bool,
+}
+
+/// Records the transaction identity of every attempt that reaches it through
+/// `commit_with_transaction_id`, then publishes with the rename handler.
+#[derive(Debug, Default)]
+struct TransactionIdRecordingCommitHandler {
+    attempts: Mutex<Vec<RecordedTransactionId>>,
+    /// Lose the first attempt without writing anything, so the commit path
+    /// has to publish again.
+    conflict_first_attempt: bool,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for TransactionIdRecordingCommitHandler {
+    fn is_version_not_found_definitive(&self) -> bool {
+        true
+    }
+
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        let first_attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(RecordedTransactionId {
+                transaction_uuid: transaction_uuid.to_string(),
+                read_version,
+                inline: transaction.is_some(),
+            });
+            attempts.len() == 1
+        };
+        if first_attempt && self.conflict_first_attempt {
+            return Err(CommitError::CommitConflict);
+        }
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// A decorator that forwards both publication methods to the handler it wraps.
+#[derive(Debug)]
+struct ForwardingCommitHandler {
+    inner: Arc<dyn CommitHandler>,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for ForwardingCommitHandler {
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inner
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inner
+            .commit_with_transaction_id(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                transaction_uuid,
+                read_version,
+            )
+            .await
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum PublicationPath {
+    Create,
+    Mainline,
+    Detached,
+}
+
+/// Transaction properties that push the transaction over the inline limit
+/// when `spill` is set.
+fn spill_padding(spill: bool) -> Option<Arc<HashMap<String, String>>> {
+    spill.then(|| {
+        Arc::new(HashMap::from([(
+            "padding".to_string(),
+            "x".repeat(MAX_INLINE_TRANSACTION_BYTES),
+        )]))
+    })
+}
+
+/// Commit one transaction through `handler` on `path` and return the
+/// dataset at the committed version.
+async fn commit_through_handler(
+    uri: &str,
+    path: PublicationPath,
+    spill: bool,
+    handler: Arc<dyn CommitHandler>,
+) -> Dataset {
+    let schema = simple_schema();
+    let transaction_properties = spill_padding(spill);
+    match path {
+        PublicationPath::Create => {
+            let params = WriteParams {
+                commit_handler: Some(handler),
+                transaction_properties,
+                ..Default::default()
+            };
+            let reader = RecordBatchIterator::new(
+                vec![Ok(simple_batch(&schema, vec![1, 2, 3]))],
+                schema.clone(),
+            );
+            Dataset::write(reader, uri, Some(params)).await.unwrap()
+        }
+        PublicationPath::Mainline | PublicationPath::Detached => {
+            let dataset = create_append_test_dataset(uri).await;
+            let transaction = InsertBuilder::new(dataset.clone())
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    transaction_properties,
+                    ..Default::default()
+                })
+                .execute_uncommitted(vec![simple_batch(&schema, vec![4, 5, 6])])
+                .await
+                .unwrap();
+            CommitBuilder::new(dataset)
+                .with_commit_handler(handler)
+                .with_detached(matches!(path, PublicationPath::Detached))
+                .execute(transaction)
+                .await
+                .unwrap()
+        }
+    }
+}
+
+/// A handler overriding `commit_with_transaction_id` learns the uuid and read
+/// version of the transaction it publishes, also when the transaction spills
+/// to its own file, and also behind a decorator that forwards the method.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_handler_receives_attempted_transaction_id(
+    #[values(
+        PublicationPath::Create,
+        PublicationPath::Mainline,
+        PublicationPath::Detached
+    )]
+    path: PublicationPath,
+    #[values(false, true)] spill: bool,
+    #[values(false, true)] decorated: bool,
+) {
+    let tmp = TempStrDir::default();
+    let recorder = Arc::new(TransactionIdRecordingCommitHandler::default());
+    let handler: Arc<dyn CommitHandler> = if decorated {
+        Arc::new(ForwardingCommitHandler {
+            inner: recorder.clone(),
+        })
+    } else {
+        recorder.clone()
+    };
+
+    let committed = commit_through_handler(tmp.as_str(), path, spill, handler).await;
+
+    assert_eq!(
+        lance_table::format::is_detached_version(committed.version().version),
+        matches!(path, PublicationPath::Detached)
+    );
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    let persisted = committed.read_transaction().await.unwrap().unwrap();
+    let attempts = recorder.attempts.lock().unwrap().clone();
+    assert_eq!(
+        attempts,
+        vec![RecordedTransactionId {
+            transaction_uuid: persisted.uuid,
+            read_version: persisted.read_version,
+            inline: !spill,
+        }]
+    );
+}
+
+/// A retried publication tells the handler the transaction identity again,
+/// with the same inline decision as the first attempt.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_handler_receives_transaction_id_on_retry(
+    #[values(PublicationPath::Mainline, PublicationPath::Detached)] path: PublicationPath,
+    #[values(false, true)] spill: bool,
+) {
+    let tmp = TempStrDir::default();
+    let recorder = Arc::new(TransactionIdRecordingCommitHandler {
+        conflict_first_attempt: true,
+        ..Default::default()
+    });
+
+    let committed = commit_through_handler(tmp.as_str(), path, spill, recorder.clone()).await;
+
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    let persisted = committed.read_transaction().await.unwrap().unwrap();
+    let expected = RecordedTransactionId {
+        transaction_uuid: persisted.uuid,
+        read_version: persisted.read_version,
+        inline: !spill,
+    };
+    let attempts = recorder.attempts.lock().unwrap().clone();
+    assert_eq!(attempts, vec![expected.clone(), expected]);
+}
+
+/// Records what a handler implementing only `commit` is passed.
+#[derive(Debug, Default)]
+struct InlineRecordingCommitHandler {
+    inline: Mutex<Vec<bool>>,
+}
+
+#[async_trait::async_trait]
+impl CommitHandler for InlineRecordingCommitHandler {
+    async fn commit(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<lance_table::format::Transaction>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.inline.lock().unwrap().push(transaction.is_some());
+        RenameCommitHandler
+            .commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+            )
+            .await
+    }
+}
+
+/// A handler that implements only `commit` keeps receiving the inline copy
+/// below the limit and `None` above it.
+#[rstest::rstest]
+#[tokio::test]
+async fn test_commit_only_handler_receives_inline_transaction(#[values(false, true)] spill: bool) {
+    let tmp = TempStrDir::default();
+    let handler = Arc::new(InlineRecordingCommitHandler::default());
+
+    let committed = commit_through_handler(
+        tmp.as_str(),
+        PublicationPath::Mainline,
+        spill,
+        handler.clone(),
+    )
+    .await;
+
+    assert_eq!(committed.manifest.transaction_section.is_some(), !spill);
+    assert_eq!(*handler.inline.lock().unwrap(), vec![!spill]);
 }
 
 /// When the commit errors AND verification itself is unavailable, the
@@ -2851,8 +3468,11 @@ impl CommitLock for ConflictOnFailedWrite {
 #[async_trait::async_trait]
 impl CommitLease for ConflictOnFailedWrite {
     async fn release(&self, success: bool) -> std::result::Result<(), CommitError> {
-        assert!(!success);
-        Err(CommitError::CommitConflict)
+        if success {
+            Ok(())
+        } else {
+            Err(CommitError::CommitConflict)
+        }
     }
 }
 

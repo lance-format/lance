@@ -365,6 +365,9 @@ u32 mini-block and full-zip physical grammars. Their dense level metadata lives 
 or `DenseZipLevels`; these messages must be absent with sparse structure. Compression descriptors,
 including generic variable-width offsets, follow the 2.3 compression grammar.
 
+When chunks share a page dictionary, `ChunkedValues.dictionary` contains its item `compression`
+and positive item count `num_items`. Otherwise the field is absent.
+
 A materialized leaf position is valid in every ancestor layer and in the terminal validity layer.
 Null structs and fixed-size lists exclude all their child positions. Readers derive this set from
 structure, without an additional stored leaf-position map. Sparse zipped values follow these
@@ -412,6 +415,10 @@ packed structs can compose with sparse structure. Codec selection is a writer po
 
 ```protobuf
 %%% proto.message.ChunkedValues %%%
+```
+
+```protobuf
+%%% proto.message.ChunkedDictionary %%%
 ```
 
 ```protobuf
@@ -499,8 +506,8 @@ The innermost descriptor uses one of these leaf codecs:
 - `Constant` with absent `value` represents all-null children of the last described layer and uses
   zero leaf buffers. An all-null child can itself be a fixed-size list.
 - `OutOfLineBitpacking` uses one buffer of 1024-item FastLanes blocks over the flattened chunk.
-  Blocks run across fixed-size list rows within the chunk. Its `values` is a `Flat` width descriptor
-  with absent `data` and a width no greater than the original 8-, 16-, 32-, or 64-bit width. The final
+  Blocks run across fixed-size list rows within the chunk. Its `compressed_bits_per_value` is
+  at most the original 8-, 16-, 32-, or 64-bit width. The final
   partial block can be raw or padded to 1024 items and packed. Its byte length selects the
   representation, with equal lengths interpreted as raw.
 - `InlineBitpacking` with absent `values` uses one buffer. It consists of `ceil(N * D / 1024)`
@@ -512,7 +519,7 @@ The innermost descriptor uses one of these leaf codecs:
   segment.
 - `Rle` uses the mini-block run values and run lengths buffers, in that order, with the existing
   fixed-width child grammar.
-- `ByteStreamSplit` uses one buffer and wraps plain `Flat` of 32 or 64 bits.
+- `ByteStreamSplit` uses one buffer. Its `bits_per_value` is 32 or 64.
 - `Alp` uses four buffers for 32- or 64-bit floating-point items. All chunks share the page's ALP
   descriptor and buffer count. The codec decodes the flattened chunk count, and exception positions
   are 16-bit indices into that flattened chunk.
@@ -553,6 +560,54 @@ adjacent offsets in memory, and restores null validity from the control word.
 layers. The new leaf codecs and compositions apply only to unstable Lance 2.3 planar values. Stable
 Lance 2.1 and 2.2 fixed-size list descriptors retain nested `FixedSizeList` with a `Flat` or `Constant`
 leaf.
+
+#### Per-Value Packed Struct, Constant, and Fixed-Length Variable Values
+
+In unstable Lance 2.3 planar `ZippedValues`, three additional per-value compositions reuse existing
+`encodings_v2_3.proto` messages without adding buffers (`ZippedValues` always uses one value buffer,
+plus a second repetition index buffer only when `bits_per_offset` addressing is used or dense
+`bits_repetition` is positive):
+
+- **Per-value `Constant` (`bits_per_value = 0`):** A `Constant` descriptor in a 2.3 fixed per-value
+  position (either top-level in `ZippedValues` or as a `VariablePackedStruct` child with
+  `bits_per_value = 0`) must carry a present `value` scalar (`Some(bytes)`). It contributes zero
+  bytes per row to the zipped value buffer. For a fixed-width Arrow type (excluding structs and
+  fixed-size lists), `value.len()` must equal the type's byte width (one byte for `Boolean`, where
+  zero is false and nonzero is true). For `Utf8`, `LargeUtf8`, `Binary`, and `LargeBinary`, `value`
+  stores the raw scalar bytes (an empty string or binary is `Some(b"")`), and UTF-8 types validate
+  UTF-8. Materializing `N` rows validates `N * value.len()` against signed Arrow offset limits
+  (`i32::MAX` for 32-bit offsets, `i64::MAX` for 64-bit offsets). Readers reject absent `value`
+  (`None`), mismatched byte widths, invalid UTF-8, and offset overflow. Stable Lance 2.2 keeps its
+  existing `Constant(None)` behavior.
+- **Fixed-length per-value `Variable` (`bits_per_value = L * 8`):** A `Variable` descriptor in a 2.3
+  fixed per-value position encodes equal-length binary or string values with `values` unset and
+  `offsets` set to `Range { uncompressed_bits_per_value: 32 | 64, start: 0, step: L }` where `L > 0`
+  and `L * 8` fits in `u64`. The offset bit width must match the target Arrow type (`32` for
+  `Utf8`/`Binary`, `64` for `LargeUtf8`/`LargeBinary`). Each value stores `L` raw payload bytes
+  directly in the zipped row frame with no per-value length prefix. Decoding `N` values checks exact
+  buffer length `N * L`, signed Arrow offset ceilings (`i32::MAX` / `i64::MAX`), and valid UTF-8
+  boundaries on every individual `L`-byte slice for string types. Among per-value and buffer-backed
+  block positions, `Range` offsets are permitted only in fixed per-value `Variable.offsets` and
+  remain rejected in variable-width per-value and buffer-backed block positions.
+- **Fixed-width `VariablePackedStruct` promotion (including `bits_per_value = 0`):** When every
+  field in a non-empty `VariablePackedStruct` uses `bits_per_value(b_i)` with `b_i % 8 == 0`
+  (allowing `b_i == 0` for `Constant` children and `b_i == L * 8` for fixed-length
+  `Variable(Range(0, L))` children) and the checked sum `B = sum(b_i)` fits in `u32`, the struct is
+  valid in fixed-width `ZippedValues { addressing: bits_per_value(B) }`. Each child's declared `b_i`
+  must match its child codec width, and plain `Flat(0)` remains rejected. If any child uses
+  `bits_per_length`, the struct remains in variable-width `ZippedValues(bits_per_offset)`, where
+  zero-width `Constant` and fixed-length `Variable(Range)` children are still permitted alongside
+  variable-length children.
+
+For fixed-width `ZippedValues` with `bits_per_value = B`, `B == 0` is permitted only when the value
+compression is a `Constant` or an all-zero-width `VariablePackedStruct`. Buffer 0 byte length must
+equal `num_items * bytes_per_cw + num_visible_items * (B / 8)` with dense structure (or the legacy
+single-byte-padded stride when `B > 0` and control words are absent) and `num_items * (B / 8)` with
+sparse structure. When `B == 0` and dense `bits_repetition > 0` or `bits_definition > 0`, Buffer 0
+still holds `num_items * bytes_per_cw` control-word bytes (and Buffer 1 still holds the repetition
+index when `bits_repetition > 0`). Readers skip reading Buffer 0 only when both `bytes_per_cw == 0`
+and `B == 0` (where Buffer 0 length must be zero). Repetition index endpoints must be monotonically
+non-decreasing and within Buffer 0's byte length.
 
 #### Sparse Structural Domains
 
@@ -725,6 +780,9 @@ Packed struct is always opt-in (see section on configuration below).
 
 In Lance 2.1, packed struct is limited to fixed-width children (`PackedStruct`).
 Starting with Lance 2.2, variable-width children are also supported via `VariablePackedStruct`.
+In unstable Lance 2.3 planar pages, `VariablePackedStruct` may also be promoted to fixed-width
+`ZippedValues` when all children are fixed-width (including zero-byte `Constant` and fixed-length
+`Variable(Range)` children); see [Per-Value Packed Struct, Constant, and Fixed-Length Variable Values](#per-value-packed-struct-constant-and-fixed-length-variable-values).
 
 ### Fixed Size List
 
@@ -975,8 +1033,10 @@ header, and readers return no values without reading it. `InlineBitpacking.value
 header above the uncompressed width and a packed block of any other length. Lance writers set `w` to the uncompressed
 width minus the leading zero bits of the bitwise OR of the chunk's values.
 
-An `OutOfLineBitpacking` payload of `n` values packs every block at one width: `w` is the `bits_per_value` of its
-`values` encoding, which must be `Flat` with no buffer compression. `w` is from 0 to the uncompressed width, which is
+An `OutOfLineBitpacking` payload of `n` values packs every block at one width `w`. Lance 2.3 stores `w` in
+`compressed_bits_per_value`. Writers must set this field even when `w = 0`, and readers reject a missing width.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
+`w` is from 0 to the uncompressed width, which is
 0 to 128 for 128-bit values. Inside a [generic unsigned block](#generic-unsigned-blocks), which only holds `u32` or
 `u64` values, `w` is from 1 to the uncompressed width minus 1. The payload is `n / 1024` (rounded down) packed blocks
 back to back with no headers, followed by the remaining `t` values, if any. The tail is either zero-padded to 1024
@@ -1057,6 +1117,9 @@ should apply run-length encoding we look at the number of runs divided by the nu
 below a threshold (by default 0.5) then we apply run-length encoding.
 
 ### Byte Stream Split (BSS)
+
+Lance 2.3 stores the 32- or 64-bit input width in `ByteStreamSplit.bits_per_value`.
+Lance 2.1 and 2.2 store it in `values.flat.bits_per_value` with no buffer compression.
 
 Byte stream split is a compression technique that splits multi-byte values by byte position, creating separate streams
 for each byte position across all values. This is a rudimentary and simple form of translating floating point values

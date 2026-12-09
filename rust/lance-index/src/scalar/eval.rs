@@ -29,8 +29,11 @@ use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::sync::Arc;
 
+use arrow_array::{Array, cast::AsArray, downcast_primitive_array};
+use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion_common::ScalarValue;
+use datafusion_common::hash_utils::HashValue;
 use futures::stream::{FuturesUnordered, StreamExt};
 use lance_core::{Error, Result};
 use lance_select::{
@@ -133,6 +136,46 @@ fn hash_bound(bound: &Bound<ScalarValue>, hasher: &mut impl Hasher) {
     }
 }
 
+fn hash_in_list(values: &dyn Array, hasher: &mut impl Hasher) {
+    fn hash_values<T: HashValue>(
+        values: impl Iterator<Item = Option<T>>,
+        hasher: &mut impl Hasher,
+    ) {
+        for value in values {
+            value.is_some().hash(hasher);
+            if let Some(value) = value {
+                value.hash_write(hasher);
+            }
+        }
+    }
+
+    // Equal arrays can have different offsets, dictionary encodings, and bytes at null slots.
+    // Hash logical elements, borrowing the values of flat arrays directly.
+    // Arrow also ignores entry field names when comparing maps.
+    std::mem::discriminant(values.data_type()).hash(hasher);
+    values.len().hash(hasher);
+    downcast_primitive_array!(values => {
+        hash_values(values.iter(), hasher)
+    },
+        DataType::Boolean => hash_values(values.as_boolean().iter(), hasher),
+        DataType::Utf8 => hash_values(values.as_string::<i32>().iter(), hasher),
+        DataType::LargeUtf8 => hash_values(values.as_string::<i64>().iter(), hasher),
+        DataType::Utf8View => hash_values(values.as_string_view().iter(), hasher),
+        DataType::Binary => hash_values(values.as_binary::<i32>().iter(), hasher),
+        DataType::LargeBinary => hash_values(values.as_binary::<i64>().iter(), hasher),
+        DataType::BinaryView => hash_values(values.as_binary_view().iter(), hasher),
+        DataType::FixedSizeBinary(_) => hash_values(values.as_fixed_size_binary().iter(), hasher),
+        DataType::Null => {},
+        _ => {
+            for row in 0..values.len() {
+                // The bucket is only a candidate for deduplication. For unrepresentable
+                // scalars the exact array comparison still distinguishes different values.
+                ScalarValue::try_from_array(values, row).ok().hash(hasher);
+            }
+        }
+    );
+}
+
 fn hash_sargable_query(query: &SargableQuery, column: &str, hasher: &mut impl Hasher) {
     std::mem::discriminant(query).hash(hasher);
     match query {
@@ -140,12 +183,7 @@ fn hash_sargable_query(query: &SargableQuery, column: &str, hasher: &mut impl Ha
             hash_bound(lower, hasher);
             hash_bound(upper, hasher);
         }
-        SargableQuery::IsIn(values) => {
-            values.len().hash(hasher);
-            for val in values {
-                val.hash(hasher);
-            }
-        }
+        SargableQuery::IsIn(values) => hash_in_list(values.as_ref(), hasher),
         SargableQuery::Equals(val) | SargableQuery::LikePrefix(val) => {
             val.hash(hasher);
         }
@@ -163,12 +201,7 @@ fn hash_bloom_query(query: &BloomFilterQuery, hasher: &mut impl Hasher) {
     match query {
         BloomFilterQuery::Equals(val) => val.hash(hasher),
         BloomFilterQuery::IsNull() => {}
-        BloomFilterQuery::IsIn(values) => {
-            values.len().hash(hasher);
-            for val in values {
-                val.hash(hasher);
-            }
-        }
+        BloomFilterQuery::IsIn(values) => hash_in_list(values.as_ref(), hasher),
     }
 }
 
@@ -702,6 +735,7 @@ async fn eval_search(
     let index = index_loader
         .load_index(&search.column, &search.index_name, metrics)
         .await?;
+    metrics.record_scalar_index_evaluation();
     let search_result = index
         .search_with_options(
             search.query.as_ref(),

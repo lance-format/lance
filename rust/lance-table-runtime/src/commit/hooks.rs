@@ -5,6 +5,7 @@ use async_trait::async_trait;
 use lance_core::{Error, Result};
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
 use lance_table::transaction::Operation;
 use object_store::path::Path;
@@ -98,6 +99,11 @@ pub trait CommitIndexHook: Send + Sync {
 #[doc(hidden)]
 #[async_trait]
 pub trait CommitLifecycleHook: Send + Sync {
+    /// The native history lock held while copying files for a deep clone.
+    fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
+        None
+    }
+
     /// Copy managed blob payloads and rewrite their descriptors before
     /// publishing a deep clone.
     async fn copy_managed_blobs(
@@ -209,11 +215,11 @@ mod tests {
     #[case::large_with_file(DEFAULT + 1, DEFAULT, false, Some(false))]
     #[case::large_without_file(DEFAULT + 1, DEFAULT, true, Some(true))]
     #[case::section_limit_without_file(SECTION, DEFAULT, true, Some(true))]
-    #[case::over_section_limit_without_file(SECTION + 1, DEFAULT, true, None)]
-    #[case::over_section_limit_with_file(SECTION + 1, DEFAULT, false, Some(false))]
+    #[cfg_attr(target_pointer_width = "64", case::over_section_limit_without_file(SECTION + 1, DEFAULT, true, None))]
+    #[cfg_attr(target_pointer_width = "64", case::over_section_limit_with_file(SECTION + 1, DEFAULT, false, Some(false)))]
     // A lifecycle hook may raise the limit past what the section can encode.
-    #[case::hook_limit_over_section_with_file(SECTION + 1, usize::MAX, false, Some(false))]
-    #[case::hook_limit_over_section_without_file(SECTION + 1, usize::MAX, true, None)]
+    #[cfg_attr(target_pointer_width = "64", case::hook_limit_over_section_with_file(SECTION + 1, usize::MAX, false, Some(false)))]
+    #[cfg_attr(target_pointer_width = "64", case::hook_limit_over_section_without_file(SECTION + 1, usize::MAX, true, None))]
     #[case::hook_limit_at_section(SECTION, usize::MAX, false, Some(true))]
     fn test_inlines_transaction(
         #[case] encoded_len: usize,

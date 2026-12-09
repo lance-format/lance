@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
-from typing import Literal, Optional, TypedDict
+from typing import Literal, NamedTuple, Optional, TypedDict
 
 # Re-exported from native module. See src/dataset/optimize.rs and
 # src/dataset/optimize_indices.rs for implementation.
@@ -16,7 +16,37 @@ from .lance import OptimizeIndices as OptimizeIndices
 from .lance import OptimizeIndicesPlan as OptimizeIndicesPlan
 from .lance import RewriteResult as RewriteResult
 
-# from .lance import CompactionPlan as CompactionPlan
+
+class CompactionPhaseOutcome(NamedTuple):
+    """Publication evidence for one data phase of this commit invocation."""
+
+    status: Literal["not_published", "unknown", "published"]
+    version: Optional[int]
+    metrics: Optional[CompactionMetrics]
+
+
+class CompactionCommitError(OSError):
+    """A distributed commit failed. Published phases carry a version and metrics.
+
+    Inspect ``rewrite`` and ``repack`` to report completed work. An unknown phase
+    may have published even if the caller's dataset has not advanced. Reopen
+    the dataset and plan fresh work after a conflict. The original exception
+    is available as ``__cause__``.
+    """
+
+    def __init__(
+        self,
+        cause: OSError,
+        rewrite: CompactionPhaseOutcome,
+        repack: CompactionPhaseOutcome,
+    ) -> None:
+        super().__init__(str(cause))
+        self.__cause__ = cause
+        self.rewrite = rewrite
+        self.repack = repack
+
+    def __reduce__(self):
+        return type(self), (self.__cause__, self.rewrite, self.repack)
 
 
 class CompactionOptions(TypedDict, total=False):
@@ -161,16 +191,21 @@ class CompactionOptions(TypedDict, total=False):
     Maximum number of data files a fragment may hold columns in before its
     columns are repacked into fewer files. Each ``add_columns`` backfill adds
     one file per fragment. A repack rewrites only the columns that move and
-    keeps rows, fragment ids and indices as they are. The file count is the
-    only repack trigger. (default: the table config
-    ``lance.compaction.max_data_files_per_fragment``, else None, no repack)
+    keeps rows, fragment ids and indices as they are. (default: the table config
+    ``lance.compaction.max_data_files_per_fragment``, else None)
+    """
+    reclaim_dead_columns: bool
+    """
+    Repack one eligible V2 file per fragment holding both live and dead
+    columns. Whole-fragment rewrites take precedence. Requires a scope that
+    allows repacks and a mode that allows re-encoding. (default: False)
     """
     scope: Optional[Literal["all", "rewrite_fragments", "repack_columns"]]
     """
     Which tasks to plan: ``"rewrite_fragments"`` only rewrites fragments,
     ``"repack_columns"`` only repacks columns, ``"all"`` does both.
-    ``"repack_columns"`` requires ``max_data_files_per_fragment``, as an option
-    or from the table config, and refuses the ``"force_binary_copy"`` mode.
+    ``"repack_columns"`` requires ``max_data_files_per_fragment`` or
+    ``reclaim_dead_columns=True`` and refuses the ``"force_binary_copy"`` mode.
     (default: "all")
     """
     data_storage_version: Optional[str]

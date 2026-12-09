@@ -36,6 +36,7 @@ from .._arrow.bf16 import BFloat16Array
 from .._dataset.index import Index
 from .._dataset.merge_insert import MergeInsertAnalysis
 from .._dataset.refs import Branch, Tag, Version, VersionRef
+from .._dataset.stats import DataStatistics
 from .._dataset.transaction import (
     AlterColumn,
     ExecuteResult,
@@ -67,10 +68,11 @@ from .fragment import (
     RowIdSequence as RowIdSequence,
 )
 from .indices import IndexDescription as IndexDescription
+from .indices import IndexLabelStatistics as IndexLabelStatistics
+from .indices import IndexNGramStatistics as IndexNGramStatistics
 from .indices import IndexScanStatistics as IndexScanStatistics
 from .indices import IndexSegment as IndexSegment
 from .indices import IndexTermStatistics as IndexTermStatistics
-from .lance import PySearchFilter
 from .optimize import (
     Compaction as Compaction,
 )
@@ -536,6 +538,12 @@ class _Dataset:
     def index_term_statistics(
         self, index_name: str, terms: Sequence[str]
     ) -> list[IndexTermStatistics]: ...
+    def index_label_statistics(
+        self, index_name: str, labels: Sequence[Any]
+    ) -> list[IndexLabelStatistics]: ...
+    def index_ngram_statistics(
+        self, index_name: str, ngrams: Sequence[str]
+    ) -> list[IndexNGramStatistics]: ...
     def serialized_manifest(self) -> bytes: ...
     def base_paths(self) -> Dict[int, DatasetBasePath]: ...
     def describe_indices(self) -> List[IndexDescription]: ...
@@ -577,6 +585,7 @@ class _Dataset:
         row_addr_blocklist: Optional[bytes] = None,
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
+        ordered_index: Optional[str] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(
@@ -588,7 +597,7 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
     ) -> pa.RecordBatch: ...
@@ -677,6 +686,7 @@ class _Dataset:
         storage_options: Optional[Dict[str, str]] = None,
     ) -> _Dataset: ...
     def restore(self): ...
+    def restore_from(self, expected_latest_version: int) -> None: ...
     def cleanup_old_versions(
         self,
         older_than_micros: Optional[int] = None,
@@ -743,6 +753,7 @@ class _Dataset:
         metadata: Dict[str, str],
     ) -> None: ...
     def optimize_indices(self, **kwargs): ...
+    def cleanup_frag_reuse_index(self) -> None: ...
     def create_index(
         self,
         columns: List[str],
@@ -774,6 +785,7 @@ class _Dataset:
     def count_fragments(self) -> int: ...
     def fragment_ids(self, filter: Optional[Union[str, bytes]] = None) -> Bitmap: ...
     def num_small_files(self, max_rows_per_group: int) -> int: ...
+    def data_stats(self, *, include_blob_objects: bool = False) -> DataStatistics: ...
     def get_fragments(
         self, filter: Optional[Union[str, bytes]] = None
     ) -> List[_Fragment]: ...
@@ -921,6 +933,7 @@ class _Scanner:
     def explain_plan(self, verbose: bool) -> str: ...
     def analyze_plan(self, count_rows: bool = False) -> str: ...
     def count_rows(self) -> int: ...
+    def without_pagination_and_ordering(self) -> _Scanner: ...
     def take_sorted_positions(
         self, positions: list[int]
     ) -> tuple[list[pa.RecordBatch], int]: ...
@@ -1229,6 +1242,14 @@ class PyFullTextQuery:
         operator: str = "OR",
     ) -> PyFullTextQuery: ...
 
+class PySearchFilter:
+    @staticmethod
+    def from_full_text_query(
+        query: PyFullTextQuery, index_name: Optional[str] = None
+    ) -> PySearchFilter: ...
+    @staticmethod
+    def from_vector_search_query(query: Dict[str, Any]) -> PySearchFilter: ...
+
 class ScanStatistics:
     """Statistics about a scan operation."""
 
@@ -1263,9 +1284,15 @@ class ScanStatistics:
     not resident and had to be materialised, typically from storage). See
     the sibling ``index_cache_hits`` for the paired counter and the list of
     instrumented boundaries."""
-    all_counts: Dict[
-        str, int
-    ]  # Additional metrics for debugging purposes. Subject to change.
+    all_counts: Dict[str, int]
+    """Additional counters for debugging. Keys are subject to change.
+
+    ``scalar_index_evaluations`` counts the scalar index searches the scan
+    started, including those served from the index cache, which
+    ``indices_loaded`` does not count. It counts searches, not indices or
+    predicates: ``a = 1 OR a = 2`` searches one index twice, and a predicate
+    that an ``AND`` short-circuit skips counts nothing. A scan that searched
+    no scalar index omits the key."""
     all_times: Dict[str, int]
     """Additional debugging timings in nanoseconds. Keys are subject to change.
 

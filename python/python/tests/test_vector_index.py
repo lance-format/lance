@@ -9,11 +9,14 @@ import platform
 import random
 import shutil
 import string
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock
 
 import lance
 import numpy as np
@@ -1141,6 +1144,36 @@ def test_invalid_subvectors(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "param",
+    ["num_partitions", "num_sub_vectors", "num_bits", "sample_rate", "max_iters"],
+)
+@pytest.mark.parametrize("value", [-1, 2**128])
+def test_create_index_rejects_out_of_range_params(tmp_path, param, value):
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    params = dict(num_partitions=2, num_sub_vectors=2)
+    params[param] = value
+    # Python checks num_sub_vectors against the dimension before Rust reads it,
+    # so match only the option name and the value.
+    with pytest.raises(ValueError, match=f"{param}.*{value}"):
+        dataset.create_index("vector", index_type="IVF_PQ", **params)
+
+
+@pytest.mark.parametrize("value,error", [(256, ValueError), ("invalid", TypeError)])
+def test_create_index_num_bits_validation(tmp_path, value, error):
+    # 256 is one past the u8 limit; a wrong type still raises TypeError.
+    dataset = lance.write_dataset(create_table(nvec=100, ndim=16), tmp_path)
+    message = f"^num_bits is out of range: {value}$" if error is ValueError else None
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=2,
+            num_bits=value,
+        )
+
+
 @pytest.mark.cuda
 def test_invalid_subvectors_cuda(tmp_path):
     tbl = create_table()
@@ -1565,8 +1598,19 @@ def test_create_index_unsupported_accelerator(tmp_path):
             accelerator="cuda:abc",
         )
 
+    with pytest.raises(ValueError):
+        dataset.create_index(
+            "vector",
+            index_type="IVF_PQ",
+            num_partitions=4,
+            num_sub_vectors=16,
+            accelerator="cuvs:0",
+        )
 
-def test_create_index_accelerator_fallback(tmp_path, caplog):
+
+@pytest.mark.parametrize("accelerator", ["cuda", "cuvs"])
+def test_create_index_accelerator_fallback(tmp_path, caplog, monkeypatch, accelerator):
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
     tbl = create_table(nvec=64, ndim=32)
     dataset = lance.write_dataset(tbl, tmp_path)
 
@@ -1579,7 +1623,7 @@ def test_create_index_accelerator_fallback(tmp_path, caplog):
             max_level=2,
             m=4,
             ef_construction=16,
-            accelerator="cuda",
+            accelerator=accelerator,
         )
 
     stats = dataset.stats.index_stats("vector_idx")
@@ -1588,6 +1632,349 @@ def test_create_index_accelerator_fallback(tmp_path, caplog):
         "does not support GPU acceleration; falling back to CPU" in record.message
         for record in caplog.records
     )
+
+
+@pytest.fixture
+def cuvs_branch_snapshot(tmp_path):
+    table = create_table(nvec=16, ndim=16)
+    main = lance.write_dataset(table, tmp_path / "vectors", max_rows_per_file=8)
+    branch = main.create_branch(
+        "cuvs-training", storage_options={"scheduler_error_mode": "best_effort"}
+    )
+    lance.write_dataset(table.slice(0, 1), branch, mode="append")
+    assert branch.uri != main.uri
+    assert branch.version < branch.latest_version
+    return branch
+
+
+def _fake_cuvs_training(num_bits, *, num_partitions=2, num_sub_vectors=4):
+    centroids = pa.FixedSizeListArray.from_arrays(
+        np.arange(num_partitions * 16, dtype=np.float32), 16
+    )
+    codebook = pa.FixedSizeListArray.from_arrays(
+        np.arange(16 * 2**num_bits, dtype=np.float32), 16 // num_sub_vectors
+    )
+    return SimpleNamespace(
+        ivf_centroids=Mock(return_value=centroids),
+        pq_codebook=Mock(return_value=codebook),
+    )
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "batch_options", "batch_size"),
+    [("cuvs", {}, 131072), ("CUVS", {"cuvs_batch_size": 4096}, 4096)],
+)
+def test_create_index_cuvs_hands_artifact_to_native(
+    cuvs_branch_snapshot, monkeypatch, accelerator, batch_options, batch_size
+):
+    dataset = cuvs_branch_snapshot
+    version = dataset.version
+    training = _fake_cuvs_training(num_bits=4)
+    storage_options = {"scheduler_error_mode": "best_effort", "region": "test"}
+    train = Mock(return_value=training)
+
+    def write_invalid_artifact(dataset_uri, column, *, artifact_uri, **kwargs):
+        output = Path(artifact_uri) / "encoded"
+        output.mkdir()
+        (output / "manifest.json").write_text("invalid", encoding="utf-8")
+        return SimpleNamespace(artifact_uri=str(output))
+
+    build = Mock(side_effect=write_invalid_artifact)
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(train_ivf_pq=train, build_ivf_pq_artifact=build),
+    )
+    # The real binding must reach the artifact reader with both trained arrays.
+    with pytest.raises(
+        RuntimeError, match="invalid partition artifact manifest"
+    ) as exc:
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            metric="cosine",
+            target_partition_size=8,
+            num_sub_vectors=4,
+            accelerator=accelerator,
+            storage_options=storage_options,
+            filter_nan=False,
+            sample_rate=7,
+            max_iters=20,
+            num_bits=4,
+            **batch_options,
+        )
+
+    assert "encoded/manifest.json" in str(exc.value)
+    train.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=version,
+        metric_type="cosine",
+        num_partitions=2,
+        num_sub_vectors=4,
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+        filter_nan=False,
+        storage_options=storage_options,
+    )
+    artifact_dir = build.call_args.kwargs["artifact_uri"]
+    build.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=version,
+        training=training,
+        artifact_uri=artifact_dir,
+        batch_size=batch_size,
+        filter_nan=False,
+        storage_options=storage_options,
+    )
+    assert not Path(artifact_dir).exists()
+    assert dataset.version == version
+
+
+@pytest.mark.parametrize("mutation", ["checkout_latest", "insert"])
+def test_create_index_cuvs_rejects_changed_snapshot(
+    cuvs_branch_snapshot, monkeypatch, mutation
+):
+    dataset = cuvs_branch_snapshot
+    if mutation == "insert":
+        dataset.checkout_latest()
+    version = dataset.version
+    num_rows = dataset.count_rows()
+
+    def change_snapshot(dataset_uri, column, *, artifact_uri, **kwargs):
+        assert kwargs["dataset_version"] == version
+        if mutation == "insert":
+            dataset.insert(dataset.to_table().slice(0, 1))
+        else:
+            dataset.checkout_latest()
+        return SimpleNamespace(artifact_uri=artifact_uri)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+            build_ivf_pq_artifact=change_snapshot,
+        ),
+    )
+    message = (
+        r"cuVS index preparation\. Retry create_index"
+        if mutation == "insert"
+        else f"cuVS index preparation from version {version} to {version + 1}"
+    )
+    with pytest.raises(RuntimeError, match=message):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert dataset.version == version + 1
+    assert dataset.count_rows() == num_rows + 1
+    assert not dataset.has_index
+
+
+@pytest.mark.parametrize(
+    ("model_method", "invalid_array", "error", "message"),
+    [
+        pytest.param(
+            "pq_codebook",
+            pa.array(np.zeros(4096, dtype=np.float32)),
+            TypeError,
+            r"pq_codebook\(\).*FixedSizeListArray",
+            id="flat-pq-codebook",
+        ),
+        pytest.param(
+            "pq_codebook",
+            pa.FixedSizeListArray.from_arrays(np.zeros(4096, dtype=np.float32), 8),
+            ValueError,
+            "1024 rows of width 4, got 512 rows of width 8",
+            id="pq-codeword-width",
+        ),
+        pytest.param(
+            "ivf_centroids",
+            pa.FixedSizeListArray.from_arrays(np.zeros(32, dtype=np.int32), 16),
+            TypeError,
+            r"ivf_centroids\(\).*floating values",
+            id="integer-centroids",
+        ),
+        pytest.param(
+            "ivf_centroids",
+            pa.FixedSizeListArray.from_arrays(
+                pa.array([None] + [0.0] * 31, type=pa.float32()), 16
+            ),
+            ValueError,
+            r"ivf_centroids\(\).*nulls",
+            id="null-centroid-component",
+        ),
+    ],
+)
+def test_create_index_cuvs_rejects_invalid_model(
+    tmp_path, monkeypatch, model_method, invalid_array, error, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    training = _fake_cuvs_training(num_bits=8)
+    getattr(training, model_method).return_value = invalid_array
+    build = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(return_value=training), build_ivf_pq_artifact=build
+        ),
+    )
+    with pytest.raises(error, match=message):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    build.assert_not_called()
+
+
+def test_prepare_global_ivf_pq_delegates_to_cuvs(cuvs_branch_snapshot, monkeypatch):
+    dataset = cuvs_branch_snapshot
+    training = _fake_cuvs_training(num_bits=4, num_partitions=4, num_sub_vectors=1)
+    train = Mock(return_value=training)
+    build = Mock()
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(train_ivf_pq=train, build_ivf_pq_artifact=build),
+    )
+    builder = IndicesBuilder(dataset, "vector")
+    prepared = builder.prepare_global_ivf_pq(
+        num_partitions=None,
+        num_subvectors=None,
+        distance_type="L2",
+        accelerator="cuvs",
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+    )
+    train.assert_called_once_with(
+        dataset.uri,
+        "vector",
+        dataset_version=dataset.version,
+        metric_type="l2",
+        num_partitions=4,
+        num_sub_vectors=1,
+        sample_rate=7,
+        max_iters=20,
+        num_bits=4,
+        filter_nan=True,
+        storage_options={"scheduler_error_mode": "best_effort"},
+    )
+    build.assert_not_called()
+    assert prepared["ivf_centroids"] is training.ivf_centroids.return_value
+    assert prepared["pq_codebook"] is training.pq_codebook.return_value
+
+
+def test_create_index_requires_pylance_cuvs(tmp_path, monkeypatch):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(
+        ModuleNotFoundError, match="Install 'pylance-cuvs' and a matching backend"
+    ) as exc:
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert exc.value.name == "lance_cuvs"
+
+
+@pytest.mark.parametrize("legacy_api", ["train_ivf_pq", "build_ivf_pq_artifact"])
+def test_create_index_cuvs_requires_version_aware_backend(
+    tmp_path, monkeypatch, legacy_api
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+
+    def train_ivf_pq(dataset_uri, column):
+        pytest.fail("Legacy backend must never be called without dataset_version")
+
+    def build_ivf_pq_artifact(dataset_uri, column):
+        pytest.fail("Legacy backend must never be called without dataset_version")
+
+    legacy_functions = {
+        "train_ivf_pq": train_ivf_pq,
+        "build_ivf_pq_artifact": build_ivf_pq_artifact,
+    }
+    backend = SimpleNamespace(
+        train_ivf_pq=Mock(return_value=_fake_cuvs_training(num_bits=8)),
+        build_ivf_pq_artifact=Mock(),
+    )
+    setattr(backend, legacy_api, legacy_functions[legacy_api])
+    monkeypatch.setitem(sys.modules, "lance_cuvs", backend)
+    with pytest.raises(ImportError, match="Upgrade 'pylance-cuvs'.*'dataset_version'"):
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+
+
+def test_create_index_cuvs_propagates_backend_type_error(tmp_path, monkeypatch):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    backend_error = TypeError("backend failed while processing training options")
+    monkeypatch.setitem(
+        sys.modules,
+        "lance_cuvs",
+        SimpleNamespace(
+            train_ivf_pq=Mock(side_effect=backend_error), build_ivf_pq_artifact=Mock()
+        ),
+    )
+    with pytest.raises(TypeError) as exc:
+        dataset.create_index(
+            "vector", "IVF_PQ", accelerator="cuvs", num_partitions=2, num_sub_vectors=4
+        )
+    assert exc.value is backend_error
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"fragment_ids": [0]}, "requires a whole-dataset build"),
+        ({"train": False}, "requires train=True"),
+        ({"index_file_version": "legacy"}, "requires index_file_version='V3'"),
+        ({"retrain": True}, "requires retrain=False"),
+        ({"precomputed_partition_dataset": "supplied"}, "precomputed inputs"),
+        ({"precomputed_partition_artifact_uri": "supplied"}, "precomputed inputs"),
+        ({"precomputed_shuffle_buffers": ["supplied"]}, "precomputed inputs"),
+    ],
+)
+def test_create_index_cuvs_rejects_incompatible_inputs(
+    tmp_path, monkeypatch, options, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path)
+    monkeypatch.setitem(sys.modules, "lance_cuvs", None)
+    with pytest.raises(ValueError, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            accelerator="cuvs",
+            num_partitions=2,
+            num_sub_vectors=4,
+            **options,
+        )
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"retrain": True}, "cannot be used with retrain=true"),
+        ({"precomputed_partitions_file": "partitions.lance"}, "are mutually exclusive"),
+    ],
+)
+def test_create_index_rejects_incompatible_partition_artifact(
+    tmp_path, options, message
+):
+    dataset = lance.write_dataset(create_table(nvec=16, ndim=16), tmp_path / "vectors")
+    training = _fake_cuvs_training(num_bits=8)
+    with pytest.raises(ValueError, match=message):
+        dataset.create_index(
+            "vector",
+            "IVF_PQ",
+            num_partitions=2,
+            num_sub_vectors=4,
+            ivf_centroids=training.ivf_centroids(),
+            pq_codebook=training.pq_codebook(),
+            precomputed_partition_artifact_uri=str(tmp_path / "artifact"),
+            **options,
+        )
 
 
 def test_use_index(dataset, tmp_path):
@@ -2089,32 +2476,17 @@ def test_sq_quantized_refinement_empty(index_type, rows):
         pa.table({"vector": pa.array(rows, type=pa.list_(pa.float32(), 8))}),
         "memory://",
     )
-    if rows:
-        with pytest.raises(
-            RuntimeError, match="cannot train 1 centroids with 0 vectors"
-        ):
-            ds.create_index("vector", index_type=index_type, num_partitions=1)
-        return
     ds.create_index("vector", index_type=index_type, num_partitions=1)
-    result = ds.to_table(
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        }
-    )
+    nearest = {
+        "column": "vector",
+        "q": [0.5] * 8,
+        "k": 5,
+        "quantized_refine_factor": 2,
+    }
+    result = ds.to_table(nearest=nearest)
     assert result.num_rows == 0
     segment = ds.describe_indices()[0].segments[0].uuid
-    selected = ds.scanner(
-        index_segments=[segment],
-        nearest={
-            "column": "vector",
-            "q": [0.5] * 8,
-            "k": 5,
-            "quantized_refine_factor": 2,
-        },
-    ).to_table()
+    selected = ds.scanner(index_segments=[segment], nearest=nearest).to_table()
     assert selected.num_rows == 0
 
 
@@ -4911,10 +5283,35 @@ def test_distributed_ivf_rq_shared_rotation(tmp_path):
     )
 
     merged = ds.merge_existing_index_segments([first, second])
+    merged_files = {f.path: f for f in (merged.files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in merged_files
+        assert merged_files[name].file_metadata_size_bytes is not None
+        assert (
+            0
+            < merged_files[name].file_metadata_size_bytes
+            <= merged_files[name].size_bytes
+        )
+
     ds = ds.commit_existing_index_segments("vector_idx", "vector", [merged])
 
+    reopened = lance.dataset(ds.uri)
+    committed_txn = reopened.get_transactions(1)[0]
+    assert committed_txn is not None and committed_txn.operation is not None
+    committed_indices = [
+        idx for idx in committed_txn.operation.new_indices if idx.name == "vector_idx"
+    ]
+    assert len(committed_indices) == 1
+    committed_files = {f.path: f for f in (committed_indices[0].files or [])}
+    for name in ("index.idx", "auxiliary.idx"):
+        assert name in committed_files
+        assert (
+            committed_files[name].file_metadata_size_bytes
+            == merged_files[name].file_metadata_size_bytes
+        )
+
     q = np.random.rand(dim).astype(np.float32)
-    results = ds.to_table(nearest={"column": "vector", "q": q, "k": 5})
+    results = reopened.to_table(nearest={"column": "vector", "q": q, "k": 5})
     assert 0 < len(results) <= 5
 
 
