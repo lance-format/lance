@@ -746,7 +746,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
             let batch = docs
                 .read_range(0..docs.num_rows(), Some(&[ROW_ADDR, "payload"]))
                 .await?;
-            assert_eq!(batch[ROW_ADDR], batch["payload"]);
+            assert_eq!(batch[ROW_ADDR].as_ref(), batch["payload"].as_ref());
             seen.extend_from_slice(
                 batch["payload"]
                     .as_primitive::<arrow_array::types::UInt64Type>()
