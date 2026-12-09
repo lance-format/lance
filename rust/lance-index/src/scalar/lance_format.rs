@@ -769,7 +769,7 @@ impl IndexStore for LanceIndexStore {
     }
 
     fn readers_may_pin_local_files(&self) -> bool {
-        self.object_store.has_direct_local_paths()
+        self.object_store.range_readers_may_pin_local_files()
     }
 
     fn io_parallelism(&self) -> usize {

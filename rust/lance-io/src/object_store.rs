@@ -1458,6 +1458,17 @@ impl ObjectStore {
         self.has_direct_local_paths() || (self.rooted_local().is_some() && !self.has_wrapper())
     }
 
+    /// Whether range readers can retain a local file handle, including under a table root.
+    #[doc(hidden)]
+    pub fn range_readers_may_pin_local_files(&self) -> bool {
+        match self.scheme.as_str() {
+            "file" => self.has_native_local_reader(),
+            #[cfg(target_os = "linux")]
+            "file+direct" | "file+uring" => self.has_native_local_reader(),
+            _ => false,
+        }
+    }
+
     /// Extract the path component from a URI without initializing the object store.
     ///
     /// This is a synchronous operation that only parses the URI and extracts the path,
@@ -5067,6 +5078,7 @@ mod tests {
             store
         };
         assert!(!store.has_direct_local_paths());
+        assert!(!store.range_readers_may_pin_local_files());
         let source = base.clone().join("source");
         #[cfg(unix)]
         assert!(store.open_local_mutation(&source).await.unwrap().is_none());
@@ -5463,6 +5475,14 @@ mod tests {
         )
         .await
         .unwrap();
+        assert!(!store.has_direct_local_paths());
+        assert_eq!(
+            store.range_readers_may_pin_local_files(),
+            scheme != "file-object-store"
+        );
+        let mut wrapped = store.as_ref().clone();
+        wrapped.apply_wrapper(&IOTracker::default());
+        assert!(!wrapped.range_readers_may_pin_local_files());
         let own = base.clone().join("own");
         assert_eq!(store.open(&own).await.unwrap().size_u64().await.unwrap(), 5);
         assert_eq!(
