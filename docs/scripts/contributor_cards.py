@@ -453,6 +453,16 @@ def change(c):
     return ch
 
 
+def months(commits):
+    """{"2025-10": {"docs": 3, ...}, ...}: their changes by month and area, for
+    the contribution wall in the card view."""
+    out = {}
+    for c in commits:
+        by_area = out.setdefault(c["date"][:7], {})
+        by_area[c["area"]] = by_area.get(c["area"], 0) + 1
+    return out
+
+
 def roster_cards(tiers, info, joined, extras, carded):
     """Cards for maintainers and PMC members with no commits, so every roster
     handle links to a card. They are numbered by when they joined the roster."""
@@ -477,7 +487,7 @@ def roster_cards(tiers, info, joined, extras, carded):
             "title": BANNER,
             "since": "",
             "first": min(d[2] for d in dates) if dates else dt.date.today().isoformat(),
-            "commits": 0, "releases": [], "areas": {}, "places": [],
+            "commits": 0, "releases": [], "areas": {}, "months": {}, "places": [],
             "firstChange": None, "changes": [],
         })
     return cards
@@ -574,6 +584,7 @@ def build(repo, out, fetch=True, subs=True):
             "commits": len(cs),
             "releases": rels,
             "areas": {k: areas[k] for k, _, _ in AREAS if areas[k]},
+            "months": months(cs),
             "places": places.most_common(3),
             "firstChange": change(first),
             "changes": [change(c) for c in reversed(cs[-60:])],

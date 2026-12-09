@@ -106,6 +106,8 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
 enum MetadataMode {
     LazyAllowed,
     Full,
+    /// An overlay reader opened before admission and reused across read units.
+    Overlay,
 }
 
 impl FileFragment {
@@ -141,6 +143,26 @@ impl FileFragment {
             read_config,
             None,
             MetadataMode::LazyAllowed,
+            io_stats,
+        )
+        .await
+    }
+
+    /// Open an overlay without buffering any part of its value columns.
+    /// The returned reader can be reused with a recorder for each read unit.
+    pub(crate) async fn open_overlay_reader_for_estimate(
+        &self,
+        data_file: &DataFile,
+        projection: &Schema,
+        read_config: &FragReadConfig,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<Option<Box<dyn GenericFileReader>>> {
+        self.open_reader_impl(
+            data_file,
+            Some(projection),
+            read_config,
+            None,
+            MetadataMode::Overlay,
             io_stats,
         )
         .await
@@ -348,13 +370,15 @@ impl FileFragment {
             .or_else(|| self.table.state.file_reader_options.as_deref().cloned())
             .unwrap_or_default();
         let standard_metadata_layout = file_reader_options.decoder_config.list_structure.is_empty();
-        let file_scheduler = if standard_metadata_layout {
+        let is_overlay = metadata_mode == MetadataMode::Overlay;
+        let range_only = is_overlay || !standard_metadata_layout;
+        let untracked_scheduler = if !range_only {
             store_scheduler
                 .open_file_with_priority(&path, reader_priority as u64, &data_file.file_size_bytes)
                 .await?
         } else {
-            // Even a small file must remain a range reader: SmallReader fetches
-            // its entire body on the first metadata request.
+            // SmallReader retains the whole object after any metadata request.
+            // A reader reused after overlay planning must hold only metadata.
             let file_size = data_file.file_size_bytes.get().map(|size| size.get());
             let reader = self
                 .table
@@ -364,24 +388,29 @@ impl FileFragment {
                 .await?;
             // Current-format footers occupy 40 bytes. A full tail block may
             // otherwise fetch image payload before the structural read begins.
-            store_scheduler
+            let scheduler = store_scheduler
                 .open_reader(reader.into())
                 .with_priority(reader_priority as u64)
-                .with_block_size(0)
-                .with_metadata_read_size(lance_file::reader::FOOTER_LEN)?
-        };
-        let file_scheduler = match io_stats {
-            Some(stats) => file_scheduler.with_io_stats(stats),
-            None => file_scheduler,
+                .with_metadata_read_size(lance_file::reader::FOOTER_LEN)?;
+            if standard_metadata_layout {
+                scheduler
+            } else {
+                scheduler.with_block_size(0)
+            }
         };
         // The session estimates memory only for pages touched by the caller's
         // selection. An index prefetch could read other pages without a charge.
-        let file_scheduler = if self.table.state.session.read_budget().is_some() {
-            file_scheduler.without_prefetch()
+        let untracked_scheduler = if is_overlay || self.table.state.session.read_budget().is_some()
+        {
+            untracked_scheduler.without_prefetch()
         } else {
-            file_scheduler
+            untracked_scheduler
         };
-        let full_metadata_scheduler = if standard_metadata_layout {
+        let file_scheduler = match io_stats.as_ref() {
+            Some(stats) => untracked_scheduler.with_io_stats(stats.clone()),
+            None => untracked_scheduler.clone(),
+        };
+        let full_metadata_scheduler = if !range_only {
             Self::full_metadata_read_size(data_file, file_scheduler.io_buffer_size())
                 .map(|read_size| file_scheduler.with_metadata_read_size(read_size))
                 .transpose()?
@@ -419,7 +448,7 @@ impl FileFragment {
             .iter()
             .filter(|column_index| **column_index >= 0)
             .count();
-        let metadata_index = if metadata_mode == MetadataMode::LazyAllowed
+        let metadata_index = if metadata_mode != MetadataMode::Full
             && file_versions::supports_indexed_metadata(file_version)
             && physical
                 .reader_projection
@@ -427,10 +456,12 @@ impl FileFragment {
         {
             // The manifest schema can reflect promotion, renames or tombstones.
             // Only the stored schema can establish opaque column layouts and slots.
+            // Overlay value columns are dense in their own coverage, which can
+            // be smaller than the base fragment's physical row count.
             let known_schema = self
                 .metadata
                 .physical_rows
-                .filter(|_| !physical.reader_projection.has_opaque_fields())
+                .filter(|_| !is_overlay && !physical.reader_projection.has_opaque_fields())
                 .map(|num_rows| {
                     let open_state = &open_state;
                     move || {
@@ -453,9 +484,9 @@ impl FileFragment {
             None
         };
 
+        let read_chunk_size = file_reader_options.read_chunk_size;
         let encodings_io = Arc::new(
-            LanceEncodingsIo::new(file_scheduler.clone())
-                .with_read_chunk_size(file_reader_options.read_chunk_size),
+            LanceEncodingsIo::new(file_scheduler.clone()).with_read_chunk_size(read_chunk_size),
         );
         let mut full_metadata = None;
         if open_state.physical.is_none() {
@@ -529,6 +560,18 @@ impl FileFragment {
                 )
                 .await?
             }
+        };
+        // Attribute I/O during open to its caller, then keep the reusable
+        // overlay reader independent of any particular read's reservation.
+        let (reader, file_scheduler) = if is_overlay && io_stats.is_some() {
+            let scheduler = LanceEncodingsIo::new(untracked_scheduler.clone())
+                .with_read_chunk_size(read_chunk_size);
+            (
+                reader.with_scheduler(Arc::new(scheduler)),
+                untracked_scheduler,
+            )
+        } else {
+            (reader, file_scheduler)
         };
         Ok(Some(Box::new(v2::Reader::new(
             Arc::new(reader),
@@ -615,7 +658,7 @@ impl FileFragment {
                     let io_stats = io_stats.clone();
                     async move {
                         match metadata_mode {
-                            MetadataMode::LazyAllowed => {
+                            MetadataMode::LazyAllowed | MetadataMode::Overlay => {
                                 self.open_reader_impl(
                                     data_file,
                                     Some(projection),

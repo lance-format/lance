@@ -6,6 +6,12 @@
 (function () {
   "use strict";
 
+  // Opening a card moves the address to community/contributors/<id>/, so the
+  // page's relative paths are resolved once, against where it was loaded.
+  ["LC_DATA", "LC_LOGO", "LC_ROSTER"].forEach(function (k) {
+    if (window[k]) window[k] = new URL(window[k], location.href).href;
+  });
+
   var W = 1200, H = 750;                 // card size in card units (1.6 : 1)
   var SILVER = "#C9CDD4", PMC_TEXT = "#8C89FF", CARD_BG = "#14151C";
   // The tiers climb: contributor (plain, contour map) -> maintainer (framed
@@ -69,15 +75,22 @@
     var m = month(card.first);
     return m.charAt(0) + m.slice(1, 3).toLowerCase() + m.slice(3);
   }
-  // links point at the canonical page (lance.org), so a link copied from a
-  // preview or a mirror still works
+  // Every card has its own page, community/contributors/<id>/, which is the
+  // roster with that card open and a link preview of it
+  // (hooks/contributor_pages.py). Shared links use the canonical site
+  // (lance.org), so a link copied from a preview or a mirror still works.
   function cardUrl(card) {
-    var canon = document.querySelector('link[rel="canonical"]');
-    var base = canon ? canon.href.split(/[?#]/)[0] : location.origin + location.pathname;
-    return base + "?c=" + encodeURIComponent(card.id);
+    return (window.LC_SHARE_ROSTER || window.LC_ROSTER) + encodeURIComponent(card.id) + "/";
   }
-  function setUrl(search) {
-    try { history.pushState({}, "", search || location.pathname + "#find"); } catch (e) { /* sandboxed */ }
+  // The card in the address: community/contributors/<id>/, or the older ?c=<id>.
+  function cardInUrl() {
+    var c = new URLSearchParams(location.search).get("c");
+    if (c) return c;
+    var rest = location.pathname.slice(new URL(window.LC_ROSTER).pathname.length).replace(/\/$/, "");
+    return rest && rest.indexOf("/") < 0 ? decodeURIComponent(rest) : "";
+  }
+  function setUrl(url, replace) {
+    try { history[replace ? "replaceState" : "pushState"]({}, "", url || window.LC_ROSTER + "#find"); } catch (e) { /* sandboxed */ }
   }
   function loadImage(src, cors) {
     return new Promise(function (resolve) {
@@ -946,6 +959,7 @@
     render($("[data-lc-front]"), card, "front", width);
     render($("[data-lc-back]"), card, "back", width);
 
+    stats(card);
     var url = cardUrl(card);
     var text = card.name + " · No. " + pad(card.no) + ", " + card.title + " · Lance contributor card";
     $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(text) + "&url=" + encodeURIComponent(url);
@@ -989,10 +1003,67 @@
       more.href = "https://github.com/search?type=commits&q=" + encodeURIComponent("org:lance-format author:" + card.login);
       more.textContent = "Everything by @" + card.login + " on GitHub ↗";
     }
-    if (!fromLoad) setUrl("?c=" + encodeURIComponent(card.id));
+    if (!fromLoad) setUrl(window.LC_ROSTER + encodeURIComponent(card.id) + "/");
     if (!modal.open) modal.showModal();
     modal.scrollTop = 0;
     document.title = card.name + " — Lance contributors";
+  }
+  // Counts, the contribution wall and the release bars under the card.
+  function wallLevel(n) { return n >= 10 ? 4 : n >= 4 ? 3 : n >= 2 ? 2 : 1; }
+  function stats(card) {
+    var box = $("[data-lc-stats]");
+    box.hidden = !card.commits;
+    if (!card.commits) return;
+    $('[data-lc-stat="commits"]').textContent = card.commits.toLocaleString();
+    $('[data-lc-stat="releases"]').textContent = card.releases.length;
+    $('[data-lc-stat="first"]').textContent = since(card);
+
+    // the whole life of the project, the same for everyone, so walls compare
+    function monthIdx(iso) { var d = iso.split("-"); return +d[0] * 12 + (+d[1] - 1); }
+    var endIdx = monthIdx(DATA.generated), startIdx = monthIdx(DATA.cards.reduce(function (a, c) {
+      return c.commits && c.first < a ? c.first : a;
+    }, DATA.generated));
+    var n = endIdx - startIdx + 1, months = card.months || {};
+    var wall = $("[data-lc-wall]");
+    wall.innerHTML = "";
+    wall.style.gridTemplateColumns = "max-content repeat(" + n + ", minmax(6px, 1fr))";
+    function ym(i) { return Math.floor(i / 12) + "-" + String(i % 12 + 1).padStart(2, "0"); }
+    COLS.forEach(function (col) {
+      var area = col[0];
+      wall.appendChild(el("span", "lc-wall__label", AREA[area] ? AREA[area].label : area));
+      for (var i = startIdx; i <= endIdx; i++) {
+        var key = ym(i), count = (months[key] || {})[area] || 0;
+        var cell = el("i");
+        if (count) cell.dataset.l = wallLevel(count);
+        cell.title = (AREA[area] ? AREA[area].label : area) + ", " + month(key + "-01") + ": " +
+          count + (count === 1 ? " change" : " changes");
+        wall.appendChild(cell);
+      }
+    });
+    // a year label under each January, and under the first month
+    wall.appendChild(el("span"));
+    for (var j = startIdx; j <= endIdx; j++) {
+      var label = el("span", "lc-wall__year", j === startIdx || j % 12 === 0 ? String(Math.floor(j / 12)) : "");
+      wall.appendChild(label);
+    }
+
+    var lit = {};
+    card.releases.forEach(function (i) { lit[i] = 1; });
+    var bars = $("[data-lc-rel]");
+    bars.innerHTML = "";
+    DATA.releases.forEach(function (r, i) {
+      var bar = el("i", lit[i] ? "on" : null);
+      bar.title = r.tag + " · " + r.date + (lit[i] ? " · has their changes" : "");
+      bars.appendChild(bar);
+    });
+    var rs = DATA.releases, axis = $("[data-lc-rel-axis]");
+    axis.innerHTML = "";
+    axis.appendChild(el("span", null, rs[0].tag + " · " + rs[0].date.slice(0, 7)));
+    var mid = el("span");
+    mid.appendChild(el("b", null, "In " + card.releases.length + " of " + rs.length));
+    mid.appendChild(document.createTextNode(card.releases.length ? " · first " + rs[card.releases[0]].tag : ""));
+    axis.appendChild(mid);
+    axis.appendChild(el("span", null, rs[rs.length - 1].tag + " · " + rs[rs.length - 1].date.slice(0, 7)));
   }
   function collectibleUrl(card) {
     return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
@@ -1018,7 +1089,7 @@
     modal.addEventListener("close", function () {
       current = null;
       document.title = baseTitle;
-      if (new URLSearchParams(location.search).has("c")) setUrl();
+      if (cardInUrl()) setUrl();
     });
     modal.addEventListener("click", function (e) { if (e.target === modal) close(); });
     $("[data-lc-close]").addEventListener("click", close);
@@ -1092,7 +1163,7 @@
       else if (e.key === "ArrowLeft") showCollectible(false);
     });
     window.addEventListener("popstate", function () {
-      var id = new URLSearchParams(location.search).get("c");
+      var id = cardInUrl();
       if (id && BY_ID[id]) open(BY_ID[id], true);
       else close();
     });
@@ -1145,9 +1216,12 @@
       if (rnd) rnd.addEventListener("click", function () {
         open(DATA.cards[Math.floor(Math.random() * DATA.cards.length)]);
       });
-      var id = new URLSearchParams(location.search).get("c");
-      if (id && BY_ID[id]) open(BY_ID[id], true);
-      else if (id) {   // on a roster, but no change in this repository yet
+      var id = window.LC_CARD || cardInUrl();
+      if (id && BY_ID[id]) {
+        open(BY_ID[id], true);
+        // an older ?c= link: show the card's own address instead
+        if (!window.LC_CARD) setUrl(window.LC_ROSTER + encodeURIComponent(id) + "/", true);
+      } else if (id) {   // on a roster, but no change in this repository yet
         var q = $("[data-lc-query]");
         q.value = id;
         filter.q = id.toLowerCase();
