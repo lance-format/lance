@@ -12,8 +12,8 @@ use std::fmt::Formatter;
 use crate::Error;
 use crate::error::Result;
 
-use ethnum::U256;
 use ethnum::i256;
+use ethnum::{AsU256, U256};
 use num_traits::AsPrimitive;
 use num_traits::Bounded;
 use ordered_float::OrderedFloat;
@@ -884,8 +884,7 @@ impl Number {
         }
     }
 
-    /// Compares two numbers by their exact values, taking a float as its
-    /// shortest decimal.
+    /// Compares two numbers without rounding their coefficients to floats.
     ///
     /// This is slower than the comparisons in `cmp`, which use it only where
     /// they cannot decide: decimals whose rescaled values overflow, and
@@ -908,10 +907,10 @@ impl Number {
 impl Ord for Number {
     /// Returns the ordering of the number compared to another number.
     ///
-    /// Integers and decimals compare by their exact values. A float compares
-    /// as the shortest decimal that parses back to it, so the float `0.1`
-    /// equals the decimal `0.1`. `NaN` is greater than every other number and
-    /// equal to itself, as in `OrderedFloat`.
+    /// Integers, decimals and integral floats compare by exact value. A
+    /// fractional float compares as the shortest decimal that parses back to
+    /// it, so the float `0.1` equals the decimal `0.1`. `NaN` is greater
+    /// than every other number and equal to itself, as in `OrderedFloat`.
     ///
     /// Each number thus orders by one exact value, which keeps the order
     /// transitive. Converting integers and decimals to `f64` to compare them
@@ -994,18 +993,20 @@ impl ExactDecimal {
         })
     }
 
-    /// Returns the shortest decimal that parses back to `value`, which is
-    /// the text `zmij` writes, or `None` for `NaN` and the infinities.
+    /// Returns an integral float's exact coefficient when it fits, or the
+    /// shortest decimal that parses back to the float. Non-finite values have
+    /// no decimal representation.
     fn from_f64(value: f64) -> Option<Self> {
         if !value.is_finite() {
             return None;
         }
-        // Below 2^53 an integral float is an exact integer, which is its own
-        // shortest decimal; `zmij` would write the same digits.
-        if value.fract() == 0.0 && value.abs() < (1u64 << f64::MANTISSA_DIGITS) as f64 {
+        let magnitude = value.abs();
+        // U256::MAX rounds up to 2^256 in f64. Above that range a float
+        // already exceeds every stored decimal magnitude.
+        if value.fract() == 0.0 && magnitude < U256::MAX.as_f64() {
             return Some(Self {
                 negative: value.is_sign_negative(),
-                magnitude: U256::from(value.abs() as u64),
+                magnitude: magnitude.as_u256(),
                 scale: 0,
             });
         }
@@ -1053,18 +1054,17 @@ impl ExactDecimal {
         })
     }
 
-    /// Compares the magnitudes by bringing both to the larger scale.
+    /// Compares nonzero magnitudes at the finer scale. An overflowing
+    /// coefficient is larger than every coefficient that can be stored.
     fn cmp_magnitude(&self, other: &Self) -> Ordering {
-        if self.scale == other.scale {
-            return self.magnitude.cmp(&other.magnitude);
+        match self.scale.cmp(&other.scale) {
+            Ordering::Equal => self.magnitude.cmp(&other.magnitude),
+            Ordering::Greater => other.cmp_magnitude(self).reverse(),
+            Ordering::Less => U256::new(10)
+                .checked_pow(self.scale.abs_diff(other.scale))
+                .and_then(|factor| self.magnitude.checked_mul(factor))
+                .map_or(Ordering::Greater, |scaled| scaled.cmp(&other.magnitude)),
         }
-        let scale = self.scale.max(other.scale);
-        let rescale = |d: &Self| {
-            let mut wide = WideUint::new(d.magnitude);
-            wide.mul_pow10(scale.abs_diff(d.scale));
-            wide
-        };
-        rescale(self).cmp(&rescale(other))
     }
 }
 
@@ -1098,52 +1098,6 @@ impl PartialEq for ExactDecimal {
 }
 
 impl Eq for ExactDecimal {}
-
-/// A 2048-bit unsigned integer, in 64-bit limbs stored most significant
-/// first, so the derived `Ord` compares by value.
-///
-/// That fits every rescaled magnitude in `ExactDecimal::cmp_magnitude`, which
-/// compares a float with an integer or decimal, or two decimals, but never two
-/// floats. The largest is a float mantissa below 2^57 times 10^547, between
-/// scales -292 and 255, which is below 2^1875. Decimal magnitudes are below
-/// 2^256 and need at most 10^340, which gives below 2^1386.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct WideUint([u64; 32]);
-
-impl WideUint {
-    fn new(value: U256) -> Self {
-        let (high, low) = value.into_words();
-        let mut limbs = [0; 32];
-        limbs[28..].copy_from_slice(&[
-            (high >> 64) as u64,
-            high as u64,
-            (low >> 64) as u64,
-            low as u64,
-        ]);
-        Self(limbs)
-    }
-
-    fn mul_small(&mut self, factor: u64) {
-        let mut carry = 0u128;
-        for limb in self.0.iter_mut().rev() {
-            let product = u128::from(*limb) * u128::from(factor) + carry;
-            *limb = product as u64;
-            carry = product >> 64;
-        }
-        debug_assert_eq!(carry, 0, "WideUint overflow");
-    }
-
-    fn mul_pow10(&mut self, mut exponent: u32) {
-        const POW10_19: u64 = 10_000_000_000_000_000_000;
-        while exponent >= 19 {
-            self.mul_small(POW10_19);
-            exponent -= 19;
-        }
-        if exponent > 0 {
-            self.mul_small(10_u64.pow(exponent));
-        }
-    }
-}
 
 /// Brings two `i128` decimals to the larger scale, or returns `None` if that
 /// overflows.
@@ -1969,6 +1923,17 @@ mod tests {
                 Less,
             ),
             (Number::UInt64(1 << 53), float((1u64 << 53) as f64), Equal),
+            (Number::Int64(i64::MIN), float(i64::MIN as f64), Equal),
+            (
+                Number::UInt64(1_000_000_000_000_000_128),
+                float(1_000_000_000_000_000_128.0),
+                Equal,
+            ),
+            (
+                Number::UInt64(1_000_000_000_000_000_100),
+                float(1_000_000_000_000_000_128.0),
+                Less,
+            ),
             // Decimals a float cannot represent.
             (
                 d64(9_007_199_254_740_993, 0),
@@ -1979,7 +1944,9 @@ mod tests {
             (float(12.34), d64(1234, 2), Equal),
             (float(0.1), d64(1, 1), Equal),
             (float(12.34), d64(1235, 2), Less),
-            (float(1e40), d256(i256::from(10u8).pow(40), 0), Equal),
+            (float(1e20), d256(i256::from(10u8).pow(20), 0), Equal),
+            (float(1e40), d256(i256::from(10u8).pow(40), 0), Greater),
+            (float(-2.0_f64.powi(255)), d256(i256::MIN, 0), Equal),
             // Non-finite floats order as `OrderedFloat` orders them.
             (float(f64::NAN), Number::Int64(5), Greater),
             (float(f64::NAN), float(f64::NAN), Equal),
