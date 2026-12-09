@@ -1560,13 +1560,16 @@ impl PartitionDocumentStore {
         }
     }
 
-    pub(crate) async fn stats(&self) -> Result<PartitionStats> {
+    pub(crate) async fn stats_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<PartitionStats> {
         match self {
             Self::Legacy(docs) => Ok(PartitionStats {
                 num_docs: docs.len(),
                 total_tokens: docs.total_tokens_num(),
             }),
-            Self::Modern(docs) => docs.stats().await,
+            Self::Modern(docs) => docs.stats_with_io_stats(io_stats).await,
         }
     }
 
@@ -2147,7 +2150,14 @@ impl PartitionDocuments {
     }
 
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, None)
+        self.row_ids_column_with_io_stats(None).await
+    }
+
+    async fn row_ids_column_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<UInt64Array>> {
+        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, io_stats)
             .await
             .map(|(row_ids, _)| row_ids)
     }
@@ -2240,10 +2250,18 @@ impl PartitionDocuments {
         )?))
     }
 
+    #[cfg(test)]
     pub(crate) async fn stats(&self) -> Result<PartitionStats> {
+        self.stats_with_io_stats(None).await
+    }
+
+    pub(crate) async fn stats_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<PartitionStats> {
         let total_tokens = match self.persisted_total_tokens {
             Some(total_tokens) => total_tokens,
-            None => self.lengths().await?.total_tokens(),
+            None => self.lengths_with_io_stats(io_stats).await?.total_tokens(),
         };
         Ok(PartitionStats {
             num_docs: self.num_docs,
@@ -2572,6 +2590,16 @@ impl PartitionDocuments {
 
     /// Resolve final global top-k DocIds to current row addresses.
     pub(crate) async fn resolve_addresses(&self, doc_ids: &[DocId]) -> Result<Vec<u64>> {
+        self.resolve_addresses_with_io_stats(doc_ids, None).await
+    }
+
+    /// Resolve final global top-k DocIds to current row addresses, attributing
+    /// any cold document file reads to `io_stats` when provided.
+    pub(crate) async fn resolve_addresses_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u64>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2580,7 +2608,9 @@ impl PartitionDocuments {
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
         if self.remapper.is_some() || self.batch_remapper.is_some() {
-            let projection = self.address_projection().await?;
+            let (projection, _) = self
+                .address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
+                .await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
         // Only use sparse uncached `read_ranges` for genuinely large cold
@@ -2608,7 +2638,7 @@ impl PartitionDocuments {
                 .collect::<Vec<_>>();
             let identity = self.identity_column;
             let batch = self
-                .reader()
+                .reader_with_io_stats(io_stats)
                 .await?
                 .read_ranges(&ranges, Some(&[identity]))
                 .await?;
@@ -2627,7 +2657,7 @@ impl PartitionDocuments {
             return Ok(row_ids.values().to_vec());
         }
 
-        let row_ids = self.row_ids_column().await?;
+        let row_ids = self.row_ids_column_with_io_stats(io_stats).await?;
         Ok(doc_ids
             .iter()
             .map(|doc_id| row_ids.value(doc_id.as_usize()))
@@ -2793,12 +2823,16 @@ impl PartitionDocuments {
             <= (SPARSE_DOCUMENT_READ_PERCENT as u128).saturating_mul(self.num_docs as u128)
     }
 
-    /// Resolve final global top-k DocIds to their logical FTS document keys.
+    /// Resolve final global top-k DocIds to their logical FTS document keys,
+    /// attributing any cold document file reads to `io_stats` when provided.
     pub(crate) async fn resolve_document_keys(
         &self,
         doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<(u64, Vec<u32>)>> {
-        let row_ids = self.resolve_addresses(doc_ids).await?;
+        let row_ids = self
+            .resolve_addresses_with_io_stats(doc_ids, io_stats.clone())
+            .await?;
         if self.coordinate_rank == 0 {
             return Ok(row_ids
                 .into_iter()
@@ -2821,7 +2855,7 @@ impl PartitionDocuments {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let batch = self
-            .reader()
+            .reader_with_io_stats(io_stats)
             .await?
             .read_ranges(&ranges, Some(&projection))
             .await?;

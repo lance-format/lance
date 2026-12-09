@@ -4404,11 +4404,15 @@ fn collect_single_partition(
 
 async fn resolve_deferred_compound_rows(
     deferred: DeferredCompoundRows,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<Vec<ScoredRow<u64>>> {
     let mut resolved = Vec::with_capacity(deferred.rows.len());
     for rows in deferred.rows.chunks(SCORE_FLOOR_RESOLUTION_BATCH_SIZE) {
         let doc_ids = rows.iter().map(|row| row.row_id).collect::<Vec<_>>();
-        let addresses = deferred.documents.resolve_addresses(&doc_ids).await?;
+        let addresses = deferred
+            .documents
+            .resolve_addresses_with_io_stats(&doc_ids, io_stats.clone())
+            .await?;
         if addresses.len() != rows.len() {
             return Err(Error::internal(format!(
                 "compound FTS resolved {} addresses for {} DocIds",
@@ -4432,7 +4436,11 @@ async fn reload_compound_partition_with_projection(
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<LoadedPartition> {
-    let projection = overflow.documents.address_projection().await?;
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let (projection, _) = overflow
+        .documents
+        .address_projection_with_pool_reservation_and_io_stats(None, io_stats)
+        .await?;
     let mut loaded = load_compound_partition(
         overflow.segment_ordinal,
         overflow.partition_ordinal,
@@ -4760,12 +4768,12 @@ async fn compound_search_impl(
                 }
             }
             if !deferred_list.is_empty() {
-                let resolved_batches = futures::future::try_join_all(
-                    deferred_list
-                        .into_iter()
-                        .map(resolve_deferred_compound_rows),
-                )
-                .await?;
+                let io_stats = metrics.io_stats().map(|s| s.recorder());
+                let resolved_batches =
+                    futures::future::try_join_all(deferred_list.into_iter().map(|deferred| {
+                        resolve_deferred_compound_rows(deferred, io_stats.clone())
+                    }))
+                    .await?;
                 for rows in resolved_batches {
                     for row in rows {
                         let status = collector.insert(row);

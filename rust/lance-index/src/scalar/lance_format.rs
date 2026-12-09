@@ -759,6 +759,11 @@ impl IndexReader for CurrentIndexReader {
 }
 
 impl LanceIndexStore {
+    #[cfg(test)]
+    pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
+        self.scheduler.stats()
+    }
+
     async fn open_index_file_inner(
         &self,
         name: &str,

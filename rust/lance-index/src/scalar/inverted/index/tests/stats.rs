@@ -2244,10 +2244,11 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
     use crate::scalar::inverted::index::InvertedIndex;
     use crate::scalar::{ScalarIndex, TokenQuery};
 
-    let tmpdir = TempObjDir::default();
+    let tempdir = lance_core::utils::tempfile::TempDir::default();
+    let (object_store, base_path) = ObjectStore::from_uri(&tempdir.path_str()).await.unwrap();
     let store = Arc::new(LanceIndexStore::new(
-        ObjectStore::local().into(),
-        tmpdir.clone(),
+        object_store.clone(),
+        base_path,
         Arc::new(LanceCache::no_cache()),
     ));
 
@@ -2285,8 +2286,82 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         .unwrap();
     meta_writer.finish_with_metadata(metadata).await.unwrap();
 
-    // 1. Warm postings ONLY while leaving `docs.lance` (lengths & row IDs) cold:
-    //    a BM25 query must attribute the cold document-column reads to its recorder.
+    // 1. Warm postings AND document lengths, leaving ONLY `_rowaddr` cold:
+    //    an unfiltered BM25 query (`DocVisibility::All`) resolves row addresses
+    //    in `resolve_deferred_modern_candidates` and must attribute 100% of
+    //    those cold address-column bytes to the query recorder.
+    let addr_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let addr_index = InvertedIndex::load(store.clone(), None, &addr_cache)
+        .await
+        .unwrap();
+    addr_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let _ = addr_index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .lengths()
+        .await
+        .unwrap();
+    assert!(
+        addr_index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .cached_lengths()
+            .is_some(),
+        "lengths must already be resident before testing cold row-address resolution"
+    );
+    assert!(
+        !addr_index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .projection_resident(),
+        "row addresses must remain cold before the foreground query"
+    );
+
+    let sched_before_addrs = store.scheduler_stats();
+    let _ = object_store.io_stats_incremental();
+    let rec_cold_addrs = Arc::new(LifecycleRecorder::default());
+    let metrics_cold_addrs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_addrs.clone()));
+    let (doc_ids, _) = addr_index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text)),
+            Arc::new(FtsSearchParams::new()),
+            Operator::And,
+            Arc::new(NoFilter),
+            metrics_cold_addrs.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    let sched_after_addrs = store.scheduler_stats();
+    let sched_delta_addrs = sched_after_addrs.bytes_read - sched_before_addrs.bytes_read;
+    let store_delta_addrs = object_store.io_stats_incremental();
+    assert_eq!(doc_ids.len(), 16);
+    assert!(
+        sched_delta_addrs > 0,
+        "cold row-address resolution must issue scheduler reads (store_delta={:?})",
+        store_delta_addrs
+    );
+    assert_eq!(
+        rec_cold_addrs.bytes_read.load(Ordering::Relaxed),
+        sched_delta_addrs,
+        "cold row-address bytes must match scheduler delta (store_delta={:?}, rec={:?})",
+        store_delta_addrs,
+        rec_cold_addrs
+    );
+    assert_eq!(
+        metrics_cold_addrs.io.snapshot().bytes_read,
+        sched_delta_addrs
+    );
+
+    // 2. Warm postings ONLY while leaving `docs.lance` (lengths & row IDs) cold:
+    //    a BM25 query must attribute all cold document-column reads to its recorder.
     let cache = LanceCache::with_capacity(4 * 1024 * 1024);
     let index = InvertedIndex::load(store.clone(), None, &cache)
         .await
@@ -2306,6 +2381,7 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         "lengths must remain cold before the foreground query"
     );
 
+    let sched_before_docs = store.scheduler_stats();
     let rec_cold_docs = Arc::new(LifecycleRecorder::default());
     let metrics_cold_docs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_docs.clone()));
     let (doc_ids, _) = index
@@ -2319,16 +2395,22 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         )
         .await
         .unwrap();
+    let sched_delta_docs = store.scheduler_stats().bytes_read - sched_before_docs.bytes_read;
     assert_eq!(doc_ids.len(), 16);
-    assert!(
-        rec_cold_docs.bytes_read.load(Ordering::Relaxed) > 0,
-        "cold document lengths/row-id read must be attributed to query recorder"
+    assert!(sched_delta_docs > 0);
+    assert_eq!(
+        rec_cold_docs.bytes_read.load(Ordering::Relaxed),
+        sched_delta_docs,
+        "cold document lengths/row-id reads must match scheduler delta"
     );
 
-    // 2. `ScalarIndex::search` (`TokenQuery::TokensContains`) must forward both
+    // 3. `ScalarIndex::search` (`TokenQuery::TokensContains`) must forward both
     //    IO stats and index metrics to the caller's collector instead of dropping them.
     let cold_cache = LanceCache::no_cache();
-    let cold_index = InvertedIndex::load(store, None, &cold_cache).await.unwrap();
+    let cold_index = InvertedIndex::load(store.clone(), None, &cold_cache)
+        .await
+        .unwrap();
+    let sched_before_contains = store.scheduler_stats();
     let rec_contains = Arc::new(LifecycleRecorder::default());
     let metrics_contains = IoMetricsCollector::with_recorder(rec_contains.clone());
     let res = cold_index
@@ -2338,10 +2420,14 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         )
         .await
         .unwrap();
+    let sched_delta_contains =
+        store.scheduler_stats().bytes_read - sched_before_contains.bytes_read;
     assert_eq!(res.row_addrs().len(), Some(16));
-    assert!(
-        rec_contains.bytes_read.load(Ordering::Relaxed) > 0,
-        "TokensContains must forward per-query IO stats"
+    assert!(sched_delta_contains > 0);
+    assert_eq!(
+        rec_contains.bytes_read.load(Ordering::Relaxed),
+        sched_delta_contains,
+        "TokensContains must forward all per-query IO bytes"
     );
     assert!(
         metrics_contains.local.comparisons.load(Ordering::Relaxed) > 0,
