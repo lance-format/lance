@@ -64,7 +64,7 @@ use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_i
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Error, Result};
+use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::source::TakeOperation;

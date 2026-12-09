@@ -35,7 +35,7 @@ use lance_core::{
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
 use lance_file::reader::FileReaderOptions;
 use lance_file::version::ConcreteFileVersion;
-use lance_io::read_budget::QueryId;
+use lance_io::read_budget::{BudgetReader, QueryId};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_table::format::Fragment;
 use lance_table::utils::stream::ReadBatchFut;
@@ -347,7 +347,7 @@ impl LanceStream {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn try_new_v2(
+    pub fn try_new_v2(
         dataset: Arc<Dataset>,
         fragments: Arc<Vec<Fragment>>,
         offsets: Option<Range<u64>>,
