@@ -9,7 +9,8 @@ use super::{
     LogicalIvfView, derive_hnsw_params,
     pq::{PQIndex, build_pq_model},
     utils::{
-        filter_finite_training_data, maybe_sample_ivf_training_data, sample_unseen_training_data,
+        copy_valid_fsl_rows, field_path_is_nullable, filter_finite_training_data,
+        get_column_from_batch, maybe_sample_ivf_training_data, sample_unseen_training_data,
     },
 };
 use super::{
@@ -3731,12 +3732,17 @@ fn streaming_ivf_prefetch_depth() -> usize {
         .unwrap_or(DEFAULT_STREAMING_IVF_PREFETCH_DEPTH)
 }
 
-fn streaming_ivf_take_range_rows() -> usize {
+fn streaming_ivf_take_range_rows(byte_width: usize) -> usize {
     std::env::var(STREAMING_IVF_TAKE_RANGE_ROWS_ENV)
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|rows| *rows > 0)
-        .unwrap_or(DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+        .unwrap_or_else(|| match super::builder::constrained_vector_batch_bytes() {
+            Some(batch_bytes) => {
+                (batch_bytes / byte_width.max(1)).clamp(1, DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS)
+            }
+            None => DEFAULT_STREAMING_IVF_TAKE_RANGE_ROWS,
+        })
 }
 
 fn streaming_ivf_progress_interval() -> u64 {
@@ -3875,31 +3881,107 @@ fn streaming_local_coreset_k(
         .min(step_sample_size)
 }
 
-fn get_top_level_vector_column(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
-    batch.column_by_name(column).cloned().ok_or_else(|| {
-        Error::index(format!(
-            "Fixed streaming IVF sampling only supports top-level vector column '{}'",
-            column
-        ))
-    })
+fn streaming_ivf_supports_input(element_type: &DataType, metric_type: MetricType) -> bool {
+    matches!(
+        (element_type, metric_type),
+        (
+            DataType::Float16 | DataType::Float32 | DataType::Float64 | DataType::Int8,
+            MetricType::L2 | MetricType::Cosine | MetricType::Dot
+        ) | (DataType::UInt8, MetricType::Hamming)
+    )
 }
 
-fn append_fsl_values(
-    values_buf: &mut MutableBuffer,
-    total_rows: &mut usize,
-    array: &ArrayRef,
-    byte_width: usize,
-) -> Result<()> {
-    let fsl = array.as_fixed_size_list();
-    let values = fsl.values();
-    let values_data = values.to_data();
-    let elem_size = byte_width / fsl.value_length() as usize;
-    let offset_bytes = values_data.offset() * elem_size;
-    let total_bytes = fsl.len() * byte_width;
-    let buf = &values_data.buffers()[0].as_slice()[offset_bytes..offset_bytes + total_bytes];
-    values_buf.extend_from_slice(buf);
-    *total_rows += fsl.len();
-    Ok(())
+/// Cheap pre-check before counting dataset rows: returns true when the nominal
+/// IVF training sample (`num_partitions * sample_rate`) exceeds the automatic
+/// streaming memory budget (`memory_limit / 8`).
+pub(super) fn needs_auto_streaming_ivf_check(
+    params: &IvfBuildParams,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> bool {
+    if params.streaming_sample_rate.is_some()
+        || params.centroids.is_some()
+        || !matches!(
+            params.kmeans_algorithm,
+            lance_index::vector::kmeans::KMeansAlgorithm::Lloyd
+        )
+        || !is_fsl
+        || params.sample_rate <= 1
+        || !streaming_ivf_supports_input(element_type, metric_type)
+    {
+        return false;
+    }
+    let Some(num_partitions) = params.num_partitions.filter(|&k| k > 0) else {
+        return false;
+    };
+    let Some(limit) = memory_limit.filter(|&l| l > 0) else {
+        return false;
+    };
+    let Some(elem_width) = element_type.primitive_width() else {
+        return false;
+    };
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    if vec_byte_width == 0 {
+        return false;
+    }
+    let ivf_sample_budget = (limit / 8) as u128;
+    let nominal_bytes = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .saturating_mul(vec_byte_width);
+    nominal_bytes > ivf_sample_budget
+}
+
+/// Derive streaming IVF parameters automatically for fresh CPU IVF_PQ builds
+/// when the effective sample exceeds `memory_limit / 8`.
+pub(super) fn auto_streaming_ivf_params(
+    params: &IvfBuildParams,
+    dataset_rows: usize,
+    dim: usize,
+    element_type: &DataType,
+    metric_type: MetricType,
+    is_fsl: bool,
+    memory_limit: Option<u64>,
+) -> Option<IvfBuildParams> {
+    if !needs_auto_streaming_ivf_check(params, dim, element_type, metric_type, is_fsl, memory_limit)
+    {
+        return None;
+    }
+    let num_partitions = params.num_partitions?;
+    let limit = memory_limit?;
+    let elem_width = element_type.primitive_width()?;
+    let vec_byte_width = (dim as u128).saturating_mul(elem_width as u128);
+    let ivf_sample_budget = (limit / 8) as u128;
+    let effective_rows = (num_partitions as u128)
+        .saturating_mul(params.sample_rate as u128)
+        .min(dataset_rows as u128);
+    if effective_rows.saturating_mul(vec_byte_width) <= ivf_sample_budget {
+        return None;
+    }
+
+    let centroid_set_bytes = (num_partitions as u128)
+        .saturating_mul(vec_byte_width)
+        .max(1);
+    let step_budget = (ivf_sample_budget / 3).max(vec_byte_width);
+    let max_streaming_rate = params.sample_rate.saturating_sub(1).max(1);
+    let auto_rate = usize::try_from(step_budget / centroid_set_bytes)
+        .unwrap_or(usize::MAX)
+        .clamp(1, max_streaming_rate);
+    let auto_coreset_rate = params.streaming_coreset_rate.or_else(|| {
+        let default_coreset = default_streaming_coreset_rate(params.sample_rate, auto_rate);
+        Some(
+            usize::try_from(step_budget / centroid_set_bytes)
+                .unwrap_or(usize::MAX)
+                .clamp(1, default_coreset),
+        )
+    });
+
+    let mut adjusted = params.clone();
+    adjusted.streaming_sample_rate = Some(auto_rate);
+    adjusted.streaming_coreset_rate = auto_coreset_rate;
+    Some(adjusted)
 }
 
 fn fsl_values_to_fixed_array(
@@ -3942,7 +4024,7 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             "Sample training data: column {} does not exist in schema",
             column
         )))?;
-        if vector_field.nullable
+        if field_path_is_nullable(dataset.schema(), column)
             || !matches!(vector_field.data_type(), DataType::FixedSizeList(_, _))
         {
             return Ok(None);
@@ -3968,7 +4050,8 @@ impl<'a> FixedIvfTrainingSampler<'a> {
         let mut values_buf = MutableBuffer::with_capacity(rows * self.byte_width);
         let mut total_rows = 0;
 
-        let read_ranges = split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows());
+        let read_ranges =
+            split_ranges_by_row_count(ranges, streaming_ivf_take_range_rows(self.byte_width));
         let range_stream = stream::iter(read_ranges.into_iter().map(Ok));
         let batch_readahead = streaming_ivf_prefetch_depth();
         let mut batch_stream = self.dataset.take_scan(
@@ -3977,10 +4060,17 @@ impl<'a> FixedIvfTrainingSampler<'a> {
             batch_readahead,
         );
         while let Some(batch) = batch_stream.try_next().await? {
-            let array = get_top_level_vector_column(&batch, self.column)?;
-            append_fsl_values(&mut values_buf, &mut total_rows, &array, self.byte_width)?;
+            let array = get_column_from_batch(&batch, self.column)?;
+            copy_valid_fsl_rows(
+                &mut values_buf,
+                &mut total_rows,
+                &array,
+                self.byte_width,
+                usize::MAX,
+            )?;
         }
 
+        values_buf.truncate(total_rows * self.byte_width);
         let training_data = fsl_values_to_fixed_array(&self.vector_type, values_buf, total_rows)?;
         let (training_data, mt) = if metric_type == MetricType::Cosine {
             let training_data = normalize_fsl_owned(training_data)?;
@@ -5891,6 +5981,16 @@ async fn train_streaming_ivf_model(
     let mut centroids = params.centroids.clone();
     let mut max_training_vectors = 0;
     let mut total_training_vectors = 0;
+    let selection_rows = match fragment_ids {
+        Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
+        None => dataset.count_rows(None).await?,
+    };
+    let requested_rows = num_partitions.saturating_mul(total_sample_rate).max(1);
+    let drawn_offsets = matches!(
+        get_vector_type(dataset.schema(), column)?.0,
+        DataType::FixedSizeList(_, _)
+    )
+    .then(|| Arc::new(Mutex::new(RoaringTreemap::new())));
 
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<u64>();
     let progress_worker = {
@@ -5914,34 +6014,76 @@ async fn train_streaming_ivf_model(
 
     let training_result = async {
         let mut step = 0;
+        let mut requested_read = 0usize;
+        let mut has_trained = false;
+        let mut pending_initial: Vec<FixedSizeListArray> = Vec::new();
+        let mut pending_initial_rows = 0usize;
         while remaining_sample_rate > 0 {
-            let step_sample_rate = remaining_sample_rate.min(streaming_sample_rate);
+            // Divide remaining rate evenly across the remaining steps so a small
+            // remainder cannot starve the final step down to 1 row per centroid.
+            let remaining_steps = remaining_sample_rate.div_ceil(streaming_sample_rate);
+            let step_sample_rate = remaining_sample_rate.div_ceil(remaining_steps);
             let step_sample_size = num_partitions * step_sample_rate;
+            remaining_sample_rate -= step_sample_rate;
+            requested_read = requested_read.saturating_add(step_sample_size);
             step += 1;
             info!(
                 "Streaming IVF training: step {}, sample_rate={}, sample_size={}",
                 step, step_sample_rate, step_sample_size
             );
 
+            let max_drawn = (requested_read as u128 * selection_rows as u128
+                / requested_rows as u128) as usize;
             let (training_data, mt) = sample_ivf_training_chunk(
                 dataset,
                 column,
                 step_sample_size,
                 metric_type,
                 fragment_ids,
-                None,
+                drawn_offsets
+                    .as_ref()
+                    .map(|drawn_offsets| (drawn_offsets, max_drawn)),
             )
             .await?;
-            if training_data.len() < num_partitions {
-                return Err(Error::index(format!(
-                    "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
-                    num_partitions,
-                    training_data.len()
-                )));
-            }
+
+            total_training_vectors += training_data.len();
+
+            let (training_data, effective_step_rate) = if !has_trained {
+                if pending_initial_rows + training_data.len() < num_partitions {
+                    if !training_data.is_empty() {
+                        pending_initial_rows += training_data.len();
+                        pending_initial.push(training_data);
+                    }
+                    continue;
+                }
+                let combined = if pending_initial.is_empty() {
+                    training_data
+                } else {
+                    pending_initial.push(training_data);
+                    let refs: Vec<&dyn Array> =
+                        pending_initial.iter().map(|a| a as &dyn Array).collect();
+                    let merged = arrow::compute::concat(&refs)?
+                        .as_fixed_size_list()
+                        .clone();
+                    pending_initial.clear();
+                    pending_initial_rows = 0;
+                    merged
+                };
+                let rate = combined.len().div_ceil(num_partitions).max(1);
+                (combined, rate)
+            } else if training_data.len() < num_partitions {
+                warn!(
+                    "Streaming IVF training step {} sampled {} valid rows (< {} partitions); keeping existing centroids and continuing",
+                    step,
+                    training_data.len(),
+                    num_partitions
+                );
+                continue;
+            } else {
+                (training_data, step_sample_rate)
+            };
 
             max_training_vectors = max_training_vectors.max(training_data.len());
-            total_training_vectors += training_data.len();
             if params.sample_rate >= 1024 && training_data.value_type() == DataType::Float16 {
                 warn!(
                     "Large sample_rate ({} >= 1024) for float16 vectors is possible to result in all zeros cluster centroid",
@@ -5955,22 +6097,27 @@ async fn train_streaming_ivf_model(
                 KMeansStepOptions {
                     dimension: training_data.value_length() as usize,
                     metric_type: mt,
-                num_partitions,
-                sample_rate: step_sample_rate,
-                max_iters: params.max_iters,
-                disable_hierarchical: false,
-                on_progress: on_progress.clone(),
-            },
+                    num_partitions,
+                    sample_rate: effective_step_rate,
+                    max_iters: params.max_iters,
+                    disable_hierarchical: false,
+                    on_progress: on_progress.clone(),
+                },
             )?;
             let trained_centroids = Arc::new(FixedSizeListArray::try_new_from_values(
                 kmeans.centroids,
                 dimension as i32,
             )?);
             centroids = Some(trained_centroids);
-
-            remaining_sample_rate -= step_sample_rate;
+            has_trained = true;
         }
 
+        if !has_trained {
+            return Err(Error::index(format!(
+                "Not enough training vectors for streaming IVF. Requires at least {} rows but sampled {} rows",
+                num_partitions, total_training_vectors
+            )));
+        }
         let centroids = centroids.ok_or_else(|| Error::index("No IVF centroids trained"))?;
         Ok(IvfModel::new((*centroids).clone(), None))
     }
@@ -6132,6 +6279,7 @@ mod tests {
     use crate::utils::test::{copy_test_data_to_tmp, rerun_in_child_process};
 
     mod optimize;
+    mod streaming_bounds;
 
     const DIM: usize = 32;
 

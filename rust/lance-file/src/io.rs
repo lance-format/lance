@@ -99,6 +99,12 @@ impl EncodingsIo for LanceEncodingsIo {
         self.scheduler.block_size()
     }
 
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.scheduler
+            .max_single_prefetch_size()
+            .map(|size| size.min(self.effective_read_chunk_size()))
+    }
+
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_bypass_backpressure(),

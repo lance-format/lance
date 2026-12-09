@@ -52,6 +52,10 @@ use super::{
 };
 use super::{constant, planar, sparse};
 
+mod fullzip_prefetch;
+
+use fullzip_prefetch::FullZipIndexBlock;
+
 #[derive(Debug)]
 struct StructuralPrimitiveFieldSchedulingJob<'a> {
     scheduler: &'a StructuralPrimitiveFieldScheduler,
@@ -298,7 +302,9 @@ struct PageSchedulerPoolKey {
 struct SharedColumnPages {
     page_row_ends: Arc<[u64]>,
     pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
-    init_lock: tokio::sync::Mutex<()>,
+    // Records a successful speculative load for this column in this pool,
+    // independently of subsequent cache eviction.
+    init_lock: tokio::sync::Mutex<bool>,
     cache: Arc<LanceCache>,
     page_source: PageSchedulerSource,
     column_index: u32,
@@ -334,7 +340,7 @@ impl SharedColumnPages {
         Ok(Self {
             page_row_ends: page_row_ends.into(),
             pages: pages.into_boxed_slice(),
-            init_lock: tokio::sync::Mutex::new(()),
+            init_lock: tokio::sync::Mutex::new(false),
             cache,
             page_source: PageSchedulerSource {
                 column_info,
@@ -439,7 +445,7 @@ impl SharedColumnPages {
             return Ok(pinned);
         }
 
-        let _guard = self.init_lock.lock().await;
+        let mut did_prefetch = self.init_lock.lock().await;
         pinned.clear();
         let mut missing_indices = Vec::new();
         for &idx in &page_indices {
@@ -480,7 +486,7 @@ impl SharedColumnPages {
 
         let num_built = built_pages.len();
         let mut page_cached_sizes = vec![0usize; num_built];
-        let misses = find_cache_misses_in_slice(
+        let mut misses = find_cache_misses_in_slice(
             &mut built_pages,
             0..num_built,
             self.column_index,
@@ -489,6 +495,42 @@ impl SharedColumnPages {
             Some(&mut page_cached_sizes),
         )
         .await?;
+        if self.page_source.cache_repetition_index
+            && !*did_prefetch
+            && !misses.is_empty()
+            && page_indices.len() < self.pages.len()
+        {
+            let column = &self.page_source.column_info;
+            let io = context.unbatched_io();
+            if let Some(block) = FullZipIndexBlock::find(
+                column,
+                &built_pages,
+                &misses,
+                &self.cache,
+                io,
+                &self.target_data_type_tag,
+            ) && block.has_unrequested_pages(&page_indices)
+                && block
+                    .prefetch(column, &self.target_data_type_tag, &self.cache, io)
+                    .await
+            {
+                *did_prefetch = true;
+                let mut still_missing = Vec::with_capacity(misses.len());
+                for miss in misses {
+                    let page = &mut built_pages[miss.page_idx];
+                    if miss.can_prefetch
+                        && block.pages.contains(&page.page_index)
+                        && let Ok(Some(cached)) =
+                            load_cached_page(&self.cache, &miss.cache_key, page).await
+                    {
+                        page_cached_sizes[miss.page_idx] = cached.data.deep_size_of();
+                    } else {
+                        still_missing.push(miss);
+                    }
+                }
+                misses = still_missing;
+            }
+        }
         if !misses.is_empty() {
             let all_ranges = StructuralPrimitiveFieldScheduler::initialization_ranges(&misses);
             let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
@@ -1133,7 +1175,8 @@ impl StructuralPrimitiveFieldScheduler {
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                let decompressors =
+                    PlanarDecompressionStrategy::with_field(decompressors, target_field);
                 planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
@@ -1278,6 +1321,9 @@ struct PageCacheMiss {
     page_idx: usize,
     cache_key: PageDataCacheKey,
     initialization: PageInitialization,
+    /// A missing cache entry can seed a prefetch. An invalid one needs a
+    /// demand read and validation so it can be replaced with trusted bytes.
+    can_prefetch: bool,
 }
 
 async fn read_page_initialization_buffers(
@@ -1342,6 +1388,22 @@ async fn cache_initialized_page(
     }
 }
 
+async fn load_cached_page(
+    cache: &LanceCache,
+    key: &PageDataCacheKey,
+    page: &mut PageInfoAndScheduler,
+) -> Result<Option<Arc<CachedPage>>> {
+    let Some(cached_page) = cache.get_with_key(key).await else {
+        return Ok(None);
+    };
+    page.scheduler
+        .try_load(&cached_page.data)
+        .inspect_err(|error| {
+            debug!("Replacing invalid cached page data for {key:?}: {error}");
+        })?;
+    Ok(Some(cached_page))
+}
+
 async fn find_cache_misses_in_slice(
     page_schedulers: &mut [PageInfoAndScheduler],
     positions: impl ExactSizeIterator<Item = usize>,
@@ -1369,27 +1431,21 @@ async fn find_cache_misses_in_slice(
             view: page.scheduler.cache_view(),
             target_data_type_tag: target_data_type_tag.clone(),
         };
-        if let Some(cached_page) = cache.get_with_key(&cache_key).await {
-            match page_schedulers[page_idx]
-                .scheduler
-                .try_load(&cached_page.data)
-            {
-                Ok(()) => {
-                    if let Some(sizes) = cached_sizes.as_deref_mut() {
-                        sizes[page_idx] = cached_page.data.deep_size_of();
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
-                }
+        let page = &mut page_schedulers[page_idx];
+        let cached = load_cached_page(cache, &cache_key, page).await;
+        let can_prefetch = matches!(cached, Ok(None));
+        if let Ok(Some(cached)) = cached {
+            if let Some(sizes) = cached_sizes.as_deref_mut() {
+                sizes[page_idx] = cached.data.deep_size_of();
             }
+            continue;
         }
-        let initialization = page_schedulers[page_idx].scheduler.init_layout()?;
+        let initialization = page.scheduler.init_layout()?;
         misses.push(PageCacheMiss {
             page_idx,
             cache_key,
             initialization,
+            can_prefetch,
         });
     }
     Ok(misses)
@@ -1417,6 +1473,7 @@ async fn initialize_cache_misses_in_slice(
             page_idx,
             cache_key,
             initialization,
+            ..
         } = miss;
         let relative_idx = page_idx
             .checked_sub(next_page)
@@ -1911,7 +1968,7 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
 }
 
 /// Returns schema-based data and validity bytes, or `None` for variable layouts.
-fn fixed_width_decoded_bytes(
+pub(super) fn fixed_width_decoded_bytes(
     data_type: &DataType,
     rows: u64,
     is_nullable: bool,
@@ -2270,11 +2327,6 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            if take != 0 && is_fixed_size_list && page.dictionary_len().is_some() {
-                return Err(Error::not_supported(format!(
-                    "Repeated dictionary byte planning is unavailable for {data_type:?} on page {page_num}"
-                )));
-            }
             let page = if take != 0
                 && let Some(value_type) = dictionary_value_type
             {
@@ -3431,6 +3483,7 @@ mod tests {
         #[case] bytes: u64,
         #[case] max_items: u64,
         #[case] num_pages: u64,
+        #[values(false, true)] has_dictionary: bool,
     ) {
         let mut data_type = leaf_type;
         for _ in 0..depth {
@@ -3446,7 +3499,7 @@ mod tests {
                 .page_decoders
                 .push_back(Box::new(RepeatedEstimatePage {
                     estimate: RepeatedSizeEstimate { bytes, max_items },
-                    dictionary_len: None,
+                    dictionary_len: has_dictionary.then_some(1),
                 }));
         }
         assert_eq!(
@@ -3480,7 +3533,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoded_repeated_bytes_fsl_dictionary_page_unsupported() {
+    fn test_decoded_repeated_bytes_fsl_dictionary_pages() {
         let field = Arc::new(ArrowField::new(
             "items",
             DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3),
@@ -3498,7 +3551,7 @@ mod tests {
                     dictionary_len,
                 }));
         }
-        // Only selected pages affect whether an estimate is available.
+        // Dictionary cardinality does not change the enclosing list's item count.
         let first = decoder.decoded_repeated_bytes(2).unwrap();
         assert_eq!(
             first,
@@ -3507,13 +3560,13 @@ mod tests {
                 max_items: 4
             }
         );
-        let err = decoder.decoded_repeated_bytes(3).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Repeated dictionary byte planning")
+        assert_eq!(
+            decoder.decoded_repeated_bytes(3).unwrap(),
+            RepeatedSizeEstimate {
+                bytes: 112,
+                max_items: 8,
+            }
         );
-        assert!(err.to_string().contains("on page 1"));
         assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
     }
 

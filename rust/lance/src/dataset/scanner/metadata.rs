@@ -121,6 +121,9 @@ impl MetadataRequest {
 pub struct QueryMetadata {
     /// Requested match count. Absent when tracking was off.
     pub total_hits: Option<TotalHits>,
+    /// Opaque continuation token for cursor-paginated scans. Absent on EOF or
+    /// when pagination was not requested.
+    pub next_page_token: Option<String>,
 }
 
 /// Outcome of submitting a scanner with a metadata request.
@@ -129,6 +132,8 @@ pub struct QueryMetadata {
 pub enum MetadataExecutionError {
     /// No certified count exists for this query shape.
     UnsupportedMetadata(String),
+    /// Cursor pagination rejected the token, snapshot, or query shape.
+    Pagination(super::pagination::PaginationError),
     /// The data plan or metadata producer could not be prepared.
     Execution(Error),
 }
@@ -137,6 +142,7 @@ impl fmt::Display for MetadataExecutionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedMetadata(reason) => write!(f, "UnsupportedMetadata: {reason}"),
+            Self::Pagination(error) => error.fmt(f),
             Self::Execution(error) => error.fmt(f),
         }
     }
@@ -145,6 +151,7 @@ impl fmt::Display for MetadataExecutionError {
 impl std::error::Error for MetadataExecutionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Pagination(error) => Some(error),
             Self::Execution(error) => Some(error),
             _ => None,
         }
@@ -205,7 +212,7 @@ impl MetadataHandle {
 
 type HitCounter = BoxFuture<'static, Result<TotalHits>>;
 
-enum CountSource {
+pub(super) enum CountSource {
     /// With no page boundary every returned scalar row passed the predicate.
     OutputBatches {
         mode: TrackTotalHits,
@@ -220,6 +227,7 @@ pub struct QueryResult {
     data: Option<DatasetRecordBatchStream>,
     schema: SchemaRef,
     counter: Option<CountSource>,
+    page_token: Option<Arc<OnceLock<Option<String>>>>,
     completion: MetadataHandle,
 }
 
@@ -229,6 +237,21 @@ impl QueryResult {
             schema: data.schema(),
             data: Some(data),
             counter,
+            page_token: None,
+            completion: MetadataHandle(Arc::new(OnceLock::new())),
+        }
+    }
+
+    pub(super) fn new_with_page_token(
+        data: DatasetRecordBatchStream,
+        counter: Option<CountSource>,
+        page_token: Arc<OnceLock<Option<String>>>,
+    ) -> Self {
+        Self {
+            schema: data.schema(),
+            data: Some(data),
+            counter,
+            page_token: Some(page_token),
             completion: MetadataHandle(Arc::new(OnceLock::new())),
         }
     }
@@ -252,6 +275,7 @@ impl QueryResult {
     pub fn close(&mut self) {
         self.data = None;
         self.counter = None;
+        self.page_token = None;
         let _ = self.completion.0.set(Err(MetadataAccessError::Cancelled));
     }
 
@@ -268,6 +292,7 @@ impl QueryResult {
         let source = Arc::new(error);
         self.data = None;
         self.counter = None;
+        self.page_token = None;
         let _ = self
             .completion
             .0
@@ -311,7 +336,14 @@ impl Stream for QueryResult {
             None => None,
         };
         self.counter = None;
-        let _ = self.completion.0.set(Ok(QueryMetadata { total_hits }));
+        let next_page_token = self
+            .page_token
+            .take()
+            .and_then(|slot| slot.get().cloned().flatten());
+        let _ = self.completion.0.set(Ok(QueryMetadata {
+            total_hits,
+            next_page_token,
+        }));
         Poll::Ready(None)
     }
 }
@@ -352,6 +384,13 @@ impl Scanner {
         &self,
         request: MetadataRequest,
     ) -> std::result::Result<QueryResult, MetadataExecutionError> {
+        // Route cursor pagination BEFORE the TrackTotalHits::Off shortcut so
+        // `next_page_token` is always computed and published at clean EOF.
+        if let Some(page_req) = &self.pagination {
+            return self
+                .execute_paginated_with_metadata(page_req, request)
+                .await;
+        }
         if request.total_hits == TrackTotalHits::Off {
             return Ok(QueryResult::new(self.try_into_stream().await?, None));
         }
@@ -449,7 +488,7 @@ impl Scanner {
         Ok(QueryResult::new(data, Some(counter)))
     }
 
-    fn scalar_hit_counter(
+    pub(super) fn scalar_hit_counter(
         &self,
         mode: TrackTotalHits,
         context: Arc<TaskContext>,

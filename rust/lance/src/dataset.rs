@@ -38,8 +38,9 @@ use lance_table::format::{
     DataFile, Fragment, IndexMetadata, Manifest, ManifestBuildConfig, RowIdMeta,
 };
 use lance_table::io::commit::{
-    CommitConfig, CommitHandler, CommitLock, ManifestLocation, ManifestNamingScheme, VERSIONS_DIR,
-    external_manifest::ExternalManifestCommitHandler, migrate_scheme_to_v2,
+    CommitConfig, CommitHandler, CommitLock, InitialHistoryLock, ManifestLocation,
+    ManifestNamingScheme, VERSIONS_DIR, external_manifest::ExternalManifestCommitHandler,
+    migrate_scheme_to_v2,
 };
 
 use crate::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -85,7 +86,9 @@ pub use lance_table_runtime::refs;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
+mod snapshot_identity;
 pub mod sql;
+pub use snapshot_identity::SnapshotIdentity;
 pub mod statistics;
 mod take;
 /// Transaction definitions for updating datasets
@@ -1095,6 +1098,14 @@ impl Dataset {
         self.table_view().manifest_location()
     }
 
+    /// Compute the immutable [`SnapshotIdentity`] for this opened dataset snapshot.
+    ///
+    /// Returns `None` when the manifest lacks a non-reused `<version>-<uuid>.txn`
+    /// transaction filename or a non-zero commit timestamp.
+    pub fn snapshot_identity(&self) -> Option<SnapshotIdentity> {
+        SnapshotIdentity::for_dataset(self)
+    }
+
     /// Create a [`delta::DatasetDeltaBuilder`] to explore changes between dataset versions.
     ///
     /// # Example
@@ -2069,14 +2080,14 @@ impl Dataset {
 
     /// Add new base paths to the dataset.
     ///
-    /// This method allows you to register additional storage locations (buckets)
-    /// that can be used for future data writes. The base paths are added to the
-    /// dataset's manifest and can be referenced by name in subsequent write operations.
+    /// This method registers additional storage locations for future data writes.
+    /// The base paths are added to the dataset's manifest and can be referenced
+    /// by path or by their optional name in subsequent write operations.
     ///
     /// # Arguments
     ///
-    /// * `new_bases` - A vector of `lance_table::format::BasePath` objects representing the new storage
-    ///   locations to add. Each base path should have a unique name and path.
+    /// * `new_bases` - The storage locations to add. Paths must be unique in the
+    ///   dataset. Names are optional and must be unique when provided.
     ///
     /// # Returns
     ///
@@ -3551,6 +3562,18 @@ impl Dataset {
         )
         .await?;
 
+        // Copies preserve the source's relative names. Take the same lock as
+        // initial publication before touching files under those names.
+        #[cfg(all(test, target_os = "linux"))]
+        tests::pause_initial_deep_clone().await;
+        let initial_history_lock = InitialHistoryLock::for_deep_clone(
+            self.table_state.commit_handler.as_ref(),
+            &target_store,
+            &target_base,
+            target_path,
+        )
+        .await?;
+
         let build_absolute_path = |relative_path: &str, base: &Path| -> Path {
             let mut path = base.clone();
             for seg in relative_path.split('/') {
@@ -3590,11 +3613,16 @@ impl Dataset {
                 let target_store = Arc::clone(&target_store);
                 let src_path = build_absolute_path(relative_path, base);
                 let target_path = build_absolute_path(relative_path, &target_base);
+                let lock = initial_history_lock.as_ref();
                 async move {
-                    source_store
-                        .copy_bulk(&src_path, &target_store, &target_path)
-                        .await?;
-                    Result::Ok(())
+                    InitialHistoryLock::copy_file(
+                        lock,
+                        &source_store,
+                        &src_path,
+                        &target_store,
+                        &target_path,
+                    )
+                    .await
                 }
             })
             .collect::<Vec<_>>();
@@ -3624,7 +3652,9 @@ impl Dataset {
             .with_commit_handler(self.table_state.commit_handler.clone())
             .with_exact_storage_format(self.manifest.data_storage_format.lance_file_format())
             .with_deep_clone_files_copied();
-        let new_ds = builder.execute(txn).await?;
+        let new_ds = builder
+            .execute_with_initial_history_lock(txn, initial_history_lock)
+            .await?;
         Ok(new_ds)
     }
 

@@ -387,17 +387,18 @@ lance_core::dispatch! {
 }
 
 /// Scalar norm-reuse helper for `cosine_scalar` (`1.0 - xy / (x_norm * y_norm)`),
-/// bit-identical to `cosine_scalar` on finite positive norms.
+/// using pairwise reduction if the norms can yield an undefined distance.
 fn cosine_scalar_norm_reuse_row<T: Dot>(
     query: &[T],
     query_norms: &[f32],
     row_vals: &[T],
     dim: usize,
     min_keys_scratch: &mut Vec<i32>,
+    query_norm_is_usable: impl Fn(f32) -> bool,
     pair_fallback: fn(&[T], f32, &[T]) -> f32,
 ) -> f32 {
     let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
-    if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+    if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(query_norm_is_usable) {
         return cosine_row_with_pair(query, query_norms, row_vals, dim, pair_fallback);
     }
     let mut doc_norms = [0.0f32; DOC_TILE];
@@ -467,6 +468,7 @@ lance_core::target_kernel! {
             row_vals,
             dim,
             min_keys_scratch,
+            is_finite_positive,
             super::cosine::cosine_f32_portable,
         )
     }
@@ -489,6 +491,13 @@ lance_core::target_kernel! {
             row_vals,
             dim,
             min_keys_scratch,
+            |norm| {
+                // The f64 query norm is cast after sqrt, but the document norm
+                // is sqrt of a positive finite f32 squared norm. Check both
+                // extremes so the f32 norm product cannot round to zero or infinity.
+                norm * f32::from_bits(1).sqrt() > 0.0
+                    && (norm * f32::MAX.sqrt()).is_finite()
+            },
             super::cosine::cosine_f64_portable,
         )
     }
@@ -1813,6 +1822,7 @@ mod x86 {
                         }
                         // SAFETY: AVX is enabled by `target_kernel!`.
                         let xy0 = unsafe { hsum256_ps(a0) } + dot(&q0[aligned8..], &v0[aligned8..]);
+                        // SAFETY: AVX is enabled for this function by `target_kernel!`.
                         let xy1 = unsafe { hsum256_ps(a1) } + dot(&q1[aligned8..], &v0[aligned8..]);
                         mk0 = mk0.min(f32_to_total_key(1.0 - xy0 / qn0 / vn));
                         mk1 = mk1.min(f32_to_total_key(1.0 - xy1 / qn1 / vn));
@@ -2432,6 +2442,7 @@ mod x86 {
                         let t1: f64 = q1[aligned4..].iter().zip(&v0[aligned4..]).map(|(&a, &b)| a * b).sum();
                         // SAFETY: AVX is enabled by `target_kernel!`.
                         let xy0 = (unsafe { hsum256_pd(a0) } + t0) as f32;
+                        // SAFETY: AVX is enabled for this function by `target_kernel!`.
                         let xy1 = (unsafe { hsum256_pd(a1) } + t1) as f32;
                         mk0 = mk0.min(f32_to_total_key(1.0 - xy0 / qn0 / vn));
                         mk1 = mk1.min(f32_to_total_key(1.0 - xy1 / qn1 / vn));
@@ -3093,6 +3104,7 @@ fn multivec_half_scalar32_rows<T: Cosine + Copy>(
                     row_vals,
                     dim,
                     &mut min_keys_scratch,
+                    is_finite_positive,
                     T::cosine_fast,
                 )
             })
@@ -3254,6 +3266,8 @@ mod tests {
             let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
                 continue;
             };
+            // SAFETY: `kernel()` checked the host features, and the constructed query, row, norm
+            // and dimension lengths satisfy the kernel contract.
             let got = unsafe { (mv_k.as_fn())(&query, &q_norms, &row, dim, &mut scratch) };
             let want = cosine_row_with_pair(&query, &q_norms, &row, dim, |q, qn, v| {
                 pair_k.call(q, qn, v)
@@ -3373,6 +3387,8 @@ mod tests {
             let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
                 continue;
             };
+            // SAFETY: `kernel()` checked the host features, and the constructed query, row, norm
+            // and dimension lengths satisfy the kernel contract.
             let got = unsafe { (mv_k.as_fn())(&q_f64, &q_f64_norms, &v_f64, 2, &mut scratch) };
             let want = cosine_row_with_pair(&q_f64, &q_f64_norms, &v_f64, 2, |q, qn, v| {
                 pair_k.call(q, qn, v)
@@ -3477,6 +3493,8 @@ mod tests {
                 let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
                     continue;
                 };
+                // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                // norm and dimension lengths satisfy the kernel contract.
                 let got = unsafe { (mv_k.as_fn())(&q32, &q32_norms, row, dim, &mut scratch) };
                 let want = cosine_row_with_pair(&q32, &q32_norms, row, dim, |q, qn, v| {
                     pair_k.call(q, qn, v)
@@ -3504,6 +3522,8 @@ mod tests {
                 let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
                     continue;
                 };
+                // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                // norm and dimension lengths satisfy the kernel contract.
                 let got = unsafe { (mv_k.as_fn())(&q64, &q64_norms, row, dim, &mut scratch) };
                 let want = cosine_row_with_pair(&q64, &q64_norms, row, dim, |q, qn, v| {
                     pair_k.call(q, qn, v)
@@ -3687,6 +3707,8 @@ mod tests {
                     let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
                         continue;
                     };
+                    // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                    // norm and dimension lengths satisfy the kernel contract.
                     let got = unsafe { (mv_k.as_fn())(&query, &q_norms, &row, dim, &mut scratch) };
                     let want = cosine_row_with_pair(&query, &q_norms, &row, dim, |q, qn, v| {
                         pair_k.call(q, qn, v)
@@ -3739,6 +3761,8 @@ mod tests {
                     let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
                         continue;
                     };
+                    // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                    // norm and dimension lengths satisfy the kernel contract.
                     let got = unsafe { (mv_k.as_fn())(&query, &q_norms, &row, dim, &mut scratch) };
                     let want = cosine_row_with_pair(&query, &q_norms, &row, dim, |q, qn, v| {
                         pair_k.call(q, qn, v)
@@ -3818,10 +3842,14 @@ mod tests {
                     };
                     let nd = row.len() / dim;
                     let mut v_norms = vec![0.0f32; nd];
+                    // SAFETY: `kernel()` checked the host features, and the constructed vectors
+                    // have `row.len() / dim` output slots.
                     if !unsafe { (nk.as_fn())(&v_f32, dim, &mut v_norms) } {
                         continue;
                     }
                     let mut mk = vec![i32::MAX; q_scalar_norms.len()];
+                    // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                    // norm and dimension lengths satisfy the kernel contract.
                     unsafe {
                         (tk.as_fn())(&q_f32, &q_scalar_norms, &v_f32, &v_norms, dim, &mut mk)
                     };
@@ -3874,10 +3902,14 @@ mod tests {
                             };
                             let nd = row.len() / dim;
                             let mut v_norms = vec![0.0f32; nd];
+                            // SAFETY: `kernel()` checked the host features, and the constructed
+                            // vectors have `row.len() / dim` output slots.
                             if !unsafe { (nk.as_fn())(&v_f32, dim, &mut v_norms) } {
                                 continue;
                             }
                             let mut mk = vec![i32::MAX; q_norms.len()];
+                            // SAFETY: `kernel()` checked the host features, and the constructed
+                            // query, row, norm and dimension lengths satisfy the kernel contract.
                             unsafe {
                                 (tk.as_fn())(&q_f32, &q_norms, &v_f32, &v_norms, dim, &mut mk);
                             }
@@ -3913,6 +3945,8 @@ mod tests {
         for cand in WIDEN_F16.candidates() {
             let Some(k) = cand.kernel() else { continue };
             let mut got = vec![0.0f32; src.len()];
+            // SAFETY: `kernel()` checked the host features, and `got` has one output element for
+            // every source element.
             unsafe { (k.as_fn())(&src, &mut got) };
             for (g, w) in got.iter().zip(&want) {
                 if w.is_nan() {
@@ -3937,6 +3971,73 @@ mod tests {
         let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
         let want = cosine_row_with_pair(&query, &q_norms, &row, dim, f64::cosine_fast);
         assert_eq!(got[0].to_bits(), want.to_bits());
+    }
+
+    #[rstest]
+    #[case::underflow_at_tile(DOC_TILE, -140, 1, -30, 2.0)]
+    #[case::underflow_across_tile(DOC_TILE + 1, -140, 1, -30, 2.0)]
+    #[case::overflow_across_tile(DOC_TILE + 1, 100, 37, 30, f32::NEG_INFINITY)]
+    fn test_f64_multivec_ignores_undefined_pairs(
+        #[case] nd: usize,
+        #[case] query_power: i32,
+        #[case] extreme_axis: usize,
+        #[case] doc_power: i32,
+        #[case] sequential_score: f32,
+    ) {
+        let dim = 38;
+        let mut query = vec![0.0; 2 * dim];
+        query[dim - 1] = 2.0_f64.powi(query_power);
+        query[dim] = 1.0;
+        let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
+        assert!(q_norms.iter().copied().all(is_finite_positive));
+
+        // Put the defined, orthogonal token last, across a tile boundary when nd > DOC_TILE.
+        let mut extreme = vec![0.0; dim];
+        extreme[extreme_axis] = 2.0_f64.powi(doc_power);
+        assert!(is_finite_positive(dot(&extreme, &extreme).sqrt()));
+        let mut mixed = extreme.repeat(nd - 1);
+        mixed.resize(nd * dim, 0.0);
+        mixed[(nd - 1) * dim + 1] = 1.0;
+
+        let mut exact_match = vec![0.0; 2 * dim];
+        exact_match[dim - 1] = 1.0;
+        exact_match[dim] = 1.0;
+        let rows = [mixed.as_slice(), extreme.as_slice(), exact_match.as_slice()];
+        let mut scratch = Vec::new();
+        for (mv_cand, pair_cand) in MULTIVEC_COSINE_F64
+            .candidates()
+            .iter()
+            .zip(COSINE_F64.candidates())
+        {
+            assert_eq!(mv_cand.features(), pair_cand.features());
+            let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
+                continue;
+            };
+            let portable_x86 = cfg!(target_arch = "x86_64") && mv_cand.features().is_empty();
+            let expected_mixed: f32 = if portable_x86 { 2.0 } else { sequential_score };
+            for (i, row) in rows.into_iter().enumerate() {
+                let want = cosine_row_with_pair(&query, &q_norms, row, dim, |q, qn, v| {
+                    pair_k.call(q, qn, v)
+                });
+                match i {
+                    0 => assert_eq!(want.to_bits(), expected_mixed.to_bits()),
+                    1 if portable_x86 => assert!(want.is_nan()),
+                    2 => assert_eq!(want.to_bits(), 0.0_f32.to_bits()),
+                    _ => (),
+                }
+                // SAFETY: `kernel()` checked the host CPU features for this candidate.
+                let got = unsafe { (mv_k.as_fn())(&query, &q_norms, row, dim, &mut scratch) };
+                assert_eq!(got.to_bits(), want.to_bits(), "{} row {i}", mv_cand.name());
+            }
+        }
+
+        let list = make_list_prim::<Float64Type>(&rows, dim);
+        let q_arr = arrow_array::Float64Array::from(query.clone());
+        let got = DistanceType::Cosine.multivec(&q_arr, &list).unwrap();
+        for (distance, row) in got.into_iter().zip(rows) {
+            let want = cosine_row_with_pair(&query, &q_norms, row, dim, f64::cosine_fast);
+            assert_eq!(distance.to_bits(), want.to_bits());
+        }
     }
 
     /// Gate 2 r1 regression: direct calls to every `target_kernel!` entry point
@@ -3969,6 +4070,8 @@ mod tests {
                     let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
                         continue;
                     };
+                    // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                    // norm and dimension lengths satisfy the kernel contract.
                     let got = unsafe { (mv_k.as_fn())(&q32, qn_slice, row, dim, &mut scratch) };
                     let want = cosine_row_with_pair(&q32, qn_slice, row, dim, |q, qn, v| {
                         pair_k.call(q, qn, v)
@@ -4003,6 +4106,8 @@ mod tests {
                     let (Some(mv_k), Some(pair_k)) = (mv_c.kernel(), pair_c.kernel()) else {
                         continue;
                     };
+                    // SAFETY: `kernel()` checked the host features, and the constructed query, row,
+                    // norm and dimension lengths satisfy the kernel contract.
                     let got = unsafe { (mv_k.as_fn())(&q64, &q64_norms, row, dim, &mut scratch) };
                     let want = cosine_row_with_pair(&q64, &q64_norms, row, dim, |q, qn, v| {
                         pair_k.call(q, qn, v)
@@ -4046,6 +4151,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut s = Vec::new();
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q32, &[1.0, 1.0, 1.0], &v32, dim, &mut s) }
                 })
                 .is_err(),
@@ -4056,6 +4163,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut s = Vec::new();
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&[], &[], &[], 0, &mut s) }
                 })
                 .is_err(),
@@ -4066,6 +4175,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut s = Vec::new();
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q32, &[1.0], &v32[..dim + 1], dim, &mut s) }
                 })
                 .is_err(),
@@ -4080,6 +4191,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut s = Vec::new();
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q64, &[1.0, 1.0], &v64, dim, &mut s) }
                 })
                 .is_err(),
@@ -4089,6 +4202,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut s = Vec::new();
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q64, &[1.0], &v64[..dim + 1], dim, &mut s) }
                 })
                 .is_err(),
@@ -4103,6 +4218,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut out = [0.0f32; 3];
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&v32, dim, &mut out) }
                 })
                 .is_err(),
@@ -4118,6 +4235,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut mk = [i32::MAX; 4];
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q32, &[1.0; 4], &v32, &[1.0; 2], dim, &mut mk) }
                 })
                 .is_err(),
@@ -4128,6 +4247,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut mk = [i32::MAX; 1];
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q32, &[1.0], &v32, &[1.0; 5], dim, &mut mk) }
                 })
                 .is_err(),
@@ -4138,6 +4259,8 @@ mod tests {
             assert!(
                 std::panic::catch_unwind(|| {
                     let mut mk = [];
+                    // SAFETY: `kernel()` checked the host features; the function must reject this
+                    // deliberately invalid shape before any raw access.
                     unsafe { f(&q32, &[1.0], &v32, &[1.0; 2], dim, &mut mk) }
                 })
                 .is_err(),

@@ -18,11 +18,14 @@ use arrow_array::{
     cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ChildStats;
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::StatisticsArgs;
+use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
@@ -201,6 +204,33 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
         .0;
     query.key = key;
     Ok(query)
+}
+
+/// Scale candidate distances while forwarding the other columns unchanged.
+pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<dyn ExecutionPlan>> {
+    if factor == 1.0 {
+        return Ok(plan);
+    }
+    let schema = plan.schema();
+    let projections: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column = Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
+            let expr = if field.name() == DIST_COL {
+                Arc::new(BinaryExpr::new(
+                    column,
+                    Operator::Multiply,
+                    Arc::new(Literal::new(ScalarValue::Float32(Some(factor)))),
+                )) as Arc<dyn PhysicalExpr>
+            } else {
+                column
+            };
+            (expr, field.name().clone())
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
 }
 
 /// Normalize a batch query's concatenated key for a cosine index.

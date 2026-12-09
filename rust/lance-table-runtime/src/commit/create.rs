@@ -10,7 +10,9 @@ use lance_table::feature_flags::{CoveringContract, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
 };
-use lance_table::io::commit::{CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme};
+use lance_table::io::commit::{
+    CommitError, CommitHandler, InitialManifestPublication, ManifestLocation, ManifestNamingScheme,
+};
 use lance_table::transaction::{Operation, Transaction, validate_operation};
 use object_store::path::Path;
 use prost::Message;
@@ -298,6 +300,7 @@ pub async fn commit_new_dataset_with_publication(
         **publication = ManifestPublication::Unknown;
     }
     let mut submitted = false;
+    let mut initial_publication = InitialManifestPublication::Unverified;
     let result = write_manifest_file_for_transaction(
         object_store,
         commit_handler.as_ref(),
@@ -313,6 +316,7 @@ pub async fn commit_new_dataset_with_publication(
         inline_transaction.then(|| pb_transaction.into()),
         transaction,
         &mut submitted,
+        Some(&mut initial_publication),
         may_change_schema,
         hooks,
     )
@@ -337,6 +341,13 @@ pub async fn commit_new_dataset_with_publication(
             .await;
             Ok((manifest, manifest_location))
         }
+        Err(error) if initial_publication == InitialManifestPublication::Published => {
+            // A post-link durability failure cannot retract the visible manifest.
+            if let Some(publication) = publication.as_mut() {
+                **publication = ManifestPublication::Published(manifest.version);
+            }
+            Err(error.into())
+        }
         Err(error) if !submitted => {
             if let Some(publication) = publication.as_mut() {
                 **publication = ManifestPublication::NotPublished;
@@ -350,12 +361,13 @@ pub async fn commit_new_dataset_with_publication(
             // manifest write landed but returned an ambiguous error. Verify
             // before reporting a conflict (and before deleting the
             // transaction file a landed manifest would reference).
+            let protected_loss = initial_publication == InitialManifestPublication::NotPublished;
             match verify_commit_outcome(
                 object_store,
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
-                manifest_naming_scheme,
+                (!protected_loss).then_some(manifest_naming_scheme),
                 transaction,
                 None,
             )
@@ -369,6 +381,12 @@ pub async fn commit_new_dataset_with_publication(
                         **publication = ManifestPublication::Published(committed_manifest.version);
                     }
                     let committed_manifest = *committed_manifest;
+                    if protected_loss {
+                        // Each submission has its own sidecar and relocated
+                        // files, even when it submits the same transaction.
+                        cleanup_transaction_file(object_store, base_path, &transaction_file).await;
+                        cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
+                    }
                     record_new_dataset_commit(
                         metadata_cache,
                         session.as_ref(),
@@ -381,11 +399,8 @@ pub async fn commit_new_dataset_with_publication(
                     .await;
                     return Ok((committed_manifest, location));
                 }
-                CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {
-                    if let Some(publication) = publication.as_mut() {
-                        **publication = ManifestPublication::NotPublished;
-                    }
-                }
+                CommitOutcome::Foreign { .. } | CommitOutcome::Absent if protected_loss => {}
+                CommitOutcome::Foreign { .. } if commit_handler.is_manifest_write_once() => {}
                 // An outstanding manifest write can complete after this read.
                 CommitOutcome::Absent | CommitOutcome::Foreign { .. } => {
                     return Err(Error::dataset_already_exists(base_path.to_string()));
@@ -400,6 +415,9 @@ pub async fn commit_new_dataset_with_publication(
                     ));
                 }
             }
+            if let Some(publication) = publication.as_mut() {
+                **publication = ManifestPublication::NotPublished;
+            }
             cleanup_transaction_file(object_store, base_path, &transaction_file).await;
             cleanup_spilled_clone_files(object_store, &spilled_clone_files).await;
             Err(Error::dataset_already_exists(base_path.to_string()))
@@ -410,7 +428,7 @@ pub async fn commit_new_dataset_with_publication(
                 commit_handler.as_ref(),
                 base_path,
                 manifest.version,
-                manifest_naming_scheme,
+                Some(manifest_naming_scheme),
                 transaction,
                 None,
             )

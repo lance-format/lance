@@ -812,6 +812,18 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
     })
 }
 
+/// Vectors a whole-table build needs before it can train: the quantizer's
+/// floor, else one if a stage learns from vectors (IVF centroids not
+/// supplied, SQ bounds), else none.
+pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
+    let learns = stages.iter().any(|stage| match stage {
+        StageParams::Ivf(ivf) => ivf.centroids.is_none(),
+        StageParams::SQ(_) => true,
+        _ => false,
+    });
+    vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
+}
+
 /// Prepare the shared build inputs used by both direct local builds and
 /// staged shard builds.
 ///

@@ -53,6 +53,8 @@ impl PostingIterator {
                     }
                     let block_idx = self.index >> shift;
                     let block_offset = self.index & mask;
+                    // SAFETY: this iterator owns the live state cell and has
+                    // exclusive logical access while decoding and scoring the block.
                     let compressed =
                         unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
                     for offset in block_offset..compressed.doc_ids.len() {
@@ -334,6 +336,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     if let PostingList::Compressed(ref list) = posting.list
                         && let Some(impacts) = list.impacts.as_ref()
                     {
+                        // SAFETY: the posting owns this live state cell; only
+                        // its score cache is mutated and no reference escapes.
                         let compressed = unsafe { &mut *posting.compressed_state_ptr() };
                         let bounds = impacts.level0_doc_weight_bounds_cached(
                             &self.scorer,
@@ -563,6 +567,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                             }
                             let block_idx = posting.index >> shift;
                             let block_offset = posting.index & mask;
+                            // SAFETY: the posting owns this live state cell and
+                            // has exclusive logical access while scoring this block.
                             let compressed = unsafe {
                                 &mut *posting.ensure_compressed_block_ptr(list, block_idx)
                             };
@@ -1049,6 +1055,8 @@ impl PostingIterator {
             };
             let (stay, end_of_block) = match &self.list {
                 PostingList::Compressed(list) => {
+                    // SAFETY: the prepared block pointer is valid for this
+                    // iterator's live state; only shared access is used in this loop.
                     let compressed = unsafe { &*self.ensure_compressed_block_ptr(list, block_idx) };
                     let mut j = self.index & mask;
                     let n = compressed.doc_ids.len();
@@ -1112,6 +1120,8 @@ impl PostingIterator {
                 let mask = list.block_mask();
                 let block_idx = self.index >> shift;
                 let block_offset = self.index & mask;
+                // SAFETY: this iterator owns the live state cell and has
+                // exclusive logical access while copying the prepared block.
                 let compressed = unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
                 for offset in block_offset..compressed.doc_ids.len() {
                     let doc_id = compressed.doc_ids[offset];

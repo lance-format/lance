@@ -87,6 +87,7 @@ impl Scanner {
             materialization_readahead_bytes: None,
             limit: None,
             offset: None,
+            pagination: None,
             ordering: None,
             nearest: None,
             nearest_refine: None,
@@ -134,6 +135,17 @@ impl Scanner {
     pub fn blob_handling(&mut self, blob_handling: BlobHandling) -> &mut Self {
         self.blob_handling = blob_handling;
         self.apply_blob_handling();
+        self
+    }
+
+    /// Configure snapshot-bound cursor pagination for this scan.
+    ///
+    /// Mutually exclusive with [`Self::limit`] (including offsets). Execute the
+    /// scan with [`Self::try_into_stream_with_metadata`] to observe
+    /// [`QueryMetadata::next_page_token`](super::QueryMetadata::next_page_token)
+    /// at successful end-of-stream.
+    pub fn paginate(&mut self, request: super::PageRequest) -> &mut Self {
+        self.pagination = Some(request);
         self
     }
 
@@ -1330,7 +1342,8 @@ impl Scanner {
     /// IVF_RQ discovers `factor * k` candidates with
     /// one-bit RQ scores and then re-ranks them with the index's most accurate
     /// stored RQ representation. Unindexed fragments and stale overlay rows still
-    /// use flat fallback and may read original vectors. If exact refinement is also
+    /// use flat fallback and may read original vectors, as does a whole index
+    /// that is not trained yet. If exact refinement is also
     /// configured, the quantized stage emits enough candidates for that exact stage.
     /// IVF_SQ uses its native eight-bit scan directly. IVF_HNSW_SQ expands
     /// the graph candidate pool by `factor` and reuses distances computed

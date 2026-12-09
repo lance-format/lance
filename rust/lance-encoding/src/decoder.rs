@@ -4418,6 +4418,12 @@ impl SchedulerContext {
         &self.io
     }
 
+    /// Use a separate request for speculative I/O so it cannot merge with
+    /// required reads or propagate its failures to other columns.
+    pub(crate) fn unbatched_io(&self) -> &dyn EncodingsIo {
+        self.batch.shared.inner.as_ref()
+    }
+
     /// Submits the reads the schedulers queued since the last step as one request.
     pub fn flush_io(&self) {
         self.batch.flush();
@@ -4849,6 +4855,9 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// including one bit for Boolean; variable-width fields pass `None`.
     /// A fixed-size-list field passes zero and bounds its materialized buffers
     /// separately using `max_items`, including child validity and null slots.
+    /// Sparse pages can delegate this zero-width request to a row-preserving
+    /// value plane after mapping parent rows to FSL slots. Its bound accounts
+    /// for stored allocations, while the sparse page retains the parent mapping.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
