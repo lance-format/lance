@@ -1141,16 +1141,23 @@ impl InvertedIndex {
                                 });
                             // Pin any already-resident address projection ONCE so
                             // cache eviction cannot turn a warm check into an
-                            // unreserved cold decode before scoring. Also admit
-                            // the worst-case `4N` reverse-lookup buffer when
-                            // selective visibility may materialize `AddressDocIdLookup`.
-                            let resident_proj = documents
-                                .resident_address_projection()
-                                .filter(|proj| memory_pool.is_none() || proj.is_accounted());
-                            let cold_addr_bytes = if resident_proj.is_none() {
-                                documents.address_projection_decode_bytes()
-                            } else {
-                                0
+                            // unreserved cold decode before scoring. For an
+                            // evictable `Shared` projection that does not already
+                            // share an active query reservation, reserve its `8N`
+                            // retained array bytes for this query's lifetime so
+                            // mid-flight cache eviction cannot leave an active
+                            // reader holding uncharged memory. Also admit the
+                            // worst-case `4N` reverse-lookup buffer when selective
+                            // visibility may materialize `AddressDocIdLookup`.
+                            let resident_proj = documents.resident_address_projection();
+                            let cold_addr_bytes = match &resident_proj {
+                                None => documents.address_projection_decode_bytes(),
+                                Some(proj)
+                                    if memory_pool.is_some() && !proj.has_query_reservation() =>
+                                {
+                                    documents.retained_address_bytes()
+                                }
+                                Some(_) => 0,
                             };
                             let cold_reverse_lookup_bytes =
                                 if materialize_selected && !mask.is_select_all() {
@@ -1177,7 +1184,16 @@ impl InvertedIndex {
                                 None
                             };
                             let address_projection = match resident_proj {
-                                Some(proj) => proj,
+                                Some(proj) => {
+                                    if let Some(res) = addr_reservation
+                                        .as_ref()
+                                        .filter(|_| !proj.has_query_reservation())
+                                    {
+                                        documents.attach_shared_reservation(proj, Arc::clone(res))
+                                    } else {
+                                        proj
+                                    }
+                                }
                                 None => {
                                     documents
                                         .address_projection_with_reservation(

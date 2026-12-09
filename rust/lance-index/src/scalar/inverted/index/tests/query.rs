@@ -2958,8 +2958,33 @@ async fn test_bm25_search_prepared_after_selective_reverse_lookup_and_pinning_me
     assert_eq!(warm_hits.len(), 4);
     assert_eq!(warm_pool.reserved(), 0);
 
-    // Resident + reverse lookup warm -> 0-byte pool succeeds via pinned handle.
-    let zero_pool = Arc::new(GreedyMemoryPool::new(0));
+    // Resident + reverse lookup warm: reverse lookup (`4N`) is permanently
+    // initialized in `OnceCell`, while the evictable `Shared` address column
+    // still reserves `8N` for the query's lifetime (so mid-flight cache
+    // eviction cannot leave the reader holding uncharged bytes). Thus an `8N`
+    // pool succeeds (no `12N` charge!) while a `4N` pool rejects.
+    let small_4n_pool = Arc::new(GreedyMemoryPool::new(lookup_bytes));
+    let err_4n = cached_index
+        .bm25_search_prepared_after(
+            cached_prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(small_4n_pool),
+        )
+        .await
+        .unwrap_err();
+    let msg_4n = err_4n.to_string().to_lowercase();
+    assert!(
+        msg_4n.contains("resources exhausted") || msg_4n.contains("memory"),
+        "expected 4N pool to reject warm evictable 8N address column, got: {err_4n}"
+    );
+
+    let warm_8n_pool = Arc::new(GreedyMemoryPool::new(addr_bytes));
     let resident_hits = cached_index
         .bm25_search_prepared_after(
             cached_prepared.clone(),
@@ -2970,11 +2995,12 @@ async fn test_bm25_search_prepared_after_selective_reverse_lookup_and_pinning_me
             None,
             1.0,
             None,
-            Some(zero_pool),
+            Some(warm_8n_pool.clone()),
         )
         .await
         .unwrap();
     assert_eq!(resident_hits.len(), 4);
+    assert_eq!(warm_8n_pool.reserved(), 0);
 
     // Evict cache -> address column is cold again -> tiny pool must reject!
     cache.clear().await;
@@ -3679,7 +3705,7 @@ async fn test_bm25_search_prepared_after_uncached_concurrent_reader_pins_reserva
     let reader_b_projection = docs0
         .resident_address_projection()
         .expect("Reader B must observe Query A's resident projection");
-    assert!(reader_b_projection.is_accounted());
+    assert!(reader_b_projection.has_query_reservation());
 
     // Release Query A and wait for it to finish completely.
     release_tx.send(()).unwrap();
@@ -3983,7 +4009,7 @@ async fn test_bm25_search_prepared_after_cached_eviction_concurrent_reader_pins_
         .resident_address_projection()
         .expect("Reader B upgrades A's still-live array after cache eviction");
     assert!(
-        reader_b_projection.is_accounted(),
+        reader_b_projection.has_query_reservation(),
         "Reader B must share Query A's reservation after cache eviction"
     );
 
@@ -4021,6 +4047,186 @@ async fn test_bm25_search_prepared_after_cached_eviction_concurrent_reader_pins_
 
     // 6. Once Reader B drops, the reservation releases to 0 and Query C succeeds.
     drop(reader_b_projection);
+    assert_eq!(pool.reserved(), 0);
+    assert!(docs0.resident_address_projection().is_none());
+
+    let hits_c = index1
+        .bm25_search_prepared_after(
+            prepared1,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_c.len(), 4);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_warm_cache_hit_eviction_blocks_cold_query() {
+    // Gate 2 Step 2B R2 Finding 2:
+    // Query A loads a cold partition into `QuickCacheBackend`, finishes, and
+    // releases its reservation (`pool.reserved() == 0`). Query B then hits the
+    // warm cache and reserves `8N` for its hold period. While Query B is active,
+    // `cache.clear()` evicts the entry. Query B MUST keep `pool.reserved() == 8N`
+    // and reject cold Query C on a different partition until Query B exits.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+
+    let store0 = Arc::new(LanceIndexStore::new(
+        object_store.clone(),
+        object_store::path::Path::from("warm_evict_blocks_cold_0"),
+        cache.clone(),
+    ));
+    let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store0, 0, &rows0).await;
+    write_test_metadata(&store0, vec![0], InvertedIndexParams::default()).await;
+
+    let store1 = Arc::new(LanceIndexStore::new(
+        object_store,
+        object_store::path::Path::from("warm_evict_blocks_cold_1"),
+        cache.clone(),
+    ));
+    let rows1: Vec<(&str, &str, u64)> =
+        (0..N as u64).map(|r| ("alpha", "beta", 4000 + r)).collect();
+    write_pair_partition(&store1, 0, &rows1).await;
+    write_test_metadata(&store1, vec![0], InvertedIndexParams::default()).await;
+
+    let index0 = Arc::new(InvertedIndex::load(store0, None, &cache).await.unwrap());
+    let index1 = Arc::new(InvertedIndex::load(store1, None, &cache).await.unwrap());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared0 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index0.as_ref()),
+            tokens.clone(),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared1 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index1.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // 1. Query A loads `index0` cold into `cache`, finishes, and releases its reservation.
+    let pool = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let hits_a = index0
+        .bm25_search_prepared_after(
+            prepared0.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_a.len(), 4);
+    assert_eq!(pool.reserved(), 0);
+    let docs0 = index0.partitions[0].docs.modern().unwrap();
+    assert!(docs0.resident_address_projection().is_some());
+
+    // 2. Query B hits the warm cache on `index0` with a filtered allow-list so it
+    //    pauses inside `may_match_with_guard` while holding the array.
+    let broad_allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..64u64));
+    let filter_b: Arc<dyn PreFilter> = Arc::new(MaskFilter(broad_allowed));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    docs0.set_live_hull_pause_hook(Some(Arc::new(move || {
+        if let Some(tx) = started_tx.lock().unwrap().take() {
+            let _ = tx.send(());
+        }
+        let _ = release_rx.lock().unwrap().recv();
+    })));
+
+    let index0_task = index0.clone();
+    let prepared0_task = prepared0.clone();
+    let params_task = params.clone();
+    let pool_task = pool.clone();
+    let query_b = tokio::spawn(async move {
+        index0_task
+            .bm25_search_prepared_after(
+                prepared0_task,
+                params_task,
+                Operator::Or,
+                filter_b,
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("Warm Query B did not reach pause hook")
+        .expect("started_tx dropped");
+    assert_eq!(
+        pool.reserved(),
+        addr_bytes,
+        "Warm Query B must reserve 8N while holding the evictable address column"
+    );
+
+    // 3. Evict the cache entry while Query B is actively holding the array.
+    cache.clear().await;
+    assert_eq!(pool.reserved(), addr_bytes);
+
+    // 4. Cold Query C on `index1` MUST be rejected while Query B holds `8N`!
+    let err_c = index1
+        .bm25_search_prepared_after(
+            prepared1.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap_err();
+    let msg = err_c.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "cold Query C must be rejected while warm Query B holds evicted 8N array, got: {err_c}"
+    );
+
+    // 5. Release Query B -> reservation drops to 0 -> Query C succeeds.
+    release_tx.send(()).unwrap();
+    let hits_b = query_b.await.unwrap().unwrap();
+    assert_eq!(hits_b.len(), 4);
     assert_eq!(pool.reserved(), 0);
     assert!(docs0.resident_address_projection().is_none());
 
