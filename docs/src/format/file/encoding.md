@@ -331,9 +331,9 @@ have per offset (for variable-width data).
 
 ### Planar Page Layout
 
-The **unstable Lance 2.3** format uses `lance.encodings23.PlanarLayout` as every primitive page's
-encoding description. Both the structure and value planes are required. Earlier unstable 2.3 metadata
-is not supported. Lance 2.0, 2.1, and 2.2 retain their original metadata and physical grammars.
+The **Lance 2.3** format uses `lance.encodings23.PlanarLayout` as every primitive page's
+encoding description. Both the structure and value planes are required. Lance 2.0, 2.1, and 2.2
+retain their original metadata and physical grammars.
 
 `encodings_v2_3.proto` defines the complete 2.3 metadata grammar, including the recursive
 `lance.encodings23.CompressiveEncoding` tree and repetition/definition layer interpretations.
@@ -557,13 +557,13 @@ prefix and a frame. A visible null event stores its control word alone and contr
 adjacent offsets in memory, and restores null validity from the control word.
 
 `Pcodec` and `AxisDelta` retain their own plain `Flat` leaf grammar when wrapping fixed-size list
-layers. The new leaf codecs and compositions apply only to unstable Lance 2.3 planar values. Stable
+layers. The new leaf codecs and compositions apply only to Lance 2.3 planar values.
 Lance 2.1 and 2.2 fixed-size list descriptors retain nested `FixedSizeList` with a `Flat` or `Constant`
 leaf.
 
 #### Per-Value Packed Struct, Constant, and Fixed-Length Variable Values
 
-In unstable Lance 2.3 planar `ZippedValues`, three additional per-value compositions reuse existing
+In Lance 2.3 planar `ZippedValues`, three additional per-value compositions reuse existing
 `encodings_v2_3.proto` messages without adding buffers (`ZippedValues` always uses one value buffer,
 plus a second repetition index buffer only when `bits_per_offset` addressing is used or dense
 `bits_repetition` is positive):
@@ -780,7 +780,7 @@ Packed struct is always opt-in (see section on configuration below).
 
 In Lance 2.1, packed struct is limited to fixed-width children (`PackedStruct`).
 Starting with Lance 2.2, variable-width children are also supported via `VariablePackedStruct`.
-In unstable Lance 2.3 planar pages, `VariablePackedStruct` may also be promoted to fixed-width
+In Lance 2.3 planar pages, `VariablePackedStruct` may also be promoted to fixed-width
 `ZippedValues` when all children are fixed-width (including zero-byte `Constant` and fixed-length
 `Variable(Range)` children); see [Per-Value Packed Struct, Constant, and Fixed-Length Variable Values](#per-value-packed-struct-constant-and-fixed-length-variable-values).
 
@@ -806,9 +806,8 @@ free to pretend that the fixed-size list data type does not exist.
 ## Compression
 
 Generic block compression (including Range, MonotonicDelta, block dictionary compositions and generic
-mini-block offsets) belongs to the **unstable Lance 2.3** file format. It is not part of the stable 2.0, 2.1 or 2.2
-contracts. The complete 2.3 format will undergo a consolidated format vote when it is proposed for stable
-status; intermediate unstable revisions do not establish compatibility requirements.
+mini-block offsets) belongs to the **Lance 2.3** file format and later. It is not part of the 2.0, 2.1 or 2.2
+contracts.
 
 Once a structural encoding is chosen we must determine how to compress the data. There are various buffers that
 might be compressed (e.g. data, repetition, definition, dictionary, etc.). The available compression algorithms
@@ -827,7 +826,7 @@ on a per-value basis. We use ☑️ to mark a technique that is applied on a per
 | --------------- | --------------------- | ------------------------ | -------------------------- |
 | Flat            | ✅ (2.1)              | ✅ (2.1)                 | ✅ (2.1)                   |
 | Variable        | ✅ (2.1)              | ✅ (2.1)                 | ✅ (2.1)                   |
-| Constant        | ✅ (2.1)              | ❓                       | ❓                         |
+| Constant        | ✅ (2.1)              | ✅ (2.3)                 | ❓                         |
 | Range           | ✅ (2.3)              | ❌                       | ❌                         |
 | MonotonicDelta  | ✅ (2.3)              | ❌                       | ❌                         |
 | Dictionary      | ✅ (2.3)              | ❌                       | ❌                         |
@@ -1044,12 +1043,12 @@ values and packed, or stored as `t` raw little-endian values. Lance writers pack
 is smaller than the raw values; for 128-bit values that is `128 * w < 16 * t`. Readers pick the tail layout from the
 payload length, treat the tail as raw when both lengths are equal, and reject any other length.
 
-Fixed-width Zipped values in unstable Lance 2.3 support out-of-line bitpacking for fixed-size list leaves,
+Fixed-width Zipped values in Lance 2.3 support out-of-line bitpacking for fixed-size list leaves,
 with one independently addressable frame per row. See [Fixed-Size List Values](#fixed-size-list-values).
 
 ### Integer Bitpacking
 
-`IntegerBitpacking` is a value codec in unstable Lance 2.3. It is valid only as the direct
+`IntegerBitpacking` is a value codec in Lance 2.3. It is valid only as the direct
 `ChunkedValues.compression` in `PlanarLayout`, with `num_buffers = 1` and no dictionary. It supports
 8-, 16-, 32-, and 64-bit integer and temporal leaf values. `bits_per_value` is the leaf's physical width `W`.
 The codec treats the original value bits as words modulo `2^W`. Signedness, time unit, and time zone
@@ -1133,7 +1132,7 @@ sensitivity parameter. A sensitivity of 0.0 means never apply BSS and a sensitiv
 ### ALP
 
 ALP (Adaptive Lossless floating-Point) losslessly compresses IEEE-754 `f32` and `f64` mini-block values in the
-**unstable Lance 2.3** format. The `Alp` message declares the value width, 32 or 64 bits. Each chunk stores its
+**Lance 2.3** format. The `Alp` message declares the value width, 32 or 64 bits. Each chunk stores its
 own reconstruction parameters.
 
 ```protobuf
@@ -1268,7 +1267,7 @@ length is invalid. With `t = 0` the buffer ends after the complete groups.
 ### Pcodec
 
 Pcodec (pco) is a lossless compressor for numerical sequences. It is used in the mini-block context of the
-unstable Lance 2.3 format for float16, float32 and float64 values and for fixed-size lists of them, such as
+Lance 2.3 format for float16, float32 and float64 values and for fixed-size lists of them, such as
 vectors sampled over time. It is not transparent, so it cannot be used in the full zip context.
 
 The `Pcodec` message wraps the uncompressed layout of the values: a `Flat` leaf of 16 (float16), 32 (float32) or
@@ -1302,7 +1301,7 @@ is rejected. Pages of fixed-size lists with null items are stored without pcodec
 %%% proto.message.Pcodec %%%
 ```
 
-### Axis delta (unstable 2.3)
+### Axis delta
 
 `AxisDelta` wraps a fixed-size-list encoding, optionally nested, whose leaf is
 plain 8-, 16-, 32-, or 64-bit data. Child validity and other transforms are not
@@ -1367,8 +1366,8 @@ options. However, they can also be set in the field metadata in the schema.
 | `lance-encoding:dict-values-compression` | `lz4`, `zstd`, `none`             | `lz4`            | Select general compression scheme for dictionary values                                 |
 | `lance-encoding:dict-values-compression-level` | Integers (scheme dependent) | Varies by scheme | Compression level for dictionary values general compression                             |
 | `lance-encoding:general`             | `off`, `on`                          | `off`            | Whether to apply general compression.                                                   |
-| `lance-encoding:alp`                 | `off`, `on`, `auto`                  | `auto`           | Whether to apply ALP for floating point data (unstable 2.3 format only).                |
-| `lance-encoding:axis-delta`          | `off`, `auto`, `auto:<axis>`, `on:<axis>` | `auto`      | Configures [AxisDelta](#axis-delta-unstable-23) for integer tensors. See [AxisDelta mode](#axisdelta-mode). |
+| `lance-encoding:alp`                 | `off`, `on`, `auto`                  | `auto`           | Whether to apply ALP for floating point data (Lance 2.3 format and later).              |
+| `lance-encoding:axis-delta`          | `off`, `auto`, `auto:<axis>`, `on:<axis>` | `auto`      | Configures [AxisDelta](#axis-delta) for integer tensors. See [AxisDelta mode](#axisdelta-mode). |
 | `lance-encoding:packed`              | Any string                           | Not set          | Whether to apply packed struct encoding (see above).                                    |
 | `lance-encoding:structural-encoding` | `miniblock`, `fullzip`, `sparse`     | Not set          | Select a structural policy; `sparse` requires Lance 2.3 and retains canonical dense all-valid pages.                                |
 
@@ -1382,7 +1381,7 @@ The `lance-encoding:compression` setting enables general-purpose compression alg
 - **`zstd`**: High compression ratios with configurable levels (0-22). Better compression than LZ4 but slower.
 - **`none`**: No general compression applied (default).
 - **`fsst`**: Fast Static Symbol Table compression for string data.
-- **`pcodec`**: Pcodec for float16/float32/float64 values and fixed-size lists of them (unstable 2.3 format only). See
+- **`pcodec`**: Pcodec for float16/float32/float64 values and fixed-size lists of them (Lance 2.3 format and later). See
   the Pcodec section above. It accepts `lance-encoding:compression-level` from 0 to 12 (default 8).
 
 General compression is applied on top of other encoding techniques (RLE, BSS, bitpacking, etc.) to further reduce
@@ -1480,7 +1479,7 @@ BSS is particularly effective for:
 The `lance-encoding:alp` variable controls the ALP codec for floating point data. A value of `off` never applies
 ALP, `on` always runs the ALP candidate scan on supported data, and `auto` (the default) gates the candidate scan
 behind a byte-position entropy check with a threshold of 4.6 bits per byte position. The mode is only honored by
-the unstable Lance 2.3 format.
+Lance 2.3 and later.
 
 **Key points:**
 - Supported types: `f32` and `f64`
@@ -1500,7 +1499,7 @@ ALP is particularly effective for:
 
 #### AxisDelta Mode
 
-The unstable Lance 2.3 per-value writer checks `lance-encoding:axis-delta` field metadata first, then the
+The Lance 2.3 per-value writer checks `lance-encoding:axis-delta` field metadata first, then the
 per-column `axis_delta` setting, then the per-type setting.
 
 - `auto` (default) samples eligible tensors when LZ4 or Zstandard is configured. It tries the longest physical

@@ -4,10 +4,9 @@
 syntax = "proto3";
 package lance.encodings23;
 
-/* Unstable 2.3 page metadata. Structure maps rows to leaf slots; values map
- * those slots to bytes. Neither plane may be absent. There is no compatibility
- * contract with previous unstable revisions. All referenced messages and enums
- * belong to this package; stable format schemas are not dependencies.
+/* Lance 2.3 page metadata. Structure maps rows to leaf slots; values map
+ * those slots to bytes. Neither plane may be absent. All referenced messages
+ * and enums belong to this package; earlier format schemas are not dependencies.
  */
 message PlanarLayout {
   StructuralPlane structure = 1;
@@ -301,7 +300,7 @@ message Constant {
 
 // --8<-- [start:encoding-range]
 
-/* A metadata-only arithmetic sequence for unstable Lance 2.3 only.
+/* A metadata-only arithmetic sequence for Lance 2.3 and later.
  *
  * The value at index i is `start + step * i`. The container supplies the
  * number of values. Writers use this encoding only when step is positive and
@@ -322,7 +321,7 @@ message Range {
 
 // --8<-- [end:encoding-range]
 
-/* An unstable Lance 2.3 non-decreasing unsigned fixed-width sequence
+/* A Lance 2.3 non-decreasing unsigned fixed-width sequence
  * represented by its first value and the differences between adjacent values.
  *
  * The input must contain at least two values. The child contains one fewer
@@ -445,7 +444,7 @@ message Rle {
   CompressiveEncoding run_lengths = 2;
 }
 
-/* Preserves one fixed-size list layer in the unstable 2.3 value plane.
+/* Preserves one fixed-size list layer in the Lance 2.3 value plane.
  * These dimensions match the fixed-size list shape of the leaf column. A
  * sparse terminal slot is a complete list value. The structure plane holds
  * validity of that slot, and the descriptors below hold child validity.
@@ -556,7 +555,7 @@ message ByteStreamSplit {
 
 /* ALP (Adaptive Lossless floating-Point) mini-block compression.
  *
- * Unstable 2.3. This message declares the input width. Each chunk stores
+ * Introduced in Lance 2.3. This message declares the input width. Each chunk stores
  * its mode and mode-specific parameters in its header.
  */
 message Alp {
@@ -602,7 +601,7 @@ message Pcodec {
   CompressiveEncoding values = 1;
 }
 
-/* Unstable 2.3 frame-of-reference and delta bitpacking for integer and
+/* Lance 2.3 frame-of-reference and delta bitpacking for integer and
  * temporal mini-block values. Use only as the direct ChunkedValues compression
  * with one value buffer per chunk and no dictionary. Each buffer begins with
  * a little-endian word holding the mode in the low two bits and packed width
