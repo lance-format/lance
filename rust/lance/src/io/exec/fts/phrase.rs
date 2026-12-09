@@ -681,7 +681,7 @@ impl ExecutionPlan for PhraseQueryExec {
             .await;
             let tokens = Arc::new(tokens);
             let params = Arc::new(params);
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
             // Selection cuts a tie on the posting doc id, which is not the
             // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
             // survive the search intact to be re-ranked; see

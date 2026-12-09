@@ -837,7 +837,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 open_fts_segments(&dataset, &column, segments_to_open, &metrics.index_metrics)
                     .await?;
             let address_domain = fts_segments_are_address_domain(&dataset, segments_to_open)?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&dataset);
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.
@@ -1306,7 +1306,7 @@ impl ExecutionPlan for CompoundQueryExec {
             )
             .await?;
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&dataset_for_scope);
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; replay exhaustively
             // only when a tie group fills the widened cap.
@@ -2064,7 +2064,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
                 }
             }))
             .await?;
-            let completing_ties = fts_completes_cutoff_ties(&dataset, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&dataset);
             // Hold a tie group at the cutoff whole so the survivors can be
             // ordered on the `_rowaddr` the plan sorts by; see
             // `fts_completes_cutoff_ties`.

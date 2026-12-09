@@ -3013,6 +3013,92 @@ async fn test_fts_row_id_domain_segment_is_queryable_under_stable_row_ids() {
     assert_eq!(ids, vec![2]);
 }
 
+/// Paging a tie over a *legacy* index has to visit each row once, the same as
+/// over an address-domain one.
+///
+/// A legacy segment cuts its top-k on the row ids it stores, and its hits are
+/// converted to addresses before they leave the node, so the order it selected
+/// in is not the order the plan sorts by. Without tie completion and the
+/// address re-rank, widening a page admits a hit that sorts ahead of one
+/// already returned: the four tied rows below came back as `[0, 0, 0, 3]`.
+///
+/// The update moves row id 0's address to the end while leaving its row id
+/// first, which is what pulls the two orders apart; the appended fourth row
+/// gives the plan a flat arm to merge against the indexed one.
+#[rstest]
+#[case::combined_fields(false)]
+#[case::multi_match(true)]
+#[tokio::test]
+async fn test_fts_legacy_segment_tie_pagination_visits_each_row_once(#[case] multi_match: bool) {
+    let dir = TempStrDir::default();
+    let ds = write_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![0, 1, 2], vec!["alpha"; 3], vec!["beta"; 3]),
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let updated = crate::dataset::UpdateBuilder::new(Arc::new(ds))
+        .update_where("id = 0")
+        .unwrap()
+        .set("title", "'alpha'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    let mut ds = updated.new_dataset.as_ref().clone();
+    let params = combined_fields_test_params().format_version(InvertedListFormatVersion::V3);
+    create_inverted_indices(&mut ds, &["title", "body"], &params).await;
+
+    // Remap each column's index back into the row ids it would have stored
+    // before `INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+    let batch = ds
+        .scan()
+        .project(&["id"])
+        .unwrap()
+        .with_row_id()
+        .with_row_address()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let addrs = batch[ROW_ADDR].as_primitive::<arrow_array::types::UInt64Type>();
+    let row_ids = batch[ROW_ID].as_primitive::<arrow_array::types::UInt64Type>();
+    let mapping: HashMap<u64, Option<u64>> = (0..batch.num_rows())
+        .map(|row| (addrs.value(row), Some(row_ids.value(row))))
+        .collect();
+    assert!(
+        mapping.iter().any(|(addr, id)| Some(*addr) != *id),
+        "the fixture must make at least one address differ from its row id, \
+         or the two orders cannot disagree and this proves nothing"
+    );
+    for column in ["title", "body"] {
+        let name = format!("{column}_idx");
+        let legacy = legacy_row_id_segment(&ds, &name, column, mapping.clone()).await;
+        ds.commit_existing_index_segments(&name, column, vec![legacy])
+            .await
+            .unwrap();
+    }
+
+    let ds = append_fts_dataset(
+        &dir,
+        combined_fields_batch(vec![3], vec!["alpha"], vec!["beta"]),
+        None,
+    )
+    .await;
+    let query: FtsQuery = if multi_match {
+        MultiMatchQuery::try_new("alpha".into(), vec!["title".into(), "body".into()])
+            .unwrap()
+            .into()
+    } else {
+        combined_query("alpha beta", Operator::And)
+    };
+    assert_tied_pages_visit_each_row_once(&ds, query, 4, "legacy stored row IDs").await;
+}
+
 /// Make every target column of the two-fragment fixture a legacy row-id-domain
 /// segment. Each column's index is replaced in place, so a query spanning them
 /// sees one agreed (legacy) domain rather than a mixed one.

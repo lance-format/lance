@@ -670,7 +670,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             // rejects two columns' indexes that disagree on the domain: their
             // postings are merged on the stored identifier alone.
             let address_domain = fts_segments_are_address_domain(&ds_for_scope, &all_segments)?;
-            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope, address_domain);
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
 
             if preset_base_scorer.is_some()
                 && covered_fragments

@@ -406,27 +406,33 @@ pub(super) fn exhaustive_limit(dataset: &Dataset) -> usize {
 /// `limit` is applied, and its search widened so a tie group at the cutoff
 /// survives to be re-ranked.
 ///
-/// Every FTS node now emits the row address its postings store, and the plan
-/// above sorts on `(score DESC, _rowaddr ASC)`. Selection does not cut on that
-/// key: a partition keeps the lowest *posting doc id* of a tie, and doc id
-/// order equals address order only while a partition's addresses ascend with
-/// its doc ids -- which a fragment-reuse remap, a parallel build or a
-/// consolidation all break (see `AddressDocIdLookup::build`, which tests
-/// exactly that and falls back to a sorted view). So a bounded search's result
-/// is not in general a prefix of the order the plan emits in, and a tie
-/// straddling the cutoff can be cut on a key the sort disagrees with.
+/// Every FTS node emits the row address, and the plan above sorts on
+/// `(score DESC, _rowaddr ASC)`. On a dataset with stable row ids, selection
+/// never cuts on that key:
 ///
-/// This is the same mismatch a dataset without stable row ids has always had,
-/// and it is not what this gate is about. The gate preserves the *status quo*:
-/// datasets with stable row ids pay for exact tie completion today, because
-/// their results used to be translated into the row-id domain and re-ranked
-/// there, and they keep paying for it -- re-ranked on the address now, which
-/// is the key the plan actually sorts on, so the two finally agree. Datasets
-/// without stable row ids never paid for it and still do not. Extending it to
-/// them would widen every bounded search by
-/// [`FTS_TIE_RERANK_BUDGET`] candidates and belongs in its own change.
-pub(super) fn fts_completes_cutoff_ties(dataset: &Dataset, address_domain: bool) -> bool {
-    dataset.manifest.uses_stable_row_ids() && address_domain
+/// * an address-domain segment keeps the lowest *posting doc id* of a tie, and
+///   doc id order equals address order only while a partition's addresses
+///   ascend with its doc ids -- which a fragment-reuse remap, a parallel build
+///   or a consolidation all break (see `AddressDocIdLookup::build`, which
+///   tests exactly that and falls back to a sorted view);
+/// * a legacy segment keeps the lowest *row id*, and its hits are converted to
+///   addresses afterwards (see [`translate_legacy_row_ids`]), so the order it
+///   cut in is not the order it leaves in at all.
+///
+/// Either way a bounded search's result is not a prefix of the order the plan
+/// emits in, so a tie straddling the cutoff is cut on a key the sort
+/// disagrees with, and paging widens into rows that sort ahead of ones
+/// already returned. Both cases therefore complete the tie and re-rank, which
+/// is why the segments' own domain does not appear here.
+///
+/// Without stable row ids a row id *is* a row address, and such a dataset has
+/// never paid for completion. The mismatch above exists there too -- selection
+/// still cuts on the doc id -- but closing it would widen every bounded search
+/// by [`FTS_TIE_RERANK_BUDGET`] candidates for a case that predates this
+/// domain move, so it belongs in its own change rather than being smuggled in
+/// here.
+pub(super) fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
+    dataset.manifest.uses_stable_row_ids()
 }
 
 /// Put a final `(row_addrs, scores)` pair into the order the plan above emits
