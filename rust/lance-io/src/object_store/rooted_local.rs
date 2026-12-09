@@ -186,7 +186,7 @@ impl RootedLocal {
             (self.clone(), vec![path.clone()]),
             |(root, mut pending)| async move {
                 let Some(dir) = pending.pop() else {
-                    return Ok(None);
+                    return Ok::<_, object_store::Error>(None);
                 };
                 let result = root.list_dir(&dir).await?;
                 pending.extend(result.common_prefixes);
