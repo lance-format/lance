@@ -47,8 +47,13 @@ pub fn window_conflict_message(
             _ => "concurrent commits".to_string(),
         },
     };
+    let others = match conflict.other_steps {
+        0 => String::new(),
+        1 => " 1 other step also conflicts.".to_string(),
+        count => format!(" {count} other steps also conflict."),
+    };
     format!(
-        "Commit conflict with {theirs} in {}: {}. Retry the operation.",
+        "Commit conflict with {theirs} in {}: {}.{others} Retry the operation.",
         steps(ours, &conflict.steps),
         cause_clause(&conflict.cause, read_schema)
     )

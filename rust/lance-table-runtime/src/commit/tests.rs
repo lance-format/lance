@@ -1445,9 +1445,10 @@ async fn standalone_conflict_on_a_large_step_names_the_step_not_its_actions() {
     assert!(message.len() < 200, "{message}");
 }
 
-/// Every conflicting step is counted, though only three are named.
+/// The cause is given only with the step it explains; steps that conflict
+/// for other causes are counted.
 #[tokio::test]
-async fn standalone_conflict_counts_the_steps_it_does_not_name() {
+async fn standalone_conflict_counts_the_steps_its_cause_does_not_explain() {
     let read = test_commit_table(4, 2).await;
     let keys = ["a", "b", "c", "d", "e"];
     let set_key = |key: &str| {
@@ -1472,8 +1473,8 @@ async fn standalone_conflict_counts_the_steps_it_does_not_name() {
 
     assert_eq!(
         conflict_message(&error),
-        "Commit conflict with a concurrent step \"step\" (version 2) in step \"set a\", step \
-         \"set b\", step \"set c\" and 2 more: config key 'a' changed. Retry the operation."
+        "Commit conflict with a concurrent step \"step\" (version 2) in step \"set a\": config \
+         key 'a' changed. 4 other steps also conflict. Retry the operation."
     );
 }
 

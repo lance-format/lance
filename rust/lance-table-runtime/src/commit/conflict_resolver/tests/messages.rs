@@ -48,6 +48,7 @@ fn action_set(description: &str) -> Transaction {
 fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
     let conflict = Conflict {
         steps: vec![0],
+        other_steps: 0,
         cause: ConflictCause::Changed(Part::FieldExists(1)),
         committed: Some(1),
     };
@@ -72,6 +73,7 @@ fn test_a_window_conflict_names_the_step_the_commit_and_the_field() {
 fn test_a_window_conflict_names_a_concurrent_step() {
     let conflict = Conflict {
         steps: vec![0],
+        other_steps: 0,
         cause: ConflictCause::Changed(Part::Deletions(12)),
         committed: Some(0),
     };
@@ -91,12 +93,13 @@ fn test_a_window_conflict_names_a_concurrent_step() {
     );
 }
 
-/// Several steps, one without a description, and a conflict no one commit
-/// can be blamed for.
+/// Several steps, one without a description, others conflicting for causes
+/// not given, and a conflict no one commit can be blamed for.
 #[test]
 fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
     let conflict = Conflict {
         steps: vec![0, 1, 3, 4, 5],
+        other_steps: 2,
         cause: ConflictCause::Changed(Part::MapEntry {
             map: ConfigMap::Config,
             key: "owner".into(),
@@ -115,7 +118,8 @@ fn test_a_window_conflict_names_several_steps_and_a_range_of_commits() {
     assert_eq!(
         message,
         "Commit conflict with concurrent commits (versions 6–8) in step \"add column 'a'\", step \
-         2, step \"add column 'b'\" and 2 more: config key 'owner' changed. Retry the operation."
+         2, step \"add column 'b'\" and 2 more: config key 'owner' changed. 2 other steps also \
+         conflict. Retry the operation."
     );
 }
 
@@ -184,6 +188,7 @@ fn test_a_named_operation_counts_the_steps_of_a_concurrent_action_set() {
 fn test_a_whole_operation_conflict_names_no_steps() {
     let conflict = Conflict {
         steps: vec![],
+        other_steps: 0,
         cause: ConflictCause::TableReset,
         committed: Some(0),
     };

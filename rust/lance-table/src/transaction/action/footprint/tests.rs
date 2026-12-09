@@ -1579,7 +1579,8 @@ fn test_a_changed_part_names_no_commit_among_several() {
         &[steps_writing(&["a"]), steps_writing(&["b"])],
     );
 
-    assert_eq!(found.steps, vec![0, 1]);
+    assert_eq!(found.steps, vec![0]);
+    assert_eq!(found.other_steps, 1);
     assert_eq!(found.committed, None);
 }
 
@@ -1701,12 +1702,21 @@ fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
     assert_eq!(found.committed, Some(1));
 }
 
-/// Every conflicting step is reported, the lowest first.
+/// The cause is given for the steps it explains; steps that conflict for
+/// other causes are counted, not named with it.
 #[test]
-fn test_a_conflict_reports_every_step_lowest_first() {
+fn test_a_conflict_names_only_the_steps_its_cause_explains() {
     let keys = ["a", "b", "c", "d", "e"];
 
     let found = conflict(&steps_writing(&keys), &[steps_writing(&keys)]);
 
-    assert_eq!(found.steps, vec![0, 1, 2, 3, 4]);
+    assert_eq!(found.steps, vec![0]);
+    assert_eq!(found.other_steps, 4);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::MapEntry {
+            map: ConfigMap::Config,
+            key: "a".into(),
+        })
+    );
 }

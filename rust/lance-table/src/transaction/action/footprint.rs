@@ -360,9 +360,11 @@ pub enum Verdict {
 /// that is known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Conflict {
-    /// The pending transaction's steps that conflict, by index, lowest first.
-    /// Empty when the whole transaction conflicts.
+    /// The pending transaction's steps that `cause` explains, by index,
+    /// lowest first. Empty when the whole transaction conflicts.
     pub steps: Vec<usize>,
+    /// How many other steps conflict, for causes not given.
+    pub other_steps: usize,
     /// What collided. When several things did, the plainest.
     pub cause: ConflictCause,
     /// The index, among the window's committed transactions, of the one that

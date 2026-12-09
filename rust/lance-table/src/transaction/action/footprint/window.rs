@@ -247,13 +247,14 @@ impl Footprint {
     /// Why this transaction cannot land at the end of `window`, if it cannot.
     ///
     /// Checks every part and forbid, which a compatible transaction costs
-    /// anyway, so every conflicting step is reported. An opaque committed
+    /// anyway, so every conflicting step is found. An opaque committed
     /// transaction is blamed only when nothing the manifests show explains
     /// the conflict.
     fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
         if self.did.opaque {
             return Some(Conflict {
                 steps: self.opaque_step.into_iter().collect(),
+                other_steps: 0,
                 cause: ConflictCause::Unstated,
                 committed: (window.committed.len() == 1).then_some(0),
             });
@@ -264,14 +265,14 @@ impl Footprint {
         }
 
         let mut steps: BTreeSet<usize> = BTreeSet::new();
-        let mut changed: Option<&Part> = None;
+        let mut changed: Option<(&Part, &BTreeSet<usize>)> = None;
         for (part, part_steps) in &self.parts {
             if window.changed(part) {
                 steps.extend(part_steps);
-                changed.get_or_insert(part);
+                changed.get_or_insert((part, part_steps));
             }
         }
-        let mut collision = None;
+        let mut collisions = vec![];
         // The commits that did something a forbid names.
         let mut offenders = BTreeSet::new();
         for (index, theirs) in committed.iter().enumerate() {
@@ -279,14 +280,25 @@ impl Footprint {
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
                     steps.insert(*step);
                     offenders.insert(index);
-                    collision.get_or_insert_with(|| forbid.collision());
+                    collisions.push((forbid.collision(), *step));
                 }
             }
         }
 
-        let cause = match (changed, collision) {
-            (Some(part), _) => ConflictCause::Changed(part.clone()),
-            (None, Some(collision)) => ConflictCause::Collision(collision),
+        // The cause is given only for the steps it explains; the other
+        // conflicting steps are counted.
+        let (cause, cause_steps) = match (changed, collisions.first()) {
+            (Some((part, part_steps)), _) => {
+                (ConflictCause::Changed(part.clone()), part_steps.clone())
+            }
+            (None, Some((collision, _))) => {
+                let collision_steps = collisions
+                    .iter()
+                    .filter(|(other, _)| other == collision)
+                    .map(|(_, step)| *step)
+                    .collect();
+                (ConflictCause::Collision(collision.clone()), collision_steps)
+            }
             (None, None) => {
                 return committed
                     .iter()
@@ -307,7 +319,8 @@ impl Footprint {
             None
         };
         Some(Conflict {
-            steps: steps.into_iter().collect(),
+            other_steps: steps.len() - cause_steps.len(),
+            steps: cause_steps.into_iter().collect(),
             cause,
             committed: culprit,
         })
@@ -317,6 +330,7 @@ impl Footprint {
     fn whole_conflict(cause: ConflictCause, index: usize) -> Conflict {
         Conflict {
             steps: vec![],
+            other_steps: 0,
             cause,
             committed: Some(index),
         }
