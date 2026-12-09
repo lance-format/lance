@@ -65,7 +65,7 @@ use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_i
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Error, Result};
+use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::source::TakeOperation;
@@ -1405,6 +1405,9 @@ impl Scanner {
             };
             plan = self.take(plan, agg_projection)?;
             plan = self.apply_aggregate(plan, agg).await?;
+            if self.decoded_column_widths.is_some() {
+                plan = self.apply_read_widths(plan).await;
+            }
 
             let optimizer = get_physical_optimizer();
             let mut options = ConfigOptions::default();
@@ -1499,7 +1502,7 @@ impl Scanner {
 
         // Fold in measured widths before any rule reads statistics off the plan.
         // Done here because resolving them is async and building a node is not.
-        plan = self.fold_in_measured_widths(plan).await;
+        plan = self.apply_read_widths(plan).await;
 
         let optimizer = get_physical_optimizer();
         let mut options = ConfigOptions::default();
@@ -1546,12 +1549,9 @@ impl Scanner {
         Ok((plan, ordered_index_decline))
     }
 
-    /// Replaces the Lance read nodes in `plan` with ones that know the widths
-    /// earlier scans measured for this dataset version.
-    async fn fold_in_measured_widths(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-    ) -> Arc<dyn ExecutionPlan> {
+    /// Pass planner statistics and caller-supplied budget estimates to reads
+    /// of the scanner's dataset.
+    async fn apply_read_widths(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 
         use crate::io::exec::column_width;
@@ -1576,21 +1576,44 @@ impl Scanner {
             fields.iter().map(|field| field.as_ref()),
         )
         .await;
-        if measured.is_empty() {
+        if measured.is_empty() && self.decoded_column_widths.is_none() {
             return plan;
         }
 
         let original = plan.clone();
+        let widths_for = |dataset: &Dataset| {
+            self.decoded_column_widths
+                .as_ref()
+                .filter(|_| {
+                    dataset.uri() == self.dataset.uri()
+                        && dataset.manifest().version == self.dataset.manifest().version
+                })
+                .cloned()
+        };
         plan.transform_up(|node| {
             if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    scan.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(scan.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = scan.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             if let Some(read) = node.downcast_ref::<FilteredReadExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    read.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(read.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = read.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             // `TakeExec` is excluded on purpose: it carries payload columns it
             // does not declare, so a width over its output schema under-reports.

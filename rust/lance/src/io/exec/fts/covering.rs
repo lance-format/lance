@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeBinaryArray, RecordBatch};
+use arrow_buffer::{BooleanBuffer, NullBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use datafusion::physical_expr::{
@@ -17,18 +18,23 @@ use datafusion::physical_plan::{
     projection::ProjectionExec, repartition::RepartitionExec, sorts::sort::SortExec,
     union::UnionExec,
 };
+use futures::FutureExt;
 use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsIdentityDomain, InvertedIndex, builder::ScoredDoc, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, InvertedIndex,
+    builder::ScoredDoc, fts_schema,
 };
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
-    matches::{PreparedMatch, finalize_scored_documents, scored_documents_batch},
-    segments::search_ranked_segments,
+    matches::{
+        PreparedMatch, build_reserved_documents_batch, build_scored_documents_batch,
+        finalize_scored_documents, reserved_rank_order, reserved_scalar_buffer,
+    },
+    segments::{SegmentSearch, merge_segment_results},
     selection::FtsIndexMetrics,
 };
 
@@ -152,6 +158,7 @@ pub(super) struct LocatedMatch {
     location: Option<[u8; WIDTH]>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_with_locations(
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
@@ -160,24 +167,23 @@ pub(super) async fn search_with_locations(
     prefilter: Arc<dyn PreFilter>,
     metrics: Arc<FtsIndexMetrics>,
     unordered_results: bool,
-) -> Result<Vec<LocatedMatch>> {
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<LocatedMatch>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
     if indices.len() != segments.len() {
         return Err(Error::internal(
             "FTS segment inventory does not match the opened indexes",
         ));
     }
-    search_ranked_segments(
-        positions,
-        limit,
-        unordered_results,
-        |hit: &LocatedMatch| hit.document.score,
-        |i| {
-            let index = &indices[i];
+    let searches = positions
+        .iter()
+        .map(|&i| -> SegmentSearch<LocatedMatch> {
+            let index = indices[i].clone();
             let segment = segments[i].uuid;
             let prepared = prepared.clone();
             let prefilter = prefilter.clone();
             let metrics = metrics.clone();
+            let memory = memory.clone();
             async move {
                 let (documents, locations) = index
                     .bm25_search_prepared_with_locations(
@@ -186,6 +192,7 @@ pub(super) async fn search_with_locations(
                         prepared.operator,
                         prefilter,
                         metrics,
+                        memory.clone(),
                     )
                     .await?;
                 if !index.is_legacy() && documents.len() != locations.len() {
@@ -193,49 +200,148 @@ pub(super) async fn search_with_locations(
                         "ranked documents and FTS locations have different lengths",
                     ));
                 }
-                Ok(documents
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, document)| {
-                        let location = locations.get(i).map(|(partition, ordinal)| {
+                // Covering is row-only. The larger located hit stores its own row and
+                // score inline, without retaining element-coordinate allocations.
+                let hits = FtsSearchResults::collect(
+                    documents.iter().enumerate().map(|(rank, doc)| {
+                        let location = locations.get(rank).map(|(partition, ordinal)| {
                             let mut bytes = [0; WIDTH];
                             bytes[..16].copy_from_slice(segment.as_bytes());
                             bytes[16..24].copy_from_slice(&partition.to_le_bytes());
                             bytes[24..].copy_from_slice(&ordinal.to_le_bytes());
                             bytes
                         });
-                        LocatedMatch { document, location }
-                    })
-                    .collect())
+                        LocatedMatch {
+                            document: ScoredDoc::new(doc.row_id, doc.score.0),
+                            location,
+                        }
+                    }),
+                    memory.as_deref(),
+                )?;
+                Ok((i, hits))
             }
-        },
+            .boxed()
+        })
+        .collect::<Vec<_>>();
+    merge_segment_results(
+        searches.into_iter(),
+        limit,
+        unordered_results,
+        memory.as_deref(),
+        |hit| &hit.document,
     )
     .await
 }
 
 pub(super) fn located_documents_batch(
-    mut hits: Vec<LocatedMatch>,
+    mut hits: FtsSearchResults<LocatedMatch>,
     boost: f32,
     completing_ties: bool,
     limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
 ) -> Result<RecordBatch> {
-    for hit in &mut hits {
+    for hit in &mut hits.rows {
         hit.document.score.0 *= boost;
     }
-    finalize_scored_documents(&mut hits, completing_ties, limit, |hit| &hit.document);
-    let (docs, locations): (Vec<_>, Vec<_>) = hits
-        .into_iter()
-        .map(|hit| (hit.document, hit.location))
-        .unzip();
-    let batch = scored_documents_batch(
-        fts_schema(DocumentGranularity::Row, FtsIdentityDomain::RowAddr),
-        docs,
-        false,
-        None,
-    )?;
+    if let Some(memory) = memory
+        && completing_ties
+    {
+        let order = reserved_rank_order(&hits.rows, limit, memory, |hit| &hit.document)?;
+        return build_located_batch(order.iter().map(|&i| &hits[i]), Some(memory));
+    }
+    finalize_scored_documents(&mut hits.rows, completing_ties, limit, |hit| &hit.document);
+    build_located_batch(hits.iter(), memory)
+}
+
+fn build_located_batch<'a>(
+    hits: impl ExactSizeIterator<Item = &'a LocatedMatch> + Clone,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<RecordBatch> {
+    let schema = fts_schema(DocumentGranularity::Row, FtsIdentityDomain::RowAddr);
+    let docs = hits.clone().map(|hit| &hit.document);
+    let batch = match memory {
+        Some(memory) => build_reserved_documents_batch(schema, docs, memory)?,
+        None => build_scored_documents_batch(schema, docs)?,
+    };
+    let locations = match memory {
+        Some(memory) => reserved_locations(hits, memory)?,
+        None => FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            hits.map(|hit| hit.location),
+            WIDTH as i32,
+        )?,
+    };
     let mut columns = batch.columns().to_vec();
-    columns.push(Arc::new(
-        FixedSizeBinaryArray::try_from_sparse_iter_with_size(locations.into_iter(), WIDTH as i32)?,
-    ));
+    columns.push(Arc::new(locations));
     Ok(RecordBatch::try_new(location_schema(), columns)?)
+}
+
+fn reserved_locations<'a>(
+    hits: impl ExactSizeIterator<Item = &'a LocatedMatch> + Clone,
+    memory: &FtsSearchMemory,
+) -> Result<FixedSizeBinaryArray> {
+    let count = hits.len();
+    let mut values = FtsSearchResults::with_capacity(count * WIDTH, Some(memory))?;
+    let mut valid = if hits.clone().any(|hit| hit.location.is_none()) {
+        let bytes = count.div_ceil(8);
+        let mut valid = FtsSearchResults::with_capacity(bytes, Some(memory))?;
+        valid.rows.resize(bytes, 0_u8);
+        Some(valid)
+    } else {
+        None
+    };
+    for (i, hit) in hits.enumerate() {
+        if hit.location.is_some()
+            && let Some(valid) = &mut valid
+        {
+            arrow_buffer::bit_util::set_bit(&mut valid.rows, i);
+        }
+        values
+            .rows
+            .extend_from_slice(hit.location.as_ref().unwrap_or(&[0; WIDTH]));
+    }
+    let nulls = valid.map(|valid| {
+        NullBuffer::new(BooleanBuffer::new(
+            reserved_scalar_buffer(valid).into_inner(),
+            0,
+            count,
+        ))
+    });
+    Ok(FixedSizeBinaryArray::try_new(
+        WIDTH as i32,
+        reserved_scalar_buffer(values).into_inner(),
+        nulls,
+    )?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    #[test]
+    fn nullable_locations_keep_the_validity_bitmap_charged() {
+        // Mixed legacy and modern hits cross a byte boundary in the validity bitmap.
+        let hits = (0_u8..10)
+            .map(|i| LocatedMatch {
+                document: ScoredDoc::new(i.into(), 1.0),
+                location: (i % 3 != 0).then_some([i; WIDTH]),
+            })
+            .collect::<Vec<_>>();
+        let value_bytes = hits.len() * WIDTH;
+        let bitmap_bytes = hits.len().div_ceil(8);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(value_bytes + bitmap_bytes));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let array = reserved_locations(hits.iter(), &memory).unwrap();
+        for i in 0..hits.len() {
+            assert_eq!(array.is_null(i), i % 3 == 0);
+            if array.is_valid(i) {
+                assert_eq!(array.value(i), [i as u8; WIDTH]);
+            }
+        }
+        let nulls = array.nulls().unwrap().clone();
+        drop(array);
+        assert_eq!(pool.reserved(), bitmap_bytes);
+        drop(nulls);
+        assert_eq!(pool.reserved(), 0);
+    }
 }

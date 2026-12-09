@@ -29,13 +29,14 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, PhraseQuery, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, build_global_bm25_scorer, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, MemBM25Scorer,
+    build_global_bm25_scorer, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::matches::scored_documents_batch;
+use super::matches::{native_scored_documents_batch, native_search_error};
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
@@ -695,6 +696,11 @@ impl ExecutionPlan for PhraseQueryExec {
                 }
                 _ => params,
             };
+            let memory = indices
+                .iter()
+                .any(|index| !index.is_legacy())
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
             let mut documents = search_segments(
                 &indices,
                 tokens.clone(),
@@ -704,18 +710,23 @@ impl ExecutionPlan for PhraseQueryExec {
                 metrics.clone(),
                 base_scorer.clone(),
                 None,
+                memory.clone(),
             )
-            .await?;
+            .await
+            .map_err(native_search_error)?;
             // A tie larger than the widened cap cannot be ordered from what came
             // back, so complete it exactly. Gated on the count-only half of the
             // test so an unbounded search, which has no cutoff to tie at and
             // the largest match set, does not materialize scores for nothing.
             if cutoff_may_be_tied(documents.len(), requested_limit, params.limit) {
-                let scores = documents
-                    .iter()
-                    .map(|document| document.score.0)
-                    .collect::<Vec<_>>();
-                if cutoff_tie_unresolved(&scores, requested_limit, params.limit) {
+                let scores = FtsSearchResults::collect(
+                    documents.iter().map(|document| document.score.0),
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?;
+                let unresolved = cutoff_tie_unresolved(&scores, requested_limit, params.limit);
+                drop(scores);
+                if unresolved {
                     let mut exact_params = params.as_ref().clone();
                     exact_params.limit = None;
                     documents = search_segments(
@@ -727,16 +738,24 @@ impl ExecutionPlan for PhraseQueryExec {
                         metrics.clone(),
                         base_scorer,
                         None,
+                        memory.clone(),
                     )
-                    .await?;
+                    .await
+                    .map_err(native_search_error)?;
                 }
             }
             if !address_domain {
-                translate_legacy_row_ids(&ds_for_scope, &mut documents, |doc| doc).await?;
+                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows, |doc| doc).await?;
             }
             metrics.baseline_metrics.record_output(documents.len());
-            let batch =
-                scored_documents_batch(schema, documents, completing_ties, requested_limit)?;
+            let batch = native_scored_documents_batch(
+                schema,
+                documents,
+                completing_ties,
+                requested_limit,
+                memory.as_deref(),
+            )
+            .map_err(native_search_error)?;
             Ok::<_, DataFusionError>(batch)
         });
         Ok(Box::pin(RecordBatchStreamAdapter::new(

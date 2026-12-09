@@ -7,17 +7,19 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 use arrow::array::{AsArray, ListBuilder, UInt32Builder};
-use arrow::datatypes::{Float32Type, UInt64Type};
-use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
+use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
+use arrow_array::{Array, Float32Array, ListArray, PrimitiveArray, RecordBatch, UInt64Array};
+use arrow_buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, SchemaRef};
+use datafusion::error::DataFusionError;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
-    prepare_bm25_query_with_operator,
+    DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
+    MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator,
 };
 
 use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
@@ -62,11 +64,12 @@ pub(super) async fn search_with_tie_completion<D, SearchFuture>(
     prepared: Arc<PreparedMatch>,
     completing_ties: bool,
     boost: f32,
+    memory: Option<&FtsSearchMemory>,
     search: impl Fn(Arc<PreparedMatch>) -> SearchFuture,
     document: impl Fn(&D) -> &ScoredDoc,
-) -> Result<Vec<D>>
+) -> Result<FtsSearchResults<D>>
 where
-    SearchFuture: Future<Output = Result<Vec<D>>>,
+    SearchFuture: Future<Output = Result<FtsSearchResults<D>>>,
 {
     let requested_limit = prepared.params.limit;
     let searched_limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
@@ -86,13 +89,15 @@ where
     let documents = search(search_params).await?;
     // An unbounded search has no cutoff, so avoid allocating scores for it.
     if cutoff_may_be_tied(documents.len(), requested_limit, searched_limit) {
-        let mut scores = documents
-            .iter()
-            .map(|hit| document(hit).score.0 * boost)
-            .collect::<Vec<_>>();
+        let mut scores = FtsSearchResults::collect(
+            documents.iter().map(|hit| document(hit).score.0 * boost),
+            memory,
+        )?;
         // The search may have skipped its final sort. If a tie still reaches
         // the widened cutoff, search without a bound before ranking by row address.
-        scores.sort_unstable_by(|left, right| right.total_cmp(left));
+        scores
+            .rows
+            .sort_unstable_by(|left, right| right.total_cmp(left));
         if cutoff_tie_unresolved(&scores, requested_limit, searched_limit) {
             drop(documents);
             drop(scores);
@@ -110,16 +115,7 @@ pub(super) fn finalize_scored_documents<D>(
     document: impl Fn(&D) -> &ScoredDoc,
 ) {
     if rerank {
-        documents.sort_by(|left, right| {
-            let left = document(left);
-            let right = document(right);
-            right
-                .score
-                .0
-                .partial_cmp(&left.score.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.row_id.cmp(&right.row_id))
-        });
+        documents.sort_by(|left, right| compare_ranked_documents(document(left), document(right)));
         if let Some(limit) = limit {
             documents.truncate(limit);
         }
@@ -142,8 +138,24 @@ pub(super) fn scored_documents_batch(
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
     finalize_scored_documents(&mut documents, rerank, limit, |doc| doc);
-    let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
-    let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
+    build_scored_documents_batch(schema, documents.iter())
+}
+
+fn compare_ranked_documents(left: &ScoredDoc, right: &ScoredDoc) -> Ordering {
+    right
+        .score
+        .0
+        .partial_cmp(&left.score.0)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.row_id.cmp(&right.row_id))
+}
+
+pub(super) fn build_scored_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl Iterator<Item = &'a ScoredDoc> + Clone,
+) -> Result<RecordBatch> {
+    let row_ids = UInt64Array::from_iter_values(documents.clone().map(|document| document.row_id));
+    let scores = Float32Array::from_iter_values(documents.clone().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
     if schema.field_with_name(DOC_INDEX_COL).is_ok() {
         let mut builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
@@ -151,7 +163,7 @@ pub(super) fn scored_documents_batch(
             DataType::UInt32,
             false,
         ));
-        for document in &documents {
+        for document in documents {
             builder.values().append_slice(&document.doc_index);
             builder.append(true);
         }
@@ -159,6 +171,135 @@ pub(super) fn scored_documents_batch(
     }
     columns.push(Arc::new(scores));
     Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+pub(super) fn native_scored_documents_batch(
+    schema: SchemaRef,
+    documents: FtsSearchResults<ScoredDoc>,
+    rerank: bool,
+    limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<RecordBatch> {
+    let Some(memory) = memory else {
+        return scored_documents_batch(schema, documents.rows, rerank, limit);
+    };
+    let documents = &documents.rows;
+    if rerank {
+        let order = reserved_rank_order(documents, limit, memory, |doc| doc)?;
+        build_reserved_documents_batch(schema, order.iter().map(|&index| &documents[index]), memory)
+    } else {
+        build_reserved_documents_batch(schema, documents.iter(), memory)
+    }
+}
+
+/// Keep the input in place and charge the tie-breaking sort order to the query pool.
+pub(super) fn reserved_rank_order<D>(
+    hits: &[D],
+    limit: Option<usize>,
+    memory: &FtsSearchMemory,
+    document: impl Fn(&D) -> &ScoredDoc,
+) -> Result<FtsSearchResults<usize>> {
+    let mut order = FtsSearchResults::collect(0..hits.len(), Some(memory))?;
+    order.rows.sort_unstable_by(|&left, &right| {
+        compare_ranked_documents(document(&hits[left]), document(&hits[right]))
+            .then(left.cmp(&right))
+    });
+    if let Some(limit) = limit {
+        order.rows.truncate(limit);
+    }
+    Ok(order)
+}
+
+pub(super) fn build_reserved_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl ExactSizeIterator<Item = &'a ScoredDoc> + Clone,
+    memory: &FtsSearchMemory,
+) -> Result<RecordBatch> {
+    let addresses =
+        FtsSearchResults::collect(documents.clone().map(|doc| doc.row_id), Some(memory))?;
+    let scores = FtsSearchResults::collect(documents.clone().map(|doc| doc.score.0), Some(memory))?;
+    let mut columns =
+        vec![Arc::new(UInt64Array::new(reserved_scalar_buffer(addresses), None)) as Arc<dyn Array>];
+    if let Ok(field) = schema.field_with_name(DOC_INDEX_COL) {
+        let DataType::List(item) = field.data_type() else {
+            return Err(Error::internal(format!(
+                "FTS {DOC_INDEX_COL} field must contain a List of UInt32 coordinates"
+            )));
+        };
+        let mut offsets = FtsSearchResults::with_capacity(documents.len() + 1, Some(memory))?;
+        offsets.rows.push(0_i32);
+        let mut offset = 0_i32;
+        for doc in documents.clone() {
+            offset = i32::try_from(doc.doc_index.len())
+                .ok()
+                .and_then(|len| offset.checked_add(len))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FTS {DOC_INDEX_COL} coordinate count exceeds the Arrow List offset range"
+                    ))
+                })?;
+            offsets.rows.push(offset);
+        }
+        let mut coordinates = FtsSearchResults::with_capacity(offset as usize, Some(memory))?;
+        for doc in documents {
+            coordinates.rows.extend_from_slice(&doc.doc_index);
+        }
+        let values = Arc::new(PrimitiveArray::<UInt32Type>::new(
+            reserved_scalar_buffer(coordinates),
+            None,
+        ));
+        columns.push(Arc::new(ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(reserved_scalar_buffer(offsets)),
+            values,
+            None,
+        )?));
+    }
+    columns.push(Arc::new(Float32Array::new(
+        reserved_scalar_buffer(scores),
+        None,
+    )));
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+struct ReservedOutputBuffer {
+    buffer: Buffer,
+    _memory: FtsSearchResultMemory,
+}
+
+impl AsRef<[u8]> for ReservedOutputBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+}
+
+// Each output allocation was reserved before materializing the values. Arrow
+// slices and clones keep that individual reservation with the same backing.
+pub(super) fn reserved_scalar_buffer<T: ArrowNativeType>(
+    values: FtsSearchResults<T>,
+) -> ScalarBuffer<T> {
+    let (values, memory) = values.into_parts();
+    if values.capacity() == 0 {
+        return ScalarBuffer::from(values);
+    }
+    let len = values.len();
+    let buffer = Buffer::from_vec(values);
+    let buffer = Buffer::from(bytes::Bytes::from_owner(ReservedOutputBuffer {
+        buffer,
+        _memory: memory,
+    }));
+    ScalarBuffer::new(buffer, 0, len)
+}
+
+pub(super) fn native_search_error(error: Error) -> DataFusionError {
+    match error {
+        Error::External { source } => match source.downcast::<DataFusionError>() {
+            Ok(error) if matches!(*error, DataFusionError::ResourcesExhausted(_)) => *error,
+            Ok(error) => Error::External { source: error }.into(),
+            Err(source) => Error::External { source }.into(),
+        },
+        other => other.into(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -361,3 +502,6 @@ pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
             .any(compound_query_uses_fuzzy_expansion),
     }
 }
+
+#[cfg(test)]
+mod memory_tests;

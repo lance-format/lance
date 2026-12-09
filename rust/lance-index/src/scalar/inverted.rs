@@ -22,6 +22,7 @@ pub mod query;
 #[doc(hidden)]
 pub use fuzzy::select_fuzzy_terms;
 mod scorer;
+mod search_memory;
 pub mod tokenizer;
 mod wand;
 
@@ -57,6 +58,10 @@ use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
 pub use query::{FtsSearchAfter, RowIdToAddrFn, normalize_fts_score};
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
+#[doc(hidden)]
+pub use search_memory::{
+    FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, reserve_bytes, reserve_heap,
+};
 pub use tokenizer::*;
 
 use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion};

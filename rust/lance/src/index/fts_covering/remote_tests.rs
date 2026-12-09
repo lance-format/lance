@@ -5,7 +5,9 @@ use super::*;
 use arrow_array::cast::AsArray;
 use arrow_array::types::UInt64Type;
 use arrow_array::{RecordBatchIterator, StringArray};
-use datafusion::execution::memory_pool::UnboundedMemoryPool;
+use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index::{
     IndexType,
@@ -18,6 +20,7 @@ use lance_io::object_store::{ObjectStoreParams, uri_to_url};
 use object_store::{memory::InMemory, throttle::ThrottledStore};
 use std::time::Duration;
 
+use crate::io::exec::fts::{FTS_DOC_LOCATION, MatchQueryExec};
 use crate::{dataset::WriteParams, index::DatasetIndexExt};
 
 async fn fixture(rows: usize) -> Result<(Payload, Uuid, u64, Arc<ThrottledStore<InMemory>>)> {
@@ -257,6 +260,53 @@ async fn cloud_points_fill_on_reuse_and_drain_on_cancel() -> Result<()> {
     })
     .await
     .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn covering_match_keeps_locations_charged_to_the_callers_pool() -> Result<()> {
+    let (payload, uuid, partition, _) = fixture(1).await?;
+    let plan = payload
+        .dataset
+        .scan()
+        .full_text_search(FullTextSearchQuery::new("rare".into()))?
+        .project(&["id"])?
+        .limit(Some(1), None)?
+        .create_plan()
+        .await?;
+    // Inspect the scanner's native Match output before the covering projection
+    // consumes its document locations and discards them from the public batch.
+    let mut leaf = plan.as_ref();
+    while !leaf.is::<MatchQueryExec>() {
+        leaf = leaf.children()[0].as_ref();
+    }
+    assert!(leaf.schema().column_with_name(FTS_DOC_LOCATION).is_some());
+    let run = async |pool: Arc<dyn MemoryPool>| {
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool)
+            .build_arc()?;
+        let context = Arc::new(TaskContext::default().with_runtime(runtime));
+        leaf.execute(0, context)?.try_collect::<Vec<_>>().await
+    };
+    let pool = Arc::new(GreedyMemoryPool::new(16 * 1024 * 1024));
+    let [batch]: [RecordBatch; 1] = run(pool.clone()).await?.try_into().unwrap();
+    assert_eq!(batch.num_rows(), 1);
+    assert_eq!(batch[ROW_ADDR].as_primitive::<UInt64Type>().value(0), 0);
+    assert_eq!(fts_doc_location(&batch, 0)?, Some((uuid, partition, 0)));
+    let locations = batch[FTS_DOC_LOCATION].clone();
+    drop(batch);
+    assert!(pool.reserved() >= locations.as_fixed_size_binary().value_data().len());
+    drop(locations);
+    assert_eq!(pool.reserved(), 0);
+
+    // The same plan now sees a different pool at execution time.
+    let tight = Arc::new(GreedyMemoryPool::new(1));
+    let err = run(tight.clone()).await.unwrap_err();
+    assert!(
+        matches!(err.find_root(), DataFusionError::ResourcesExhausted(_)),
+        "{err}"
+    );
+    assert_eq!(tight.reserved(), 0);
     Ok(())
 }
 

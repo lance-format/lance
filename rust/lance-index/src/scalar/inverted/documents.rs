@@ -13,9 +13,11 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use super::search_memory::{FtsSearchMemory, PostingAllocations, reserve_bytes};
 use arc_swap::ArcSwapWeak;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
@@ -192,6 +194,26 @@ impl DocLengths {
 
     pub(crate) fn total_tokens(&self) -> u64 {
         self.total_tokens
+    }
+
+    pub(super) fn pin_for_search(
+        self: &Arc<Self>,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<Vec<Arc<MemoryReservation>>> {
+        let Some(memory) = memory else {
+            return Ok(Vec::new());
+        };
+        let mut allocations = PostingAllocations::default();
+        let buffer = self.values.inner();
+        allocations.add(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+        allocations.add(
+            Arc::as_ptr(self) as usize,
+            2 * size_of::<usize>() + size_of::<Self>()
+            // This shared slot can be populated by scoring on any clone.
+            + if self.quantized_scoring { self.values.len() } else { 0 },
+        );
+        let mut pins = memory.pin_postings(&[allocations])?;
+        Ok(pins.pop().unwrap_or_default())
     }
 
     #[inline]
@@ -545,7 +567,7 @@ impl SharedAddressReservations {
         )
         .register(pool);
         if bytes > 0 {
-            reservation.try_grow(bytes)?;
+            reserve_bytes(Some(&reservation), bytes)?;
         }
         let reservation = Arc::new(reservation);
         self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));
@@ -1460,19 +1482,6 @@ pub(super) struct PartitionDocuments {
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
     #[cfg(test)]
     live_hull_pause_hook: Arc<ReverseLookupPauseHook>,
-    #[cfg(test)]
-    cold_reserve_pause_hook: Arc<AsyncPauseHook>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct AsyncPauseHook(std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>);
-
-#[cfg(test)]
-impl std::fmt::Debug for AsyncPauseHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AsyncPauseHook")
-    }
 }
 
 #[cfg(test)]
@@ -1848,8 +1857,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
             #[cfg(test)]
             live_hull_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
-            #[cfg(test)]
-            cold_reserve_pause_hook: Arc::new(AsyncPauseHook::default()),
         })
     }
 
@@ -1927,8 +1934,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
             #[cfg(test)]
             live_hull_pause_hook: self.live_hull_pause_hook.clone(),
-            #[cfg(test)]
-            cold_reserve_pause_hook: self.cold_reserve_pause_hook.clone(),
         }
     }
 
@@ -1945,21 +1950,6 @@ impl PartitionDocuments {
     #[cfg(test)]
     pub(crate) fn live_hull_pause_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.live_hull_pause_hook.0.lock().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_cold_reserve_pause_hook(
-        &self,
-        hook: Option<futures::future::BoxFuture<'static, ()>>,
-    ) {
-        *self.cold_reserve_pause_hook.0.lock().unwrap() = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_cold_reserve_pause_hook(
-        &self,
-    ) -> Option<futures::future::BoxFuture<'static, ()>> {
-        self.cold_reserve_pause_hook.0.lock().unwrap().take()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2412,19 +2402,22 @@ impl PartitionDocuments {
             })
             .await
             .cloned()?;
-        let bound_reservation = match &projection.addresses {
-            AddressValues::Shared { .. } => chosen_reservation.clone(),
+        // An owned projection stays in the partition's OnceCell. Its cold
+        // reservation covers construction, including remapping scratch that
+        // has already been freed. A shared raw column stays pinned by readers.
+        let shared_reservation = match &projection.addresses {
+            AddressValues::Shared { .. } => chosen_reservation,
             AddressValues::Owned(_) => None,
         };
         let resident = projection
-            .resident_with_reservation(Some(row_ids), bound_reservation)
+            .resident_with_reservation(Some(row_ids), shared_reservation.clone())
             .ok_or_else(|| {
                 Error::internal(format!(
                     "address projection for {} could not bind its cache-managed ROW_ID column",
                     self.path
                 ))
             })?;
-        Ok((resident, chosen_reservation))
+        Ok((resident, shared_reservation))
     }
 
     pub(crate) async fn visibility(

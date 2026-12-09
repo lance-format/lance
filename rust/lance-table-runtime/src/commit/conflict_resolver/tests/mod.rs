@@ -19,6 +19,7 @@ use crate::test_util::test_commit_table as test_dataset;
 
 mod conflicts;
 mod index_and_config;
+mod messages;
 mod rebase;
 
 /// Helper function for tests to create UpdateConfig operations using old-style parameters

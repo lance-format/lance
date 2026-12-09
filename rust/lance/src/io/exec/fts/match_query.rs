@@ -29,7 +29,8 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, MemBM25Scorer, PreparedBm25Query,
+    fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -38,7 +39,9 @@ use super::corpus::SharedFtsScorer;
 use super::covering::{
     FTS_DOC_LOCATION, located_documents_batch, location_schema, search_with_locations,
 };
-use super::matches::{PreparedMatch, scored_documents_batch, search_with_tie_completion};
+use super::matches::{
+    PreparedMatch, native_scored_documents_batch, native_search_error, search_with_tie_completion,
+};
 use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
@@ -844,10 +847,16 @@ impl ExecutionPlan for MatchQueryExec {
                     |position, _| position,
                 )
                 .await;
+                let memory = positions
+                    .iter()
+                    .any(|&i| !indices[i].is_legacy())
+                    .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                    .flatten();
                 let mut hits = search_with_tie_completion(
                     prepared,
                     completing_ties,
                     query.boost,
+                    memory.as_deref(),
                     |prepared| {
                         search_with_locations(
                             &indices,
@@ -857,16 +866,27 @@ impl ExecutionPlan for MatchQueryExec {
                             pre_filter.clone(),
                             metrics.clone(),
                             unordered_results,
+                            memory.clone(),
                         )
                     },
                     |hit| &hit.document,
                 )
-                .await?;
+                .await
+                .map_err(native_search_error)?;
                 if !address_domain {
-                    translate_legacy_row_ids(&ds_for_scope, &mut hits, |hit| &mut hit.document)
-                        .await?;
+                    translate_legacy_row_ids(&ds_for_scope, &mut hits.rows, |hit| {
+                        &mut hit.document
+                    })
+                    .await?;
                 }
-                located_documents_batch(hits, query.boost, completing_ties, requested_limit)?
+                located_documents_batch(
+                    hits,
+                    query.boost,
+                    completing_ties,
+                    requested_limit,
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?
             } else {
                 let indices = segments_the_prefilter_may_match(
                     &ds_for_scope,
@@ -877,10 +897,16 @@ impl ExecutionPlan for MatchQueryExec {
                     &metrics,
                 )
                 .await;
+                let memory = indices
+                    .iter()
+                    .any(|index| !index.is_legacy())
+                    .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                    .flatten();
                 let mut documents = search_with_tie_completion(
                     prepared,
                     completing_ties,
                     query.boost,
+                    memory.as_deref(),
                     |prepared| {
                         search_prepared_segments(
                             &indices,
@@ -889,18 +915,27 @@ impl ExecutionPlan for MatchQueryExec {
                             metrics.clone(),
                             None,
                             unordered_results,
+                            memory.clone(),
                         )
                     },
                     |document| document,
                 )
-                .await?;
-                for document in &mut documents {
+                .await
+                .map_err(native_search_error)?;
+                for document in &mut documents.rows {
                     document.score.0 *= query.boost;
                 }
                 if !address_domain {
-                    translate_legacy_row_ids(&ds_for_scope, &mut documents, |doc| doc).await?;
+                    translate_legacy_row_ids(&ds_for_scope, &mut documents.rows, |doc| doc).await?;
                 }
-                scored_documents_batch(schema, documents, completing_ties, requested_limit)?
+                native_scored_documents_batch(
+                    schema,
+                    documents,
+                    completing_ties,
+                    requested_limit,
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?
             };
             metrics.baseline_metrics.record_output(batch.num_rows());
             Ok::<_, DataFusionError>(batch)
