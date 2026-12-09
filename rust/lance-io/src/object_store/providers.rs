@@ -607,31 +607,35 @@ impl ObjectStoreRegistry {
             key.scope = StoreCacheScope::View(root.clone());
             (root, key)
         });
-        let backing = self.get_or_build_store(
-            backing_key,
-            self.build_store(
-                provider,
-                base_path,
-                params,
-                &cache_path,
-                scheduler_error_mode,
-                local_root,
-            ),
-        );
+        let backing = || {
+            self.get_or_build_store(backing_key, || {
+                self.build_store(
+                    provider,
+                    base_path,
+                    params,
+                    &cache_path,
+                    scheduler_error_mode,
+                    local_root,
+                )
+            })
+        };
         match view {
             Some((root, key)) => {
-                self.get_or_build_store(key, async { backing.await?.scoped_to(root) })
+                self.get_or_build_store(key, || async { backing().await?.scoped_to(root) })
                     .await
             }
-            None => backing.await,
+            None => backing().await,
         }
     }
 
-    async fn get_or_build_store(
+    async fn get_or_build_store<F>(
         &self,
         cache_key: ObjectStoreCacheKey,
-        build: impl Future<Output = Result<Arc<ObjectStore>>>,
-    ) -> Result<Arc<ObjectStore>> {
+        build: impl FnOnce() -> F,
+    ) -> Result<Arc<ObjectStore>>
+    where
+        F: Future<Output = Result<Arc<ObjectStore>>>,
+    {
         // Check if we have a cached store for this base path and params
         {
             let maybe_store = self
@@ -696,7 +700,8 @@ impl ObjectStoreRegistry {
         if cache_key.is_backing() {
             self.misses.fetch_add(1, Ordering::Relaxed);
         }
-        let store = build.await?;
+        // Allocate the build state on a miss to keep the lookup future small.
+        let store = Box::pin(build()).await?;
 
         {
             // Insert the store into the cache
