@@ -516,8 +516,19 @@ impl<'a> CreateIndexBuilder<'a> {
         )?;
 
         let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
+        let index_dir = self.dataset.indices_dir().join(index_id.to_string());
         if self.index_uuid.is_none() {
-            cleanup.directories.push(self.dataset.indices_dir().join(index_id.to_string()));
+            cleanup.directories.push(index_dir);
+        } else if self
+            .dataset
+            .table_state
+            .object_store
+            .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
+            .await?
+        {
+            return Err(Error::invalid_input(format!(
+                "Index UUID {index_id} already belongs to a staged build"
+            )));
         }
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
@@ -1353,6 +1364,7 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod staged_publication;
     mod staged_tagged;
 
     use super::*;
@@ -2746,7 +2758,8 @@ mod tests {
         let shared_uuid = Uuid::new_v4();
         let build_progress = Arc::new(RecordingProgress::default());
 
-        for &fragment_id in &fragment_ids {
+        // A caller-chosen distributed UUID also supports retrying a shard.
+        for &fragment_id in fragment_ids.iter().chain(fragment_ids.first()) {
             let mut builder =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("distributed_index".to_string())

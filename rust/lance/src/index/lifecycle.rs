@@ -22,6 +22,7 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
+use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
@@ -222,7 +223,7 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        if is_inverted_index {
+        let finalized = if is_inverted_index {
             let metadata = IndexMetadata {
                 uuid,
                 name: index_name.to_string(),
@@ -239,11 +240,17 @@ pub(super) async fn build_index_metadata_from_segments(
                 metadata: metadata.clone(),
             };
             crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?;
-        }
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let mut files =
-            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
+                .await?
+        } else {
+            None
+        };
+        let mut files = match finalized {
+            Some(files) => index_files_to_table(files),
+            None => {
+                let index_dir = dataset.indices_dir().join(uuid.to_string());
+                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
+            }
+        };
         for file in &mut files {
             if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
                 && file.size_bytes == expected_size

@@ -19,8 +19,11 @@ use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
 use lance_index::metrics::NoOpMetricsCollector;
+use lance_index::scalar::inverted::builder::is_staged_path;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
-use lance_table::format::{DataFile, DeletionFile, Fragment, IndexMetadata, Manifest};
+use lance_table::format::{
+    DataFile, DeletionFile, Fragment, IndexMetadata, Manifest, ROW_ID_FIELD_ID, RowIdMeta,
+};
 use object_store::ObjectStoreExt;
 use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
@@ -32,7 +35,8 @@ use crate::index::append;
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
 use crate::index::segment::{
-    index_has_supported_field_dependencies, segment_has_btree_details, segment_has_zonemap_details,
+    index_has_supported_field_dependencies, segment_has_btree_details,
+    segment_has_inverted_details, segment_has_zonemap_details,
 };
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
@@ -233,7 +237,7 @@ fn collect_subtree_field_ids(field: &Field, field_ids: &mut HashSet<i32>) {
 /// This mirrors transaction rewrite validation, additionally resolves a
 /// registered base to its physical binding, and deliberately excludes
 /// `file_size_bytes`, which is a mutable cache rather than file identity.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PhysicalBaseBinding<'a> {
     Primary,
     Registered {
@@ -242,7 +246,22 @@ enum PhysicalBaseBinding<'a> {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl<'a> PhysicalBaseBinding<'a> {
+    fn resolve(manifest: &'a Manifest, base_id: Option<u32>) -> Option<Self> {
+        match base_id {
+            Some(base_id) => {
+                let base = manifest.base_paths.get(&base_id)?;
+                Some(Self::Registered {
+                    path: &base.path,
+                    is_dataset_root: base.is_dataset_root,
+                })
+            }
+            None => Some(Self::Primary),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PhysicalDataFileIdentity<'a> {
     base_id: Option<u32>,
     base_binding: PhysicalBaseBinding<'a>,
@@ -255,25 +274,27 @@ struct PhysicalDataFileIdentity<'a> {
 
 impl<'a> PhysicalDataFileIdentity<'a> {
     fn try_new(manifest: &'a Manifest, file: &'a DataFile, field_position: usize) -> Option<Self> {
-        let base_binding = match file.base_id {
-            Some(base_id) => {
-                let base = manifest.base_paths.get(&base_id)?;
-                PhysicalBaseBinding::Registered {
-                    path: &base.path,
-                    is_dataset_root: base.is_dataset_root,
-                }
-            }
-            None => PhysicalBaseBinding::Primary,
-        };
         Some(Self {
             base_id: file.base_id,
-            base_binding,
+            base_binding: PhysicalBaseBinding::resolve(manifest, file.base_id)?,
             path: &file.path,
             column_index: file.column_indices.get(field_position).copied(),
             file_major_version: file.file_major_version,
             file_minor_version: file.file_minor_version,
         })
     }
+}
+
+fn row_id_column_identity<'a>(
+    manifest: &'a Manifest,
+    fragment: &'a Fragment,
+) -> Result<Option<PhysicalDataFileIdentity<'a>>> {
+    Ok(fragment
+        .row_lineage_file(ROW_ID_FIELD_ID)?
+        .and_then(|file| {
+            let position = file.fields.iter().position(|id| *id == ROW_ID_FIELD_ID)?;
+            PhysicalDataFileIdentity::try_new(manifest, file, position)
+        }))
 }
 
 /// Where each field `indexed_field_ids` depend on is stored in `fragment`:
@@ -483,29 +504,26 @@ impl<'a, T: TableVersion> History<'a, T> {
     }
 }
 
-/// The overlays on `fragment` over `indexed` fields, as (version, base, path).
+/// The physical overlays on each indexed field, including their commit versions.
 fn indexed_overlays<'a>(
+    manifest: &'a Manifest,
     fragment: &'a Fragment,
     indexed: &HashSet<i32>,
-    schema: &LanceSchema,
-) -> HashSet<(u64, Option<u32>, &'a str)> {
+) -> Option<HashSet<(u64, i32, PhysicalDataFileIdentity<'a>)>> {
     let indexed = indexed.iter().copied().collect::<Vec<_>>();
     fragment
         .overlays
         .iter()
-        .filter(|overlay| {
-            overlay
-                .data_file
-                .fields
+        .flat_map(|overlay| {
+            let file = &overlay.data_file;
+            file.fields
                 .iter()
-                .any(|field_id| field_affects_index(*field_id, &indexed, schema))
-        })
-        .map(|overlay| {
-            (
-                overlay.committed_version,
-                overlay.data_file.base_id,
-                overlay.data_file.path.as_str(),
-            )
+                .enumerate()
+                .filter(|(_, id)| field_affects_index(**id, &indexed, &manifest.schema))
+                .map(|(position, id)| {
+                    PhysicalDataFileIdentity::try_new(manifest, file, position)
+                        .map(|identity| (overlay.committed_version, *id, identity))
+                })
         })
         .collect()
 }
@@ -537,19 +555,42 @@ async fn indexed_data_differs<T: TableVersion>(
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
     };
+    if then.row_id_meta != now.row_id_meta || then.physical_rows != now.physical_rows {
+        return Ok(true);
+    }
+    if matches!(then.row_id_meta, Some(RowIdMeta::Column)) {
+        let row_ids = row_id_column_identity(before.manifest(), then)?;
+        if row_ids.is_none() || row_ids != row_id_column_identity(after.manifest(), now)? {
+            return Ok(true);
+        }
+    }
     let files_then = fragment_field_files(before.manifest(), then, indexed);
-    let schema = &after.manifest().schema;
     if files_then.is_none() || files_then != fragment_field_files(after.manifest(), now, indexed) {
         return Ok(true);
     }
-    let overlays_then = indexed_overlays(then, indexed, schema);
-    let overlays_now = indexed_overlays(now, indexed, schema);
+    let (Some(overlays_then), Some(overlays_now)) = (
+        indexed_overlays(before.manifest(), then, indexed),
+        indexed_overlays(after.manifest(), now, indexed),
+    ) else {
+        return Ok(true);
+    };
     if !overlays_then.is_subset(&overlays_now)
         || overlays_now
             .difference(&overlays_then)
             .any(|(version, _, _)| overlay_watermark.is_none_or(|watermark| *version <= watermark))
     {
         return Ok(true);
+    }
+    if let Some(deletion) = then.deletion_file.as_ref()
+        && deletion.inline.is_none()
+        && Some(deletion) == now.deletion_file.as_ref()
+    {
+        let base = PhysicalBaseBinding::resolve(before.manifest(), deletion.base_id);
+        if base.is_none()
+            || base != PhysicalBaseBinding::resolve(after.manifest(), deletion.base_id)
+        {
+            return Ok(true);
+        }
     }
     revives_rows(&before.table, &after.table, then, now).await
 }
@@ -627,10 +668,21 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
 
+    let standalone_btree = !merging && segment_has_btree_details(segment);
     if let Some(record) = read_staged_coverage_record(dataset, segment).await?
-        && (record.0.snapshot_version != segment.dataset_version || rebased_build)
+        && (record.0.snapshot_version != segment.dataset_version
+            || rebased_build
+            || standalone_btree)
     {
-        let direct_rebase = rebased_build && record.0.snapshot_version == segment.dataset_version;
+        let direct_build = record.0.snapshot_version == segment.dataset_version;
+        let comparison = if direct_build && rebased_build {
+            CoverageComparison::Rebased
+        } else {
+            CoverageComparison::Endpoints {
+                overlay_watermark: (direct_build && standalone_btree)
+                    .then_some(segment.dataset_version),
+            }
+        };
         let indexed =
             indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
         coverage -= check_staged_coverage_record(
@@ -640,10 +692,10 @@ async fn unverified_coverage(
             &indexed,
             record,
             read_dataset,
-            direct_rebase,
+            comparison,
         )
         .await?;
-        if !direct_rebase || coverage.is_empty() {
+        if !direct_build || coverage.is_empty() {
             return Ok(coverage);
         }
     }
@@ -671,8 +723,7 @@ async fn unverified_coverage(
     // A restore can hide an intervening value change from endpoint checks.
     // A standalone BTree masks overlays committed after its build. A restore
     // can reintroduce an older overlay, and a merge can lose per-input bounds.
-    let overlay_watermark =
-        (!merging && segment_has_btree_details(segment)).then_some(segment.dataset_version);
+    let overlay_watermark = standalone_btree.then_some(segment.dataset_version);
     let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
         &coverage & built.fragment_bitmap().as_ref()
     });
@@ -806,6 +857,31 @@ struct StagedIndexFile {
     size: u64,
     etag: Option<String>,
     version: Option<String>,
+}
+
+impl StagedIndexFile {
+    fn etag(&self) -> Option<&str> {
+        self.etag.as_deref().filter(|etag| !etag.is_empty())
+    }
+
+    fn version(&self) -> Option<&str> {
+        self.version
+            .as_deref()
+            .filter(|version| !version.is_empty() && *version != "null")
+    }
+
+    fn conflicts_with(&self, actual: &Self) -> bool {
+        self.path != actual.path
+            || self.size != actual.size
+            || self
+                .etag()
+                .zip(actual.etag())
+                .is_some_and(|(left, right)| left != right)
+            || self
+                .version()
+                .zip(actual.version())
+                .is_some_and(|(left, right)| left != right)
+    }
 }
 
 #[derive(Clone)]
@@ -1033,6 +1109,11 @@ async fn read_staged_coverage_record(
     Ok(Some((record, None)))
 }
 
+enum CoverageComparison {
+    Rebased,
+    Endpoints { overlay_watermark: Option<u64> },
+}
+
 async fn check_staged_coverage_record(
     dataset: &Dataset,
     segment: &IndexMetadata,
@@ -1040,7 +1121,7 @@ async fn check_staged_coverage_record(
     indexed: &HashSet<i32>,
     (record, snapshot): (StagedCoverageRecord, Option<Arc<Dataset>>),
     read_dataset: Option<&Dataset>,
-    direct_rebase: bool,
+    comparison: CoverageComparison,
 ) -> Result<RoaringBitmap> {
     let empty = RoaringBitmap::new();
     if segment.uuid != record.uuid
@@ -1087,12 +1168,33 @@ async fn check_staged_coverage_record(
             built
         }
     };
-    if built.manifest_location().path.as_ref() != record.snapshot_path
-        || record.files != staged_index_file_identities(&store, &directory, segment).await?
+    if built.manifest_location().path.as_ref() != record.snapshot_path {
+        return Ok(empty);
+    }
+    let actual_files = staged_index_file_identities(&store, &directory, segment).await?;
+    if record.files != actual_files {
+        if segment_has_inverted_details(segment)
+            && record.files.iter().all(|file| !is_staged_path(&file.path))
+            && (record.files.len() != actual_files.len()
+                || record
+                    .files
+                    .iter()
+                    .zip(&actual_files)
+                    .any(|(expected, actual)| expected.conflicts_with(actual)))
+        {
+            return Err(Error::invalid_input(format!(
+                "FTS files in {directory} changed since the recorded build. Rebuild the staged index"
+            )));
+        }
+        return Ok(empty);
+    }
+    if actual_files
+        .iter()
+        .any(|file| file.etag().is_none() && file.version().is_none())
     {
         return Ok(empty);
     }
-    if direct_rebase {
+    let CoverageComparison::Endpoints { overlay_watermark } = comparison else {
         // The recorded snapshot really supplied these files. Rebase already
         // dealt with changes after it and cannot enlarge that proven bitmap.
         return Ok(record
@@ -1100,13 +1202,13 @@ async fn check_staged_coverage_record(
             .into_iter()
             .filter(|id| ambiguous.contains(*id))
             .collect());
-    }
+    };
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
         if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, None).await?
+            && !indexed_data_differs(&built, &current, id, indexed, overlay_watermark).await?
         {
             verified.insert(id);
         }
