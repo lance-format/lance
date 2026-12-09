@@ -5,7 +5,11 @@
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+#[cfg(test)]
+use std::collections::HashMap;
 use std::sync::Arc;
+#[cfg(test)]
+use std::sync::{LazyLock, Mutex};
 
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
@@ -18,9 +22,10 @@ use lance_index::scalar::inverted::query::{
     normalize_fts_score, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    InvertedIndex, PreparedBm25Query, prepare_bm25_query_with_operator,
+    InvertedIndex, MemBM25Scorer, PreparedBm25Query, prepare_bm25_query_with_operator,
 };
 use lance_index::vector::graph::OrderedFloat;
+use lance_select::RowAddrMask;
 use lance_table::format::IndexMetadata;
 
 use crate::Dataset;
@@ -35,13 +40,39 @@ use super::segments::{
 };
 use super::selection::FtsIndexMetrics;
 
+#[cfg(test)]
+static LAST_INDEXED_SEARCH_AFTER_STATS: LazyLock<Mutex<HashMap<String, (usize, usize)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub fn last_indexed_search_after_stats_for_column(column: &str) -> (usize, usize) {
+    LAST_INDEXED_SEARCH_AFTER_STATS
+        .lock()
+        .unwrap()
+        .get(column)
+        .copied()
+        .unwrap_or((0, 0))
+}
+
+#[cfg(test)]
+pub fn reset_indexed_search_after_stats_for_column(column: &str) {
+    LAST_INDEXED_SEARCH_AFTER_STATS
+        .lock()
+        .unwrap()
+        .remove(column);
+}
+
+/// Optional global scorer / prepared query published by a mixed FTS flat arm.
+pub type SharedScorerOverride = (Arc<MemBM25Scorer>, Option<Arc<PreparedBm25Query>>);
+
 /// Leaf indexed FTS query eligible for direct `bm25_search_prepared_after` execution.
 pub enum IndexedFtsLeaf<'a> {
     Match(&'a MatchQuery),
     Phrase(&'a PhraseQuery),
 }
 
-/// Execute a single-column fully-indexed `Match(boost == 1.0)` or `Phrase` query
+/// Execute a single-column indexed `Match(boost == 1.0)` or `Phrase` query
+/// (standalone or as the bounded indexed arm of a mixed indexed+unindexed query)
 /// with an optional exclusive [`FtsSearchAfter`] cursor, returning up to `limit`
 /// `(row_addr, score)` pairs strictly ordered by `(score DESC, _rowaddr ASC)`.
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +84,8 @@ pub async fn execute_indexed_fts_search_after(
     prefilter_source: &PreFilterSource,
     limit: usize,
     after: Option<FtsSearchAfter>,
+    shared_scorer_override: Option<SharedScorerOverride>,
+    external_mask: Option<Arc<RowAddrMask>>,
     context: Arc<TaskContext>,
 ) -> Result<Vec<(u64, f32)>> {
     if limit == 0 || segments.is_empty() {
@@ -75,7 +108,10 @@ pub async fn execute_indexed_fts_search_after(
         prefilter_source,
         dataset.clone(),
         segments,
-        PreFilterMasks::default(),
+        PreFilterMasks {
+            overlay_block: None,
+            external_mask,
+        },
         &metrics_set,
         address_domain,
     )
@@ -119,18 +155,33 @@ pub async fn execute_indexed_fts_search_after(
     }
 
     // Build global vocabulary + BM25 scorer across ALL committed segments BEFORE
-    // prefilter segment pruning so IDF and avgdl remain exact for the whole index.
-    let prepared = Arc::new(
-        prepare_bm25_query_with_operator(
-            &indices,
-            tokens,
-            &params,
-            operator,
-            Some(metrics.as_ref()),
-            None,
-        )
-        .await?,
-    );
+    // prefilter segment pruning so IDF and avgdl remain exact for the whole index
+    // (or adopt the combined corpus scorer / prepared query from a mixed flat arm).
+    let prepared = match shared_scorer_override {
+        Some((_, Some(prepared_query))) => prepared_query,
+        Some((base_scorer, None)) => Arc::new(
+            prepare_bm25_query_with_operator(
+                &indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics.as_ref()),
+                Some(base_scorer),
+            )
+            .await?,
+        ),
+        None => Arc::new(
+            prepare_bm25_query_with_operator(
+                &indices,
+                tokens,
+                &params,
+                operator,
+                Some(metrics.as_ref()),
+                None,
+            )
+            .await?,
+        ),
+    };
 
     pre_filter.wait_for_ready().await?;
     let surviving_indices = segments_the_prefilter_may_match(
@@ -164,7 +215,7 @@ pub async fn execute_indexed_fts_search_after(
         None
     };
 
-    search_segments_after(
+    let hits = search_segments_after(
         &surviving_indices,
         prepared,
         Arc::new(params),
@@ -176,7 +227,15 @@ pub async fn execute_indexed_fts_search_after(
         row_id_to_addr,
         memory_pool,
     )
-    .await
+    .await?;
+    #[cfg(test)]
+    {
+        LAST_INDEXED_SEARCH_AFTER_STATS
+            .lock()
+            .unwrap()
+            .insert(column.to_owned(), (limit, hits.len()));
+    }
+    Ok(hits)
 }
 
 #[allow(clippy::too_many_arguments)]

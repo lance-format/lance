@@ -1170,7 +1170,14 @@ impl InvertedIndex {
                                     addr_reservation.clone(),
                                 )
                                 .await?;
-                            if !visibility.may_match().await? {
+                            if !visibility
+                                .may_match_with_guard(
+                                    addr_reservation.clone(),
+                                    #[cfg(test)]
+                                    documents.live_hull_pause_hook(),
+                                )
+                                .await?
+                            {
                                 return Result::Ok(None);
                             }
                             let (postings, lengths) = tokio::try_join!(

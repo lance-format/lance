@@ -3159,12 +3159,13 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .await
         .unwrap();
     let docs = index.partitions[0].docs.modern().unwrap();
-    let bytes_16n = N * std::mem::size_of::<u64>() * 2;
-    let required_bytes = docs.address_projection_decode_bytes();
-    assert!(
-        required_bytes > bytes_16n,
-        "batch remapping decode estimate ({required_bytes}) must exceed bare 16N ({bytes_16n})"
-    );
+
+    // Independently derive peak production remapping budget for N = 128 without
+    // reading `docs.address_projection_decode_bytes()`:
+    //   raw u64 (8N) + remapped u64 (8N) + roaring bitmap (<= 2N + 64)
+    //   + QueryRowIdRemapper/remap_row_ids_async scratch (89N).
+    let old_two_buffer_budget = N * (8 + 8 + 32); // 48N: too small for production remapper
+    let independent_sufficient_budget = N * (8 + 8 + 2 + 89) + 64;
 
     let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
     let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
@@ -3180,8 +3181,8 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .unwrap(),
     );
 
-    // A pool sized to `16N` must reject before decoding `ROW_ID`.
-    let pool_16n: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes_16n));
+    // A pool sized to the old 48N estimate must reject before decoding `ROW_ID`.
+    let pool_small: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(old_two_buffer_budget));
     let err = index
         .bm25_search_prepared_after(
             prepared.clone(),
@@ -3191,23 +3192,23 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
             Arc::new(NoOpMetricsCollector),
             None,
             None,
-            Some(pool_16n),
+            Some(pool_small),
         )
         .await
         .unwrap_err();
     let msg = err.to_string().to_lowercase();
     assert!(
         msg.contains("resources exhausted") || msg.contains("memory"),
-        "expected memory exhaustion for 16N pool on batch remapping, got: {err}"
+        "expected memory exhaustion for 48N pool on batch remapping, got: {err}"
     );
     assert!(docs.resident_address_projection().is_none());
 
-    // A pool sized to `address_projection_decode_bytes()` succeeds and frees to 0.
-    let ok_pool = Arc::new(GreedyMemoryPool::new(required_bytes));
+    // An independently derived sufficient pool succeeds and frees to 0.
+    let ok_pool = Arc::new(GreedyMemoryPool::new(independent_sufficient_budget));
     let hits = index
         .bm25_search_prepared_after(
-            prepared,
-            params,
+            prepared.clone(),
+            params.clone(),
             Operator::Or,
             Arc::new(NoFilter),
             Arc::new(NoOpMetricsCollector),
@@ -3219,6 +3220,221 @@ async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission()
         .unwrap();
     assert_eq!(hits.len(), 4);
     assert_eq!(ok_pool.reserved(), 0);
+
+    // Gate 2 R4 Finding 5: second unfiltered query on the now-resident remapped
+    // projection shares the immutable `Arc<RoaringBitmap>` without cloning it,
+    // succeeding with a 0-byte pool and identical Arc pointer across calls.
+    let proj = docs
+        .resident_address_projection()
+        .expect("remapped projection stays resident");
+    let vis1 = docs
+        .visibility_with_projection(proj.clone(), Arc::new(RowAddrMask::all_rows()), false, None)
+        .await
+        .unwrap();
+    let vis2 = docs
+        .visibility_with_projection(proj, Arc::new(RowAddrMask::all_rows()), false, None)
+        .await
+        .unwrap();
+    match (vis1, vis2) {
+        (DocVisibility::Selected(b1), DocVisibility::Selected(b2)) => {
+            assert!(
+                Arc::ptr_eq(&b1, &b2),
+                "warm remapped select-all visibility must share immutable Arc<RoaringBitmap>"
+            );
+        }
+        other => panic!("expected shared Selected visibility, got {other:?}"),
+    }
+    let zero_pool = Arc::new(GreedyMemoryPool::new(0));
+    let hits2 = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(zero_pool),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits2.len(), 4);
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cancellation_holds_live_hull_reservation() {
+    // Gate 2 R4 Finding 3: cancelling a cold query while `visibility.may_match()`
+    // is paused inside `spawn_cpu` computing `live_address_hull()` must keep the
+    // address reservation charged so a different cold partition cannot acquire
+    // the same budget until the hull worker exits.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>(); // 1024 B per cold partition
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let dir0 = object_store::path::Path::from("cancel_hull_pool_index_0");
+    let store0 = Arc::new(LanceIndexStore::new(
+        object_store.clone(),
+        dir0,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows0: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store0, 0, &rows0).await;
+    write_test_metadata(&store0, vec![0], InvertedIndexParams::default()).await;
+
+    let dir1 = object_store::path::Path::from("cancel_hull_pool_index_1");
+    let store1 = Arc::new(LanceIndexStore::new(
+        object_store,
+        dir1,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows1: Vec<(&str, &str, u64)> =
+        (0..N as u64).map(|r| ("alpha", "beta", 1000 + r)).collect();
+    write_pair_partition(&store1, 0, &rows1).await;
+    write_test_metadata(&store1, vec![0], InvertedIndexParams::default()).await;
+
+    let index0 = Arc::new(
+        InvertedIndex::load(store0, None, &LanceCache::no_cache())
+            .await
+            .unwrap(),
+    );
+    let index1 = Arc::new(
+        InvertedIndex::load(store1, None, &LanceCache::no_cache())
+            .await
+            .unwrap(),
+    );
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared0 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index0.as_ref()),
+            tokens.clone(),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let prepared1 = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index1.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Broad allow-list (50% > 10% flat threshold) -> DocVisibility::Filtered ->
+    // `may_match_with_guard` spawns `live_address_hull()` on `spawn_cpu`.
+    let broad_allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..64u64));
+    let filter0: Arc<dyn PreFilter> = Arc::new(MaskFilter(broad_allowed));
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    index0.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .set_live_hull_pause_hook(Some(Arc::new(move || {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+
+    // Pool sized for ONE cold partition (`8N`).
+    let pool = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let index0_task = index0.clone();
+    let prepared0_task = prepared0.clone();
+    let params_task = params.clone();
+    let pool_task = pool.clone();
+    let handle = tokio::spawn(async move {
+        index0_task
+            .bm25_search_prepared_after(
+                prepared0_task,
+                params_task,
+                Operator::Or,
+                filter0,
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                Some(pool_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("live-hull worker did not start")
+        .expect("live-hull worker dropped started_tx");
+    assert_eq!(pool.reserved(), addr_bytes);
+
+    // Abort query 0 while its hull worker is paused.
+    handle.abort();
+    let _ = handle.await;
+    assert_eq!(
+        pool.reserved(),
+        addr_bytes,
+        "cancellation must not release address reservation while live_address_hull worker is alive"
+    );
+
+    // A DIFFERENT cold partition must be rejected while partition 0's worker holds the budget!
+    let err = index1
+        .bm25_search_prepared_after(
+            prepared1.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "different cold partition must be rejected while hull worker holds budget, got: {err}"
+    );
+    assert!(
+        index1.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .resident_address_projection()
+            .is_none()
+    );
+
+    // Unblock partition 0's hull worker -> budget releases to 0 -> partition 1 succeeds!
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pool.reserved() != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(pool.reserved(), 0);
+    let hits1 = index1
+        .bm25_search_prepared_after(
+            prepared1,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits1.len(), 4);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]

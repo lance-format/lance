@@ -437,13 +437,13 @@ impl AddressDocIdLookup {
     ) -> DocVisibility {
         match mask {
             RowAddrMask::AllowList(allowed) => {
-                DocVisibility::Selected(self.matching_doc_ids(projection, allowed))
+                DocVisibility::Selected(Arc::new(self.matching_doc_ids(projection, allowed)))
             }
             RowAddrMask::BlockList(blocked) => {
                 let blocked = self.matching_doc_ids(projection, blocked);
-                let mut selected = projection.live_doc_ids();
+                let mut selected = (*projection.live_doc_ids()).clone();
                 selected -= &blocked;
-                DocVisibility::Selected(selected)
+                DocVisibility::Selected(Arc::new(selected))
             }
         }
     }
@@ -455,7 +455,7 @@ pub(super) struct VersionAddressProjection {
     addresses: AddressValues,
     /// `None` means every slot is live.  Deleted documents retain their DocId
     /// slot but are absent from this bitmap.
-    live_docs: Option<RoaringBitmap>,
+    live_docs: Option<Arc<RoaringBitmap>>,
     doc_ids_by_address: OnceCell<Arc<AddressDocIdLookup>>,
     /// Inclusive live bounds in this version's row-ID domain, computed lazily.
     live_address_hull: OnceCell<Option<(u64, u64)>>,
@@ -837,7 +837,7 @@ impl VersionAddressProjection {
             }
         }
         projection.addresses = AddressValues::Owned(Arc::new(addresses));
-        projection.live_docs = Some(live_docs);
+        projection.live_docs = Some(Arc::new(live_docs));
         Ok(Arc::new(projection))
     }
 
@@ -890,7 +890,7 @@ impl VersionAddressProjection {
         }
         Ok(Self {
             addresses: AddressValues::Owned(Arc::new(addresses)),
-            live_docs: Some(live_docs),
+            live_docs: Some(Arc::new(live_docs)),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
@@ -1061,11 +1061,11 @@ impl ResidentAddressProjection {
         }
     }
 
-    fn live_doc_ids(&self) -> RoaringBitmap {
+    fn live_doc_ids(&self) -> Arc<RoaringBitmap> {
         self.projection
             .live_docs
             .clone()
-            .unwrap_or_else(|| (0..self.len() as u32).collect())
+            .unwrap_or_else(|| Arc::new((0..self.len() as u32).collect()))
     }
 
     /// True iff every slot is live and addresses ascend strictly with DocId.
@@ -1211,7 +1211,7 @@ impl ResidentAddressProjection {
 #[derive(Debug, Clone)]
 pub(super) enum DocVisibility {
     All,
-    Selected(RoaringBitmap),
+    Selected(Arc<RoaringBitmap>),
     Filtered {
         projection: ResidentAddressProjection,
         mask: Arc<RowAddrMask>,
@@ -1250,6 +1250,19 @@ impl DocVisibility {
     /// Bounds use live, remapped row IDs; overlapping bounds still require exact
     /// filtering during scoring. Block lists cannot use this allow-list proof.
     pub(super) async fn may_match(&self) -> Result<bool> {
+        self.may_match_with_guard(
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn may_match_with_guard(
+        &self,
+        guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        #[cfg(test)] pause_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<bool> {
         let Self::Filtered { projection, mask } = self else {
             return Ok(!self.is_empty());
         };
@@ -1261,7 +1274,17 @@ impl DocVisibility {
             .live_address_hull
             .get_or_try_init(|| {
                 let projection = projection.clone();
-                async move { spawn_cpu(move || Result::Ok(projection.live_address_hull())).await }
+                async move {
+                    spawn_cpu(move || {
+                        let _guard = guard;
+                        #[cfg(test)]
+                        if let Some(hook) = pause_hook {
+                            hook();
+                        }
+                        Result::Ok(projection.live_address_hull())
+                    })
+                    .await
+                }
             })
             .await?;
         let Some((minimum, maximum)) = *hull else {
@@ -1329,6 +1352,8 @@ pub(super) struct PartitionDocuments {
     prewarm_complete: Arc<OnceCell<()>>,
     #[cfg(test)]
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
+    #[cfg(test)]
+    live_hull_pause_hook: Arc<ReverseLookupPauseHook>,
 }
 
 #[cfg(test)]
@@ -1700,6 +1725,8 @@ impl PartitionDocuments {
             prewarm_complete: Arc::new(OnceCell::new()),
             #[cfg(test)]
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
+            #[cfg(test)]
+            live_hull_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
         })
     }
 
@@ -1774,12 +1801,24 @@ impl PartitionDocuments {
             prewarm_complete: self.prewarm_complete.clone(),
             #[cfg(test)]
             reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
+            #[cfg(test)]
+            live_hull_pause_hook: self.live_hull_pause_hook.clone(),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn set_reverse_lookup_pause_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
         *self.reverse_lookup_pause_hook.0.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_live_hull_pause_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.live_hull_pause_hook.0.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_hull_pause_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.live_hull_pause_hook.0.lock().unwrap().clone()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -1802,14 +1841,21 @@ impl PartitionDocuments {
                 .saturating_mul(std::mem::size_of::<u16>())
                 .min(containers.saturating_mul(8 * 1024))
                 .saturating_add(containers.saturating_mul(64));
-            // 3. Batch remapping allocates `result: Vec<Option<u64>>` AND
-            //    `mapped: Vec<Option<u64>>` simultaneously per chunk inside
-            //    `remap_row_ids_async`.
+            // 3. Batch remapping chunk scratch (`C = min(N, BATCH_REMAP_CHUNK_SIZE)`):
+            //    - `remap_row_ids_async`: outer `result: Vec<Option<u64>>` (`16C`).
+            //    - `QueryRowIdRemapper::remap_row_ids_excluding`: inner
+            //      `result: Vec<Option<u64>>` (`16C`), `output: Vec<Option<u64>>` (`16C`),
+            //      `owned: Vec<bool>` (`1C`), `pending`/`positions: Vec<usize>` with
+            //      growth headroom (`2 * size_of::<usize>() * C`), per-hop input
+            //      `rows: Vec<u64>` (`8C`), and per-hop output `Vec<Option<u64>>` (`16C`).
             let batch_scratch = if self.batch_remapper.is_some() {
-                self.num_docs
-                    .min(BATCH_REMAP_CHUNK_SIZE)
-                    .saturating_mul(std::mem::size_of::<Option<u64>>())
-                    .saturating_mul(2)
+                let chunk = self.num_docs.min(BATCH_REMAP_CHUNK_SIZE);
+                let per_row_scratch = std::mem::size_of::<Option<u64>>()
+                    .saturating_mul(4)
+                    .saturating_add(std::mem::size_of::<bool>())
+                    .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
+                    .saturating_add(std::mem::size_of::<u64>());
+                chunk.saturating_mul(per_row_scratch)
             } else {
                 0
             };
@@ -2097,7 +2143,7 @@ impl PartitionDocuments {
         reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     ) -> Result<DocVisibility> {
         if mask.max_len() == Some(0) {
-            return Ok(DocVisibility::Selected(RoaringBitmap::new()));
+            return Ok(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
         }
         if mask.is_select_all() {
             return if self.remapper.is_none() && self.batch_remapper.is_none() {
@@ -2129,7 +2175,7 @@ impl PartitionDocuments {
         materialize_selected: bool,
     ) -> Option<DocVisibility> {
         if mask.max_len() == Some(0) {
-            return Some(DocVisibility::Selected(RoaringBitmap::new()));
+            return Some(DocVisibility::Selected(Arc::new(RoaringBitmap::new())));
         }
         if mask.is_select_all() && self.remapper.is_none() && self.batch_remapper.is_none() {
             return Some(DocVisibility::All);
@@ -3059,7 +3105,7 @@ mod tests {
     async fn live_documents_use_doc_ids() {
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
-            live_docs: Some(RoaringBitmap::from_iter([0, 2])),
+            live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
@@ -3082,7 +3128,7 @@ mod tests {
 
         let empty = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
-            live_docs: Some(RoaringBitmap::new()),
+            live_docs: Some(Arc::new(RoaringBitmap::new())),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
@@ -3146,7 +3192,7 @@ mod tests {
         assert!(projection.projection.live_address_hull.get().is_none());
         assert!(DocVisibility::All.may_match().await.unwrap());
         assert!(
-            !DocVisibility::Selected(RoaringBitmap::new())
+            !DocVisibility::Selected(Arc::new(RoaringBitmap::new()))
                 .may_match()
                 .await
                 .unwrap()
@@ -3271,7 +3317,7 @@ mod tests {
     fn ordered_row_address_projection_skips_deleted_slots() {
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 0, 30, 0, 50])),
-            live_docs: Some(RoaringBitmap::from_iter([0, 2, 4])),
+            live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2, 4]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
@@ -3434,7 +3480,7 @@ mod tests {
             .select_sorted_addresses(&[10, 40, 100])
             .await
             .expect("valid candidate projection");
-        assert_eq!(candidate_selected, selected);
+        assert_eq!(candidate_selected, *selected);
 
         let first_lookup = projection
             .doc_ids_by_address()
@@ -3520,7 +3566,7 @@ mod tests {
     async fn candidate_projection_ignores_deleted_duplicate_addresses() {
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![30, 10, 10, 20])),
-            live_docs: Some(RoaringBitmap::from_iter([0, 1, 3])),
+            live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 1, 3]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),
@@ -3541,7 +3587,7 @@ mod tests {
     fn lazy_visibility_projects_only_candidate_doc_ids() {
         let projection = Arc::new(VersionAddressProjection {
             addresses: AddressValues::Owned(Arc::new(vec![10, 20, 30])),
-            live_docs: Some(RoaringBitmap::from_iter([0, 2])),
+            live_docs: Some(Arc::new(RoaringBitmap::from_iter([0, 2]))),
             doc_ids_by_address: OnceCell::new(),
             live_address_hull: OnceCell::new(),
             ordered_validation: AtomicU8::new(CachedRowAddressOrder::Unknown as u8),

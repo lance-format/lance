@@ -839,6 +839,16 @@ fn field_contains_blob(field: &LanceField) -> bool {
     field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
 }
 
+fn is_fixed_width_type(dt: &DataType) -> bool {
+    dt.primitive_width().is_some()
+        || matches!(dt, DataType::Boolean | DataType::FixedSizeBinary(_))
+        || match dt {
+            DataType::FixedSizeList(f, _) => is_fixed_width_type(f.data_type()),
+            DataType::Struct(fields) => fields.iter().all(|f| is_fixed_width_type(f.data_type())),
+            _ => false,
+        }
+}
+
 fn fixed_type_min_bytes(dt: &DataType) -> usize {
     if let Some(w) = dt.primitive_width() {
         w
@@ -2501,6 +2511,7 @@ impl Scanner {
             },
             OpaqueBlobExpr {
                 min_bytes: usize,
+                is_fixed_width: bool,
             },
         }
 
@@ -2536,15 +2547,18 @@ impl Scanner {
                 }
             } else {
                 has_custom_output_exprs = true;
-                let min_bytes = phys_expr
+                let (min_bytes, is_fixed_width) = phys_expr
                     .data_type(hydrated_schema.as_ref())
-                    .map(|dt| fixed_type_min_bytes(&dt))
-                    .unwrap_or(0);
+                    .map(|dt| (fixed_type_min_bytes(&dt), is_fixed_width_type(&dt)))
+                    .unwrap_or((0, false));
                 let refs_blob = collect_columns(phys_expr)
                     .iter()
                     .any(|c| bare_schema.field(c.name()).is_some_and(field_contains_blob));
                 if refs_blob {
-                    out_plans.push(OutExprPlan::OpaqueBlobExpr { min_bytes });
+                    out_plans.push(OutExprPlan::OpaqueBlobExpr {
+                        min_bytes,
+                        is_fixed_width,
+                    });
                 } else {
                     out_plans.push(OutExprPlan::EvalNonBlob {
                         expr: Arc::clone(phys_expr),
@@ -2565,6 +2579,7 @@ impl Scanner {
             for row in 0..batch.num_rows() {
                 let mut row_bytes: usize = 0;
                 let mut row_has_unknown_ext = false;
+                let mut row_cannot_establish_fit = false;
                 let mut single_row_batch: Option<RecordBatch> = None;
                 for plan in &out_plans {
                     match plan {
@@ -2595,12 +2610,22 @@ impl Scanner {
                             };
                             row_bytes = row_bytes.saturating_add(b);
                         }
-                        OutExprPlan::OpaqueBlobExpr { min_bytes } => {
+                        OutExprPlan::OpaqueBlobExpr {
+                            min_bytes,
+                            is_fixed_width,
+                        } => {
                             row_bytes = row_bytes.saturating_add(*min_bytes);
+                            if !*is_fixed_width {
+                                // Variable-width expression over a Blob (e.g. `encode(payload, 'hex')`):
+                                // output size cannot be established without opening the Blob.
+                                row_cannot_establish_fit = true;
+                            }
                         }
                     }
                 }
-                if keep_count > 0 && cumulative.saturating_add(row_bytes) > budget {
+                if keep_count > 0
+                    && (row_cannot_establish_fit || cumulative.saturating_add(row_bytes) > budget)
+                {
                     return Ok((
                         addrs[..keep_count].to_vec(),
                         row_known_bytes,

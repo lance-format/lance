@@ -166,7 +166,7 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
     }
 }
 
-async fn load_physical_fts_details(
+pub(super) async fn load_physical_fts_details(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
@@ -420,7 +420,7 @@ pub fn apply_dataset_planner_auto_fuzziness_compatibility_gate(query: &mut FtsQu
 }
 
 /// A restricted corpus scan must count every document before selecting output rows.
-enum FlatMatchFilter<'a> {
+pub(super) enum FlatMatchFilter<'a> {
     BeforeScoring(&'a ExprFilterPlan),
     AtEmission(PreFilterSource),
 }
@@ -2344,7 +2344,7 @@ impl Scanner {
     }
 
     /// Plan match query on unindexed fragments
-    async fn plan_flat_match_query(
+    pub(super) async fn plan_flat_match_query(
         &self,
         fragments: Vec<Fragment>,
         stale_rows: IndexVisibility,
