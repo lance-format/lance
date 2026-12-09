@@ -44,7 +44,7 @@ fn extract_shared_positions_and_strip_columns(
         drop(batch);
         positions.push((
             chunk_start,
-            Positions(CompressedPositionStorage::SharedStream(
+            Positions::new(CompressedPositionStorage::SharedStream(
                 SharedPositionStream::from_arrow(codec, block_offsets, payload),
             )),
         ));
@@ -66,7 +66,7 @@ fn extract_shared_positions_and_strip_columns(
             let end_offset = offsets.value_offsets()[slot + 1] as usize;
             positions.push((
                 chunk_start + slot as u32,
-                Positions(CompressedPositionStorage::SharedStream(
+                Positions::new(CompressedPositionStorage::SharedStream(
                     SharedPositionStream::new(
                         codec,
                         values.values()[start_offset..end_offset].to_vec(),
@@ -416,7 +416,9 @@ impl PostingListReader {
                 warm_cache
                     .insert_with_key(
                         &PositionKey { token_id },
-                        Arc::new(Positions(CompressedPositionStorage::SharedStream(stream))),
+                        Arc::new(Positions::new(CompressedPositionStorage::SharedStream(
+                            stream,
+                        ))),
                     )
                     .await;
                 return self.read_chunk_batch(tok_start, tok_end, false).await;
@@ -968,7 +970,10 @@ impl PostingListReader {
     ) {
         if with_position && let Some(positions) = posting_list.take_positions() {
             warm_cache
-                .insert_with_key(&PositionKey { token_id }, Arc::new(Positions(positions)))
+                .insert_with_key(
+                    &PositionKey { token_id },
+                    Arc::new(Positions::new(positions)),
+                )
                 .await;
         }
     }
@@ -1243,7 +1248,7 @@ impl PostingListReader {
         &self,
         token_id: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<CompressedPositionStorage> {
+    ) -> Result<Arc<Positions>> {
         let result = self.index_cache.get_or_insert_with_key_hit(PositionKey { token_id }, || async move {
             let positions = match self.positions_layout {
                 PositionsLayout::None => {
@@ -1273,7 +1278,7 @@ impl PostingListReader {
                         && let Some(stream) =
                             whole_positions::try_read(reader.as_ref(), token_id, codec).await?
                     {
-                        return Ok(Positions(CompressedPositionStorage::SharedStream(stream)));
+                        return Ok(Positions::new(CompressedPositionStorage::SharedStream(stream)));
                     }
                     let batch = reader
                         .read_range(
@@ -1300,14 +1305,14 @@ impl PostingListReader {
                     ))
                 }
             };
-            Result::Ok(Positions(positions))
+            Result::Ok(Positions::new(positions))
         }).await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
         let (positions, _) = result?;
-        Ok(positions.0.clone())
+        Ok(positions)
     }
 
     fn posting_list_range(&self, token_id: u32) -> Range<usize> {

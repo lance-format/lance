@@ -1847,7 +1847,7 @@ fn test_legacy_per_doc_positions_deep_size_counts_only_referenced_slice() {
     );
 
     // The `Positions` cache wrapper must report the same slice-aware size.
-    let wrapped = Positions(storage).deep_size_of();
+    let wrapped = Positions::new(storage).deep_size_of();
     assert!(
         wrapped < full_backing / 4,
         "Positions deep_size_of {wrapped}B must not count the {full_backing}B shared buffer"
@@ -2222,6 +2222,15 @@ async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stat
         snap_d1.bytes_read,
         "second query must not leak I/O into the first query's open recorder"
     );
+
+    let untracked = deferred_reader.reader.for_query(None).await.unwrap();
+    let posting = untracked
+        .read_range(6..7, Some(&[POSTING_COL]))
+        .await
+        .unwrap();
+    assert_eq!(posting.num_rows(), 1);
+    assert_eq!(metrics_d1.io.snapshot().iops, snap_d1.iops);
+    assert_eq!(metrics_d2.io.snapshot().iops, snap_d2.iops);
 
     // A query served from `warm_reader`'s prewarmed cache records zero I/O.
     let rec_warm = Arc::new(LifecycleRecorder::default());

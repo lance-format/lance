@@ -875,7 +875,7 @@ impl PostingListReader {
         if is_phrase_query && !posting.has_position() {
             // hit the cache and when the cache was populated, the positions column was not loaded
             let positions = self.read_positions(token_id, metrics).await?;
-            posting.set_positions(positions);
+            posting.set_cached_positions(&positions);
         }
 
         Ok(posting)

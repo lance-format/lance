@@ -4438,9 +4438,9 @@ async fn reload_compound_partition_with_projection(
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<LoadedPartition> {
     let io_stats = metrics.io_stats().map(|s| s.recorder());
-    let (projection, _) = overflow
+    let projection = overflow
         .documents
-        .address_projection_with_pool_reservation_and_io_stats(None, io_stats)
+        .address_projection_with_io_stats(io_stats)
         .await?;
     let mut loaded = load_compound_partition(
         overflow.segment_ordinal,
