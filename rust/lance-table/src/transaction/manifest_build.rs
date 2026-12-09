@@ -54,7 +54,7 @@ use crate::system_index::mem_wal::{
     update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
-use crate::transaction::action::ApplyError;
+use crate::transaction::action::{ApplyError, refresh_reserved_key_positions};
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
@@ -1595,27 +1595,10 @@ impl Transaction {
                     .iter()
                     .map(|index| index.name.as_str())
                     .collect::<HashSet<_>>();
-                let mut first_segments: HashMap<&str, &IndexMetadata> = HashMap::new();
-                for index in &final_indices {
-                    if !changed_names.contains(index.name.as_str()) {
-                        continue;
-                    }
-                    if let Some(first) = first_segments.get(index.name.as_str()) {
-                        if first.results_are_row_addrs() != index.results_are_row_addrs() {
-                            return Err(Error::invalid_input(format!(
-                                "Index '{}' mixes row-ID and row-address segments {} (version {}) \
-                                 and {} (version {}); rebuild every segment in one commit",
-                                index.name,
-                                first.uuid,
-                                first.index_version,
-                                index.uuid,
-                                index.index_version,
-                            )));
-                        }
-                    } else {
-                        first_segments.insert(index.name.as_str(), index);
-                    }
-                }
+                Self::validate_index_segment_result_domains(&final_indices, |name| {
+                    changed_names.contains(name)
+                })
+                .map_err(Error::invalid_input)?;
             }
             Operation::ReserveFragments { .. } | Operation::UpdateConfig { .. } => {
                 final_fragments.extend(maybe_existing_fragments?.clone());
@@ -2102,24 +2085,7 @@ impl Transaction {
                 for (field_id, field_metadata_update) in field_metadata_updates {
                     if let Some(field) = manifest.schema.field_by_id_mut(*field_id) {
                         apply_update_map(&mut field.metadata, field_metadata_update);
-                        // Also set unenforced primary key based on updated field metadata.
-                        field.unenforced_primary_key_position = field
-                            .metadata
-                            .get(LANCE_UNENFORCED_PRIMARY_KEY_POSITION)
-                            .and_then(|s| s.parse::<u32>().ok())
-                            .or_else(|| {
-                                field
-                                    .metadata
-                                    .get(LANCE_UNENFORCED_PRIMARY_KEY)
-                                    .filter(|s| str_is_truthy(s))
-                                    .map(|_| 0)
-                            });
-                        // Also set unenforced clustering key based on updated
-                        // field metadata.
-                        field.unenforced_clustering_key_position = field
-                            .metadata
-                            .get(LANCE_UNENFORCED_CLUSTERING_KEY_POSITION)
-                            .and_then(|s| s.parse::<u32>().ok());
+                        refresh_reserved_key_positions(field);
                     } else {
                         return Err(Error::invalid_input_source(
                             format!("Field with id {} does not exist", field_id).into(),
