@@ -53,43 +53,6 @@ pub async fn commit_new_dataset(
     inherited_field_ids: bool,
     hooks: CommitHooks<'_>,
 ) -> Result<(Manifest, ManifestLocation)> {
-    commit_new_dataset_with_publication(
-        object_store,
-        source_store,
-        commit_handler,
-        base_path,
-        uri,
-        transaction,
-        build_config,
-        manifest_naming_scheme,
-        metadata_cache,
-        session,
-        inherited_field_ids,
-        hooks,
-        None,
-    )
-    .await
-}
-
-/// [`commit_new_dataset`], also reporting whether the new manifest reached the
-/// store: a caller that wrote files before committing reclaims them only when
-/// this attempt's manifest is conclusively absent.
-#[allow(clippy::too_many_arguments)]
-pub async fn commit_new_dataset_with_publication(
-    object_store: &ObjectStore,
-    source_store: Option<&ObjectStore>,
-    commit_handler: &Arc<dyn CommitHandler>,
-    base_path: &Path,
-    uri: &str,
-    transaction: &Transaction,
-    build_config: &ManifestBuildConfig,
-    manifest_naming_scheme: ManifestNamingScheme,
-    metadata_cache: &DSMetadataCache,
-    session: Arc<TableSession>,
-    inherited_field_ids: bool,
-    hooks: CommitHooks<'_>,
-    publication: Option<&mut ManifestPublication>,
-) -> Result<(Manifest, ManifestLocation)> {
     commit_new_dataset_with_source(
         object_store,
         source_store,
@@ -104,11 +67,13 @@ pub async fn commit_new_dataset_with_publication(
         session,
         inherited_field_ids,
         hooks,
-        publication,
+        None,
     )
     .await
 }
 
+/// Commit a new table, optionally using an already bound clone source. Report
+/// publication to callers that can reclaim files when the manifest is absent.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn commit_new_dataset_with_source(
     object_store: &ObjectStore,
