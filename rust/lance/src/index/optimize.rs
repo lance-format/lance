@@ -3051,6 +3051,128 @@ mod tests {
         assert!(ids_where(&restored, "value = 555").await.is_empty());
     }
 
+    #[rstest::rstest]
+    #[case::removes_overlay(false)]
+    #[case::restores_older_overlay(true)]
+    #[tokio::test]
+    async fn test_rebased_btree_withdraws_overlay_changed_by_cleaned_restore(
+        #[case] restore_older_overlay: bool,
+    ) {
+        use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
+        use crate::dataset::transaction::Transaction;
+        use crate::dataset::write::CommitBuilder;
+        use lance_core::{ROW_ADDR, utils::address::RowAddress};
+
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let base = write_dataset(uri, 100, 50).await;
+        let value_field = base.schema().field("value").unwrap().id;
+        let fragment = base.get_fragment(1).unwrap();
+        let mut writer = fragment
+            .write_overlay(&base.schema().project_by_ids(&[value_field], true))
+            .await
+            .unwrap();
+        let overlay = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new(ROW_ADDR, DataType::UInt64, true),
+                Field::new("value", DataType::Int32, true),
+            ])),
+            vec![
+                Arc::new(UInt64Array::from(vec![u64::from(
+                    RowAddress::new_from_parts(1, 3),
+                )])),
+                Arc::new(Int32Array::from(vec![999])),
+            ],
+        )
+        .unwrap();
+        writer.write_batch(&overlay).await.unwrap();
+        let group = writer.finish().await.unwrap().unwrap();
+        let overlaid = CommitBuilder::new(uri)
+            .execute(Transaction::new_from_version(
+                base.version_id(),
+                Operation::DataOverlay {
+                    groups: vec![group],
+                },
+            ))
+            .await
+            .unwrap();
+        let (mut build, mut restored, build_value, restored_value) = if restore_older_overlay {
+            let mut build = base;
+            build.restore().await.unwrap();
+            (build, overlaid, 53, 999)
+        } else {
+            (overlaid, base, 999, 53)
+        };
+        let build_filter = format!("value = {build_value}");
+        let restored_filter = format!("value = {restored_value}");
+        assert_eq!(ids_where(&build, &build_filter).await, vec![53]);
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let mut staged = Vec::new();
+        for field in ["value", "id"] {
+            staged.push(
+                CreateIndexBuilder::new(&mut build, &[field], IndexType::BTree, &params)
+                    .name(format!("{field}_restore_idx"))
+                    .execute_uncommitted()
+                    .await
+                    .unwrap(),
+            );
+        }
+
+        restored
+            .tags()
+            .create("restore_target", restored.version_id())
+            .await
+            .unwrap();
+        build
+            .tags()
+            .create("build", build.version_id())
+            .await
+            .unwrap();
+        restored.restore().await.unwrap();
+        let restore_version = restored.version_id();
+        let latest = CommitBuilder::new(uri)
+            .execute(Transaction::new_from_version(
+                restore_version,
+                Operation::ReserveFragments { num_fragments: 1 },
+            ))
+            .await
+            .unwrap();
+        cleanup_old_versions(
+            &latest,
+            CleanupPolicyBuilder::default()
+                .before_timestamp(chrono::Utc::now() + chrono::Duration::days(1))
+                .error_if_tagged_old_versions(false)
+                .build(),
+        )
+        .await
+        .unwrap();
+        let latest = Dataset::open(uri).await.unwrap();
+        assert!(latest.checkout_version(restore_version).await.is_err());
+        assert!(latest.checkout_version(build.version_id()).await.is_ok());
+        assert_eq!(ids_where(&latest, &restored_filter).await, vec![53]);
+
+        let indexed = CommitBuilder::new(Arc::new(latest))
+            .execute(Transaction::new_from_version(
+                build.version_id(),
+                Operation::CreateIndex {
+                    new_indices: staged,
+                    removed_indices: vec![],
+                },
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ids_where(&indexed, &restored_filter).await, vec![53]);
+        assert!(ids_where(&indexed, &build_filter).await.is_empty());
+        assert_eq!(
+            coverage(&segments(&indexed, "value_restore_idx").await),
+            RoaringBitmap::from_iter([0])
+        );
+        assert_eq!(
+            coverage(&segments(&indexed, "id_restore_idx").await),
+            RoaringBitmap::from_iter([0, 1])
+        );
+    }
+
     /// A column rewrite takes the rewritten fragment out of the segment that
     /// covered it. The merge leaves that fragment's old zones and null rows
     /// out and indexes the fragment anew. A bounded optimize keeps the index
