@@ -193,6 +193,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> configProperties,
       BufferAllocator allocator,
       DynamicContextProvider contextProvider) {
+    ensureNotInOperation("initialized");
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       if (this.nativeRestNamespaceHandle != 0) {
         throw new IllegalStateException("RestNamespace already initialized");
@@ -571,6 +572,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
 
   @Override
   public void close() {
+    ensureNotInOperation("closed");
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       if (nativeRestNamespaceHandle != 0) {
         releaseNative(nativeRestNamespaceHandle);
@@ -585,6 +587,18 @@ public class RestNamespace implements LanceNamespace, Closeable {
    */
   public long getNativeHandle() {
     return withNativeHandle(handle -> handle);
+  }
+
+  /**
+   * Returns an owned native reference to the namespace client, or 0 if the namespace is not open.
+   * Called from native code when the namespace is passed to dataset and fragment operations: taking
+   * the reference under the read lock keeps a concurrent {@link #close()} from freeing the handle
+   * before native code owns it.
+   */
+  private long cloneNativeClient() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      return nativeRestNamespaceHandle == 0 ? 0 : cloneClientNative(nativeRestNamespaceHandle);
+    }
   }
 
   // Operation metrics methods
@@ -614,6 +628,19 @@ public class RestNamespace implements LanceNamespace, Closeable {
           resetOpsMetricsNative(handle);
           return null;
         });
+  }
+
+  /**
+   * The write lock can never be acquired by a thread that is inside one of this namespace's own
+   * operations (e.g. a context provider callback), so fail fast instead of deadlocking.
+   */
+  private void ensureNotInOperation(String action) {
+    if (lockManager.isReadLockedByCurrentThread()) {
+      throw new IllegalStateException(
+          "RestNamespace cannot be "
+              + action
+              + " from a callback of one of its own operations, such as a context provider");
+    }
   }
 
   /**
@@ -652,6 +679,8 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> properties, DynamicContextProvider contextProvider);
 
   private native void releaseNative(long handle);
+
+  private native long cloneClientNative(long handle);
 
   private native String namespaceIdNative(long handle);
 

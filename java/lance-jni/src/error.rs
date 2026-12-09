@@ -12,6 +12,7 @@ use serde_json::Error as JsonError;
 #[derive(Debug, PartialEq, Eq)]
 pub enum JavaExceptionClass {
     IllegalArgumentException,
+    IllegalStateException,
     IOException,
     RuntimeException,
     UnsupportedOperationException,
@@ -26,6 +27,7 @@ impl JavaExceptionClass {
     pub fn as_str(&self) -> &str {
         match self {
             Self::IllegalArgumentException => "java/lang/IllegalArgumentException",
+            Self::IllegalStateException => "java/lang/IllegalStateException",
             Self::IOException => "java/io/IOException",
             Self::RuntimeException => "java/lang/RuntimeException",
             Self::UnsupportedOperationException => "java/lang/UnsupportedOperationException",
