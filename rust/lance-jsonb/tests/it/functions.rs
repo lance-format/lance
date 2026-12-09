@@ -24,6 +24,10 @@ use lance_jsonb::Timestamp;
 use lance_jsonb::TimestampTz;
 use lance_jsonb::Value;
 use lance_jsonb::from_raw_jsonb;
+use lance_jsonb::jsonpath::Expr;
+use lance_jsonb::jsonpath::JsonPath;
+use lance_jsonb::jsonpath::Path;
+use lance_jsonb::jsonpath::PathValue;
 use lance_jsonb::jsonpath::Selector;
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::parse_value;
@@ -1147,6 +1151,36 @@ fn test_decimal_bytes_with_any_scale_display() {
         owned.as_raw().as_number().unwrap().unwrap().to_string(),
         "-922337203685477580.8"
     );
+}
+
+/// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
+/// stored; it has to be reported, not written with a length that spills into
+/// the type code and reads back as another kind of value.
+#[test]
+fn test_value_too_large_for_the_format_is_an_error() {
+    let text = "a".repeat(0x1000_0000);
+    let error = Value::String(Cow::Borrowed(&text))
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    let error = Value::Array(vec![Value::String(Cow::Borrowed(&text))])
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    // A path built in Rust can hold such a literal; selecting it reports the
+    // error instead of panicking.
+    let path = JsonPath {
+        paths: vec![Path::Expr(Box::new(Expr::Value(Box::new(
+            PathValue::String(Cow::Borrowed(&text)),
+        ))))],
+    };
+    let root: OwnedJsonb = "{}".parse().unwrap();
+    let error = Selector::new(root.as_raw())
+        .select_value(&path)
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
 }
 
 /// A timestamp with an offset orders by its UTC instant: an earlier instant
