@@ -35,6 +35,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::ROW_ID;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -59,6 +60,7 @@ use crate::io::exec::knn::warp::{WarpExec, WarpParams, warp_supports_segments};
 use crate::io::exec::knn::{
     BatchRefineExec, KnnBatchParams, MultivectorScoringExec, QUERY_INDEX_COL,
     knn_empty_result_schema, new_knn_batch_exec, new_knn_exec, new_knn_exec_with_refinement_cache,
+    scale_distance,
 };
 use crate::io::exec::scalar_index::ScalarIndexExec;
 use crate::io::exec::{
@@ -75,21 +77,15 @@ use super::{DEFAULT_XTR_OVERFETCH, FilterPlan, PlannedFilteredScan, Scanner};
 /// search. Matches the flat FTS warning threshold (`BYTES_ACCUMULATED_WARNING_THRESHOLD`).
 const FLAT_SEARCH_WARN_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// The multiple of the exact distance a vector index ranks by. Lance indexes
-/// cosine on SQ, PQ, and RQ as L2 over normalized vectors, twice `1 - cos`;
-/// FLAT ranks it, and every other metric, on its own scale.
-fn index_distance_scale(metric: MetricType, segments: &[IndexMetadata]) -> f32 {
+/// Preserve the existing candidate scale for other quantized cosine indexes.
+fn declared_cosine_index_scale(segments: &[IndexMetadata]) -> f32 {
     let quantized_as_l2 = segments.iter().any(|segment| {
         segment.index_details.as_ref().is_some_and(|details| {
             let index_type = crate::index::vector::details::derive_vector_index_type(details);
             index_type.ends_with("PQ") || index_type.ends_with("SQ") || index_type.ends_with("RQ")
         })
     });
-    if metric == MetricType::Cosine && quantized_as_l2 {
-        2.0
-    } else {
-        1.0
-    }
+    if quantized_as_l2 { 2.0 } else { 1.0 }
 }
 
 #[derive(Clone)]
@@ -294,6 +290,8 @@ impl Scanner {
                 let candidates = indices.iter().filter(|i| {
                     i.fields.first() == Some(&column_id)
                         && crate::index::segment::index_type_is_known(i)
+                        && (q.metric_type != Some(MetricType::Cosine)
+                            || crate::index::segment::segment_may_be_vector(i))
                 });
 
                 // A column may carry several vector indices with different metrics. The
@@ -445,15 +443,16 @@ impl Scanner {
             }
             if self.is_batch_nearest {
                 return self
-                    .batch_indexed_vector_search(
-                        filter_plan,
-                        &q,
-                        &index_name,
-                        &index_segments,
-                        index_metric,
-                    )
+                    .batch_indexed_vector_search(filter_plan, &q, &index_name, &index_segments)
                     .await;
             }
+
+            let (native_distance_scale, ann_score_scale) =
+                if matches!(vector_type, DataType::FixedSizeList(_, _)) {
+                    self.indexed_distance_scales(&q, &index_segments).await?
+                } else {
+                    (1.0, 1.0)
+                };
 
             log::trace!("index found for vector search");
             // Mask data overlay files: compute which row addresses within each segment have
@@ -495,16 +494,12 @@ impl Scanner {
 
             let ann_node = match vector_type {
                 DataType::FixedSizeList(_, _) => {
-                    // An exact re-score applies the distance range to exact
-                    // distances, but the search still has to, or a lower bound
-                    // leaves it only candidates the re-score then drops. It
-                    // ranks on the index's own scale, so it gets the range on
-                    // that scale.
-                    let ann_query = if rescored_exactly {
-                        let scale = index_distance_scale(index_metric, &index_segments);
+                    // Apply bounds before the ANN heaps cut their candidate
+                    // lists. An exact re-score later uses the original bounds.
+                    let ann_query = if rescored_exactly || ann_score_scale != 1.0 {
                         Query {
-                            lower_bound: q.lower_bound.map(|lower| lower * scale),
-                            upper_bound: q.upper_bound.map(|upper| upper * scale),
+                            lower_bound: q.lower_bound.map(|lower| lower * native_distance_scale),
+                            upper_bound: q.upper_bound.map(|upper| upper * native_distance_scale),
                             ..ann_query
                         }
                     } else {
@@ -515,6 +510,7 @@ impl Scanner {
                         &index_segments,
                         filter_plan,
                         overlay_block.clone(),
+                        ann_score_scale,
                     )
                     .await?
                 }
@@ -553,7 +549,7 @@ impl Scanner {
                     .knn_combined(
                         &q,
                         fallback_fragments,
-                        &index_segments,
+                        native_distance_scale * ann_score_scale,
                         &stale_rows,
                         knn_node,
                         filter_plan,
@@ -823,13 +819,37 @@ impl Scanner {
         }
     }
 
+    /// The ANN node's input scale and the factor to apply to its output.
+    async fn indexed_distance_scales(
+        &self,
+        query: &Query,
+        segments: &[IndexMetadata],
+    ) -> Result<(f32, f32)> {
+        if query.metric_type != Some(MetricType::Cosine) {
+            return Ok((1.0, 1.0));
+        }
+        let types = self
+            .dataset
+            .vector_index_types_for_segments(&query.column, segments)
+            .await?;
+        if types.contains(&IndexType::IvfRq) {
+            // RaBitQ scores use squared L2 on unit vectors. The ANN node,
+            // including remote consumers, continues to use those units.
+            Ok((2.0, 0.5))
+        } else if types.contains(&IndexType::IvfFlat) {
+            // A raw commit can declare a different type from the physical index.
+            Ok((1.0, 1.0))
+        } else {
+            Ok((declared_cosine_index_scale(segments), 1.0))
+        }
+    }
+
     async fn batch_indexed_vector_search(
         &self,
         filter_plan: &ExprFilterPlan,
         q: &Query,
         index_name: &str,
         index_segments: &[IndexMetadata],
-        index_metric: MetricType,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         // Fast path: when every index segment is an IVF index with a flat-style
         // sub-index (IVF_FLAT/PQ/SQ/RQ), search all query vectors in a single
@@ -843,8 +863,9 @@ impl Scanner {
             .batch_index_search_supported(index_name, index_segments, q)
             .await?
         {
+            let (native_distance_scale, ann_score_scale) =
+                self.indexed_distance_scales(q, index_segments).await?;
             let mut batch_query = q.clone();
-            batch_query.metric_type = Some(index_metric);
             batch_query.k =
                 q.k.checked_mul(q.refine_factor.unwrap_or(1) as usize)
                     .ok_or_else(|| {
@@ -853,13 +874,11 @@ impl Scanner {
                             q.k, q.refine_factor
                         ))
                     })?;
-            if q.refine_factor.is_some() {
-                // Refinement applies the range to exact distances, while the
-                // ANN stage ranks on the index's own scale. Transform only the
-                // candidate bounds; BatchRefineExec receives the original query.
-                let scale = index_distance_scale(index_metric, index_segments);
-                batch_query.lower_bound = q.lower_bound.map(|bound| bound * scale);
-                batch_query.upper_bound = q.upper_bound.map(|bound| bound * scale);
+            if q.refine_factor.is_some() || ann_score_scale != 1.0 {
+                // The ANN scan uses native bounds. BatchRefineExec receives
+                // the original query for exact rescoring.
+                batch_query.lower_bound = q.lower_bound.map(|bound| bound * native_distance_scale);
+                batch_query.upper_bound = q.upper_bound.map(|bound| bound * native_distance_scale);
             }
             batch_query.refine_factor = None;
             let prefilter_source = self
@@ -872,13 +891,12 @@ impl Scanner {
                 self.nearest_query_count,
                 prefilter_source,
             )?;
+            let input = scale_distance(input, ann_score_scale)?;
             return if q.refine_factor.is_some() {
-                let mut refine_query = q.clone();
-                refine_query.metric_type = Some(index_metric);
                 Ok(Arc::new(BatchRefineExec::try_new(
                     self.dataset.clone(),
                     input,
-                    refine_query,
+                    q.clone(),
                     self.nearest_query_count,
                 )?))
             } else {
@@ -980,7 +998,7 @@ impl Scanner {
         &self,
         q: &Query,
         fallback_fragments: Vec<Fragment>,
-        indexed_segments: &[IndexMetadata],
+        ann_distance_scale: f32,
         stale_rows: &IndexVisibility,
         mut knn_node: Arc<dyn ExecutionPlan>,
         filter_plan: &ExprFilterPlan,
@@ -997,12 +1015,10 @@ impl Scanner {
         let keep_quantized_distances =
             self.quantized_refine_factor.is_some() && q.refine_factor.is_none();
 
-        // Retained RQ scores use the index's native distance scale. Convert the
-        // flat arms' bounds before filtering, then their scores before merging;
-        // fetching indexed vectors just to recompute distances defeats quantized refinement.
+        // Retained ANN scores and flat scores must use one scale before merging.
+        // The IVF_RQ cosine plan already reports on the exact metric's scale.
         let flat_distance_scale = if keep_quantized_distances {
-            q.metric_type
-                .map_or(1.0, |metric| index_distance_scale(metric, indexed_segments))
+            ann_distance_scale
         } else {
             1.0
         };
@@ -1111,29 +1127,7 @@ impl Scanner {
 
         if flat_distance_scale != 1.0 {
             for input in &mut flat_inputs {
-                let exprs: Vec<_> = input
-                    .schema()
-                    .fields()
-                    .iter()
-                    .enumerate()
-                    .map(|(index, field)| {
-                        let column =
-                            Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
-                        let expr = if field.name() == DIST_COL {
-                            Arc::new(expressions::BinaryExpr::new(
-                                column,
-                                datafusion::logical_expr::Operator::Multiply,
-                                Arc::new(Literal::new(ScalarValue::Float32(Some(
-                                    flat_distance_scale,
-                                )))),
-                            )) as Arc<dyn PhysicalExpr>
-                        } else {
-                            column
-                        };
-                        (expr, field.name().clone())
-                    })
-                    .collect();
-                *input = Arc::new(ProjectionExec::try_new(exprs, input.clone())?);
+                *input = scale_distance(input.clone(), flat_distance_scale)?;
             }
         }
 
@@ -1579,6 +1573,7 @@ impl Scanner {
         index: &[IndexMetadata],
         filter_plan: &ExprFilterPlan,
         overlay_block: Option<RowAddrMask>,
+        score_scale: f32,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let prefilter_source = self.ann_prefilter_source(filter_plan, index).await?;
         let inner_fanout_search = new_knn_exec_with_refinement_cache(
@@ -1620,10 +1615,13 @@ impl Scanner {
                 nulls_first: false,
             },
         };
-        Ok(Arc::new(
+        let top_k = Arc::new(
             SortExec::new([sort_expr, sort_expr_row_id].into(), inner_fanout_search)
                 .with_fetch(Some(q.k * q.refine_factor.unwrap_or(1) as usize)),
-        ))
+        );
+        // A positive rescale preserves rank. Keep the ANN sort directly above
+        // the sub-index so distribution rules and remote optimizers see it.
+        scale_distance(top_k, score_scale)
     }
 
     /// Create an execution plan for WARP multivector search.
