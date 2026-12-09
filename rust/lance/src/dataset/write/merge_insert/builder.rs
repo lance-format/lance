@@ -390,6 +390,11 @@ impl MergeInsertBuilder {
     /// requires a disk manager with local file paths. A refused spill fails
     /// the merge. Lance creates an uncached session with its own configuration.
     ///
+    /// The pool governs DataFusion reservations. Indexed merges also use
+    /// Lance-managed Arrow buffers for source and probe replay and for sorted
+    /// source materialization. Their in-memory spill thresholds are separate
+    /// from the pool's reservations.
+    ///
     /// By default, Lance configures its own execution resources.
     ///
     /// ```
