@@ -3,6 +3,7 @@
 
 //! Sparse structure composed with independently scheduled value storage.
 
+use super::super::field::fixed_width_decoded_bytes;
 use super::super::structural_encoder::{FixedSizeListLayouts, FixedSizeListPage};
 use super::*;
 use crate::compression::{PlanarDecompressionStrategy, VariableWidthOffsets};
@@ -1202,10 +1203,16 @@ impl PlanarSparseDecoder {
         num_rows: u64,
         bits_per_value: Option<u64>,
     ) -> Result<RepeatedSizeEstimate> {
+        let is_fsl = matches!(self.data_type, DataType::FixedSizeList(..));
         let offset_width = if let Some(bits) = bits_per_value {
             let expected = match self.data_type {
                 DataType::Boolean => Some(1),
                 DataType::Null => Some(0),
+                DataType::FixedSizeList(..) if !self.has_dictionary_values => {
+                    // The field counts FSL child buffers from max_items. Keep
+                    // this page's count in FSL slots, without scaling dimensions.
+                    fixed_width_decoded_bytes(&self.data_type, 0, false)?.map(|_| 0)
+                }
                 DataType::FixedSizeList(..) | DataType::Dictionary(..) => None,
                 _ => self
                     .data_type
@@ -1246,7 +1253,9 @@ impl PlanarSparseDecoder {
                     count.max(*num_slots)
                 });
         let overflow = || Error::not_supported("Sparse decoded byte count overflowed u64");
-        if let Some(bits) = bits_per_value {
+        if let Some(bits) = bits_per_value
+            && !is_fsl
+        {
             // Decode restores omitted null slots. Size the output from the
             // selected structure, including Boolean's rounded final byte.
             let bytes = u64::try_from((u128::from(leaf_slots) * u128::from(bits)).div_ceil(8))
@@ -1267,18 +1276,35 @@ impl PlanarSparseDecoder {
         } else {
             leaf_slots - materialized
         };
-        let mut bytes = missing_offsets
-            .checked_mul(offset_width)
-            .ok_or_else(overflow)?;
+        let mut bytes = if is_fsl {
+            // Child builders partition capacity between values and validity.
+            // Allow another copy of the payload for buffer growth; the field
+            // separately counts materialized FSL buffers and bitmap padding.
+            fixed_width_decoded_bytes(&self.data_type, leaf_slots, true)?
+                .ok_or_else(|| Error::not_supported("Sparse FSL values are not fixed-width"))?
+        } else {
+            missing_offsets
+                .checked_mul(offset_width)
+                .ok_or_else(overflow)?
+        };
         let mut remaining = materialized;
         for (decoder, available) in &self.decoders {
             if remaining == 0 {
                 break;
             }
             let take = remaining.min(*available);
-            bytes = bytes
-                .checked_add(decoder.decoded_expanded_bytes(take)?)
-                .ok_or_else(overflow)?;
+            let child_bytes = if is_fsl {
+                // A partial or disjoint read can retain twice the stored chunk
+                // bytes. Value-plane rows are FSL slots, not parent list rows.
+                decoder
+                    .decoded_repeated_bytes(take, Some(0))?
+                    .bytes
+                    .checked_mul(2)
+                    .ok_or_else(overflow)?
+            } else {
+                decoder.decoded_expanded_bytes(take)?
+            };
+            bytes = bytes.checked_add(child_bytes).ok_or_else(overflow)?;
             remaining -= take;
         }
         if remaining != 0 {
@@ -1896,8 +1922,8 @@ mod tests {
     use crate::encodings::logical::primitive::StructuralPrimitiveFieldDecoder;
     use crate::testing::{TestEncoding, test_compression_strategy};
     use arrow_array::{
-        BooleanArray, DictionaryArray, FixedSizeBinaryArray, Int8Array, Int32Array, StringArray,
-        cast::AsArray, types::Int8Type,
+        BooleanArray, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Int8Array,
+        Int32Array, StringArray, cast::AsArray, types::Int8Type,
     };
     use arrow_schema::Field as ArrowField;
     use std::collections::HashMap;
@@ -2945,6 +2971,19 @@ mod tests {
         fn decoded_bytes(&self, num_rows: u64) -> Result<u64> {
             self.decoded_expanded_bytes(num_rows)
         }
+
+        fn decoded_repeated_bytes(
+            &self,
+            num_rows: u64,
+            bits_per_value: Option<u64>,
+        ) -> Result<RepeatedSizeEstimate> {
+            assert_eq!(bits_per_value, Some(0));
+            Ok(RepeatedSizeEstimate {
+                bytes: self.decoded_bytes(num_rows)?,
+                // Sparse parent counts must not inherit whole-chunk counts.
+                max_items: u64::MAX,
+            })
+        }
     }
 
     #[rstest::rstest]
@@ -3131,6 +3170,18 @@ mod tests {
     #[case::wide_product(DataType::Int64, 64, u64::MAX / 8 - 128, Some((u64::MAX / 8 - 128) * 8))]
     #[case::value_overflow(DataType::Int64, 64, u64::MAX, None)]
     #[case::padding_overflow(DataType::Int64, 64, u64::MAX / 8, None)]
+    #[case::fsl(
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int16, true)), 3),
+        0,
+        9,
+        Some(60)
+    )]
+    #[case::fsl_overflow(
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+        0,
+        u64::MAX,
+        None
+    )]
     fn repeated_fixed_width_byte_planning_limits(
         #[case] data_type: DataType,
         #[case] bits: u64,
@@ -3162,9 +3213,13 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::fsl(
-        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+    #[case::variable_fsl(
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Utf8, true)), 2),
         0
+    )]
+    #[case::fsl_width(
+        DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+        64
     )]
     #[case::dictionary(
         DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)),
@@ -3199,8 +3254,16 @@ mod tests {
     #[case::projection(UnsupportedLayout::Projection)]
     #[case::fsl(UnsupportedLayout::FixedSizeList)]
     #[case::scale(UnsupportedLayout::ScaledRows)]
-    fn repeated_fixed_width_declines_unsupported_layouts(#[case] layout: UnsupportedLayout) {
-        let mut decoder = list_decoder(1, 1, DataType::Int32);
+    fn repeated_fixed_width_declines_unsupported_layouts(
+        #[case] layout: UnsupportedLayout,
+        #[values(false, true)] is_fsl: bool,
+    ) {
+        let data_type = if is_fsl {
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2)
+        } else {
+            DataType::Int32
+        };
+        let mut decoder = list_decoder(1, 1, data_type);
         match layout {
             UnsupportedLayout::EmptyLayers => Arc::get_mut(&mut decoder.state)
                 .unwrap()
@@ -3230,7 +3293,9 @@ mod tests {
             UnsupportedLayout::ScaledRows => decoder.row_scale = 2,
             _ => unreachable!(),
         }
-        let error = decoder.decoded_repeated_bytes(1, Some(32)).unwrap_err();
+        let error = decoder
+            .decoded_repeated_bytes(1, Some(if is_fsl { 0 } else { 32 }))
+            .unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
         assert!(
             error
@@ -3256,6 +3321,75 @@ mod tests {
             error
                 .to_string()
                 .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[test]
+    fn repeated_fsl_declines_dictionary_pages() {
+        let mut decoder = list_decoder(
+            1,
+            3,
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, true)), 2),
+        );
+        decoder.has_dictionary_values = true;
+        // Sparse wrappers do not expose dictionary_len, so the field's
+        // dictionary guard cannot enforce this estimate's scope.
+        assert_eq!(decoder.dictionary_len(), None);
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::known(Some(16), Some(165))]
+    #[case::double_overflow(Some(u64::MAX / 2 + 1), None)]
+    #[case::sum_overflow(Some(u64::MAX / 2), None)]
+    #[case::unknown(None, None)]
+    fn repeated_fsl_child_allocation_bounds(
+        #[case] child_bytes: Option<u64>,
+        #[case] expected: Option<u64>,
+    ) {
+        let mut decoder = list_decoder(
+            1,
+            1,
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int8, true)), 3),
+        );
+        Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(1);
+        decoder
+            .decoders
+            .push_back((Box::new(EstimatedChild(child_bytes)), 1));
+        for _ in 0..2 {
+            let result = decoder.decoded_repeated_bytes(1, Some(0));
+            if let Some(expected) = expected {
+                let estimate = result.unwrap();
+                assert_eq!(estimate.bytes, expected);
+                assert_eq!(estimate.max_items, 1);
+            } else {
+                let error = result.unwrap_err();
+                assert!(matches!(error, Error::NotSupported { .. }));
+                assert!(
+                    error.to_string().contains("overflowed u64")
+                        || error.to_string().contains("Unknown child")
+                );
+            }
+        }
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.decoders.front().unwrap().1, 1);
+        decoder.decoders.clear();
+        let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("ended before the planned leaf values")
         );
     }
 
@@ -3492,6 +3626,7 @@ mod tests {
     #[case::dictionary(None, true)]
     #[case::int32(Some(32), false)]
     #[case::boolean(Some(1), false)]
+    #[case::fsl(Some(0), false)]
     #[tokio::test]
     async fn repeated_byte_planning_preserves_io_and_cursors(
         #[case] bits_per_value: Option<u64>,
@@ -3502,6 +3637,16 @@ mod tests {
                 (i % 11 != 0).then(|| format!("{:03}{}", i % 100, "x".repeat(1024)))
             })));
         let array: ArrayRef = match bits_per_value {
+            Some(0) => Arc::new(FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", DataType::Int32, true)),
+                3,
+                Arc::new(Int32Array::from_iter(
+                    (0..3000).map(|i| (i % 7 != 0).then_some(i)),
+                )),
+                Some(arrow_buffer::NullBuffer::from_iter(
+                    (0..1000).map(|i| i % 11 != 0),
+                )),
+            )),
             Some(32) => Arc::new(Int32Array::from_iter(
                 (0..1000).map(|i| (i % 11 != 0).then_some(i)),
             )),
@@ -3601,7 +3746,15 @@ mod tests {
                 .into_arrow(data_type.clone(), true)
                 .unwrap();
             assert_eq!(actual, expected);
-            assert!(estimate.bytes >= logical_buffer_bytes(&actual));
+            let materialized = if bits_per_value == Some(0) {
+                // The field supplies this part of the Some(0) contract.
+                fixed_width_decoded_bytes(&data_type, estimate.max_items, true)
+                    .unwrap()
+                    .unwrap()
+            } else {
+                0
+            };
+            assert!(estimate.bytes + materialized >= logical_buffer_bytes(&actual));
             assert!(recorder.requests.lock().unwrap().is_empty());
         }
         let error = if retained {

@@ -3583,7 +3583,11 @@ mod tests {
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
-        let planned = if item_type == DataType::Int32 && layout != STRUCTURAL_ENCODING_FULLZIP {
+        let is_structural_fsl = matches!(
+            &item_type,
+            DataType::FixedSizeList(child, _) if matches!(child.data_type(), DataType::Struct(_))
+        );
+        let planned = if !is_structural_fsl && layout != STRUCTURAL_ENCODING_FULLZIP {
             // Empty/all-null pages also use sparse NoValues storage, even
             // when the field requests a dense layout for populated pages.
             let PageEncoding::Planar(page) = &encoded.page_table[0].page_infos[0].encoding else {
@@ -3635,7 +3639,17 @@ mod tests {
             DataType::Int32,
             DataType::Boolean,
             DataType::Null,
-            DataType::FixedSizeBinary(3)
+            DataType::FixedSizeBinary(3),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, false)), 3),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Boolean, false)), 9),
+            DataType::FixedSizeList(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Null, true)), 3),
+                    true,
+                )),
+                5
+            )
         )]
         data_type: DataType,
         #[values(false, true)] large: bool,
@@ -3702,6 +3716,11 @@ mod tests {
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         load_struct_pages(&mut decoder, &encoded, &[0..1]).await;
+        let mut ordinary =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut ordinary, &encoded, &[0..1]).await;
+        let decoded = ordinary.drain(1).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
         let estimate = decoder.decoded_repeated_bytes(1).unwrap();
         assert_eq!(estimate.max_items, if nested { 129 } else { 1 });
         assert_eq!(decoder.decoded_repeated_bytes(1).unwrap(), estimate);
@@ -3989,12 +4008,20 @@ mod tests {
     #[tokio::test]
     async fn test_plan_decoded_bytes_sparse_list_fixed_width(
         #[case] data_type: DataType,
+        #[values(0, 1, 2)] fsl_depth: usize,
         #[values(false, true)] large: bool,
         #[values(1, 2)] depth: usize,
         #[values(false, true)] child_nullable: bool,
         #[values(false, true)] struct_items: bool,
     ) {
         let mut field = list_estimate_field("item", data_type, child_nullable);
+        for dimension in [3, 5].into_iter().take(fsl_depth) {
+            field = list_estimate_field(
+                "item",
+                DataType::FixedSizeList(Arc::new(field), dimension),
+                child_nullable,
+            );
+        }
         for _ in 0..depth {
             if struct_items {
                 field = Field::new("item", DataType::Struct(vec![field].into()), true);
@@ -4022,8 +4049,13 @@ mod tests {
             StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
         let ranges = [0..3, 5..9, 16..24, 40..57];
         let mut expected = Vec::new();
-        for page_index in 0..2 {
-            let array = list_estimate_array(&field, 64 + page_index, false).slice(page_index, 64);
+        for page_index in 0..if fsl_depth == 0 { 2 } else { 3 } {
+            let is_empty_page = fsl_depth != 0 && page_index == 1;
+            let array = if is_empty_page {
+                arrow_array::new_null_array(field.data_type(), 64)
+            } else {
+                list_estimate_array(&field, 64 + page_index, false).slice(page_index, 64)
+            };
             let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
             let encoded = encode_batch(
                 &batch,
@@ -4042,10 +4074,14 @@ mod tests {
                         page.structure.as_ref().unwrap().codec,
                         Some(pb23::structural_plane::Codec::Sparse(_))
                     ));
-                    assert!(matches!(
-                        page.values.as_ref().unwrap().codec,
-                        Some(pb23::value_plane::Codec::Chunked(_))
-                    ));
+                    match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
+                        pb23::value_plane::Codec::Chunked(values) => {
+                            assert!(!is_empty_page);
+                            assert!(values.dictionary.is_none());
+                        }
+                        pb23::value_plane::Codec::None(_) => assert!(is_empty_page),
+                        other => panic!("unexpected value plane: {other:?}"),
+                    }
                 }
             }
             load_struct_pages(&mut ordinary, &encoded, &ranges).await;
@@ -4099,6 +4135,25 @@ mod tests {
     #[case::null(DataType::Null, false)]
     #[case::wide_binary(DataType::FixedSizeBinary(1024), false)]
     #[case::odd_binary(DataType::FixedSizeBinary(3), false)]
+    #[case::wide_fsl(
+        DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Int32, true)), 128),
+        false
+    )]
+    #[case::wide_boolean_fsl(
+        DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Boolean, true)), 4097),
+        false
+    )]
+    #[case::wide_nested_fsl(
+        DataType::FixedSizeList(
+            Arc::new(Field::new(
+                "item",
+                DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Int32, true)), 32),
+                true
+            )),
+            4
+        ),
+        false
+    )]
     #[tokio::test]
     async fn test_plan_decoded_bytes_sparse_list_fixed_layouts(
         #[case] data_type: DataType,
@@ -4123,14 +4178,14 @@ mod tests {
         let lists: ArrayRef = if large {
             Arc::new(LargeListArray::new(
                 Arc::new(item),
-                OffsetBuffer::new(vec![0_i64, 0, 17, 17, 17].into()),
+                OffsetBuffer::new(vec![0_i64, 0, 3, 9, 17, 17, 17].into()),
                 values,
                 None,
             ))
         } else {
             Arc::new(ListArray::new(
                 Arc::new(item),
-                OffsetBuffer::new(vec![0_i32, 0, 17, 17, 17].into()),
+                OffsetBuffer::new(vec![0_i32, 0, 3, 9, 17, 17, 17].into()),
                 values,
                 None,
             ))
@@ -4162,14 +4217,16 @@ mod tests {
             assert!(matches!(codec, pb23::value_plane::Codec::Constant(_)));
         } else if data_type == DataType::Null {
             assert!(matches!(codec, pb23::value_plane::Codec::None(_)));
-        } else if data_type == DataType::FixedSizeBinary(1024) {
+        } else if data_type == DataType::FixedSizeBinary(1024)
+            || matches!(data_type, DataType::FixedSizeList(..))
+        {
             assert!(matches!(codec, pb23::value_plane::Codec::Zipped(_)));
         } else {
             assert!(matches!(codec, pb23::value_plane::Codec::Chunked(_)));
         }
-        // The empty-only selection has no child task. The complete selection
-        // also reaches empty lists after the final child has been drained.
-        for ranges in [vec![0..1, 2..4], vec![0..4]] {
+        // Include empty-only, partial and disjoint nonempty selections, and
+        // empty lists after the final child has been drained.
+        for ranges in [vec![0..1, 4..6], vec![0..6], vec![1..2, 3..5]] {
             let slices = ranges
                 .iter()
                 .map(|range| batch.slice(range.start as usize, (range.end - range.start) as usize))
@@ -4179,6 +4236,16 @@ mod tests {
                 StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false)
                     .unwrap();
             load_struct_pages(&mut decoder, &encoded, &ranges).await;
+            let mut ordinary =
+                StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false)
+                    .unwrap();
+            load_struct_pages(&mut ordinary, &encoded, &ranges).await;
+            let decoded = ordinary
+                .drain(expected.num_rows() as u64)
+                .unwrap()
+                .decode()
+                .unwrap();
+            assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
             let mut start = 0;
             for count in [1, 1, expected.num_rows() - 2] {
                 let planned = decoder.decoded_bytes(count as u64).unwrap();

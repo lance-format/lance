@@ -25,7 +25,8 @@ use crate::compression::{
 };
 use crate::data::{BlockInfo, DataBlockBuilder, FixedWidthDataBlock, VariableWidthBlock};
 use crate::decoder::{
-    DecodePageTask, DecodedPage, ListReadMode, StructuralPageDecoder, VariablePageDecodePlan,
+    DecodePageTask, DecodedPage, ListReadMode, RepeatedSizeEstimate, StructuralPageDecoder,
+    VariablePageDecodePlan,
 };
 use crate::encodings::logical::primitive::fullzip::PerValueDataBlock;
 use crate::format::{EncodingUtils, metadata};
@@ -984,6 +985,49 @@ impl FixedFullZipDecoder {
 }
 
 impl StructuralPageDecoder for FixedFullZipDecoder {
+    fn decoded_repeated_bytes(
+        &self,
+        num_rows: u64,
+        bits_per_value: Option<u64>,
+    ) -> Result<RepeatedSizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedSizeEstimate::default());
+        }
+        if bits_per_value != Some(0)
+            || self.details.def_meaning.as_ref() != [DefinitionInterpretation::AllValidItem]
+            || self.details.bytes_per_word() != 0
+            || self.total_bytes_per_value == 0
+            || self.total_bytes_per_value != self.bytes_per_value
+        {
+            return Err(Error::not_supported(
+                "Repeated byte planning is unavailable: expected a row-preserving FSL value plane",
+            ));
+        }
+        let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
+        let available = self
+            .data
+            .iter()
+            .try_fold(0_u64, |bytes, data| {
+                bytes.checked_add(data.len() as u64).ok_or_else(overflow)
+            })?
+            .checked_sub(self.offset_in_current as u64)
+            .ok_or_else(|| Error::invalid_input("Zipped byte cursor exceeds loaded buffers"))?;
+        let bytes = num_rows
+            .checked_mul(self.bytes_per_value as u64)
+            .ok_or_else(overflow)?;
+        if bytes > available {
+            return Err(Error::invalid_input(format!(
+                "Zipped byte planning for {num_rows} rows ({bytes} bytes) exceeds {available} scheduled bytes"
+            )));
+        }
+        // Sparse structure already mapped parent rows to these stored FSL slots.
+        // Its estimate adds schema-based expansion and builder allocation slack.
+        Ok(RepeatedSizeEstimate {
+            bytes,
+            max_items: num_rows,
+        })
+    }
+
     fn drain(&mut self, num_rows: u64) -> Result<Box<dyn DecodePageTask>> {
         if self.total_bytes_per_value == 0 {
             // No bytes per row: constant-null page with no ctrl-word bytes.
@@ -2232,9 +2276,10 @@ pub(super) mod tests {
     use rstest::rstest;
 
     use super::{
-        FixedFullZipDecodeTask, FullZipCacheableState, FullZipDecodeDetails, FullZipDecodeTaskItem,
-        FullZipReadSource, FullZipRepIndexDetails, FullZipScheduler, PerValueDecompressor,
-        VariableFullZipDecodeTask, VariableFullZipDecoder, has_padded_fixed_control_words,
+        FixedFullZipDecodeTask, FixedFullZipDecoder, FullZipCacheableState, FullZipDecodeDetails,
+        FullZipDecodeTaskItem, FullZipReadSource, FullZipRepIndexDetails, FullZipScheduler,
+        PerValueDecompressor, VariableFullZipDecodeTask, VariableFullZipDecoder,
+        has_padded_fixed_control_words,
     };
 
     pub fn variable_bridge_raw_task(
@@ -2324,6 +2369,85 @@ pub(super) mod tests {
         .decode()
         .unwrap()
         .data
+    }
+
+    #[test]
+    fn test_fsl_value_plane_stored_allocations() {
+        #[derive(Debug)]
+        struct MetadataOnly;
+        impl FixedPerValueDecompressor for MetadataOnly {
+            fn bits_per_value(&self) -> u64 {
+                32
+            }
+
+            fn decompress(&self, _: FixedWidthDataBlock, _: u64) -> crate::Result<DataBlock> {
+                panic!("allocation planning must not decompress values");
+            }
+        }
+        let mut decoder = FixedFullZipDecoder {
+            details: Arc::new(FullZipDecodeDetails {
+                value_decompressor: PerValueDecompressor::Fixed(Arc::new(MetadataOnly)),
+                def_meaning: Arc::from([DefinitionInterpretation::AllValidItem]),
+                ctrl_word_parser: ControlWordParser::new(0, 0),
+                is_padded: false,
+                max_rep: 0,
+                max_visible_def: 0,
+            }),
+            data: [
+                LanceBuffer::from(vec![0; 16]),
+                LanceBuffer::from(vec![0; 12]),
+            ]
+            .into(),
+            offset_in_current: 4,
+            bytes_per_value: 4,
+            total_bytes_per_value: 4,
+            num_rows: 7,
+        };
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
+            Default::default()
+        );
+        for bits in [None, Some(32)] {
+            let error = decoder.decoded_repeated_bytes(1, bits).unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }));
+            assert!(error.to_string().contains("row-preserving FSL value plane"));
+        }
+        Arc::get_mut(&mut decoder.details).unwrap().def_meaning =
+            Arc::from([DefinitionInterpretation::NullableItem]);
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(1, Some(0)),
+            Err(Error::NotSupported { .. })
+        ));
+        Arc::get_mut(&mut decoder.details).unwrap().def_meaning =
+            Arc::from([DefinitionInterpretation::AllValidItem]);
+        for rows in [1, 3, 6, 1] {
+            let estimate = decoder.decoded_repeated_bytes(rows, Some(0)).unwrap();
+            assert_eq!(estimate.bytes, rows * 4);
+            assert_eq!(estimate.max_items, rows);
+        }
+        assert_eq!(decoder.offset_in_current, 4);
+        assert_eq!(decoder.data.len(), 2);
+        let error = decoder
+            .decoded_repeated_bytes(u64::MAX, Some(0))
+            .unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"));
+        let error = decoder.decoded_repeated_bytes(7, Some(0)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("exceeds 24 scheduled bytes"));
+        drop(decoder.drain(2).unwrap());
+        assert_eq!(
+            decoder.decoded_repeated_bytes(4, Some(0)).unwrap().bytes,
+            16
+        );
+        drop(decoder.drain(4).unwrap());
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
+            Default::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1, Some(0)).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("exceeds 0 scheduled bytes"));
     }
 
     #[test]

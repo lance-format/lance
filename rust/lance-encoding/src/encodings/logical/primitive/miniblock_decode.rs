@@ -1589,14 +1589,22 @@ impl MiniBlockDecoder {
         if num_rows == 0 {
             return Ok(estimate);
         }
+        // Sparse structure maps parent rows before delegating FSL allocation
+        // bounds to a value plane with one stored item per row.
+        let is_flat_fsl = matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
+            && self.dictionary.is_none()
+            && self.rep_decompressor.is_none()
+            && self.def_decompressor.is_none()
+            && self.def_meaning.as_ref() == [DefinitionInterpretation::AllValidItem];
         if self.structural_projection.is_some()
-            || !self
-                .def_meaning
-                .iter()
-                .any(DefinitionInterpretation::is_list)
+            || !is_flat_fsl
+                && !self
+                    .def_meaning
+                    .iter()
+                    .any(DefinitionInterpretation::is_list)
         {
             return Err(Error::not_supported(
-                "Repeated MiniBlock planning requires ordinary list values without structural projection",
+                "Repeated MiniBlock planning requires ordinary list values or a row-preserving FSL value plane without structural projection",
             ));
         }
         if matches!(value_layout, RepeatedValueLayout::RetainedDictionary)
@@ -1648,13 +1656,17 @@ impl MiniBlockDecoder {
                 self.num_buffers,
                 self.has_large_chunk,
             )?;
-            let num_levels = DecodeMiniBlockTask::resolve_num_levels(
-                self.rep_decompressor.as_deref(),
-                sections.rep.as_ref(),
-                self.def_decompressor.as_deref(),
-                sections.def.as_ref(),
-                sections.num_levels,
-            )?;
+            let num_levels = if is_flat_fsl {
+                chunk.items_in_chunk
+            } else {
+                DecodeMiniBlockTask::resolve_num_levels(
+                    self.rep_decompressor.as_deref(),
+                    sections.rep.as_ref(),
+                    self.def_decompressor.as_deref(),
+                    sections.def.as_ref(),
+                    sections.num_levels,
+                )?
+            };
             let bytes = match value_layout {
                 RepeatedValueLayout::RetainedDictionary => {
                     // Null placeholders can outnumber stored keys. Structural
@@ -3198,6 +3210,82 @@ mod tests {
         ChunkDrainInstructions, ChunkInstructions, DecodeMiniBlockTask, MiniBlockDecoder,
         PreambleAction, RepetitionIndex, Words, build_chunk_index,
     };
+
+    #[rstest]
+    fn test_fsl_value_plane_stored_allocations(
+        #[values(false, true)] has_dictionary: bool,
+        #[values(false, true)] is_nullable: bool,
+    ) {
+        #[derive(Debug)]
+        struct MetadataOnly;
+        impl MiniBlockDecompressor for MetadataOnly {
+            fn decompress(&self, _: Vec<LanceBuffer>, _: u64) -> crate::Result<DataBlock> {
+                panic!("allocation planning must not decompress values");
+            }
+        }
+        let chunk = miniblock_chunk(&[0; 16], false);
+        let stored_bytes = chunk.len() as u64;
+        let decoder = MiniBlockDecoder {
+            structural_projection: None,
+            rep_decompressor: None,
+            def_decompressor: None,
+            value_decompressor: Arc::new(MetadataOnly),
+            def_meaning: Arc::from([if is_nullable {
+                DefinitionInterpretation::NullableItem
+            } else {
+                DefinitionInterpretation::AllValidItem
+            }]),
+            loaded_chunks: VecDeque::from([LoadedChunk {
+                byte_range: 0..stored_bytes,
+                data: chunk,
+                items_in_chunk: 4,
+                chunk_idx: 0,
+            }]),
+            instructions: [0, 3]
+                .into_iter()
+                .map(|rows_to_skip| ChunkInstructions {
+                    chunk_idx: 0,
+                    preamble: PreambleAction::Absent,
+                    rows_to_skip,
+                    rows_to_take: 1,
+                    take_trailer: false,
+                })
+                .collect(),
+            offset_in_current_chunk: 0,
+            num_rows: 2,
+            num_buffers: 1,
+            dictionary: has_dictionary.then(|| {
+                Arc::new(DataBlock::AllNull(crate::data::AllNullDataBlock {
+                    num_values: 1,
+                }))
+            }),
+            dictionary_max_value_size: Default::default(),
+            has_large_chunk: false,
+        };
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0, Some(0)).unwrap(),
+            Default::default()
+        );
+        for rows in [1, 2, 1] {
+            let result = decoder.decoded_repeated_bytes(rows, Some(0));
+            if has_dictionary || is_nullable {
+                let error = result.unwrap_err();
+                assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+                assert!(error.to_string().contains("requires ordinary list values"));
+            } else {
+                let estimate = result.unwrap();
+                assert_eq!(estimate.bytes, rows * stored_bytes);
+                assert_eq!(estimate.max_items, rows * 4);
+            }
+        }
+        assert!(matches!(
+            decoder.decoded_repeated_bytes(1, Some(32)),
+            Err(lance_core::Error::NotSupported { .. })
+        ));
+        assert_eq!(decoder.offset_in_current_chunk, 0);
+        assert_eq!(decoder.instructions.len(), 2);
+        assert_eq!(decoder.loaded_chunks.len(), 1);
+    }
 
     #[rstest]
     #[case::fixed(Some(32), false)]
