@@ -141,13 +141,16 @@ async fn initial_mount_inspection_error_worker() {
     };
     let winner = Dataset::open(&uri).await.unwrap();
     let mut manifest = winner.manifest.as_ref().clone();
+    // This fixture isolates the native publisher's mount inspection. Its
+    // staged metadata lookup must fit in the same one-descriptor budget.
+    let (store, base) = ObjectStore::from_uri(&uri).await.unwrap();
     let mut publication = InitialManifestPublication::Unverified;
     let error = ConditionalPutCommitHandler
         .commit_new_history(
             &mut manifest,
             None,
-            &winner.table_state.base,
-            &winner.table_state.object_store,
+            &base,
+            &store,
             |store, manifest, indices, path, transaction| {
                 Box::pin(async move {
                     let result =
@@ -173,7 +176,7 @@ async fn initial_mount_inspection_error_worker() {
                             }
                         }
                     }
-                    // The staged file can open. Opening mountinfo after it cannot.
+                    // The staged file can open, but mount inspection needs another descriptor.
                     drop(fds.pop().unwrap());
                     Ok(result)
                 })

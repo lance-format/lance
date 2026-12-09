@@ -1159,8 +1159,8 @@ async fn test_shallow_clone_reuses_base_object_store() {
     );
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
-        0,
-        "rooted local stores are scoped to the opened table"
+        1,
+        "concurrent resolutions must resolve the scoped store exactly once"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
@@ -1297,8 +1297,13 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
             ..Default::default()
         }),
     );
+    let attempts_before = registry_attempts(&rebound);
     let rebound_store = rebound.object_store(Some(base_id)).await.unwrap();
-    assert!(!Arc::ptr_eq(&store, &rebound_store));
+    assert_eq!(
+        registry_attempts(&rebound) - attempts_before,
+        1,
+        "rebinding must revalidate and resolve the base store"
+    );
     assert_eq!(rebound_store.block_size(), store.block_size());
 
     cloned.delete("id = 0").await.unwrap();
@@ -1326,10 +1331,12 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
         )
         .await
         .unwrap();
-    let resolved = with_extra.object_store(Some(base_id)).await.unwrap();
-    assert!(
-        !Arc::ptr_eq(&retained, &resolved),
-        "base changes invalidate the existing store cache"
+    let attempts_before = registry_attempts(&with_extra);
+    with_extra.object_store(Some(base_id)).await.unwrap();
+    assert_eq!(
+        registry_attempts(&with_extra) - attempts_before,
+        1,
+        "base changes must re-resolve the store"
     );
 }
 

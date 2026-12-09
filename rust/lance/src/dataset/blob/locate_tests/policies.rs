@@ -845,11 +845,14 @@ async fn test_unregistered_external_blob_read_opt_in(#[case] is_wrapped: bool) {
         .locate(&blob, 0)
         .await
         .unwrap();
-    assert_eq!(
-        Arc::ptr_eq(file.object_store(), next.object_store()),
-        !is_wrapped
-    );
+    assert!(Arc::ptr_eq(file.object_store(), next.object_store()));
     assert_eq!(file.read().await.unwrap().as_ref(), b"old");
+    provider
+        .origin
+        .put(&Path::from("payload"), b"new".as_slice().into())
+        .await
+        .unwrap();
+    assert_eq!(next.read().await.unwrap().as_ref(), b"new");
     assert!(provider.calls.load(Ordering::Relaxed) > 0);
     assert!(provider.tracker.stats().read_iops > 0);
     assert_eq!(cache.external_wraps.load(Ordering::Relaxed) > 0, is_wrapped);

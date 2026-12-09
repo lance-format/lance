@@ -520,14 +520,18 @@ impl TableBuilder {
     pub async fn load_with_session(self, session: Arc<TableSession>) -> Result<Table> {
         let uri = self.table_uri.clone();
         let target_ref = self.version.clone();
-        match self.load_impl(session).boxed().await {
+        let result = self.load_impl(session).boxed().await;
+        Self::log_load_result(&uri, target_ref.as_ref(), &result);
+        result
+    }
+
+    pub(crate) fn log_load_result(uri: &str, target_ref: Option<&Ref>, result: &Result<Table>) {
+        match result {
             Ok(table) => {
                 info!(target: TRACE_DATASET_EVENTS, event=DATASET_LOADING_EVENT, uri=uri, target_ref = ?target_ref, version=table.manifest.version, status="success");
-                Ok(table)
             }
-            Err(e) => {
+            Err(_) => {
                 info!(target: TRACE_DATASET_EVENTS, event=DATASET_LOADING_EVENT, uri=uri, target_ref = ?target_ref, status="error");
-                Err(e)
             }
         }
     }

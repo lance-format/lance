@@ -6491,7 +6491,7 @@ mod tests {
                 ..Default::default()
             };
             let registry = dataset.session.store_registry();
-            let owner_uri = "az://container@account-a/orders";
+            let owner_uri = "az://container@account-a.dfs.core.windows.net/orders";
             let (owner, owner_base) = ObjectStore::from_uri_and_params_for_table(
                 registry,
                 owner_uri,
@@ -6511,7 +6511,7 @@ mod tests {
                     branch: None,
                 },
             );
-            let base_uri = format!("az://container@{base_account}/orders");
+            let base_uri = format!("az://container@{base_account}.dfs.core.windows.net/orders");
             dataset.table_state.base_store_params = Some(Arc::new(HashMap::from([(
                 base_uri.clone(),
                 params.scoped_to_base(Some(7)).into_owned(),

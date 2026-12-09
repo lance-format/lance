@@ -23,7 +23,7 @@ use tracing::info;
 use url::Url;
 
 use crate::branch_location::BranchLocation;
-use crate::refs::Refs;
+use crate::refs::{Ref, Refs};
 use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
 use super::conflict_resolver::AppendIdempotencyKey;
@@ -820,7 +820,7 @@ impl<'a> CommitBuilder<'a> {
                 // the transaction cache recognizes the committed manifest.
                 let version = is_detached_version(transaction.read_version)
                     .then_some(transaction.read_version);
-                match TableBuilder::load_by_uri_with_read_options(
+                let probe = TableBuilder::load_by_uri_with_read_options(
                     session.clone(),
                     None,
                     None,
@@ -833,8 +833,9 @@ impl<'a> CommitBuilder<'a> {
                     (!new_bindings.is_empty()).then(|| Arc::new(new_bindings.clone())),
                     false,
                 )
-                .await
-                {
+                .await;
+                TableBuilder::log_load_result(uri, version.map(Ref::from).as_ref(), &probe);
+                match probe {
                     Ok(dataset) => CommitDestination::Table(Arc::new(dataset)),
                     Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
                         CommitDestination::Uri(uri)

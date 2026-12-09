@@ -405,8 +405,11 @@ impl ObjectStoreRegistry {
         scheduler_error_mode: SchedulerErrorMode,
         root: Option<&Path>,
     ) -> Result<Arc<ObjectStore>> {
+        // Native local scoping replaces the backend reads. Apply it before
+        // wrapping the backend so the wrappers still observe those reads.
+        let is_local = super::is_local_storage_scheme(base_path.scheme());
         let mut store = provider.new_store(base_path, params).await?;
-        if let Some(root) = root {
+        if let Some(root) = root.filter(|_| is_local) {
             store.apply_table_scope(root, None)?;
         }
         let mutation_backend = store.selected_mutation_backend();
@@ -455,7 +458,11 @@ impl ObjectStoreRegistry {
             store.mutation_backend = Some((kind, Arc::downgrade(&store.inner)));
         }
 
-        Ok(Arc::new(store))
+        let store = Arc::new(store);
+        match root.filter(|_| !is_local) {
+            Some(root) => store.scoped_to(root),
+            None => Ok(store),
+        }
     }
 
     /// Build a fresh object store without consulting or populating the cache.
@@ -640,8 +647,16 @@ impl ObjectStoreRegistry {
 
         self.misses.fetch_add(1, Ordering::Relaxed);
 
-        let store = self
-            .build_store(
+        let store = if let Some(root) = root
+            && !super::is_local_storage_scheme(scheme)
+        {
+            // Cache the scoped binding by table root while sharing the physical
+            // provider and its connection pool with other roots on that store.
+            Box::pin(self.get_store_with_scope(base_path, params, None))
+                .await?
+                .scoped_to(root)?
+        } else {
+            self.build_store(
                 provider,
                 base_path,
                 params,
@@ -649,7 +664,8 @@ impl ObjectStoreRegistry {
                 scheduler_error_mode,
                 root,
             )
-            .await?;
+            .await?
+        };
 
         {
             // Insert the store into the cache

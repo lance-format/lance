@@ -1372,29 +1372,11 @@ impl ObjectStore {
             .ok_or_else(|| registry.scheme_not_found_error(url.scheme()))?;
         let path = provider.extract_path(&url)?;
 
-        // The native local guard replaces OS reads in the physical store so
-        // user-configured wrappers still observe operations through `inner`.
-        if confine_to_table && is_local_storage_scheme(url.scheme()) {
-            let store = if use_registry_cache {
-                registry
-                    .get_store_with_scope(url, params, Some(&path))
-                    .await?
-            } else {
-                registry
-                    .new_store_with_scope(url, params, Some(&path))
-                    .await?
-            };
-            return Ok((store, path));
-        }
+        let root = confine_to_table.then_some(&path);
         let store = if use_registry_cache {
-            registry.get_store(url, params).await?
+            registry.get_store_with_scope(url, params, root).await?
         } else {
-            registry.new_store(url, params).await?
-        };
-        let store = if confine_to_table {
-            store.scoped_to(&path)?
-        } else {
-            store
+            registry.new_store_with_scope(url, params, root).await?
         };
         Ok((store, path))
     }
@@ -5430,19 +5412,38 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_store_rejects_keys_outside_its_root() {
-        let store = Arc::new(ObjectStore::memory());
-        let root = Path::from("table");
-        let own = root.clone().join("object");
-        let sibling = Path::from("table-other/object");
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let params = ObjectStoreParams::default();
+        let (scoped, root) =
+            ObjectStore::from_uri_and_params_for_table(registry.clone(), "memory://table", &params)
+                .await
+                .unwrap();
+        let (other, other_root) = ObjectStore::from_uri_and_params_for_table(
+            registry.clone(),
+            "memory://table-other",
+            &params,
+        )
+        .await
+        .unwrap();
+        let (reopened, _) =
+            ObjectStore::from_uri_and_params_for_table(registry.clone(), "memory://table", &params)
+                .await
+                .unwrap();
+        assert!(Arc::ptr_eq(&scoped, &reopened));
+        let (store, _) = ObjectStore::from_uri_and_params(registry, "memory://", &params)
+            .await
+            .unwrap();
+        let own = root.join("object");
+        let sibling = other_root.join("object");
         store.put(&own, b"table").await.unwrap();
         store.put(&sibling, b"other").await.unwrap();
-        let scoped = store.clone().scoped_to(&root).unwrap();
+        assert_eq!(other.stat(&sibling).await.unwrap().size, 5);
         assert_eq!(
-            scoped.inner.get(&own).await.unwrap().bytes().await.unwrap(),
-            b"table".as_slice()
+            reopened.read_range(&own, 0..5).await.unwrap().as_ref(),
+            b"table"
         );
         let before = store.io_stats_snapshot().read_iops;
-        let error = scoped.inner.head(&sibling).await.unwrap_err();
+        let error = reopened.inner.head(&sibling).await.unwrap_err();
         assert!(
             matches!(error, object_store::Error::PermissionDenied { .. }),
             "{error}"
