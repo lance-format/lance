@@ -58,7 +58,6 @@ struct RemovalSummary {
     count: u64,
     bytes: u128,
     first: Option<(InternalCacheKey, u64, u64)>,
-    oversized_submission: Option<u64>,
     retained: Vec<QuickEntry>,
 }
 
@@ -91,19 +90,6 @@ impl quick_cache::Lifecycle<InternalCacheKey, QuickEntry> for EntryLifecycle {
 
     fn begin_request(&self) -> RemovalSummary {
         RemovalSummary::default()
-    }
-
-    fn before_evict(
-        &self,
-        state: &mut RemovalSummary,
-        _key: &InternalCacheKey,
-        item: &mut QuickEntry,
-    ) {
-        // Quick calls this for an overweight insertion before it checks the
-        // weight again. We leave the weight intact. Match the submission ID
-        // before reporting a rejection, since resident evictions can also
-        // invoke lifecycle hooks.
-        state.oversized_submission = Some(item.submission_id);
     }
 
     fn on_evict(&self, state: &mut RemovalSummary, key: InternalCacheKey, value: QuickEntry) {
@@ -541,10 +527,21 @@ impl QuickCacheBackend {
                 Err(_) => self.metrics.lost_placeholder(),
             }
         }
-        if charge_removals && self.capacity.load(Ordering::Acquire) > 0 {
-            rejected_as_oversized = removals
-                .as_ref()
-                .is_some_and(|summary| summary.oversized_submission == Some(submission_id));
+        if charge_removals
+            && let Some(summary) = &removals
+            && !summary.retained.is_empty()
+        {
+            let capacity = self.capacity.load(Ordering::Acquire);
+            let weight = quick_cache::Weighter::weight(&EntryWeighter, key, &item);
+            // Quick uses the same callback for admission rejection and
+            // immediate eviction. A removed submission whose weight exceeds
+            // the hard capacity could never have fit in the cache.
+            rejected_as_oversized = capacity > 0
+                && weight > self.cache.hard_entry_weight_limit(capacity)
+                && summary
+                    .retained
+                    .iter()
+                    .any(|removed| removed.submission_id == submission_id);
         }
         drop(lock);
         drop(admission);
@@ -969,9 +966,6 @@ impl CacheBackend for QuickCacheBackend {
         drop(admission);
         drop(wakes);
         if let Some(Ok(removals)) = removals {
-            if removals.oversized_submission == Some(submission_id) {
-                self.metrics.oversized_rejection();
-            }
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
         drop((dropped, displaced));
@@ -1967,19 +1961,71 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn immediately_evicted_load_is_not_reported_as_oversized() {
+        let cache = QuickCacheBackend::with_shard_policy(1_000, QuickCacheShardPolicy::Single);
+        let resident = InternalCacheKey::from_bytes([0; 16]);
+        let incoming = InternalCacheKey::from_bytes([1; 16]);
+        cache.insert(&resident, Arc::new(1u64), 900, None).await;
+        assert!(cache.peek_resident(&resident).await);
+
+        // The 116-byte entry fits the 970-byte hot target, but it enters the
+        // cold ring and is immediately evicted because total weight exceeds 1000.
+        let (value, skipped_loader) = cache
+            .get_or_insert(
+                &incoming,
+                Box::pin(async { Ok((Arc::new(2u64) as CacheEntry, 100)) }),
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!skipped_loader);
+        assert_eq!(value.downcast_ref::<u64>(), Some(&2));
+        assert!(cache.peek_resident(&resident).await);
+        assert!(!cache.peek_resident(&incoming).await);
+        let diagnostics = cache.diagnostics();
+        assert_eq!(diagnostics.size_removals, Some(1));
+        assert_eq!(diagnostics.oversized_write_rejections, Some(0));
+    }
+
     #[rstest::rstest]
-    #[case::fixed_shard(false, false, 500, true)]
-    #[case::fixed_shard_hot_limit(false, false, 484, true)]
-    #[case::shared_borrow(true, false, 500, false)]
-    #[case::shared_total_limit(true, false, 1_000, true)]
-    #[case::priority_handoff(false, true, 500, false)]
-    #[case::priority_total_limit(false, true, 1_000, true)]
+    #[case::fits_rounded_shard_capacity(485, false)]
+    #[case::exceeds_rounded_shard_capacity(486, true)]
+    #[tokio::test]
+    async fn oversized_diagnostics_use_the_resized_shard_capacity(
+        #[case] size_bytes: usize,
+        #[case] oversized: bool,
+    ) {
+        let cache = QuickCacheBackend::with_shards(2_000, 2);
+        assert_eq!(cache.num_shards(), 2);
+        cache.set_capacity(1_001);
+        let key = InternalCacheKey::from_bytes([1; 16]);
+        // Quick rounds each shard to 501 bytes. Both weights are rejected by
+        // its hot target, but only the 502-byte entry exceeds shard capacity.
+        cache.insert(&key, Arc::new(()), size_bytes, None).await;
+        assert!(!cache.peek_resident(&key).await);
+        let diagnostics = cache.diagnostics();
+        assert_eq!(diagnostics.size_removals, Some(1));
+        assert_eq!(
+            diagnostics.oversized_write_rejections,
+            Some(u64::from(oversized))
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::fixed_shard(false, false, 500, false, true)]
+    #[case::fixed_shard_hot_limit(false, false, 484, false, false)]
+    #[case::shared_borrow(true, false, 500, true, false)]
+    #[case::shared_total_limit(true, false, 1_000, false, true)]
+    #[case::priority_handoff(false, true, 500, true, false)]
+    #[case::priority_total_limit(false, true, 1_000, false, true)]
     #[tokio::test]
     async fn oversized_submissions_report_admission_rejection(
         #[case] shared: bool,
         #[case] priority: bool,
         #[case] size_bytes: usize,
-        #[case] rejected: bool,
+        #[case] resident: bool,
+        #[case] oversized: bool,
     ) {
         let cache = QuickCacheBackend::build(1_000, 2, shared);
         let key = InternalCacheKey::from_bytes([1; 16]);
@@ -2010,16 +2056,17 @@ mod tests {
         assert!(waiter_skipped_loader);
         assert!(Arc::ptr_eq(&value, &shared_value));
         assert_eq!(value.downcast_ref::<u64>(), Some(&42));
-        assert_eq!(cache.peek_resident(&key).await, !rejected);
+        assert_eq!(cache.peek_resident(&key).await, resident);
         assert_eq!(
             cache.diagnostics().oversized_write_rejections,
-            Some(u64::from(rejected))
+            Some(u64::from(oversized))
         );
 
         cache.insert(&key, value, size_bytes, codec).await;
+        assert_eq!(cache.peek_resident(&key).await, resident);
         assert_eq!(
             cache.diagnostics().oversized_write_rejections,
-            Some(2 * u64::from(rejected))
+            Some(2 * u64::from(oversized))
         );
     }
 

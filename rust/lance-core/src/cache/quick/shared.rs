@@ -285,6 +285,12 @@ impl Stores {
         self.index(key) * self.stores[0].num_shards() + self.store(key).shard_index(key)
     }
 
+    /// Upper bound on the weight that can fit. Quick rounds each fixed
+    /// shard's share up, and a shared store can borrow the whole capacity.
+    pub(super) fn hard_entry_weight_limit(&self, capacity: usize) -> u64 {
+        capacity.div_ceil(self.stores[0].num_shards()) as u64
+    }
+
     /// For explicit static sharding, each internal shard is a hard bound.
     /// The stores using shared admission each have one internal shard.
     pub(super) fn max_entry_bytes(&self, capacity: usize) -> u64 {
