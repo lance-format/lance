@@ -12678,7 +12678,7 @@ def test_get_transactions_on_branch(tmp_path):
     dataset = lance.write_dataset(table, tmp_path)
     branch = dataset.create_branch("dev")
 
-    branch = lance.write_dataset(table, branch.uri, mode="append")
+    branch = lance.write_dataset(table, branch, mode="append")
     transactions = branch.get_transactions(2)
 
     assert len(transactions) == 2
@@ -13203,21 +13203,42 @@ def test_shallow_clone(tmp_path: Path):
     clone_v2_dir = tmp_path / "clone_v2"
     ds_clone_v2 = ds.shallow_clone(clone_v2_dir, 2)
     assert ds_clone_v2.to_table() == table_v2
-    assert lance.dataset(clone_v2_dir).to_table() == table_v2
+    with pytest.raises(ValueError, match="base_store_params"):
+        lance.dataset(clone_v2_dir)
+    assert (
+        lance.dataset(clone_v2_dir, base_store_params={str(src_dir): {}}).to_table()
+        == table_v2
+    )
+    assert (
+        lance.dataset(
+            clone_v2_dir, read_params={"allow_external_blob_outside_bases": True}
+        ).to_table()
+        == table_v2
+    )
 
     # Clone by tag (v1) and assert equality
     clone_v1_tag_dir = tmp_path / "clone_v1_tag"
     ds_clone_v1_tag = ds.shallow_clone(clone_v1_tag_dir, "v1")
     assert ds_clone_v1_tag.to_table() == table_v1
-    assert lance.dataset(clone_v1_tag_dir).to_table() == table_v1
+    assert (
+        lance.dataset(
+            clone_v1_tag_dir, base_store_params={src_dir.as_uri(): {}}
+        ).to_table()
+        == table_v1
+    )
 
     table_v3 = pa.table({"a": [7, 8, 9], "b": [40, 50, 60]})
     branch = ds.create_branch("branch", 2)
-    lance.write_dataset(table_v3, branch.uri, mode="overwrite")
+    branch = lance.write_dataset(table_v3, branch, mode="overwrite")
     clone_branch_v3 = tmp_path / "clone_branch_v3"
     cloned_by_branch = branch.shallow_clone(clone_branch_v3, 3)
     assert cloned_by_branch.to_table() == table_v3
-    assert lance.dataset(clone_branch_v3).to_table() == table_v3
+    assert (
+        lance.dataset(
+            clone_branch_v3, base_store_params={src_dir.as_uri(): {}}
+        ).to_table()
+        == table_v3
+    )
 
 
 def test_shallow_clone_cross_store_returns_readable_dataset():
@@ -13631,14 +13652,18 @@ def test_branch_snapshot_uri(tmp_path: Path, source_branch, target_branch, selec
         if selection == "tag":
             snapshot = source.checkout_version("snapshot")
         else:
-            snapshot = lance.dataset(source.uri, version="snapshot")
+            snapshot = lance.dataset(main.uri, version="snapshot")
 
     expected = target.to_table()
     assert snapshot.to_table() == expected
     assert snapshot.version == target.version
     assert snapshot._ds.uri == target.uri
     assert snapshot.uri == target.uri
-    assert lance.dataset(snapshot.uri, version=snapshot.version).to_table() == expected
+    if target_branch == "main":
+        assert lance.dataset(main.uri, version=snapshot.version).to_table() == expected
+    else:
+        with pytest.raises(ValueError, match="main table URI"):
+            lance.dataset(snapshot.uri, version=snapshot.version)
     restored = pickle.loads(pickle.dumps(snapshot))
     assert restored.uri == target.uri
     assert restored.to_table() == expected

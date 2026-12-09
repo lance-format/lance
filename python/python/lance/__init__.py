@@ -257,6 +257,10 @@ def dataset(
           large string/binary columns. This is enabled by default. You can disable
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
+        - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
+          to read unregistered External blobs and follow bases outside the table
+          root. Defaults to False. Prefer ``base_store_params`` to grant specific
+          registered bases.
     session : optional, lance.Session
         A session to use for this dataset. This contains the caches used by the
         across multiple datasets.
@@ -270,12 +274,11 @@ def dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base.  These
-        take precedence over ``base_<id>.<key>`` entries in ``storage_options``.
-        When a base has no explicit entry here, the top-level
-        ``storage_options`` is used as a fallback.
+        Authorize registered bases below URI prefixes such as "s3://bucket/path".
+        The most specific matching prefix supplies the base's storage options.
+        Matching uses whole path components and the storage authority, including
+        the revision for ``hf://`` locations. The top-level ``storage_options``
+        apply only within the table's own storage root.
 
     Notes
     -----
