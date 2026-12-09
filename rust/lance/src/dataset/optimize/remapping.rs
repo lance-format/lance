@@ -3573,9 +3573,8 @@ mod tests {
             let destination = v0_destination(&legacy[0]);
             let stamp = legacy[0].dataset_version;
             let segment = stored_index(&dataset, "i_idx").await;
-            // v0 swaps the segment's bitmap to the destination as it loads
-            // the indices (the manifest still says the sources until the
-            // next commit persists the swap) ...
+            // The v0 listing projects fragments through FRI. The manifest
+            // and physical index keep the source fragments.
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
                 RoaringBitmap::from_iter([0, 1, 2, 3])
@@ -3584,8 +3583,7 @@ mod tests {
                 loaded_bitmap(&dataset, "i_idx").await,
                 RoaringBitmap::from_iter([0, 1, destination])
             );
-            // ... while the file still addresses the sources, and the
-            // segment predates the compaction's stamp.
+            // The segment predates the compaction's stamp.
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
                 vec![2]
@@ -3596,12 +3594,12 @@ mod tests {
             );
             assert!(segment.dataset_version < stamp);
 
-            // The upgrade's commits persist the swap; the file is unchanged.
+            // The upgrade preserves the sources alongside the legacy mapping.
             let (dataset, _) = Box::pin(upgrade_via_unindexed_partition(dataset)).await;
             let segment = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 segment.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                RoaringBitmap::from_iter([0, 1, 2, 3])
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &segment, 100).await,
@@ -3624,7 +3622,6 @@ mod tests {
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
         async fn legacy_watermark_equality_preserves_indexed_rows() {
-            use crate::dataset::transaction::{Operation, Transaction};
             let dir = tempfile::tempdir().unwrap();
             let uri = dir.path().to_str().unwrap();
             let (mut dataset, destination, stamp, before) =
@@ -3633,23 +3630,23 @@ mod tests {
             // Model the watermark boundary: the old file still holds source
             // addresses and its build version equals the rewrite's preceding
             // version. Metadata only; the file is untouched.
-            let mut boundary = before.clone();
-            boundary.dataset_version = stamp;
-            dataset
-                .apply_commit(
-                    Transaction::new(
-                        dataset.manifest.version,
-                        Operation::CreateIndex {
-                            new_indices: vec![boundary],
-                            removed_indices: vec![before],
-                        },
-                        None,
-                    ),
-                    &Default::default(),
-                    &Default::default(),
-                )
+            // Older writers persisted the projection. Install that legacy
+            // form directly so the fixture does not depend on republishing it.
+            let mut indices = dataset
+                .table_view()
+                .to_table()
+                .load_index_metadata()
                 .await
+                .unwrap()
+                .as_ref()
+                .clone();
+            let boundary = indices
+                .iter_mut()
+                .find(|entry| entry.uuid == before.uuid)
                 .unwrap();
+            boundary.dataset_version = stamp;
+            boundary.fragment_bitmap = Some(RoaringBitmap::from_iter([0, 1, destination]));
+            crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
             assert_eq!(stored_index(&dataset, "i_idx").await.dataset_version, stamp);
             assert_eq!(
                 raw_file_fragments_for(&dataset, &stored_index(&dataset, "i_idx").await, 100).await,
@@ -3684,7 +3681,10 @@ mod tests {
             assert_ne!(after.uuid, before.uuid);
             assert!(after.dataset_version > before.dataset_version);
             assert!(after.dataset_version >= stamp);
-            assert_eq!(after.fragment_bitmap, before.fragment_bitmap);
+            assert_eq!(
+                after.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1, destination]))
+            );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &after, 100).await,
                 vec![destination]
@@ -3791,8 +3791,8 @@ mod tests {
 
         /// T5: two deferred v0 rounds before the upgrade (the second bins
         /// the first destination with the other indexed fragments), then a
-        /// partition of the final destination. Both swaps are unwound,
-        /// newest first, before planning, and both legacy versions retire.
+        /// partition of the final destination. The remap follows both legacy
+        /// mappings and both versions retire.
         #[tokio::test]
         #[serial_test::serial(frag_reuse_maintenance)]
         async fn two_v0_deferred_rounds_are_unwound_before_a_later_partition() {
@@ -3828,7 +3828,7 @@ mod tests {
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
                 before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([second])
+                RoaringBitmap::from_iter([0, 1, 2, 3])
             );
             assert!(before.dataset_version < legacy[0].dataset_version);
             // The file still holds the original addresses of both rounds.
@@ -3899,8 +3899,8 @@ mod tests {
             let destination = dataset.fragments().last().unwrap().id as u32;
             let before = stored_index(&dataset, "i_idx").await;
             assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
+                before.fragment_bitmap,
+                Some(RoaringBitmap::from_iter([0, 1, destination]))
             );
             assert_eq!(
                 raw_file_fragments_for(&dataset, &before, 100).await,
@@ -4089,10 +4089,7 @@ mod tests {
             let dataset = commit_stable_partition(dataset, &pair, 10).await;
             let before = stored_index(&dataset, "vec_idx").await;
             assert_eq!(before.uuid, original.uuid);
-            assert_eq!(
-                before.fragment_bitmap.clone().unwrap(),
-                RoaringBitmap::from_iter([0, 1, destination])
-            );
+            assert_eq!(before.fragment_bitmap, original.fragment_bitmap);
             let mut dataset = commit_stable_partition(dataset, &[destination as u64], 20).await;
 
             remap_column_index(&mut dataset, &["vec"], Some("vec_idx".into()))

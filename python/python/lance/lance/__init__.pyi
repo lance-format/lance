@@ -597,7 +597,7 @@ class _Dataset:
     ) -> pa.RecordBatch: ...
     def take_rows(
         self,
-        row_indices: List[int],
+        row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
     ) -> pa.RecordBatch: ...
@@ -1284,9 +1284,15 @@ class ScanStatistics:
     not resident and had to be materialised, typically from storage). See
     the sibling ``index_cache_hits`` for the paired counter and the list of
     instrumented boundaries."""
-    all_counts: Dict[
-        str, int
-    ]  # Additional metrics for debugging purposes. Subject to change.
+    all_counts: Dict[str, int]
+    """Additional counters for debugging. Keys are subject to change.
+
+    ``scalar_index_evaluations`` counts the scalar index searches the scan
+    started, including those served from the index cache, which
+    ``indices_loaded`` does not count. It counts searches, not indices or
+    predicates: ``a = 1 OR a = 2`` searches one index twice, and a predicate
+    that an ``AND`` short-circuit skips counts nothing. A scan that searched
+    no scalar index omits the key."""
     all_times: Dict[str, int]
     """Additional debugging timings in nanoseconds. Keys are subject to change.
 

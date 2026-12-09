@@ -13,8 +13,9 @@ use arrow::ffi::FFI_ArrowSchema;
 use arrow::ipc::writer::StreamWriter;
 use jni::JNIEnv;
 use jni::objects::{JLongArray, JObject, JString, JValue};
-use jni::sys::{jboolean, jbyteArray, jint, jlong};
+use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong};
 use lance::dataset::rowids::row_ids_to_row_addrs;
+use lance::dataset::scanner::ExprFilter;
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{ProjectionRequest, Version};
 use lance::table::format::Fragment;
@@ -548,6 +549,31 @@ fn inner_count_rows(
     let filter = env.get_string_opt(&filter_jobj)?;
     let dataset = clone_dataset(env, &java_dataset)?;
     dataset.count_rows(filter)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeCandidateFragmentIds(
+    mut env: JNIEnv,
+    java_dataset: JObject,
+    filter: JString,
+) -> jintArray {
+    let result: Result<jintArray> = (|| {
+        let filter = ExprFilter::Sql(env.get_string(&filter)?.into());
+        let dataset = clone_dataset(&mut env, &java_dataset)?;
+        let candidates = block_on(dataset.inner.candidate_fragment_ids(filter))?;
+        let len = i32::try_from(candidates.len()).map_err(|_| {
+            Error::runtime_error(format!(
+                "Candidate fragment count {} exceeds Java's array limit {}",
+                candidates.len(),
+                i32::MAX
+            ))
+        })?;
+        let ids = env.new_int_array(len)?;
+        let values: Vec<jint> = candidates.iter().map(|id| id as jint).collect();
+        env.set_int_array_region(&ids, 0, &values)?;
+        Ok(ids.into_raw())
+    })();
+    ok_or_throw_with_return!(env, result, std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]

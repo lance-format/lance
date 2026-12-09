@@ -148,12 +148,33 @@ def _resolve_blob_selection(
         raise ValueError("Exactly one of ids, indices, or addresses must be specified")
 
     if ids is not None:
+        _check_take_indices(ids, "ids")
         return "ids", ids
     if addresses is not None:
+        _check_take_indices(addresses, "addresses")
         return "addresses", addresses
     if indices is not None:
+        _check_take_indices(indices)
         return "indices", indices
     raise ValueError("Either ids, addresses, or indices must be specified")
+
+
+def _check_cleanup_args(
+    retain_versions: Optional[int] = None,
+    delete_rate_limit: Optional[int] = None,
+    delete_concurrency: Optional[int] = None,
+    versions: Optional[List[int]] = None,
+    before_version: Optional[int] = None,
+) -> None:
+    """Reject negative counts and versions before they reach unsigned bindings."""
+    _check_non_negative("retain_versions", retain_versions)
+    _check_non_negative("delete_rate_limit", delete_rate_limit)
+    _check_non_negative("delete_concurrency", delete_concurrency)
+    _check_non_negative("before_version", before_version)
+    # versions can be a NumPy array, whose truth value is ambiguous.
+    if versions is not None:
+        for version in versions:
+            _check_non_negative("versions", version)
 
 
 def _snapshot_scan_scope_defaults(
@@ -1264,7 +1285,11 @@ class LanceDataset(pa.dataset.Dataset):
             row_ids = row_ids.cast(pa.uint64())
         else:
             row_ids = pa.array(row_ids, type=pa.uint64())
-        return pa.array(self._ds.row_ids_to_row_addrs(row_ids))
+        dataset = self._ds
+        if dataset.has_stable_row_ids:
+            return pa.array(dataset.row_ids_to_row_addrs(row_ids))
+        # Physical IDs are addresses. Keep the result independent of the input.
+        return pa.concat_arrays([row_ids])
 
     @property
     def max_field_id(self) -> int:
@@ -1868,6 +1893,8 @@ class LanceDataset(pa.dataset.Dataset):
 
     def get_fragment(self, fragment_id: int) -> Optional[LanceFragment]:
         """Get the fragment with fragment id."""
+        if fragment_id < 0:
+            raise ValueError(f"fragment_id must be non-negative, got {fragment_id}")
         snapshot = copy.copy(self)
         raw_fragment = snapshot._ds.get_fragment(fragment_id)
         if raw_fragment is None:
@@ -1985,6 +2012,13 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        fragments: Optional[Iterable[LanceFragment]] = None,
+        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        fast_search: Optional[bool] = None,
+        include_deleted_rows: Optional[bool] = None,
+        scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -2024,6 +2058,13 @@ class LanceDataset(pa.dataset.Dataset):
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
+            fragments=fragments,
+            index_segments=index_segments,
+            fast_search=fast_search,
+            include_deleted_rows=include_deleted_rows,
+            scan_stats_callback=scan_stats_callback,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
         ).to_batches()
 
     def sample(
@@ -2116,7 +2157,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def take_row_ids(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
@@ -2134,8 +2175,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        row_ids : list of int or pyarrow.Array
-            Row IDs to select. Duplicate IDs produce duplicate rows.
+        row_ids : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Row IDs to select. Duplicate IDs produce duplicate rows. Arrow
+            integers, such as a ``_rowid`` column, are read without converting
+            each value to Python.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
@@ -2165,7 +2208,7 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> row_ids = ds.to_table(
         ...     columns=[], filter="a > 1", with_row_id=True
-        ... )["_rowid"].to_pylist()
+        ... )["_rowid"]
         >>> ds.take_row_ids(row_ids, columns=["b"]).to_pydict()
         {'b': ['y', 'z']}
         """
@@ -2186,7 +2229,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def _take_rows(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
@@ -2502,7 +2545,7 @@ class LanceDataset(pa.dataset.Dataset):
         """
         raise NotImplementedError("Versioning not yet supported in Rust")
 
-    def alter_columns(self, *alterations: Iterable[AlterColumn]):
+    def alter_columns(self, *alterations: AlterColumn):
         """Alter column name, data type, and nullability.
 
         Columns that are renamed can keep any indices that are on them. If a
@@ -2532,8 +2575,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        alterations : Iterable[Dict[str, Any]]
-            A sequence of dictionaries, each with the following keys:
+        *alterations : AlterColumn
+            One or more dictionaries, each passed as its own argument and each
+            with the following keys:
 
             - "path": str
                 The column path to alter. For a top-level column, this is the name.
@@ -3441,6 +3485,12 @@ class LanceDataset(pa.dataset.Dataset):
         ):
             policy = CleanupPolicy()
 
+        _check_cleanup_args(
+            retain_versions=retain_versions,
+            delete_rate_limit=delete_rate_limit,
+            delete_concurrency=delete_concurrency,
+            versions=versions,
+        )
         return self._ds.cleanup_old_versions(
             td_to_micros(older_than) if older_than is not None else None,
             retain_versions,
@@ -3524,6 +3574,9 @@ class LanceDataset(pa.dataset.Dataset):
         With no ``before`` and no ``before_version`` this expires nothing, rather than
         everything.
         """
+        _check_cleanup_args(
+            delete_rate_limit=delete_rate_limit, before_version=before_version
+        )
         return self._ds.expire_versions(
             td_to_micros(before) if before is not None else None,
             before_version,
@@ -3545,6 +3598,9 @@ class LanceDataset(pa.dataset.Dataset):
 
         Takes the same arguments as :meth:`expire_versions`.
         """
+        _check_cleanup_args(
+            delete_rate_limit=delete_rate_limit, before_version=before_version
+        )
         return self._ds.explain_expire_versions(
             td_to_micros(before) if before is not None else None,
             before_version,
@@ -3623,6 +3679,11 @@ class LanceDataset(pa.dataset.Dataset):
         if max_files <= 0:
             raise ValueError("max_files must be positive")
 
+        _check_cleanup_args(
+            retain_versions=retain_versions,
+            delete_rate_limit=delete_rate_limit,
+            versions=versions,
+        )
         return self._ds.explain_cleanup_old_versions(
             td_to_micros(older_than) if older_than is not None else None,
             retain_versions,
@@ -3696,6 +3757,10 @@ class LanceDataset(pa.dataset.Dataset):
                 field_type = field_type.storage_type
 
             if index_type in ["BTREE", "BITMAP"]:
+                # Dictionary columns (e.g. pandas categoricals) are indexed by
+                # their values, so validate the value type.
+                if pa.types.is_dictionary(field_type):
+                    field_type = field_type.value_type
                 if (
                     not pa.types.is_integer(field_type)
                     and not pa.types.is_floating(field_type)
@@ -4040,8 +4105,10 @@ class LanceDataset(pa.dataset.Dataset):
             ``split_identifiers=False``, ``split_on_numerics=True``,
             ``preserve_original=True``, ``stem=False``, and
             ``remove_stop_words=False``. If unset, the profile is inferred from
-            ``base_tokenizer="code"``. Explicit arguments override the profile
-            defaults. Code analysis requires FTS format v3.
+            ``base_tokenizer="code"``. Explicit values override the profile defaults.
+            Tokenizer options set to ``None`` use these defaults, except
+            ``max_token_length=None``, which disables the length limit.
+            Code analysis requires FTS format v3.
         split_identifiers: bool, default False
             This is for the ``INVERTED`` index with the code analyzer. If True,
             identifiers such as ``getUserName`` are split into subwords

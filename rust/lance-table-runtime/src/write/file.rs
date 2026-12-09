@@ -28,7 +28,7 @@ use lance_table::{
 use object_store::ObjectStoreExt;
 use object_store::path::Path;
 
-use super::bases::blob_v2_external_base_resolver;
+use super::bases::{PRIMARY_BASE_ID, TargetBaseInfo, blob_v2_external_base_resolver};
 use super::schema::validate_decimal32_and_decimal64;
 use super::schema_adapter::SchemaAdapter;
 use super::{ExternalBlobMode, WriteParams};
@@ -465,7 +465,11 @@ where
     );
     let (writer_path, promotion_target) =
         staged_writer_path(data_dir, final_path, preassigned_data_file_name.is_some());
-    let writer = object_store.create(&writer_path).await?;
+    let writer = if promotion_target.is_none() {
+        object_store.create_new_data_file(&writer_path).await?
+    } else {
+        object_store.create(&writer_path).await?
+    };
     let promotion = promotion_target.map(|final_path| FilePromotion {
         object_store: object_store.clone(),
         staging_path: writer_path,
@@ -695,6 +699,50 @@ pub async fn open_update_writer_with_options(
     allow_external_blob_outside_bases: bool,
     file_writer_options: FileWriterOptions,
 ) -> Result<Box<dyn GenericWriter>> {
+    open_update_writer_in_base_with_options(
+        version,
+        dataset,
+        schema,
+        allow_external_blob_outside_bases,
+        file_writer_options,
+        None,
+    )
+    .await
+}
+
+/// Open a data file writer for updating or repacking columns of an existing
+/// fragment, optionally targeting a registered non-primary base.
+pub async fn open_update_writer_in_base_with_options(
+    version: ConcreteFileVersion,
+    dataset: &Table,
+    schema: &Schema,
+    allow_external_blob_outside_bases: bool,
+    file_writer_options: FileWriterOptions,
+    target_base: Option<&TargetBaseInfo>,
+) -> Result<Box<dyn GenericWriter>> {
+    if let Some(base_info) = target_base {
+        if version == ConcreteFileVersion::V1 {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing column files to registered base ID {} requires a V2 file version",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+        if schema
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_blob_v2())
+        {
+            return Err(Error::not_supported_source(
+                format!(
+                    "Writing Blob columns to registered base ID {} is unsupported",
+                    base_info.base_id
+                )
+                .into(),
+            ));
+        }
+    }
     // Blob v1 columns are stored as Blob v2 from 2.2 on, as `Dataset::write`
     // does. The promoted children take ids above the table's so the file's
     // schema reuses none of them; the commit assigns the manifest's own.
@@ -720,20 +768,33 @@ pub async fn open_update_writer_with_options(
         }
         ConcreteFileVersion::V1 | ConcreteFileVersion::V2_0 | ConcreteFileVersion::V2_1 => None,
     };
-    let options = WriterOptions::update(
+    let mut options = WriterOptions::update(
         dataset.session().store_registry(),
         external_base_resolver,
         allow_external_blob_outside_bases,
         file_writer_options,
     );
-    open_writer(
-        version,
-        &dataset.state.object_store,
-        schema,
-        &dataset.state.base,
-        options,
-    )
-    .await
+    if let Some(base_info) = target_base {
+        options.add_data_dir = base_info.is_dataset_root;
+        options.base_id = (base_info.base_id != PRIMARY_BASE_ID).then_some(base_info.base_id);
+        open_writer(
+            version,
+            &base_info.object_store,
+            schema,
+            &base_info.base_dir,
+            options,
+        )
+        .await
+    } else {
+        open_writer(
+            version,
+            &dataset.state.object_store,
+            schema,
+            &dataset.state.base,
+            options,
+        )
+        .await
+    }
 }
 
 /// Whether `version` writes blob columns in the Blob v2 layout. Earlier

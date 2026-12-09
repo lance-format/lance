@@ -48,10 +48,14 @@ pub use knn::{
 };
 pub use lance_datafusion::planner::Planner;
 pub use lance_index::scalar::expression::FilterPlan;
+pub(crate) use lance_table_runtime::read_budget;
 pub use minhash::{FlatMinHashExec, MinHashSearchExec};
 pub use optimizer::get_physical_optimizer;
 pub use prefilter_union::PrefilterUnionExec;
 pub use projection::project;
+pub(crate) use projection::{
+    arrow_descriptor_fields, export_blob_descriptors, with_field_metadata,
+};
 pub use pushdown_scan::{LancePushdownScanExec, ScanConfig};
 pub use row_addr_mask::RowAddrMaskFilterExec;
 pub use rowids::{AddRowAddrExec, AddRowOffsetExec};
@@ -59,6 +63,13 @@ pub(crate) use scan::LanceStream;
 pub use scan::{LanceScanConfig, LanceScanExec};
 pub use take::TakeExec;
 pub use utils::PreFilterSource;
+
+/// The read budget's wait time, recorded into a plan's metrics.
+pub(crate) fn budget_wait_time(
+    time: datafusion::physical_plan::metrics::Time,
+) -> read_budget::WaitTime {
+    read_budget::WaitTime::new(move |waited| time.add_duration(waited))
+}
 
 /// Source provenance survives tombstone masking without changing the user's row IDs
 /// or addresses. It is carried by the scan plan and dropped by the consumer.

@@ -3386,3 +3386,477 @@ async fn test_indexed_merge_insert_update_if_primary_key(#[case] is_nested: bool
     ds.schema().verify_primary_key().unwrap();
     assert_eq!(ds.schema().unenforced_primary_key().len(), 1);
 }
+
+#[tokio::test]
+async fn srid_v2_indexed_merge_insert_skips_unmatched_spilled_lineage() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::rowids::{
+        INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
+    };
+    use crate::dataset::{ReadParams, builder::DatasetBuilder};
+    use arrow_array::types::Int64Type;
+    use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
+    use lance_table::format::RowIdMeta;
+
+    let tmp = TempStrDir::default();
+    let path = tmp.as_str();
+    let prefix = if path.starts_with('/') { "" } else { "/" };
+    let uri = format!("file-object-store://{prefix}{path}");
+
+    let full_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+        Field::new("extra", DataType::Int64, false),
+    ]));
+    let make_full = |ids: &[i64], vals: &[i64], extras: &[i64]| {
+        RecordBatch::try_new(
+            full_schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(vals.to_vec())),
+                Arc::new(Int64Array::from(extras.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 4 initial fragments (10 rows each), compacted into 4 spilled-lineage fragments
+    // with scattered deletions + 1 unindexed trailing fragment.
+    let init_batches: Vec<_> = (0..4)
+        .map(|f| {
+            let base = f * 10;
+            let ids: Vec<i64> = (base..base + 10).collect();
+            let vals: Vec<i64> = ids.iter().map(|&id| id * 10).collect();
+            let extras: Vec<i64> = ids.iter().map(|&id| id * 100).collect();
+            Ok(make_full(&ids, &vals, &extras))
+        })
+        .collect();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(init_batches, full_schema.clone()),
+        &uri,
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.update_config([
+        (SPILL_ROW_LINEAGE_CONFIG_KEY, "true"),
+        (INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, "0"),
+    ])
+    .await
+    .unwrap();
+    ds.delete("id IN (1, 11, 21, 31)").await.unwrap();
+    compact_files(
+        &mut ds,
+        CompactionOptions {
+            target_rows_per_fragment: 9,
+            materialize_deletions_threshold: 0.0,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.fragments().len(), 4);
+    assert!(
+        ds.fragments()
+            .iter()
+            .all(|f| matches!(f.row_id_meta, Some(RowIdMeta::Column)))
+    );
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    // Delete a row inside an indexed fragment + append an unindexed fragment.
+    ds.delete("id = 2").await.unwrap();
+    let tail = make_full(&[100, 101], &[1000, 1010], &[10000, 10100]);
+    let ds = Dataset::write(
+        RecordBatchIterator::new([Ok(tail)], full_schema.clone()),
+        WriteDestination::Dataset(Arc::new(ds)),
+        Some(WriteParams {
+            mode: WriteMode::Append,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Identify the exact fragment holding `id = 0` (compaction order across
+    // parallel tasks is not guaranteed to keep fragment 0 first), plus the
+    // unindexed tail fragment; the remaining 3 indexed fragments must never be read.
+    let matched_frag_id = {
+        let mut scan = ds.scan();
+        scan.project(&["id"])
+            .unwrap()
+            .with_row_address()
+            .filter("id = 0")
+            .unwrap();
+        let b = scan.try_into_batch().await.unwrap();
+        let addr = b
+            .column_by_name(lance_core::ROW_ADDR)
+            .unwrap()
+            .as_primitive::<UInt64Type>()
+            .value(0);
+        u64::from(RowAddress::from(addr).fragment_id())
+    };
+    let tail_frag_id = ds.fragments().last().unwrap().id;
+    let untouched_data_files: std::collections::HashSet<String> = ds
+        .fragments()
+        .iter()
+        .filter(|f| f.id != matched_frag_id && f.id != tail_frag_id)
+        .flat_map(|f| f.files.iter().map(|df| df.path.clone()))
+        .collect();
+    assert_eq!(untouched_data_files.len(), 3);
+
+    // 1. Full-schema upsert (`add_row_addr` carried internally for SRID deletions).
+    // Measure I/O over `execute_uncommitted_batches` (MapIndexExec -> FilteredReadExec ->
+    // SortMergeJoin -> Merger -> write -> apply_deletions), isolating the query/execution
+    // pipeline from CommitBuilder's manifest-level spilled-lineage resolution.
+    let io = Arc::new(IOTracker::default());
+    let cold = Arc::new(
+        DatasetBuilder::from_uri(&uri)
+            .with_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    object_store_wrapper: Some(io.clone()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap(),
+    );
+    io.incremental_stats();
+    let src = make_full(&[0, 2, 100, 200], &[999, 222, 888, 777], &[9, 2, 8, 7]);
+    let uncommitted = MergeInsertBuilder::try_new(cold.clone(), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_uncommitted_batches(vec![src])
+        .await
+        .unwrap();
+    // id=0 and id=100 updated; id=2 (deleted) and id=200 inserted.
+    assert_eq!(uncommitted.stats.num_updated_rows, 2);
+    assert_eq!(uncommitted.stats.num_inserted_rows, 2);
+    let touched_untouched: Vec<_> = io
+        .incremental_stats()
+        .requests
+        .into_iter()
+        .filter(|r| {
+            untouched_data_files
+                .iter()
+                .any(|p| r.path.as_ref().ends_with(p))
+        })
+        .collect();
+    assert!(
+        touched_untouched.is_empty(),
+        "V2 SRID merge_insert execution must not read unmatched fragments' spilled lineage/data files: {touched_untouched:?}"
+    );
+    let ds_after_full = Arc::new(
+        crate::dataset::write::CommitBuilder::new(cold)
+            .execute(uncommitted.transaction)
+            .await
+            .unwrap(),
+    );
+
+    // 2. Partial-schema update (`add_row_addr = true`, preserves `extra` column).
+    let partial_schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let partial = RecordBatch::try_new(
+        partial_schema.clone(),
+        vec![
+            Arc::new(Int64Array::from(vec![3, 101])),
+            Arc::new(Int64Array::from(vec![3333, 10101])),
+        ],
+    )
+    .unwrap();
+    let (ds_after_partial, stats2) =
+        MergeInsertBuilder::try_new(ds_after_full, vec!["id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(
+                [Ok(partial)],
+                partial_schema,
+            )))
+            .await
+            .unwrap();
+    assert_eq!(stats2.num_updated_rows, 2);
+    assert_eq!(stats2.num_inserted_rows, 0);
+
+    let check = ds_after_partial
+        .scan()
+        .filter("id IN (0, 2, 3, 100, 101, 200)")
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        check
+            .column_by_name("id")
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .values(),
+        &[0, 2, 3, 100, 101, 200]
+    );
+    assert_eq!(
+        check
+            .column_by_name("val")
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .values(),
+        &[999, 222, 3333, 888, 10101, 777]
+    );
+    assert_eq!(
+        check
+            .column_by_name("extra")
+            .unwrap()
+            .as_primitive::<Int64Type>()
+            .values(),
+        &[9, 2, 300, 8, 10100, 7]
+    );
+}
+
+#[tokio::test]
+async fn srid_v2_indexed_merge_insert_fails_closed_on_oob_index_hit() {
+    let tmp = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let make_batch = |ids: &[i64], vals: &[i64]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ids.to_vec())),
+                Arc::new(Int64Array::from(vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(
+            [Ok(make_batch(&[0, 1, 2, 3], &[10, 20, 30, 40]))],
+            schema.clone(),
+        ),
+        tmp.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    ds.create_index(
+        &["id"],
+        IndexType::BTree,
+        None,
+        &ScalarIndexParams::default(),
+        true,
+    )
+    .await
+    .unwrap();
+    let version_before = ds.version().version;
+
+    // Simulate a corrupt/stale covered fragment whose manifest physical_rows is
+    // smaller than the BTree index hit offset (id=3 sits at offset 3).
+    let mut corrupted = ds.clone();
+    let manifest = Arc::make_mut(&mut corrupted.manifest);
+    Arc::make_mut(&mut manifest.fragments)[0].physical_rows = Some(2);
+
+    let err = MergeInsertBuilder::try_new(Arc::new(corrupted), vec!["id".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::InsertAll)
+        .try_build()
+        .unwrap()
+        .execute_reader(Box::new(RecordBatchIterator::new(
+            [Ok(make_batch(&[3], &[999]))],
+            schema,
+        )))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("physical_offset=3"),
+        "expected fail-closed OOB error, got: {err}"
+    );
+    // Table on disk must remain at the exact pre-failure version (zero duplicates committed).
+    let reopened = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(reopened.version().version, version_before);
+    assert_eq!(reopened.count_rows(None).await.unwrap(), 4);
+}
+
+#[tokio::test]
+async fn srid_v2_indexed_merge_insert_compaction_fri_overlays_and_composite() {
+    use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::dataset::transaction::Operation;
+    use arrow_array::record_batch;
+    use lance_core::ROW_ADDR;
+
+    let tmp = TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("bucket", DataType::Int32, false),
+        Field::new("id", DataType::Int32, false),
+        Field::new("val", DataType::Int32, false),
+    ]));
+    let make_batch = |buckets: &[i32], ids: &[i32], vals: &[i32]| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(buckets.to_vec())),
+                Arc::new(Int32Array::from(ids.to_vec())),
+                Arc::new(Int32Array::from(vals.to_vec())),
+            ],
+        )
+        .unwrap()
+    };
+
+    // 3 fragments × 4 rows with SRID enabled.
+    let init_batches = vec![
+        Ok(make_batch(&[0, 1, 0, 1], &[0, 1, 2, 3], &[10, 11, 12, 13])),
+        Ok(make_batch(&[0, 1, 0, 1], &[4, 5, 6, 7], &[14, 15, 16, 17])),
+        Ok(make_batch(
+            &[0, 1, 0, 1],
+            &[8, 9, 10, 11],
+            &[18, 19, 20, 21],
+        )),
+    ];
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(init_batches, schema.clone()),
+        tmp.as_str(),
+        Some(WriteParams {
+            max_rows_per_file: 4,
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    for col in ["bucket", "id"] {
+        ds.create_index(
+            &[col],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            true,
+        )
+        .await
+        .unwrap();
+    }
+    // Delete rows and compact with FRI (defer_index_remap = true) so BTree
+    // addresses must be remapped through FRI.
+    ds.delete("id IN (1, 5, 9)").await.unwrap();
+    compact_files(
+        &mut ds,
+        CompactionOptions {
+            target_rows_per_fragment: 16,
+            materialize_deletions_threshold: 0.0,
+            defer_index_remap: true,
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.fragments().len(), 1);
+    let compacted_frag_id = ds.fragments()[0].id as u32;
+
+    // Commit a data overlay changing `id` on physical offset 0 (row id=0 -> id=100).
+    let ds = Arc::new(ds);
+    let id_field_id = ds.schema().field("id").unwrap().id;
+    let overlay_schema = ds.schema().project_by_ids(&[id_field_id], true);
+    let overlay_addr = u64::from(RowAddress::new_from_parts(compacted_frag_id, 0));
+    let overlay_batch =
+        record_batch!((ROW_ADDR, UInt64, [overlay_addr]), ("id", Int32, [100])).unwrap();
+    let mut writer = ds
+        .get_fragment(compacted_frag_id as usize)
+        .unwrap()
+        .write_overlay(&overlay_schema)
+        .await
+        .unwrap();
+    writer.write_batch(&overlay_batch).await.unwrap();
+    let group = writer.finish().await.unwrap().unwrap();
+    let read_version = ds.version().version;
+    let ds = Arc::new(
+        Dataset::commit(
+            WriteDestination::Dataset(ds),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(read_version),
+            None,
+            None,
+            Arc::new(Default::default()),
+            false,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Multi-batch source with coarse-to-fine composite key `["bucket", "id"]`:
+    // - batch 1 hits (0, 2) [FRI-remapped], (0, 100) [overlay-updated key],
+    //   and (0, 0) [stale old key that must NOT match the overlaid row!]
+    // - batch 2 hits (0, 2) again (cross-batch candidate dedup under FirstSeen)
+    //   and (1, 7) [FRI-remapped].
+    let src_batches = vec![
+        Ok(make_batch(&[0, 0, 0], &[2, 100, 0], &[200, 1000, 500])),
+        Ok(make_batch(&[0, 1], &[2, 7], &[201, 700])),
+    ];
+    let (merged, stats) =
+        MergeInsertBuilder::try_new(ds, vec!["bucket".to_string(), "id".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+            .try_build()
+            .unwrap()
+            .execute_reader(Box::new(RecordBatchIterator::new(src_batches, schema)))
+            .await
+            .unwrap();
+
+    // Updated: (0, 2), (0, 100), (1, 7); Inserted: (0, 0).
+    assert_eq!(stats.num_updated_rows, 3);
+    assert_eq!(stats.num_inserted_rows, 1);
+
+    let out = merged
+        .scan()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_first(
+            "id".to_string(),
+        )]))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = out
+        .column_by_name("id")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values();
+    let vals = out
+        .column_by_name("val")
+        .unwrap()
+        .as_primitive::<Int32Type>()
+        .values();
+    assert_eq!(ids, &[0, 2, 3, 4, 6, 7, 8, 10, 11, 100]);
+    assert_eq!(vals, &[500, 200, 13, 14, 16, 700, 18, 20, 21, 1000]);
+}

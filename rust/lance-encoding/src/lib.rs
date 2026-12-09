@@ -161,6 +161,19 @@ pub trait EncodingsIo: std::fmt::Debug + Send + Sync {
     fn io_buffer_size(&self) -> Option<u64> {
         None
     }
+
+    /// Maximum size of a speculative single-range read that fits the I/O
+    /// budget and is submitted without splitting. `None` if unsupported.
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        None
+    }
+
+    /// The ranges of one request at most this many bytes apart are read
+    /// together, including the bytes between them. 0 when the implementation
+    /// reads every range on its own.
+    fn coalesce_gap(&self) -> u64 {
+        0
+    }
 }
 
 /// An implementation of EncodingsIo that serves data from an in-memory buffer

@@ -389,7 +389,14 @@ impl TryFrom<ArrayRef> for JsonArray {
     }
 }
 
-/// Encode JSON string to JSONB format
+/// Encode a JSON string as JSONB. JSON text can contain up to 127 nested
+/// arrays and objects.
+///
+/// ```
+/// use lance_arrow::json::{encode_json, try_decode_json};
+/// let bytes = encode_json(r#"{"key":1}"#).unwrap();
+/// assert_eq!(try_decode_json(&bytes).unwrap(), r#"{"key":1}"#);
+/// ```
 pub fn encode_json(json_str: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
     let value = lance_jsonb::parse_value(json_str.as_bytes())?;
     Ok(value.try_to_vec()?)
@@ -438,37 +445,6 @@ fn decode_json_text(bytes: &[u8]) -> Option<&str> {
     Some(text)
 }
 
-/// Encode a complete JSON document already checked by the text reader.
-fn encode_stored_json_text(text: &str) -> Result<Vec<u8>, ArrowError> {
-    // The renderer returns the original text. Only conversion needs a limit
-    // because the JSONB parser and encoder recurse through the document.
-    const MAX_DEPTH: usize = 127;
-    let mut depth = 0;
-    let mut in_string = false;
-    let mut iter = text.bytes();
-    while let Some(byte) = iter.next() {
-        match byte {
-            b'\\' if in_string => {
-                iter.next();
-            }
-            b'"' => in_string = !in_string,
-            b'{' | b'[' if !in_string => {
-                depth += 1;
-                if depth > MAX_DEPTH {
-                    return Err(ArrowError::InvalidArgumentError(format!(
-                        "Stored JSON text exceeds the maximum JSONB conversion depth of {MAX_DEPTH}"
-                    )));
-                }
-            }
-            b'}' | b']' if !in_string => depth -= 1,
-            _ => {}
-        }
-    }
-    lance_jsonb::parse_value(text.as_bytes())
-        .and_then(|value| value.try_to_vec())
-        .map_err(|error| ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}")))
-}
-
 /// Read a stored Lance JSON value as JSONB.
 ///
 /// JSONB is borrowed after checking its root framing. Callers decode the
@@ -494,7 +470,9 @@ pub fn normalize_jsonb(bytes: &[u8]) -> Result<Cow<'_, [u8]>, ArrowError> {
             let text = decode_json_text(bytes).ok_or_else(|| {
                 ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}"))
             })?;
-            encode_stored_json_text(text).map(Cow::Owned)
+            encode_json(text).map(Cow::Owned).map_err(|error| {
+                ArrowError::InvalidArgumentError(format!("Invalid JSON value: {error}"))
+            })
         }
     }
 }
@@ -2143,12 +2121,19 @@ mod tests {
         // quotes inside strings do not count as containers.
         let string_value = format!(r#""\"{}""#, "[".repeat(128));
         assert!(normalize_jsonb(string_value.as_bytes()).is_ok());
+        let supported = format!("{}0{}", "[".repeat(127), "]".repeat(127));
+        assert_eq!(
+            normalize_jsonb(supported.as_bytes()).unwrap().as_ref(),
+            encode_json(&supported).unwrap()
+        );
         let nested = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+        assert!(encode_json(&nested).is_err());
         let error = normalize_jsonb(nested.as_bytes()).unwrap_err();
         assert!(
             matches!(&error, ArrowError::InvalidArgumentError(message) if message.contains("maximum JSONB conversion depth of 127")),
             "{error}"
         );
+        assert_eq!(try_decode_json(nested.as_bytes()).unwrap(), nested);
 
         // Text that is not a complete JSON document is an error.
         for invalid in [br#"{"key": 1"#.as_slice(), b"not json".as_slice()] {

@@ -95,6 +95,16 @@ impl EncodingsIo for LanceEncodingsIo {
         Some(self.scheduler.io_buffer_size())
     }
 
+    fn coalesce_gap(&self) -> u64 {
+        self.scheduler.block_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.scheduler
+            .max_single_prefetch_size()
+            .map(|size| size.min(self.effective_read_chunk_size()))
+    }
+
     fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
         Some(Arc::new(Self {
             scheduler: self.scheduler.with_bypass_backpressure(),
@@ -500,7 +510,9 @@ mod tests {
         assert!(res[1].is_empty());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    // The sync fast path falls back to async if the I/O loop holds the queue lock.
+    // Use one runtime thread so these assertions depend only on the byte budget.
+    #[tokio::test(flavor = "current_thread")]
     async fn test_submit_request_or_sync_enforces_backpressure_when_consumer_paused() {
         use std::sync::atomic::{AtomicU64, Ordering};
         use std::time::Duration;

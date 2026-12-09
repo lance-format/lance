@@ -417,6 +417,7 @@ mod tests {
     use lance_io::object_store::ObjectStoreProvider;
     #[cfg(feature = "azure")]
     use lance_io::object_store::StorageOptionsAccessor;
+    use lance_io::read_budget::{QueryId, ReadMemoryBudget};
     use rstest::rstest;
 
     use crate::blob::{
@@ -643,15 +644,20 @@ mod tests {
         let descriptor_bytes =
             u64::try_from(descriptor_batch.get_array_memory_size()).unwrap_or(u64::MAX);
         let context = BlobMaterializationContext::new(None, Some(1));
+        let read_budget = Arc::new(ReadMemoryBudget::new(1 << 30));
+        let payloads = read_budget.reader(QueryId::unique()).admission();
         let materialized = materialize_blob_v2_binary_batch_with_admission(
             &table,
             &output_schema,
             descriptor_batch,
             &context,
-            context.admission(),
+            context.admission(Some(payloads)),
         )
         .await
         .unwrap();
+        let payload_bytes = b"outside".len() as u64 + 2 * std::mem::size_of::<i64>() as u64;
+        // The caller charges the input batch; the read budget takes only payloads.
+        assert_eq!(read_budget.reserved_bytes(), payload_bytes);
         let reserved = context
             .budget
             .as_ref()
@@ -660,10 +666,7 @@ mod tests {
             .lock()
             .unwrap()
             .reserved;
-        assert_eq!(
-            reserved,
-            descriptor_bytes + b"outside".len() as u64 + 2 * std::mem::size_of::<i64>() as u64
-        );
+        assert_eq!(reserved, descriptor_bytes + payload_bytes);
         assert_eq!(
             materialized
                 .batch()
@@ -685,6 +688,7 @@ mod tests {
                 .reserved,
             0
         );
+        assert_eq!(read_budget.reserved_bytes(), 0);
 
         let blobs = table.take_blobs_by_indices(&[0], "blob").await.unwrap();
         assert_eq!(blobs.len(), 1);

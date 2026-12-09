@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::input::{RawVectorSource, RecordingInput, bound_raw_input};
+use super::input::{RawVectorSource, RecordingInput, bound_raw_input, coalesce_raw_input};
 use super::ivf_update::IvfUpdate;
 use super::*;
 use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
@@ -197,9 +197,32 @@ pub(in crate::index::vector) async fn build_ivf_index<
         None => quantizer.insert(train_quantizer(options, ivf).await?),
     };
     progress.stage_complete("train_quantizer").await?;
-    let selected = prepare_shuffle_input(options, ivf, quantizer, vectors, update)
-        .boxed()
-        .await?;
+    let split_budget = match update {
+        IvfUpdate::Split { reassign_ids, .. }
+            if (!reassign_ids.is_empty()
+                || !matches!(
+                    vectors,
+                    VectorInput::Empty | VectorInput::Replayable(RawVectorSource::Empty)
+                ))
+                && !matches!(
+                    vectors,
+                    VectorInput::Prepared(_) | VectorInput::Shuffled { .. }
+                ) =>
+        {
+            SplitShuffleBudget::acquire().await?
+        }
+        _ => None,
+    };
+    let selected = prepare_shuffle_input(
+        options,
+        ivf,
+        quantizer,
+        vectors,
+        update,
+        split_budget.as_deref(),
+    )
+    .boxed()
+    .await?;
     let reader = match selected {
         ShuffleInput::Prepared(reader) => reader,
         ShuffleInput::Vectors { data, source } => {
@@ -218,9 +241,16 @@ pub(in crate::index::vector) async fn build_ivf_index<
                 .as_deref()
                 .or(options.shuffler.as_deref())
                 .ok_or_else(|| Error::invalid_input("shuffler not set before shuffle data"))?;
-            let reader = shuffle_and_quantize(options, ivf, quantizer, data, shuffler)
-                .boxed()
-                .await?;
+            let reader = shuffle_and_quantize(
+                options,
+                ivf,
+                quantizer,
+                data,
+                shuffler,
+                split_budget.clone(),
+            )
+            .boxed()
+            .await?;
             // Cache the completed shuffle before a fallible progress callback.
             // A retry must keep its raw source and model update together.
             *vectors = match source {
@@ -234,6 +264,7 @@ pub(in crate::index::vector) async fn build_ivf_index<
             reader
         }
     };
+    drop(split_budget);
     let num_vectors_shuffled = (0..ivf.num_partitions()).try_fold(0, |total, partition| {
         reader.partition_size(partition).map(|size| total + size)
     })?;
@@ -271,9 +302,11 @@ pub(super) async fn prepare_replayable<S: IvfSubIndex + 'static, Q: Quantization
         let VectorInput::Stream(stream) = std::mem::replace(input, VectorInput::Consumed) else {
             return Err(Error::internal("IVF stream input changed before recording"));
         };
-        *input = VectorInput::Recording(Box::new(RecordingInput::new(bound_raw_input(
-            stream,
+        let budget = constrained_vector_batch_bytes().unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        *input = VectorInput::Recording(Box::new(RecordingInput::new(coalesce_raw_input(
+            bound_raw_input(stream, &options.column, budget),
             &options.column,
+            budget,
         ))));
     }
     let source = match input {
@@ -332,6 +365,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
     quantizer: &Q,
     input: &mut VectorInput,
     update: &IvfUpdate,
+    split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<ShuffleInput> {
     // The update retains exclusions even when its completed shuffle is reused.
     if let VectorInput::Prepared(reader) | VectorInput::Shuffled { reader, .. } = input {
@@ -424,6 +458,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             &options.column,
             source.open().await?,
             reassign_ids,
+            None,
         )?;
         assignment.assign(data, reassigned).await?
     } else {
@@ -432,6 +467,7 @@ async fn prepare_shuffle_input<S: IvfSubIndex + 'static, Q: Quantization + 'stat
             &options.column,
             data,
             reassign_ids,
+            split_budget,
         )?
     };
     Ok(ShuffleInput::Vectors { data, source })
@@ -445,9 +481,13 @@ pub(super) fn select_vectors(
     column: &str,
     input: BatchStream,
     reassign_ids: RoaringTreemap,
+    split_budget: Option<&SplitShuffleBudget>,
 ) -> Result<BatchStream> {
     if reassign_ids.is_empty() {
-        return Ok(input);
+        return Ok(match split_budget {
+            Some(budget) => bound_raw_input(input, column, budget.batch_bytes),
+            None => input,
+        });
     }
     let dataset = dataset
         .ok_or_else(|| Error::invalid_input("dataset not set before reading reassigned rows"))?
@@ -459,12 +499,16 @@ pub(super) fn select_vectors(
         .schema()
         .field(column)
         .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
-    let (chunk_size, _) = raw_vector_fetch_shape(
-        is_multivector,
-        utils::get_vector_dim(dataset.schema(), column)?,
-        &Field::from(field),
-        u32::MAX as usize,
-    );
+    let field = Field::from(field);
+    let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+    let batch_bytes = split_budget.map_or(RAW_VECTOR_FETCH_BYTES, |budget| budget.batch_bytes);
+    let max_rows = if split_budget.is_some() && !is_multivector {
+        let row_bytes = dimension * vector_field_element_width(&field) + size_of::<u64>();
+        (batch_bytes / row_bytes).max(1)
+    } else {
+        u32::MAX as usize
+    };
+    let (chunk_size, _) = raw_vector_fetch_shape(is_multivector, dimension, &field, max_rows);
     let stream = stream::try_unfold(
         (input.fuse(), reassign_ids),
         move |(mut input, mut pending)| {
@@ -516,7 +560,7 @@ pub(super) fn select_vectors(
             }
         },
     );
-    Ok(bound_raw_input(stream.boxed(), column))
+    Ok(bound_raw_input(stream.boxed(), column, batch_bytes))
 }
 
 /// Read both sources, build each sub-index and write the resulting partitions.
@@ -554,11 +598,38 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         },
     );
     let build_stream = if existing_sources.is_empty() {
+        let limits = fresh_partition_build_limits(S::name() == HNSW::name());
+        let stream_oversized_flat: Option<OversizedPartitionStreamFn> =
+            if S::name() == lance_index::vector::flat::index::FlatIndex::name() {
+                let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+                storage_fields.extend(quantizer.extra_fields());
+                let stream_config = streaming::FreshFlatStreamConfig {
+                    store: options.store.clone(),
+                    storage_path: options.index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME),
+                    format_version: options.format_version,
+                    transpose_codes: options.transpose_codes,
+                    column: options.column.clone(),
+                    quantizer: quantizer.clone(),
+                    storage_schema: Arc::new(arrow_schema::Schema::new(storage_fields)),
+                    frag_reuse_index: options.frag_reuse_index.clone(),
+                    memory_budget_bytes: limits.decoded_budget_bytes,
+                };
+                Some(Arc::new(move |reader, partition_id| {
+                    streaming::make_fresh_flat_stream_writer(
+                        reader,
+                        partition_id,
+                        stream_config.clone(),
+                    )
+                }))
+            } else {
+                None
+            };
         build_fresh_partitions_windowed(
             reader.clone(),
             ivf.num_partitions(),
             build_partition,
-            FreshPartitionBuildLimits::default(),
+            limits,
+            stream_oversized_flat,
         )?
     } else {
         let sources = Arc::new(existing_sources);
@@ -611,15 +682,19 @@ async fn write_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
                         Vec::new()
                     };
                     spawn_cpu(move || {
-                        Ok(Budgeted::untracked(PartitionBuildResult {
-                            partition_id: partition,
-                            built: build_partition(partition, batches, loss, graphs)?,
-                        }))
+                        Ok(Budgeted::untracked(PartitionBuildResult::built(
+                            partition,
+                            build_partition(partition, batches, loss, graphs)?,
+                        )))
                     })
                     .await
                 }
             })
-            .buffered(get_num_compute_intensive_cpus())
+            .buffered(if constrained_vector_batch_bytes().is_some() {
+                1
+            } else {
+                get_num_compute_intensive_cpus()
+            })
             .boxed()
     };
     write_partition_stream(options, ivf, quantizer, reader.total_loss(), build_stream).await
@@ -663,18 +738,227 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
         .ivf_params
         .as_ref()
         .ok_or(Error::invalid_input("IVF build params not set"))?;
+
+    // For fresh V3 CPU IVF_PQ builds (where merge writes full shuffle loss),
+    // automatically engage streaming IVF training when the nominal training
+    // sample would exceed the process memory budget.
+    let auto_ivf_params = if S::name() == lance_index::vector::flat::index::FlatIndex::name()
+        && Q::quantization_type() == QuantizationType::Product
+        && options.optimize_options.is_none()
+    {
+        let (vector_type, element_type) = get_vector_type(dataset.schema(), &options.column)?;
+        let is_fsl = matches!(vector_type, DataType::FixedSizeList(_, _));
+        let memory_limit = effective_memory_limit_bytes();
+        if crate::index::vector::ivf::needs_auto_streaming_ivf_check(
+            ivf_params,
+            dim,
+            &element_type,
+            options.distance_type,
+            is_fsl,
+            memory_limit,
+        ) {
+            let dataset_rows = match options.fragment_filter.as_deref() {
+                Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
+                None => dataset.count_rows(None).await?,
+            };
+            let adjusted = crate::index::vector::ivf::auto_streaming_ivf_params(
+                ivf_params,
+                dataset_rows,
+                dim,
+                &element_type,
+                options.distance_type,
+                is_fsl,
+                memory_limit,
+            );
+            if let Some(params) = &adjusted {
+                info!(
+                    "Auto-enabled streaming IVF training for fresh CPU IVF_PQ build: \
+                     num_partitions={:?}, sample_rate={}, streaming_sample_rate={:?}, \
+                     streaming_coreset_rate={:?}, memory_limit_bytes={:?}",
+                    params.num_partitions,
+                    params.sample_rate,
+                    params.streaming_sample_rate,
+                    params.streaming_coreset_rate,
+                    memory_limit,
+                );
+            }
+            adjusted
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_ivf_params = auto_ivf_params.as_ref().unwrap_or(ivf_params);
+
     // The merge replaces the model's loss with the shuffle's.
     crate::index::vector::ivf::build_ivf_model_with_sample_loss(
         dataset,
         &options.column,
         dim,
         options.distance_type,
-        ivf_params,
+        effective_ivf_params,
         options.fragment_filter.as_deref(),
         options.progress.clone(),
         crate::index::vector::ivf::SampleLoss::Skip,
     )
     .await
+}
+
+/// Peak co-resident bytes per training row during PQ residual computation and
+/// codebook training. Accounts for `Int8 -> Float32` (`1 + 4`) and
+/// `Float16 -> Float32` (`2 + 4`) widening where both buffers are live at once.
+fn peak_pq_training_row_bytes(dim: usize, element_type: &DataType) -> usize {
+    let bytes_per_dim = match element_type {
+        DataType::Int8 => 5,
+        DataType::Float16 => 6,
+        DataType::Float32 => 4,
+        DataType::Float64 => 8,
+        other => other.primitive_width().unwrap_or(4),
+    };
+    dim.saturating_mul(bytes_per_dim).max(1)
+}
+
+/// Minimum rows preserved when bounding an 8-bit PQ sample (`256 * 16`),
+/// clamped to the caller's requested `sample_size_hint`.
+const MIN_BOUNDED_PQ_SAMPLE_ROWS: usize = 256 * 16;
+
+fn bounded_pq_sample_size_for_limit(
+    sample_size_hint: usize,
+    dim: usize,
+    element_type: &DataType,
+    memory_limit: Option<u64>,
+) -> usize {
+    let Some(limit) = memory_limit.filter(|&l| l > 0) else {
+        return sample_size_hint;
+    };
+    let pq_sample_budget = (limit / 4) as u128;
+    let peak_row_bytes = peak_pq_training_row_bytes(dim, element_type) as u128;
+    if (sample_size_hint as u128).saturating_mul(peak_row_bytes) <= pq_sample_budget {
+        return sample_size_hint;
+    }
+    let min_rows = MIN_BOUNDED_PQ_SAMPLE_ROWS.min(sample_size_hint);
+    let budgeted_rows = usize::try_from(pq_sample_budget / peak_row_bytes).unwrap_or(usize::MAX);
+    budgeted_rows.max(min_rows).min(sample_size_hint)
+}
+
+fn do_compute_residual_inplace<T>(
+    centroids: &FixedSizeListArray,
+    vectors: FixedSizeListArray,
+    distance_type: DistanceType,
+) -> Result<FixedSizeListArray>
+where
+    T: ArrowPrimitiveType,
+    T::Native: std::ops::Sub<Output = T::Native> + Copy,
+{
+    let (part_ids, _) = lance_index::vector::kmeans::compute_partitions_arrow_array(
+        centroids,
+        &vectors,
+        distance_type,
+    )?;
+    let dimension = centroids.value_length() as usize;
+    let centroids_slice = centroids.values().as_primitive::<T>().values();
+    let num_centroids = centroids_slice.len() / dimension;
+    let (field, size, values_array, nulls) = vectors.into_parts();
+    let values = values_array.to_data();
+    // Drop the outer handle so the values buffer can be uniquely owned.
+    drop(values_array);
+
+    let len = values.len();
+    let exact = values.buffers()[0].len() == len * size_of::<T::Native>();
+    if nulls.is_none() && values.offset() == 0 && values.nulls().is_none() && exact {
+        let buffer = values.buffers()[0].clone();
+        drop(values);
+        match buffer.into_mutable() {
+            Ok(mut buffer) => {
+                let data = &mut buffer.typed_data_mut::<T::Native>()[..len];
+                for (idx, vector) in data.chunks_exact_mut(dimension).enumerate() {
+                    let part_id = part_ids[idx].unwrap_or(0) as usize;
+                    if part_id >= num_centroids {
+                        return Err(Error::invalid_input(format!(
+                            "Compute residual vector: partition id {part_id} is out of range for \
+                             {num_centroids} centroids"
+                        )));
+                    }
+                    let c = &centroids_slice[part_id * dimension..(part_id + 1) * dimension];
+                    for (v, &cent) in vector.iter_mut().zip(c.iter()) {
+                        *v = *v - cent;
+                    }
+                }
+                let residual_arr = PrimitiveArray::<T>::new(
+                    arrow_buffer::ScalarBuffer::new(buffer.into(), 0, len),
+                    None,
+                );
+                return Ok(FixedSizeListArray::try_new(
+                    field,
+                    size,
+                    Arc::new(residual_arr),
+                    None,
+                )?);
+            }
+            Err(buffer) => {
+                let shared =
+                    PrimitiveArray::<T>::new(arrow_buffer::ScalarBuffer::new(buffer, 0, len), None);
+                let reconstructed =
+                    FixedSizeListArray::try_new(field, size, Arc::new(shared), None)?;
+                let ivf_transformer = lance_index::vector::ivf::new_ivf_transformer(
+                    centroids.clone(),
+                    distance_type,
+                    vec![],
+                );
+                return ivf_transformer.compute_residual(&reconstructed);
+            }
+        }
+    }
+
+    let reconstructed =
+        FixedSizeListArray::try_new(field, size, arrow_array::make_array(values), nulls)?;
+    let ivf_transformer =
+        lance_index::vector::ivf::new_ivf_transformer(centroids.clone(), distance_type, vec![]);
+    ivf_transformer.compute_residual(&reconstructed)
+}
+
+/// Subtract nearest IVF centroids from an owned training sample, reusing its
+/// `MutableBuffer` allocation in place whenever uniquely owned.
+fn compute_residual_owned(
+    centroids: &FixedSizeListArray,
+    vectors: FixedSizeListArray,
+    distance_type: DistanceType,
+) -> Result<FixedSizeListArray> {
+    if centroids.value_length() != vectors.value_length() {
+        return Err(Error::index(format!(
+            "Compute residual vector: centroid and vector length mismatch: centroid: {}, vector: {}",
+            centroids.value_length(),
+            vectors.value_length(),
+        )));
+    }
+    match (centroids.value_type(), vectors.value_type()) {
+        (DataType::Float16, DataType::Float16) => {
+            do_compute_residual_inplace::<Float16Type>(centroids, vectors, distance_type)
+        }
+        (DataType::Float32, DataType::Float32) => {
+            do_compute_residual_inplace::<Float32Type>(centroids, vectors, distance_type)
+        }
+        (DataType::Float64, DataType::Float64) => {
+            do_compute_residual_inplace::<Float64Type>(centroids, vectors, distance_type)
+        }
+        (DataType::Float32, DataType::Int8) => {
+            // Widen Int8 -> Float32 once (peak 1 + 4 = 5 B/dim), immediately
+            // drop the Int8 buffer, then subtract centroids in place on the
+            // uniquely owned Float32 buffer instead of allocating a third copy.
+            let widened = vectors.convert_to_floating_point()?;
+            drop(vectors);
+            do_compute_residual_inplace::<Float32Type>(centroids, widened, distance_type)
+        }
+        _ => {
+            let ivf_transformer = lance_index::vector::ivf::new_ivf_transformer(
+                centroids.clone(),
+                distance_type,
+                vec![],
+            );
+            ivf_transformer.compute_residual(&vectors)
+        }
+    }
 }
 
 #[instrument(name = "load_or_build_quantizer", level = "debug", skip_all)]
@@ -687,9 +971,57 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
             "dataset not set before loading or building quantizer",
         ));
     };
-    let sample_size_hint = match &options.quantizer_params {
+
+    // A precomputed artifact (e.g. a PQ codebook) makes `Q::build` ignore its data, so skip
+    // the sample scan, normalization, finite filter and residuals. Same idea as `train_ivf`
+    // with supplied centroids. `Q::build` still validates the artifact against the column's
+    // dimension and value type, so give it the empty `FixedSizeList` that a zero-row sample
+    // returns, which is also the shape a multivector column's sample has. Run that empty
+    // sample through the same type-changing steps as the training path below (cosine
+    // normalization, then the float conversion residuals apply to `Int8` data) so `Q::build`
+    // validates against the type it would have seen there, and rejects the same columns.
+    if let Some(quantizer_params) = options.quantizer_params.as_ref()
+        && quantizer_params.is_precomputed()
+    {
+        info!("Precomputed quantizer provided, skipping training data sampling");
+        let empty_sample = utils::maybe_sample_training_data(
+            dataset,
+            &options.column,
+            0,
+            options.fragment_filter.as_deref(),
+        )
+        .await?;
+        // Mirrors the training path only: `normalize_fsl_owned` is float-only, so `Int8` +
+        // Cosine is rejected here exactly as it is there. This is parity, not a restriction
+        // of this fast path; if normalization learns `Int8`, this step follows.
+        let empty_sample = if options.distance_type == DistanceType::Cosine {
+            lance_linalg::kernels::normalize_fsl_owned(empty_sample)?
+        } else {
+            empty_sample
+        };
+        let empty_sample = if Q::use_residual(options.distance_type) {
+            empty_sample.convert_to_floating_point()?
+        } else {
+            empty_sample
+        };
+        return Q::build(&empty_sample, DistanceType::L2, quantizer_params);
+    }
+
+    let requested_sample_size = match &options.quantizer_params {
         Some(params) => params.try_sample_size()?,
         None => 256 * 256, // here it must be retrain, let's just set sample size to the default value
+    };
+    let sample_size_hint = if Q::quantization_type() == QuantizationType::Product {
+        let (_, element_type) = get_vector_type(dataset.schema(), &options.column)?;
+        let dim = utils::get_vector_dim(dataset.schema(), &options.column)?;
+        bounded_pq_sample_size_for_limit(
+            requested_sample_size,
+            dim,
+            &element_type,
+            effective_memory_limit_bytes(),
+        )
+    } else {
+        requested_sample_size
     };
 
     let start = std::time::Instant::now();
@@ -721,15 +1053,12 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
     let training_data = utils::filter_finite_training_data(training_data)?;
 
     let training_data = if Q::use_residual(options.distance_type) {
-        let ivf_transformer = lance_index::vector::ivf::new_ivf_transformer(
-            ivf.centroids.clone().ok_or_else(|| {
-                Error::invalid_input("missing IVF centroids for residual training")
-            })?,
-            DistanceType::L2,
-            vec![],
-        );
+        let centroids = ivf
+            .centroids
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("missing IVF centroids for residual training"))?;
         span!(Level::INFO, "compute residual for PQ training")
-            .in_scope(|| ivf_transformer.compute_residual(&training_data))?
+            .in_scope(|| compute_residual_owned(centroids, training_data, DistanceType::L2))?
     } else {
         training_data
     };
@@ -890,32 +1219,39 @@ pub(super) async fn scan_dataset_vectors(
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
     let is_multivector = matches!(vector_type, datatypes::DataType::List(_));
+    let constrained_bytes = constrained_vector_batch_bytes();
+    if let Some(batch_bytes) = constrained_bytes {
+        configure_constrained_vector_scan(&mut builder, dataset, column, batch_bytes)?;
+    }
     if is_multivector {
-        // A scan batch stays near RAW_VECTOR_FETCH_BYTES however many
+        // A scan batch stays near the vector byte budget however many
         // vectors a row holds, and a row over that is sliced, so the
         // read-ahead and each transform are bounded in bytes.
-        let num_rows = match fragment_filter {
-            Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
-            None => dataset.count_rows(None).await?,
-        };
-        let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
-            dataset,
-            column,
-            num_rows,
-            fragment_filter,
-        ))
-        .await?;
         let field = dataset
             .schema()
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {} not found", column)))?;
         let vector_bytes = multivector_row_bytes(&field.data_type(), 1)?;
-        let (batch_size, readahead) = multivector_scan_shape(
-            vectors_per_row.saturating_mul(vector_bytes),
-            get_num_compute_intensive_cpus(),
-        );
-        builder.batch_size(batch_size).batch_readahead(readahead);
-        let max_vectors = (RAW_VECTOR_FETCH_BYTES / vector_bytes).max(1);
+        let budget = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+        if constrained_bytes.is_none() {
+            let num_rows = match fragment_filter {
+                Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
+                None => dataset.count_rows(None).await?,
+            };
+            let vectors_per_row = Box::pin(estimate_multivector_vectors_per_row(
+                dataset,
+                column,
+                num_rows,
+                fragment_filter,
+            ))
+            .await?;
+            let (batch_size, readahead) = multivector_scan_shape(
+                vectors_per_row.saturating_mul(vector_bytes),
+                get_num_compute_intensive_cpus(),
+            );
+            builder.batch_size(batch_size).batch_readahead(readahead);
+        }
+        let max_vectors = (budget / vector_bytes).max(1);
         let column = column.to_owned();
         let slices = builder
             .try_into_stream()
@@ -938,6 +1274,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
     quantizer: &Q,
     data: BatchStream,
     shuffler: &dyn Shuffler,
+    split_budget: Option<Arc<SplitShuffleBudget>>,
 ) -> Result<Arc<dyn ShuffleReader>> {
     let code_column = quantizer.column();
 
@@ -959,6 +1296,7 @@ pub(super) async fn shuffle_and_quantize<S: IvfSubIndex + 'static, Q: Quantizati
         code_column,
         options.ivf_params.as_ref(),
         shuffler,
+        split_budget,
     )
     .await?;
     Ok(match shuffle_reader {
@@ -1663,6 +2001,7 @@ mod tests {
             "vec",
             stream::iter([Ok(supplied)]).boxed(),
             reassign.clone(),
+            None,
         )?;
         let reader = shuffle_and_quantize(
             &options,
@@ -1670,6 +2009,7 @@ mod tests {
             &quantizer,
             selected,
             options.shuffler.as_deref().unwrap(),
+            None,
         )
         .await?;
         assert_eq!(reader.partition_size(0)? + reader.partition_size(1)?, 3);
@@ -2898,6 +3238,7 @@ mod tests {
             "vec",
             input,
             RoaringTreemap::from_iter([ids.value(0), ids.value(1)]),
+            None,
         )?
         .try_collect::<Vec<_>>()
         .await?;
@@ -2960,6 +3301,393 @@ mod tests {
         assert!(
             error.to_string().contains("partition 0 is empty"),
             "{error}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn constrained_vector_budget_sizing_and_threshold() {
+        assert_eq!(
+            constrained_vector_batch_bytes_for_limit(Some(256 * 1024 * 1024)),
+            Some(4 * 1024 * 1024)
+        );
+        assert_eq!(
+            constrained_split_sample_bytes_for_limit(Some(256 * 1024 * 1024)),
+            Some(16 * 1024 * 1024)
+        );
+        assert_eq!(
+            constrained_vector_batch_bytes_for_limit(Some(2 * 1024 * 1024 * 1024)),
+            None
+        );
+        assert_eq!(constrained_vector_batch_bytes_for_limit(None), None);
+        assert_eq!(constrained_split_sample_bytes_for_limit(None), None);
+    }
+
+    #[tokio::test]
+    async fn split_shuffle_budget_releases_permit_after_detached_read_cancellation() -> Result<()> {
+        let dataset = dataset().await;
+        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        let budget = SplitShuffleBudget::acquire_for_limit(Some(256 * 1024 * 1024))
+            .await?
+            .expect("256 MiB limit should acquire constrained budget");
+
+        // Block inside the stream read while holding the budget permit, then drop
+        // the shuffle future mid-read and confirm the permit stays held until the
+        // detached read completes, after which a retry acquires it cleanly.
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let entered_clone = entered.clone();
+        let release_clone = release.clone();
+        let gated_rows = rows.clone();
+        let gated_stream = stream::once(async move {
+            entered_clone.notify_one();
+            release_clone.notified().await;
+            Ok(gated_rows)
+        })
+        .boxed();
+
+        let ivf = model();
+        let quantizer = FlatQuantizer::new(1, DistanceType::L2);
+        let quantizer_col = quantizer.column();
+        let transformer = Arc::new(
+            lance_index::vector::ivf::new_ivf_transformer_with_quantizer(
+                ivf.centroids.clone().unwrap(),
+                DistanceType::L2,
+                "vec",
+                quantizer.into(),
+                None,
+            )?,
+        );
+        let shuffler = create_owned_ivf_shuffler(
+            ivf.num_partitions(),
+            dataset_format_version(&dataset),
+            None,
+        )?;
+        {
+            let shuffle_fut = shuffle_transformed(
+                gated_stream,
+                transformer.clone(),
+                quantizer_col,
+                None,
+                shuffler.as_ref(),
+                Some(budget),
+            );
+            tokio::pin!(shuffle_fut);
+            tokio::select! {
+                _ = &mut shuffle_fut => panic!("gated shuffle unexpectedly completed early"),
+                _ = entered.notified() => {}
+            }
+            // Dropping the inner scope drops the pinned shuffle future while
+            // the detached read task is still blocked.
+        }
+        assert!(
+            CONSTRAINED_SPLIT_SHUFFLE.try_acquire().is_err(),
+            "permit must remain held while detached read task is still running"
+        );
+
+        // Unblock the detached read; the permit must be released promptly.
+        release.notify_one();
+        let retry_budget = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            SplitShuffleBudget::acquire_for_limit(Some(256 * 1024 * 1024)),
+        )
+        .await
+        .expect("permit should be released once detached task finishes")?
+        .expect("256 MiB retry should acquire budget");
+
+        // Verify empty reassign_ids with active budget still slices oversized batches.
+        let bounded = select_vectors(
+            Some(&dataset),
+            "vec",
+            stream::iter([Ok(rows.clone())]).boxed(),
+            RoaringTreemap::new(),
+            Some(&retry_budget),
+        )?
+        .try_collect::<Vec<_>>()
+        .await?;
+        let total_rows: usize = bounded.iter().map(|b| b.num_rows()).sum();
+        assert_eq!(total_rows, rows.num_rows());
+        drop(retry_budget);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multivector_constrained_scan_and_optimize_preserves_all_vectors() -> Result<()> {
+        use crate::index::DatasetIndexExt;
+        use crate::index::loading::DatasetIndexInternalExt;
+        use crate::index::vector::VectorIndexParams;
+        use lance_index::IndexType;
+        use lance_index::optimize::OptimizeOptions;
+        use lance_index::vector::ivf::IvfBuildParams;
+
+        let tmp = tempfile::tempdir()?;
+        let uri = tmp.path().to_str().unwrap();
+        let item = Arc::new(Field::new("item", DataType::Float32, true));
+        let vec_field = Arc::new(Field::new("item", DataType::FixedSizeList(item, 4), true));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            DataType::List(vec_field),
+            false,
+        )]));
+
+        let make_batch = |row_lengths: &[usize], base: f32| -> RecordBatch {
+            let mut offsets = vec![0_i32];
+            let mut flat_vals = Vec::new();
+            for (row_idx, &len) in row_lengths.iter().enumerate() {
+                offsets.push(*offsets.last().unwrap() + len as i32);
+                for v in 0..len {
+                    let val = base + (row_idx as f32) * 0.01 + (v as f32) * 0.001;
+                    flat_vals.extend_from_slice(&[val, val + 1.0, val + 2.0, val + 3.0]);
+                }
+            }
+            let fsl =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(flat_vals), 4).unwrap();
+            let list = arrow_array::ListArray::new(
+                Arc::new(Field::new("item", fsl.data_type().clone(), true)),
+                arrow_buffer::OffsetBuffer::new(offsets.into()),
+                Arc::new(fsl),
+                None,
+            );
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(list)]).unwrap()
+        };
+
+        // Mixed short (1 vector) and long (16 vectors) rows across multiple fragments.
+        let base_lengths: Vec<usize> = (0..20).map(|i| if i % 5 == 0 { 16 } else { 1 }).collect();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(&base_lengths, 1.0))], schema.clone()),
+            uri,
+            None,
+        )
+        .await?;
+        let mut ivf = IvfBuildParams::new(2);
+        ivf.target_partition_size = Some(16);
+        let params = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
+        ds.create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("mv_idx".into()),
+            &params,
+            true,
+        )
+        .await?;
+
+        let append_lengths: Vec<usize> = (0..30).map(|i| if i % 4 == 0 { 12 } else { 2 }).collect();
+        ds.append(
+            RecordBatchIterator::new(vec![Ok(make_batch(&append_lengths, 100.0))], schema.clone()),
+            None,
+        )
+        .await?;
+
+        // Verify constrained scan configuration sets single-row batches for multivectors.
+        let mut constrained_scan = ds.scan();
+        constrained_scan.project(&["vec"])?.with_row_id();
+        configure_constrained_vector_scan(&mut constrained_scan, &ds, "vec", 128)?;
+        let scanned = constrained_scan
+            .try_into_stream()
+            .await?
+            .try_collect::<Vec<_>>()
+            .await?;
+        assert!(
+            scanned.iter().all(|b| b.num_rows() <= 1),
+            "constrained multivector scan must decode at most 1 row per batch"
+        );
+        let expected_vectors: usize =
+            base_lengths.iter().sum::<usize>() + append_lengths.iter().sum::<usize>();
+        let scanned_vectors: usize = scanned
+            .iter()
+            .map(|b| b["vec"].as_list::<i32>().values().len())
+            .sum();
+        assert_eq!(scanned_vectors, expected_vectors);
+
+        // Optimize and verify all vectors across both fragments are indexed.
+        ds.optimize_indices(&OptimizeOptions::default()).await?;
+        let indices = ds.load_indices().await?;
+        assert_eq!(indices.len(), 1);
+        let idx = ds
+            .open_vector_index("vec", &indices[0].uuid, &NoOpMetricsCollector)
+            .await?;
+        let indexed_vectors: usize = (0..idx.ivf_model().num_partitions())
+            .map(|p| idx.partition_size(p))
+            .sum();
+        assert_eq!(indexed_vectors, expected_vectors);
+        Ok(())
+    }
+
+    #[test]
+    fn test_bounded_pq_sample_size_for_limit_widening_budget() {
+        let limit_384m = Some(384 * 1024 * 1024);
+        let default_pq_rows = 256 * 256;
+
+        // Int8 x 1536 accounts for 1 B Int8 + 4 B widened Float32 = 5 B/dim:
+        // floor(96 MiB / (1536 * 5)) = 13,107 rows.
+        assert_eq!(
+            bounded_pq_sample_size_for_limit(default_pq_rows, 1536, &DataType::Int8, limit_384m),
+            13_107
+        );
+        // Float16 x 1536 accounts for 2 B Float16 + 4 B widened Float32 = 6 B/dim:
+        // floor(96 MiB / (1536 * 6)) = 10,922 rows.
+        assert_eq!(
+            bounded_pq_sample_size_for_limit(default_pq_rows, 1536, &DataType::Float16, limit_384m),
+            10_922
+        );
+        // Float32 x 256 keeps all 65,536 requested rows inside 384 MiB (64 MiB <= 96 MiB).
+        assert_eq!(
+            bounded_pq_sample_size_for_limit(default_pq_rows, 256, &DataType::Float32, limit_384m),
+            default_pq_rows
+        );
+        // Uncapped / large hosts preserve the full sample size.
+        assert_eq!(
+            bounded_pq_sample_size_for_limit(
+                default_pq_rows,
+                1536,
+                &DataType::Int8,
+                Some(64 * 1024 * 1024 * 1024),
+            ),
+            default_pq_rows
+        );
+        assert_eq!(
+            bounded_pq_sample_size_for_limit(default_pq_rows, 1536, &DataType::Int8, None),
+            default_pq_rows
+        );
+    }
+
+    #[tokio::test]
+    async fn test_train_quantizer_int8_1536_with_precomputed_centroids() -> Result<()> {
+        use arrow_array::{Int8Array, RecordBatchIterator};
+        use lance_index::vector::flat::index::FlatIndex;
+        use lance_index::vector::pq::{PQBuildParams, ProductQuantizer};
+
+        let dim = 1536i32;
+        let rows = 512usize;
+        let item_field = Arc::new(Field::new("item", DataType::Int8, false));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(item_field.clone(), dim),
+            false,
+        )]));
+        let values: Vec<i8> = (0..rows * dim as usize)
+            .map(|i| ((i % 127) as i8).wrapping_sub(63))
+            .collect();
+        let fsl =
+            FixedSizeListArray::try_new(item_field, dim, Arc::new(Int8Array::from(values)), None)?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://train_quantizer_int8_1536",
+            None,
+        )
+        .await?;
+
+        // Pre-supplied Float32 IVF centroids (2 partitions x 1536d) as required for Int8 L2.
+        let centroids = FixedSizeListArray::try_new_from_values(
+            arrow_array::Float32Array::from(vec![0.0f32; 2 * dim as usize]),
+            dim,
+        )?;
+        let ivf = IvfModel::new(centroids, None);
+        let pq_params = PQBuildParams {
+            num_sub_vectors: 16,
+            num_bits: 4,
+            max_iters: 2,
+            sample_rate: 16,
+            ..Default::default()
+        };
+        let options = BuildOptions::<FlatIndex, ProductQuantizer>::new(
+            ds,
+            "vec".to_string(),
+            Path::from("idx"),
+            DistanceType::L2,
+            None,
+            None,
+            Some(&pq_params),
+            (),
+            None,
+        );
+        let pq = train_quantizer(&options, &ivf).await?;
+        assert_eq!(pq.dimension, dim as usize);
+        assert_eq!(pq.num_sub_vectors, 16);
+        assert_eq!(pq.num_bits, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_compute_residual_owned_reuses_sampler_buffer_in_place() -> Result<()> {
+        use arrow_array::{Float32Array, RecordBatchIterator};
+
+        let dim = 4i32;
+        let rows = 32usize;
+        let item_field = Arc::new(Field::new("item", DataType::Float32, false));
+        let schema = Arc::new(arrow_schema::Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(item_field.clone(), dim),
+            false,
+        )]));
+        let values: Vec<f32> = (0..rows * dim as usize).map(|i| (i as f32) + 1.0).collect();
+        let fsl = FixedSizeListArray::try_new(
+            item_field,
+            dim,
+            Arc::new(Float32Array::from(values)),
+            None,
+        )?;
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        let ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            "memory://compute_residual_owned_inplace",
+            None,
+        )
+        .await?;
+
+        // Real sampler output uses Arrow's MutableBuffer allocation.
+        let sample = utils::maybe_sample_training_data(&ds, "vec", 16, None).await?;
+        assert_eq!(sample.len(), 16);
+        let original_vals: Vec<f32> = sample
+            .values()
+            .as_primitive::<Float32Type>()
+            .values()
+            .to_vec();
+        let in_ptr = sample.values().to_data().buffers()[0].as_ptr();
+
+        let centroids = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![1.0f32, 2.0, 3.0, 4.0]),
+            dim,
+        )?;
+        let residual = compute_residual_owned(&centroids, sample, DistanceType::L2)?;
+        let out_ptr = residual.values().to_data().buffers()[0].as_ptr();
+        assert_eq!(
+            out_ptr, in_ptr,
+            "uniquely owned sampler buffer must be mutated in place via Buffer::into_mutable"
+        );
+        let res_vals = residual.values().as_primitive::<Float32Type>().values();
+        for (idx, (&orig, &res)) in original_vals.iter().zip(res_vals.iter()).enumerate() {
+            let expected = orig - [1.0f32, 2.0, 3.0, 4.0][idx % 4];
+            assert!((res - expected).abs() < 1e-6);
+        }
+
+        // Shared buffer must fall back cleanly without mutating the other clone.
+        let shared = FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![10.0f32, 20.0, 30.0, 40.0]),
+            dim,
+        )?;
+        let keep_ref = shared.clone();
+        let shared_res = compute_residual_owned(&centroids, shared, DistanceType::L2)?;
+        assert_eq!(
+            keep_ref.values().as_primitive::<Float32Type>().values(),
+            &[10.0, 20.0, 30.0, 40.0]
+        );
+        assert_eq!(
+            shared_res.values().as_primitive::<Float32Type>().values(),
+            &[9.0, 18.0, 27.0, 36.0]
+        );
+
+        // Int8 vectors widened once to Float32 and mutated in place without a 3rd copy.
+        let int8_vecs = FixedSizeListArray::try_new_from_values(
+            arrow_array::Int8Array::from(vec![10i8, 20, 30, 40]),
+            dim,
+        )?;
+        let int8_res = compute_residual_owned(&centroids, int8_vecs, DistanceType::L2)?;
+        assert_eq!(int8_res.value_type(), DataType::Float32);
+        assert_eq!(
+            int8_res.values().as_primitive::<Float32Type>().values(),
+            &[9.0, 18.0, 27.0, 36.0]
         );
         Ok(())
     }

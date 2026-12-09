@@ -3,7 +3,7 @@
 
 //! Remove a field from the schema.
 
-use super::apply::{ApplyState, TOMBSTONED_FIELD};
+use super::apply::{ApplyError, ApplyResult, ApplyState, TOMBSTONED_FIELD};
 use super::proto::required;
 use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
@@ -23,14 +23,24 @@ use std::collections::HashSet;
 /// field is discarded.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct DropField {
-    pub field: FieldRef,
+    field: FieldRef,
 }
 
 impl DropField {
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    /// Drop `field`, which must have no children left when this applies.
+    pub fn new(field: FieldRef) -> Self {
+        Self { field }
+    }
+
+    /// The field dropped.
+    pub fn field(&self) -> FieldRef {
+        self.field
+    }
+
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let field_id = state.resolve_schema_field(self.field, "DropField")?;
         let field = state.schema().field_by_id(field_id).ok_or_else(|| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "DropField names field {field_id}, which does not exist"
             ))
         })?;
@@ -40,7 +50,7 @@ impl DropField {
                 .iter()
                 .map(|child| child.id.to_string())
                 .collect::<Vec<_>>();
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "DropField names field {field_id}, which still has children [{}]; drop a \
                  field's children first, deepest first, in the same operation",
                 children.join(", ")
@@ -67,7 +77,8 @@ impl DropField {
                 // file's fields, so even a tombstone would shift its siblings.
                 // The list stays whole, as `Project` leaves it, until no field
                 // in it is live.
-                if file.file_version()? == ConcreteFileVersion::V1 {
+                if file.file_version().map_err(ApplyError::Unsupported)? == ConcreteFileVersion::V1
+                {
                     if !file.fields.iter().any(|id| schema_field_ids.contains(id)) {
                         file.fields = vec![TOMBSTONED_FIELD; file.fields.len()].into();
                     }
@@ -148,9 +159,9 @@ impl TryFrom<pb_actions::DropField> for DropField {
     type Error = Error;
 
     fn try_from(message: pb_actions::DropField) -> Result<Self> {
-        Ok(Self {
-            field: required(message.field, "DropField.field")?.try_into()?,
-        })
+        Ok(Self::new(
+            required(message.field, "DropField.field")?.try_into()?,
+        ))
     }
 }
 
@@ -174,9 +185,7 @@ mod tests {
     fn test_drop_field_removes_it_and_its_data() {
         let (next, indices) = apply_with_indices(
             &backed_manifest(),
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(0),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(0)))],
             vec![sample_index_metadata("idx")],
         )
         .unwrap();
@@ -269,9 +278,7 @@ mod tests {
     }
 
     fn drop_field(id: i32) -> Action {
-        Action::DropField(DropField {
-            field: FieldRef::Committed(id),
-        })
+        Action::DropField(DropField::new(FieldRef::Committed(id)))
     }
 
     /// A drop names exactly one field, so that every field it removes is in
@@ -352,9 +359,7 @@ mod tests {
     fn test_drop_field_rejects_a_missing_field() {
         let error = apply(
             &backed_manifest(),
-            vec![Action::DropField(DropField {
-                field: FieldRef::Committed(7),
-            })],
+            vec![Action::DropField(DropField::new(FieldRef::Committed(7)))],
         )
         .unwrap_err();
 
@@ -367,14 +372,8 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::DropField(DropField {
-                    field: FieldRef::Committed(0),
-                }),
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("replacement"),
-                }),
+                Action::DropField(DropField::new(FieldRef::Committed(0))),
+                Action::AddField(AddField::new(0, added_field("replacement"))),
             ],
         )
         .unwrap();
@@ -396,14 +395,8 @@ mod tests {
         let next = apply(
             &backed_manifest(),
             vec![
-                Action::AddField(AddField {
-                    local: 0,
-                    parent: None,
-                    def: added_field("transient"),
-                }),
-                Action::DropField(DropField {
-                    field: FieldRef::Local(0),
-                }),
+                Action::AddField(AddField::new(0, added_field("transient"))),
+                Action::DropField(DropField::new(FieldRef::Local(0))),
             ],
         )
         .unwrap();

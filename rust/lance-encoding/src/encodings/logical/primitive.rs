@@ -51,12 +51,13 @@ pub use all_null::{
     ComplexAllNullPageDecoder, ComplexAllNullScheduler, DecodeComplexAllNullTask,
     SimpleAllNullPageDecoder, SimpleAllNullScheduler,
 };
+pub(crate) use field::fixed_width_decoded_bytes;
 pub use field::{
     PageSchedulerPool, StructuralCompositeDecodeArrayTask, StructuralPrimitiveFieldDecoder,
     StructuralPrimitiveFieldScheduler,
 };
 pub use fullzip_decode::FullZipScheduler;
-pub use miniblock_decode::MiniBlockScheduler;
+pub use miniblock_decode::{MiniBlockBuffers, MiniBlockScheduler};
 pub use structural_encoder::{PrimitivePageEncoding, PrimitiveStructuralEncoder};
 
 const FILL_BYTE: u8 = 0xFE;

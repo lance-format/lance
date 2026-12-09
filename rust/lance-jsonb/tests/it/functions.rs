@@ -402,6 +402,18 @@ fn test_select_by_filter_wildcard_compare() {
             r#"$.a == 1 || $.b == 2"#,
             vec![r#"null"#],
         ),
+        // Converting the integer to f64 would round it to the filter value.
+        (
+            r#"{"items":[{"n":9007199254740992},{"n":9007199254740993}]}"#,
+            r#"$.items[*]?(@.n == 9007199254740992.0)"#,
+            vec![r#"{"n":9007199254740992}"#],
+        ),
+        // The float's exact integer value differs from its shortest rendering.
+        (
+            r#"{"items":[{"n":1000000000000000100},{"n":1000000000000000128}]}"#,
+            r#"$.items[*]?(@.n == 1000000000000000128.0)"#,
+            vec![r#"{"n":1000000000000000128}"#],
+        ),
         // unknown || false is still unknown, and true && unknown is too.
         (
             r#"{"a":0,"b":"y"}"#,
@@ -1140,6 +1152,62 @@ fn test_value_too_large_for_the_format_is_an_error() {
         .select_value(&path)
         .unwrap_err();
     assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
+/// A timestamp with an offset orders by its UTC instant: an earlier instant
+/// with a positive offset sorts before a later one in UTC.
+#[test]
+fn test_timestamp_tz_orders_by_instant() {
+    let earlier_east = TimestampTz {
+        offset: 8 * 3600,
+        value: 0,
+    };
+    let later_utc = TimestampTz {
+        offset: 0,
+        value: 3_600_000_000,
+    };
+    assert_eq!(earlier_east.cmp(&later_utc), Ordering::Less);
+    assert_eq!(later_utc.cmp(&earlier_east), Ordering::Greater);
+
+    let earlier_bytes = Value::TimestampTz(earlier_east).to_vec();
+    let later_bytes = Value::TimestampTz(later_utc).to_vec();
+    let earlier = RawJsonb::new(&earlier_bytes);
+    let later = RawJsonb::new(&later_bytes);
+    assert_eq!(earlier.cmp(&later), Ordering::Less);
+    assert_eq!(later.cmp(&earlier), Ordering::Greater);
+
+    // The same instant in two zones stays distinct, adjacent in offset order.
+    let utc = TimestampTz {
+        offset: 0,
+        value: 0,
+    };
+    let plus_one_hour = TimestampTz {
+        offset: 3600,
+        value: 0,
+    };
+    assert_eq!(utc.cmp(&plus_one_hour), Ordering::Less);
+    assert_ne!(utc, plus_one_hour);
+    assert_eq!(utc.cmp(&utc.clone()), Ordering::Equal);
+}
+
+/// `char` is one character, not one byte: a single non-ASCII character is a
+/// valid `char`.
+#[test]
+fn test_deserialize_char_counts_characters() {
+    for (json, expected) in [
+        (r#""a""#, Some('a')),
+        (r#""é""#, Some('é')),
+        (r#""中""#, Some('中')),
+        (r#""ab""#, None),
+        (r#""""#, None),
+    ] {
+        let owned = json.parse::<OwnedJsonb>().unwrap();
+        assert_eq!(
+            from_raw_jsonb::<char>(&owned.as_raw()).ok(),
+            expected,
+            "{json}"
+        );
+    }
 }
 
 /// The three type bits of a JEntry name seven kinds; the eighth code is

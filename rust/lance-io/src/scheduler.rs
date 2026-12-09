@@ -1348,6 +1348,7 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
         })
     }
 
@@ -1383,6 +1384,7 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
         }
     }
 
@@ -1691,6 +1693,7 @@ pub struct FileScheduler {
     /// When set, a request's ranges become reads by this planner's plan
     /// instead of by merging ranges at most `block_size` apart.
     request_planner: Option<Arc<RequestPlanner>>,
+    disable_prefetch: bool,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -2029,17 +2032,33 @@ impl FileScheduler {
         self.root.io_buffer_size
     }
 
+    /// Opt out of speculative range reads when the caller budgets memory for
+    /// only the requested data. Ordinary I/O still uses the scan scheduler.
+    #[doc(hidden)]
+    pub fn without_prefetch(mut self) -> Self {
+        self.disable_prefetch = true;
+        self
+    }
+
+    /// Maximum speculative range size that fits in one physical I/O and
+    /// within the scan scheduler's read-ahead budget, if permitted.
+    #[doc(hidden)]
+    pub fn max_single_prefetch_size(&self) -> Option<u64> {
+        if self.disable_prefetch {
+            return None;
+        }
+        let budget = self.io_buffer_size();
+        Some(if budget == 0 {
+            self.max_iop_size
+        } else {
+            self.max_iop_size.min(budget)
+        })
+    }
+
     pub fn with_priority(&self, priority: u64) -> Self {
         Self {
-            reader: self.reader.clone(),
-            root: self.root.clone(),
-            block_size: self.block_size,
-            max_iop_size: self.max_iop_size,
             base_priority: priority,
-            bypass_backpressure: self.bypass_backpressure,
-            extra_stats: self.extra_stats.clone(),
-            metadata_read_size: self.metadata_read_size,
-            request_planner: self.request_planner.clone(),
+            ..self.clone()
         }
     }
 
@@ -2085,6 +2104,12 @@ impl FileScheduler {
             extra_stats: Some(stats),
             ..self.clone()
         }
+    }
+
+    /// The ranges of a request at most this many bytes apart are read as one
+    /// I/O, including the bytes between them.
+    pub fn block_size(&self) -> u64 {
+        self.block_size
     }
 
     /// Returns a copy of this scheduler that merges the ranges of a request

@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::utils::test::{commit_padding_reuse_history, inline_padding_capacity};
+use lance_table::format::BasePath;
 
 /// Distributed compaction on a tagged table: the tasks are planned at V,
 /// another writer's disjoint deferred compaction lands at V+1, and the
@@ -680,11 +681,15 @@ async fn test_index_built_before_the_rewrite_publishes_is_retained_and_caught_up
     let second = stored_index(&dataset, "second").await;
     assert!(second.dataset_version < watermark);
     let coverage = second.fragment_bitmap.as_ref().unwrap();
+    let listed = dataset.load_index_by_name("second").await.unwrap().unwrap();
+    let live = listed.fragment_bitmap.as_ref().unwrap();
     for new_frag in frag_reuse.details.versions[0].new_frag_ids() {
-        assert!(coverage.contains(new_frag as u32));
+        assert!(!coverage.contains(new_frag as u32));
+        assert!(live.contains(new_frag as u32));
     }
     for old_frag in frag_reuse.details.versions[0].old_frag_ids() {
-        assert!(!coverage.contains(old_frag as u32));
+        assert!(coverage.contains(old_frag as u32));
+        assert!(!live.contains(old_frag as u32));
     }
 
     cleanup_frag_reuse_index(&mut dataset).await.unwrap();
@@ -1505,6 +1510,171 @@ async fn test_delete_conflict_reclaims_remapped_index_dir() {
         "the data files of the rejected rewrite must be reclaimed"
     );
     assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
+}
+
+async fn plan_compaction_into_external_base(
+    uri: &str,
+    target_uri: &str,
+    handler: Arc<dyn CommitHandler>,
+) -> (Dataset, CompactionPlanWithOutputBases) {
+    let dataset = reclaim_fixture(uri, handler).await;
+    let dataset = Arc::new(dataset)
+        .add_bases(
+            vec![BasePath::new(1, target_uri.to_owned(), None, true)],
+            None,
+        )
+        .await
+        .unwrap();
+    let group = CompactionGroup {
+        fragments: dataset.fragments().as_ref().clone(),
+        output_clustering_id: None,
+        output_metadata: HashMap::new(),
+    };
+    let plan = DefaultCompactionPlanner::new(reclaim_options())
+        .unwrap()
+        .plan_groups_with_output_bases(&dataset, vec![(group, Some(1))])
+        .await
+        .unwrap()
+        .plan;
+    assert_eq!(plan.num_tasks(), 1);
+    (dataset, plan)
+}
+
+#[tokio::test]
+async fn grouped_compaction_reclaims_output_base_after_commit_conflict() {
+    let dir = TempStrDir::default();
+    let target = TempStrDir::default();
+    let uri = dir.as_str();
+    let handler = Arc::new(RaceBeforeRewrite::default());
+    let (mut dataset, plan) =
+        plan_compaction_into_external_base(uri, target.as_str(), handler.clone()).await;
+    let files_before = list_data_files(target.as_str());
+
+    handler.arm(&dataset, vec![Race::Delete]);
+    let error = execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+        .await
+        .expect_err("the DELETE must preempt the targeted rewrite commit");
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { .. }),
+        "expected a retryable conflict, got: {error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("preempted by concurrent transaction Delete"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(
+        list_data_files(target.as_str()),
+        files_before,
+        "the rejected rewrite must reclaim its files in the registered output base"
+    );
+    assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
+}
+
+#[tokio::test]
+async fn grouped_compaction_preserves_output_base_after_unknown_commit_status() {
+    let dir = TempStrDir::default();
+    let target = TempStrDir::default();
+    let uri = dir.as_str();
+    let handler = Arc::new(AmbiguousCommitHandler::default());
+    let (mut dataset, plan) =
+        plan_compaction_into_external_base(uri, target.as_str(), handler.clone()).await;
+
+    handler.fail_next_rewrite(AmbiguousFailure::LandAndErrorWithoutVerification);
+    let error = execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+        .await
+        .expect_err("the unknown publication outcome must surface as an error");
+    assert!(
+        error.is_commit_status_unknown(),
+        "unexpected error: {error}"
+    );
+
+    let reopened = Dataset::open(uri).await.unwrap();
+    let fragments = reopened.fragments();
+    assert_eq!(fragments.len(), 1);
+    let file = &fragments[0].files[0];
+    assert_eq!(file.base_id, Some(1));
+    assert!(list_data_files(target.as_str()).contains(&file.path));
+    assert_indexed_query_matches(uri, "i >= 20 AND i < 40").await;
+}
+
+#[tokio::test]
+async fn grouped_compaction_reclaims_completed_outputs_after_task_failure() {
+    let dir = TempStrDir::default();
+    let uri = format!("{dir}/primary.lance");
+    let first_output = format!("{dir}/first-output");
+    let blocked_output = format!("{dir}/blocked-output");
+    let data = arrow_array::record_batch!(("value", Int64, [0, 1, 2, 3, 4, 5, 6, 7])).unwrap();
+    let schema = data.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data)], schema),
+        uri.as_str(),
+        Some(WriteParams {
+            initial_bases: Some(vec![
+                BasePath::new(1, first_output.clone(), None, false),
+                BasePath::new(2, blocked_output.clone(), None, false),
+            ]),
+            max_rows_per_file: 2,
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let version_before = dataset.version_id();
+    let fragments_before = dataset.fragments().clone();
+    let (fragment_pairs, remainder) = fragments_before.as_chunks::<2>();
+    assert!(remainder.is_empty());
+    let groups = fragment_pairs
+        .iter()
+        .zip([1, 2])
+        .map(|(fragments, base_id)| {
+            (
+                CompactionGroup {
+                    fragments: fragments.to_vec(),
+                    output_clustering_id: None,
+                    output_metadata: HashMap::new(),
+                },
+                Some(base_id),
+            )
+        })
+        .collect();
+    let plan = DefaultCompactionPlanner::new(CompactionOptions {
+        target_rows_per_fragment: 8,
+        num_threads: Some(1),
+        ..Default::default()
+    })
+    .unwrap()
+    .plan_groups_with_output_bases(&dataset, groups)
+    .await
+    .unwrap()
+    .plan;
+    assert_eq!(
+        plan.compaction_tasks()
+            .map(|task| task.output_base_id())
+            .collect::<Vec<_>>(),
+        [Some(1), Some(2)]
+    );
+    std::fs::write(&blocked_output, b"occupy the second output path").unwrap();
+
+    let error = execute_compaction_plan_with_output_bases(&mut dataset, plan, None)
+        .await
+        .expect_err("the second task cannot write beneath a file");
+    assert!(
+        matches!(error, Error::IO { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        std::fs::read_dir(&first_output)
+            .expect("the first task must have created its output directory")
+            .next()
+            .is_none(),
+        "the completed task's output must be reclaimed"
+    );
+    let reopened = Dataset::open(uri.as_str()).await.unwrap();
+    assert_eq!(reopened.version_id(), version_before);
+    assert_eq!(reopened.fragments(), &fragments_before);
 }
 
 /// A remapper whose answers are fixed by the caller, standing in for a

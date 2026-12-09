@@ -12,6 +12,7 @@
 
 mod aggregate;
 mod builder;
+mod filter_schema;
 pub(crate) mod fts;
 mod fts_metadata;
 mod fts_selection;
@@ -19,18 +20,29 @@ mod list_structure;
 mod metadata;
 mod minhash;
 mod ordered;
+pub mod pagination;
+mod pagination_exec;
+mod pagination_fts;
 mod plan;
 mod source;
 #[cfg(test)]
 pub mod test_dataset;
 mod vector;
 
+pub(crate) use filter_schema::TableFilterSchema;
+
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use lance_index::scalar::inverted::FtsSearchAfter;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
 };
 pub use ordered::{OrderedIndexDecline, OrderedIndexMode};
+pub use pagination::{
+    CursorState, EncodedSortKey, MAX_PAGE_TOKEN_BYTES, PageRequest, PageTokenV1, PaginationError,
+    ScanResumePoint, compute_query_fingerprint, decode_page_token,
+    decode_page_token_snapshot_version, encode_page_token,
+};
 pub use source::TakeOperation;
 
 use std::collections::{HashMap, HashSet};
@@ -380,33 +392,76 @@ impl ExprFilter {
     /// the dataset schema (`dataset_schema`).  This means that Substrait will
     /// not be able to access columns that are not in the dataset schema (e.g.
     /// _rowid, _rowaddr, etc.)
-    #[allow(unused)]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion(&self, dataset_schema: &Schema, full_schema: &Schema) -> Result<Expr> {
         self.to_datafusion_with_derived_columns(dataset_schema, full_schema, &HashMap::new())
     }
 
-    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
-    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
     pub fn to_datafusion_with_derived_columns(
         &self,
         dataset_schema: &Schema,
         full_schema: &Schema,
         derived_columns: &HashMap<String, Expr>,
     ) -> Result<Expr> {
+        self.to_datafusion_with_arrow(
+            dataset_schema,
+            || Ok(Arc::new(ArrowSchema::from(full_schema))),
+            derived_columns,
+        )
+    }
+
+    /// Like [`Self::to_datafusion_with_derived_columns`], with the full schema in Arrow form.
+    /// `full_arrow_schema` is only called for SQL filters.
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    #[instrument(level = "trace", name = "filter_to_df", skip_all)]
+    pub(crate) fn to_datafusion_with_arrow(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(dataset_schema, full_arrow_schema, derived_columns, true)
+    }
+
+    /// Parse and resolve the filter expression WITHOUT running DataFusion's optimizer
+    /// (constant folding), so callers such as cursor pagination can inspect pre-folding
+    /// function volatility (e.g. SQL `now()`, `current_timestamp()`).
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    pub(crate) fn to_datafusion_with_arrow_unoptimized(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+    ) -> Result<Expr> {
+        self.to_datafusion_with_arrow_impl(
+            dataset_schema,
+            full_arrow_schema,
+            derived_columns,
+            false,
+        )
+    }
+
+    #[cfg_attr(not(feature = "substrait"), allow(unused_variables))]
+    fn to_datafusion_with_arrow_impl(
+        &self,
+        dataset_schema: &Schema,
+        full_arrow_schema: impl FnOnce() -> Result<SchemaRef>,
+        derived_columns: &HashMap<String, Expr>,
+        optimize: bool,
+    ) -> Result<Expr> {
         match self {
             Self::Sql(sql) => {
-                let schema = Arc::new(ArrowSchema::from(full_schema));
+                let schema = full_arrow_schema()?;
                 let planner = Planner::new(schema.clone());
                 let filter = if derived_columns.is_empty() {
-                    planner.parse_filter_with_schema(sql, full_schema)?
+                    planner.parse_filter_with_schema(sql, schema.as_ref())?
                 } else {
                     let parse_schema =
-                        parse_schema_with_derived_columns(full_schema, derived_columns)?;
-                    let parse_planner = Planner::new(Arc::new(ArrowSchema::from(&parse_schema)));
-                    let parsed = parse_planner.parse_filter_with_schema(sql, &parse_schema)?;
+                        Arc::new(parse_schema_with_derived_columns(&schema, derived_columns)?);
+                    let parse_planner = Planner::new(parse_schema.clone());
+                    let parsed =
+                        parse_planner.parse_filter_with_schema(sql, parse_schema.as_ref())?;
                     let inlined = inline_derived_columns(parsed, derived_columns)?;
-                    lance_datafusion::logical_expr::resolve_expr(&inlined, full_schema)?
+                    lance_datafusion::logical_expr::resolve_expr(&inlined, schema.as_ref())?
                 };
 
                 let df_schema = DFSchema::try_from(schema)?;
@@ -418,10 +473,13 @@ impl ExprFilter {
                     ));
                 }
 
-                let optimized = planner.optimize_expr(filter).map_err(|e| {
-                    Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
-                })?;
-                Ok(optimized)
+                if optimize {
+                    planner.optimize_expr(filter).map_err(|e| {
+                        Error::invalid_input(format!("Error optimizing sql filter: {sql} ({e})"))
+                    })
+                } else {
+                    Ok(filter)
+                }
             }
             #[cfg(feature = "substrait")]
             Self::Substrait(expr) => {
@@ -432,12 +490,16 @@ impl ExprFilter {
                 let expr = parse_substrait(expr, schema.clone(), &ctx.state())
                     .now_or_never()
                     .expect("could not parse the Substrait filter in a synchronous fashion")?;
-                let planner = Planner::new(schema);
-                planner.optimize_expr(expr.clone()).map_err(|e| {
-                    Error::invalid_input(format!(
-                        "Error optimizing substrait filter: {expr:?} ({e})"
-                    ))
-                })
+                if optimize {
+                    let planner = Planner::new(schema);
+                    planner.optimize_expr(expr.clone()).map_err(|e| {
+                        Error::invalid_input(format!(
+                            "Error optimizing substrait filter: {expr:?} ({e})"
+                        ))
+                    })
+                } else {
+                    Ok(expr)
+                }
             }
             #[cfg(not(feature = "substrait"))]
             Self::Substrait(_) => Err(Error::not_supported_source(
@@ -535,6 +597,7 @@ pub struct Scanner {
 
     limit: Option<i64>,
     offset: Option<i64>,
+    pagination: Option<PageRequest>,
 
     /// If Some then results will be ordered by the provided ordering
     ///
@@ -1431,5 +1494,29 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    #[test]
+    fn test_only_sql_filters_build_the_full_schema() {
+        let arrow = ArrowSchema::new(vec![arrow_schema::Field::new("a", DataType::Int32, true)]);
+        let schema = Schema::try_from(&arrow).unwrap();
+        let expr = datafusion_expr::col("a").gt(datafusion_expr::lit(0));
+
+        ExprFilter::Datafusion(expr)
+            .to_datafusion_with_arrow(&schema, || panic!("built the full schema"), &HashMap::new())
+            .unwrap();
+
+        let mut built = false;
+        ExprFilter::Sql("a > 0".to_string())
+            .to_datafusion_with_arrow(
+                &schema,
+                || {
+                    built = true;
+                    Ok(Arc::new(arrow.clone()))
+                },
+                &HashMap::new(),
+            )
+            .unwrap();
+        assert!(built);
     }
 }

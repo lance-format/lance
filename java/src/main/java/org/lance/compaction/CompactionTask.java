@@ -67,7 +67,8 @@ public class CompactionTask implements Serializable {
           compactionOptions.getDataStorageVersion(),
           compactionOptions.getMaxDataFilesPerFragment(),
           compactionOptions.getScope(),
-          compactionOptions.getDataCacheBytes());
+          compactionOptions.getDataCacheBytes(),
+          compactionOptions.getIoBufferSize());
     }
   }
 
@@ -93,7 +94,8 @@ public class CompactionTask implements Serializable {
       Optional<String> dataStorageVersion,
       Optional<Long> maxDataFilesPerFragment,
       Optional<String> scope,
-      Optional<Long> dataCacheBytes);
+      Optional<Long> dataCacheBytes,
+      Optional<Long> ioBufferSize);
 
   public CompactionOptions getCompactionOptions() {
     return compactionOptions;

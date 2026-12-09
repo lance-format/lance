@@ -182,8 +182,29 @@ pub const FLAG_BTREE_KEY_LAYOUT: u64 = 1 << 22;
 /// table instead of failing on the schema or appending rows that leave the
 /// fields null. Paired and sticky.
 pub const FLAG_DECIMAL32_AND_DECIMAL64: u64 = 1 << 23;
+/// Some index segment retained by the manifest declares a nonzero
+/// `IndexMetadata.index_feature_flags`, the segment-level word naming the
+/// capabilities a client needs to use that segment.
+///
+/// A client that predates the field ignores it, so it would answer queries from
+/// a segment whose requirements it cannot honor. Both feature words carry this
+/// bit while any retained segment declares flags, and both are cleared when
+/// none do. A client that knows this bit refuses only the individual segments
+/// whose declared flags it does not recognize, falling back to a scan of the
+/// fragments they cover.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to read or write a table that sets it.
+pub const FLAG_INDEX_FEATURE_FLAGS: u64 = 1 << 24;
+/// The table records `IndexMetadata.minor_version`; set only on request, never
+/// cleared. Writer-only: writers that do not record minor versions would drop
+/// or misstate them.
+///
+/// Reserved ahead of its implementation. This build masks the bit out in
+/// `supported_flags_when`, so it refuses to write a table that sets it.
+pub const FLAG_INDEX_MINOR_VERSIONS: u64 = 1 << 25;
 /// The first bit that is unknown as a feature flag
-pub const FLAG_UNKNOWN: u64 = 1 << 24;
+pub const FLAG_UNKNOWN: u64 = 1 << 26;
 
 const _: () = assert!(FLAG_COVERED_INDEX_METADATA < FLAG_UNKNOWN);
 // The fence needs a bit the current released build already refuses, which means
@@ -214,6 +235,13 @@ const _: () = assert!(FLAG_BTREE_KEY_LAYOUT < FLAG_UNKNOWN);
 // Same fence for this bit: v16.0.0-beta.5 refuses bit 23 and up.
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 >= 1 << 23);
 const _: () = assert!(FLAG_DECIMAL32_AND_DECIMAL64 < FLAG_UNKNOWN);
+// The fence only works if every released build already refuses this bit, which
+// the previous `FLAG_UNKNOWN` boundary guarantees.
+const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_FEATURE_FLAGS < FLAG_UNKNOWN);
+// Same fence for this bit: v16.0.0-beta.10 refuses bit 24 and up.
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS >= 1 << 24);
+const _: () = assert!(FLAG_INDEX_MINOR_VERSIONS < FLAG_UNKNOWN);
 
 pub(crate) const STICKY_PAIRED_FLAGS: u64 = FLAG_MIXED_DATA_FILE_VERSIONS
     | FLAG_FRAGMENT_REUSE_INDEX
@@ -895,6 +923,8 @@ fn supported_flags_when(
     mark_supported(&mut supported, FLAG_ZONE_WRITE_SEEDS, true);
     mark_supported(&mut supported, FLAG_OBJECT_METADATA, true);
     mark_supported(&mut supported, FLAG_BTREE_KEY_LAYOUT, false);
+    mark_supported(&mut supported, FLAG_INDEX_FEATURE_FLAGS, false);
+    mark_supported(&mut supported, FLAG_INDEX_MINOR_VERSIONS, false);
     supported
 }
 
@@ -1040,6 +1070,7 @@ pub fn validate_paired_feature_flags(manifest: &Manifest) -> Result<()> {
         (FLAG_ZONE_WRITE_SEEDS, "zone write seed"),
         (FLAG_LOCAL_FRAGMENT_ALIASES, "local fragment aliases"),
         (FLAG_DECIMAL32_AND_DECIMAL64, "Decimal32/Decimal64"),
+        (FLAG_INDEX_FEATURE_FLAGS, "index segment feature flag"),
     ] {
         let reader = manifest.reader_feature_flags & flag != 0;
         let writer = manifest.writer_feature_flags & flag != 0;
@@ -1280,6 +1311,44 @@ mod tests {
     }
 
     #[test]
+    fn test_index_feature_flags_flag_is_reserved_and_paired() {
+        assert_eq!(FLAG_INDEX_FEATURE_FLAGS, 1 << 24);
+        assert!(!can_read_dataset(FLAG_INDEX_FEATURE_FLAGS));
+        assert!(!can_write_dataset(FLAG_INDEX_FEATURE_FLAGS));
+        let mut manifest = empty_manifest();
+        manifest.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        manifest.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        let error = ensure_can_read_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+
+        for (reader, writer) in [(FLAG_INDEX_FEATURE_FLAGS, 0), (0, FLAG_INDEX_FEATURE_FLAGS)] {
+            let mut manifest = empty_manifest();
+            manifest.reader_feature_flags = reader;
+            manifest.writer_feature_flags = writer;
+            let error = validate_paired_feature_flags(&manifest).unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error.to_string().contains("index segment feature flag"),
+                "{error}"
+            );
+        }
+
+        // Not sticky: the bit follows the retained segments, and a derived
+        // manifest need not retain the ones that required it.
+        let mut source = empty_manifest();
+        source.reader_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        source.writer_feature_flags = FLAG_INDEX_FEATURE_FLAGS;
+        let mut destination = empty_manifest();
+        inherit_sticky_feature_flags(&mut destination, &source).unwrap();
+        assert_eq!(
+            destination.reader_feature_flags | destination.writer_feature_flags,
+            0
+        );
+    }
+
+    #[test]
     fn test_btree_key_layout_flag_fences_writes_without_blocking_reads() {
         let mut manifest = empty_manifest();
         manifest.writer_feature_flags = FLAG_BTREE_KEY_LAYOUT;
@@ -1300,7 +1369,7 @@ mod tests {
         assert_eq!(FLAG_INLINE_DELETIONS, 1 << 19);
         assert!(can_read_dataset(FLAG_INLINE_DELETIONS));
         assert!(can_write_dataset(FLAG_INLINE_DELETIONS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
 
@@ -1518,7 +1587,7 @@ mod tests {
     #[test]
     fn test_decimal32_and_decimal64_flag_is_supported_paired_and_sticky() {
         assert_eq!(FLAG_DECIMAL32_AND_DECIMAL64, 1 << 23);
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(can_read_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
         assert!(can_write_dataset(FLAG_DECIMAL32_AND_DECIMAL64));
 
@@ -2343,6 +2412,16 @@ mod tests {
         assert_ne!(destination.reader_feature_flags & !(128 - 1), 0);
     }
 
+    #[test]
+    fn test_index_minor_versions_flag_fences_writes_without_blocking_reads() {
+        assert_eq!(FLAG_INDEX_MINOR_VERSIONS, 1 << 25);
+        let mut manifest = empty_manifest();
+        manifest.writer_feature_flags = FLAG_INDEX_MINOR_VERSIONS;
+        ensure_can_read_manifest(&manifest).unwrap();
+        let error = ensure_can_write_manifest(&manifest).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+    }
+
     fn empty_manifest() -> Manifest {
         use crate::format::DataStorageFormat;
         use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
@@ -2379,7 +2458,7 @@ mod tests {
         assert_eq!(FLAG_DELETION_FILE_PATHS, 1 << 21);
         assert!(can_read_dataset(FLAG_DELETION_FILE_PATHS));
         assert!(can_write_dataset(FLAG_DELETION_FILE_PATHS));
-        assert_eq!(FLAG_UNKNOWN, 1 << 24);
+        assert_eq!(FLAG_UNKNOWN, 1 << 26);
         assert!(!can_read_dataset(FLAG_UNKNOWN));
         assert!(!can_write_dataset(FLAG_UNKNOWN));
     }

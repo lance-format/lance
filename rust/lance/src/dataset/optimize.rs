@@ -97,15 +97,15 @@ mod planner;
 pub mod remapping;
 
 pub use planner::{
-    CompactionPlan, CompactionPlanner, CompactionPlanningResult, DefaultCompactionPlanner,
-    plan_compaction,
+    CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
+    CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
 pub use runtime::{
     COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
     CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
-    IndexRemapMode, RepackedFiles, RewriteResult, SourceBudgetLimit, SourceBudgetMode,
-    SourceBudgetSummary, TaskData,
+    IndexRemapMode, RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult,
+    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
 };
 
 use hooks::LanceCompactionHooks;
@@ -168,6 +168,80 @@ pub async fn compact_files_with_planner(
     let metrics = result?;
     scope.finish();
     Ok(metrics)
+}
+
+/// Execute and commit an explicit grouped plan using the destinations it recorded.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn compact(dataset: &mut Dataset, group: CompactionGroup, base_id: u32) -> Result<()> {
+/// let planner = DefaultCompactionPlanner::new(CompactionOptions::default())?;
+/// let planned = planner.plan_groups_with_output_bases(dataset, vec![(group, Some(base_id))]).await?;
+/// execute_compaction_plan_with_output_bases(dataset, planned.plan, None).await?;
+/// # Ok(()) }
+/// ```
+pub async fn execute_compaction_plan_with_output_bases(
+    dataset: &mut Dataset,
+    plan: CompactionPlanWithOutputBases,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+) -> Result<CompactionMetrics> {
+    let remap_options =
+        remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
+    let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+    let mut table = dataset.table_view().to_table();
+    let result =
+        runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
+            .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    result
+}
+
+/// Plan explicit V2 column repacks for the specified fragments.
+///
+/// Each [RepackFileSpec] maps top-level non-Blob field IDs to a single file
+/// in primary storage or a registered base. The plan pins the input snapshot.
+/// Only read batch size, I/O buffer size, writer cache size, output file
+/// version, and transaction properties can override compaction defaults.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn move_column(dataset: &mut Dataset, fragment_id: u64, field_id: i32, base_id: u32) -> Result<()> {
+/// let plan = plan_repack_columns_with_output_bases(dataset, vec![RepackFragmentRequest {
+///     fragment_id,
+///     files: vec![RepackFileSpec {
+///         columns: vec![field_id],
+///         output_base_id: Some(base_id),
+///     }],
+/// }], CompactionOptions::default())?;
+/// execute_repack_plan_with_output_bases(dataset, plan).await?;
+/// # Ok(()) }
+/// ```
+pub fn plan_repack_columns_with_output_bases(
+    dataset: &Dataset,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    let table = dataset.table_view().to_table();
+    runtime::plan_repack_columns_with_output_bases(&table, requests, options)
+        .map(RepackPlanWithOutputBases)
+}
+
+/// Rewrite the specified column groups serially and publish one snapshot.
+/// See [plan_repack_columns_with_output_bases] for an example.
+/// Fragment IDs, row addresses, and index coverage are preserved.
+pub async fn execute_repack_plan_with_output_bases(
+    dataset: &mut Dataset,
+    plan: RepackPlanWithOutputBases,
+) -> Result<CompactionMetrics> {
+    let bindings = LanceCompactionHooks::new(dataset, None);
+    let mut table = dataset.table_view().to_table();
+    let result =
+        runtime::execute_repack_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
+            .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    result
 }
 
 /// Commit the results of file compaction.
@@ -274,6 +348,62 @@ impl CompactionTask {
             &bindings.runtime(),
         )
         .await
+    }
+}
+
+/// A serializable grouped rewrite task with its output placement.
+///
+/// Use [CompactionPlanWithOutputBases::compaction_tasks] to obtain these tasks
+/// and send them to workers that support this task type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CompactionTaskWithOutputBase(pub(super) runtime::CompactionTaskWithOutputBase);
+
+impl CompactionTaskWithOutputBase {
+    /// The registered destination base ID, or `None` for primary storage.
+    pub fn output_base_id(&self) -> Option<u32> {
+        self.0.output_base_id()
+    }
+
+    /// Execute the rewrite on its planned snapshot and return an ordinary rewrite
+    /// result for [commit_compaction].
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::optimize::{CompactionTaskWithOutputBase, RewriteResult};
+    /// # async fn run(dataset: &Dataset, task: CompactionTaskWithOutputBase) -> Result<RewriteResult> {
+    /// task.execute(dataset).await
+    /// # }
+    /// ```
+    pub async fn execute(&self, dataset: &Dataset) -> Result<RewriteResult> {
+        let table = dataset.table_view().to_table();
+        let bindings = LanceCompactionHooks::new(dataset, None);
+        self.0.execute_with_hooks(&table, &bindings.runtime()).await
+    }
+}
+
+/// A planned set of explicit column-repack tasks targeting registered output bases.
+///
+/// Build it with [plan_repack_columns_with_output_bases], then write and commit
+/// it with [execute_repack_plan_with_output_bases] on the same dataset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RepackPlanWithOutputBases(pub(super) runtime::RepackPlanWithOutputBases);
+
+impl RepackPlanWithOutputBases {
+    /// Number of fragment repack tasks in this plan.
+    pub fn num_tasks(&self) -> usize {
+        self.0.num_tasks()
+    }
+
+    /// Dataset version this plan was built against.
+    pub fn read_version(&self) -> u64 {
+        self.0.read_version()
+    }
+
+    /// Compaction options carried by this plan.
+    pub fn options(&self) -> &CompactionOptions {
+        self.0.options()
     }
 }
 

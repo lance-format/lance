@@ -34,6 +34,7 @@ import org.lance.ipc.ScanOptions;
 import org.lance.merge.MergeInsertParams;
 import org.lance.operation.Append;
 import org.lance.operation.Overwrite;
+import org.lance.operation.ReserveFragments;
 import org.lance.operation.UpdateConfig;
 import org.lance.operation.UpdateMap;
 import org.lance.schema.ColumnAlteration;
@@ -50,10 +51,13 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.LargeVarBinaryVector;
+import org.apache.arrow.vector.UInt1Vector;
 import org.apache.arrow.vector.UInt8Vector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.StructVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.arrow.vector.ipc.ArrowStreamWriter;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.FieldType;
@@ -762,11 +766,12 @@ public class DatasetTest {
         assertEquals(1, dataset1.version());
         Path manifestPath = datasetPath.resolve("_versions");
         try (Stream<Path> fileStream = Files.list(manifestPath)) {
-          // Ignore the version hint file, which is not a manifest.
+          // Ignore the version hint and the persistent local publication lock.
           assertEquals(
               1,
               fileStream
                   .filter(p -> !p.getFileName().toString().startsWith("latest_version_hint"))
+                  .filter(p -> !p.getFileName().toString().equals(".lancedb_v1.lock"))
                   .count());
           ByteBuffer manifestBuffer = readManifest(manifestPath.resolve("1.manifest"));
           try (Dataset dataset2 = testDataset.write(1, 5)) {
@@ -1393,6 +1398,44 @@ public class DatasetTest {
 
         assertThrows(IllegalArgumentException.class, () -> dataset2.countRows(null));
         assertThrows(IllegalArgumentException.class, () -> dataset2.countRows(""));
+      }
+    }
+  }
+
+  @Test
+  void testCandidateFragmentIds(@TempDir Path tempDir) throws Exception {
+    String path = tempDir.resolve("candidate_fragments").toString();
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset = new TestUtils.SimpleTestDataset(allocator, path);
+      dataset = testDataset.createEmptyDataset();
+      // Reserving IDs puts the second fragment at 2^31, which Java sees as a negative int.
+      try (Dataset first = testDataset.write(dataset.version(), 5);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve);
+          Dataset populated = testDataset.write(reserved.version(), 5)) {
+        int[] ids = populated.getFragments().stream().mapToInt(Fragment::getId).toArray();
+        assertArrayEquals(new int[] {0, Integer.MIN_VALUE}, ids);
+        assertArrayEquals(ids, populated.candidateFragmentIds("id >= 0"));
+
+        long secondAddress = Integer.toUnsignedLong(ids[1]) << 32;
+        int[] secondOnly =
+            populated.candidateFragmentIds("_rowaddr = " + Long.toUnsignedString(secondAddress));
+        assertArrayEquals(new int[] {ids[1]}, secondOnly);
+        try (LanceScanner scanner =
+            populated.newScan(
+                new ScanOptions.Builder()
+                    .fragmentIds(Arrays.stream(secondOnly).boxed().collect(Collectors.toList()))
+                    .filter("id >= 0")
+                    .build())) {
+          assertEquals(5, scanner.countRows());
+        }
+        assertThrows(IllegalArgumentException.class, () -> populated.candidateFragmentIds(null));
+        assertThrows(IllegalArgumentException.class, () -> populated.candidateFragmentIds(""));
+        assertArrayEquals(new int[0], dataset.candidateFragmentIds("id >= 0"));
       }
     }
   }
@@ -3972,6 +4015,96 @@ public class DatasetTest {
 
   interface DatasetWriter {
     void write(String path, BufferAllocator allocator, VectorSchemaRoot data) throws Exception;
+  }
+
+  @Test
+  void testWriteDecimal128IpcWithEightByteAlignment(@TempDir Path tempDir) throws Exception {
+    int rowsPerBatch = 67;
+    int batchCount = 2;
+    BigDecimal amount = new BigDecimal("12345.678");
+    Schema schema =
+        new Schema(
+            Arrays.asList(
+                Field.nullable("id", new ArrowType.Int(32, true)),
+                Field.nullable("u8", new ArrowType.Int(8, false)),
+                Field.nullable("amount", new ArrowType.Decimal(20, 3, 128))));
+    try (BufferAllocator allocator = new RootAllocator()) {
+      ByteArrayOutputStream out = new ByteArrayOutputStream();
+      try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator);
+          ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
+        IntVector ids = (IntVector) root.getVector("id");
+        UInt1Vector bytes = (UInt1Vector) root.getVector("u8");
+        DecimalVector amounts = (DecimalVector) root.getVector("amount");
+        writer.start();
+        for (int batch = 0; batch < batchCount; batch++) {
+          for (int i = 0; i < rowsPerBatch; i++) {
+            int id = batch * rowsPerBatch + i;
+            ids.setSafe(i, id);
+            bytes.setSafe(i, i);
+            if (id % 11 == 0) {
+              amounts.setNull(i);
+            } else {
+              amounts.setSafe(i, amount.add(BigDecimal.valueOf(id, 3)));
+            }
+          }
+          root.setRowCount(rowsPerBatch);
+          writer.writeBatch();
+        }
+        writer.end();
+      }
+
+      byte[] ipc = out.toByteArray();
+      try (ArrowStreamReader reader =
+          new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator)) {
+        int batches = 0;
+        while (reader.loadNextBatch()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          for (FieldVector vector : root.getFieldVectors()) {
+            vector.validateFull();
+          }
+          // The UInt1 buffer places the decimal values at an 8-byte IPC boundary.
+          assertEquals(8L, root.getVector("amount").getDataBufferAddress() % 16);
+          assertEquals(rowsPerBatch, root.getRowCount());
+          batches++;
+        }
+        assertEquals(batchCount, batches);
+      }
+
+      try (ArrowStreamReader reader =
+              new ArrowStreamReader(new ByteArrayInputStream(ipc), allocator);
+          Dataset dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(reader)
+                  .uri(tempDir.resolve("decimal128").toString())
+                  .dataStorageVersion("2.1")
+                  .maxRowsPerFile(rowsPerBatch)
+                  .maxRowsPerGroup(rowsPerBatch)
+                  .execute();
+          LanceScanner scanner = dataset.newScan();
+          ArrowReader result = scanner.scanBatches()) {
+        assertEquals(batchCount * rowsPerBatch, dataset.countRows());
+        assertEquals(batchCount, dataset.getFragments().size());
+        boolean[] seen = new boolean[batchCount * rowsPerBatch];
+        int rows = 0;
+        while (result.loadNextBatch()) {
+          VectorSchemaRoot root = result.getVectorSchemaRoot();
+          IntVector ids = (IntVector) root.getVector("id");
+          UInt1Vector bytes = (UInt1Vector) root.getVector("u8");
+          DecimalVector amounts = (DecimalVector) root.getVector("amount");
+          for (int i = 0; i < root.getRowCount(); i++) {
+            int id = ids.get(i);
+            assertFalse(seen[id]);
+            seen[id] = true;
+            assertEquals(id % rowsPerBatch, bytes.get(i));
+            assertEquals(
+                id % 11 == 0 ? null : amount.add(BigDecimal.valueOf(id, 3)), amounts.getObject(i));
+            rows++;
+          }
+        }
+        assertEquals(batchCount * rowsPerBatch, rows);
+      }
+    }
   }
 
   /**

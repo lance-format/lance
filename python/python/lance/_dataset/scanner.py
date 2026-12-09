@@ -28,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
 from ..fragment import LanceFragment
@@ -324,7 +324,7 @@ def _fetch_blob_files_for_paths(
 def _place_blob_files(
     dataframe: "pd.DataFrame",
     blob_files: dict[str, list[Optional[BlobFile]]],
-    schema: pa.Schema,
+    column_names: list[str],
 ) -> None:
     top_level: dict[str, list[Optional[BlobFile]]] = {}
     nested: dict[str, list[Optional[BlobFile]]] = {}
@@ -335,9 +335,9 @@ def _place_blob_files(
         else:
             nested[path] = values
 
-    for index, field in enumerate(schema):
-        if field.name in top_level:
-            dataframe.insert(index, field.name, top_level[field.name])
+    for index, name in enumerate(column_names):
+        if name in top_level:
+            dataframe.insert(index, name, top_level[name])
 
     for path, values in nested.items():
         _replace_in_struct_column(dataframe, path, values)
@@ -500,16 +500,16 @@ def _coerce_query_vector(
         return query.cast(query_type), dim
 
     # Convert nested Python inputs to a ListArray.
-    if (
-        hasattr(query, "__getitem__")
-        and hasattr(query, "__len__")
-        and len(query)
-        and (
-            isinstance(query[0], (list, tuple, pa.Array))
-            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
-        )
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -1705,12 +1705,39 @@ class LanceScanner(pa.dataset.Scanner):
         non_blob_table = (
             table.drop_columns(columns_to_drop) if columns_to_drop else table
         )
-        if non_blob_table.num_columns == 0:
+        non_blob_schema = non_blob_table.schema
+        if len(non_blob_schema) == 0:
             dataframe = pd.DataFrame(index=range(table.num_rows))
+            if not kwargs.get("ignore_metadata"):
+                # Restore only the row range so the blob column labels stay flat.
+                try:
+                    match non_blob_schema.pandas_metadata:
+                        case {"index_columns": [{"kind": "range"} as descriptor]}:
+                            index = pd.RangeIndex(
+                                descriptor["start"],
+                                descriptor["stop"],
+                                descriptor["step"],
+                                name=descriptor["name"],
+                            )
+                            if len(index) == table.num_rows:
+                                dataframe.index = index
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    # Blob handles remain readable if pandas cannot restore the range.
+                    pass
         else:
             dataframe = non_blob_table.to_pandas(**kwargs)
 
-        _place_blob_files(dataframe, blob_files, schema)
+        column_names = schema.names
+        if len(dataframe.columns) < len(non_blob_schema):
+            # Arrow moved stored index fields out of the DataFrame's data columns.
+            metadata = non_blob_schema.pandas_metadata or {}
+            index_fields = {
+                name
+                for name in metadata.get("index_columns", [])
+                if isinstance(name, str) and non_blob_schema.get_field_index(name) >= 0
+            }
+            column_names = [name for name in column_names if name not in index_fields]
+        _place_blob_files(dataframe, blob_files, column_names)
         return dataframe
 
     @property

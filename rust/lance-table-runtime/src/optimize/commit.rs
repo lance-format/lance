@@ -26,7 +26,7 @@ use crate::commit::{ManifestPublication, ReclaimOnLoss};
 use crate::frag_reuse::{
     build_new_frag_reuse_index, frag_reuse_entry_appending, normalize_source_fragments,
 };
-use crate::write::cleanup_data_fragments;
+use crate::write::{TargetBaseInfo, cleanup_data_fragments};
 use crate::{CommitBuilder, Table};
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::row_addr_remap::{GroupInput, RowAddrRemap};
@@ -287,6 +287,7 @@ pub(super) async fn commit_fresh_compaction(
     hooks: &CompactionHooks<'_>,
     stages: &StageReporter,
     created_blob_payloads: &BlobPayloadInventory,
+    target_bases: &HashMap<u32, TargetBaseInfo>,
 ) -> Result<CompactionMetrics> {
     // The commit consumes the results, so keep only what cleanup needs.
     let staged = |files: &[lance_table::format::DataFile], id: u64| Fragment {
@@ -317,12 +318,15 @@ pub(super) async fn commit_fresh_compaction(
     )
     .await;
     if result.is_err() {
+        let cleanup_bases = target_bases.values().cloned().collect::<Vec<_>>();
+        let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
         if publication.rewrite == CompactionPhaseOutcome::NotPublished {
-            cleanup_data_fragments(&store, &base, None, &rewritten).await;
+            // These are the resources used to write the files on the read snapshot.
+            cleanup_data_fragments(&store, &base, cleanup_ref, &rewritten).await;
             created_blob_payloads.delete_all().await;
         }
         if publication.repack == CompactionPhaseOutcome::NotPublished {
-            cleanup_data_fragments(&store, &base, None, &repacked).await;
+            cleanup_data_fragments(&store, &base, cleanup_ref, &repacked).await;
         }
     }
     result
@@ -403,11 +407,8 @@ async fn commit_rewrites(
     let has_address_style = completed_tasks.iter().any(|t| t.row_addrs.is_some());
     // Address-style results require immediate index remapping unless it is
     // deferred. On a stable-row-id table, only an index whose type actually
-    // supports an eager remap (today, BTree) makes this worth attempting:
-    // ZoneMap/BloomFilter/FM always report `RemapResult::Drop`, so creating a
-    // remapper for them would materialize an old-to-new move for every
-    // rewritten row only to discard it -- on a large compaction, table-scale
-    // memory the rewrite files have already been written to produce.
+    // supports eager remap makes this worth attempting. Otherwise the move
+    // map would use memory proportional to the rewrite without being used.
     // `rewrite_files`'s capture decision already applies this same test
     // (`has_eager_remappable_index`), so this mostly re-confirms it; it
     // matters on its own in distributed mode, where a task can record moves
@@ -674,6 +675,7 @@ async fn commit_rewrites(
                 new_index_details: rewritten.index_details,
                 new_index_version: rewritten.index_version,
                 new_index_files: rewritten.files,
+                new_minor_version: None,
             })
             .collect()
     } else if !options.defer_index_remap && !has_address_style {

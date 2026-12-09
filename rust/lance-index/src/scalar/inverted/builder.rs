@@ -4,6 +4,7 @@
 use super::{InvertedIndexParams, index::*};
 
 mod pipeline;
+mod staged_coverage;
 use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
@@ -388,6 +389,39 @@ impl InvertedIndexBuilder {
         old_segments: &[Arc<InvertedIndex>],
         old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
     ) -> Result<Vec<IndexFile>> {
+        if old_data_filters.len() != old_segments.len() {
+            return Err(Error::invalid_input(format!(
+                "inverted merge: expected one old-data filter per source segment \
+                 (segments={}, filters={})",
+                old_segments.len(),
+                old_data_filters.len()
+            )));
+        }
+        let total = old_segments
+            .iter()
+            .map(|index| index.partitions.len() as u64)
+            .sum();
+        let sources = futures::stream::iter(
+            old_segments
+                .iter()
+                .cloned()
+                .zip(old_data_filters.iter().cloned())
+                .map(Ok),
+        );
+        self.update_from_source_stream(new_data, dest_store, sources.boxed(), Some(total))
+            .await
+    }
+
+    pub(super) async fn update_from_source_stream(
+        &mut self,
+        new_data: SendableRecordBatchStream,
+        dest_store: &dyn IndexStore,
+        sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
+    ) -> Result<Vec<IndexFile>> {
         validate_format_version_block_size(self.format_version, self.params.block_size)?;
         let schema = new_data.schema();
         let doc_col = schema.field(0).name();
@@ -399,7 +433,7 @@ impl InvertedIndexBuilder {
         }
 
         let mut files = self
-            .merge_existing_segments(dest_store, old_segments, old_data_filters)
+            .merge_existing_segments(dest_store, sources, total_partitions)
             .await?;
 
         let new_data = document_input(new_data, doc_col)?;
@@ -417,30 +451,21 @@ impl InvertedIndexBuilder {
     async fn merge_existing_segments(
         &mut self,
         dest_store: &dyn IndexStore,
-        old_segments: &[Arc<InvertedIndex>],
-        old_data_filters: &[Option<crate::scalar::OldIndexDataFilter>],
+        mut sources: futures::stream::BoxStream<
+            '_,
+            Result<(Arc<InvertedIndex>, Option<OldIndexDataFilter>)>,
+        >,
+        total_partitions: Option<u64>,
     ) -> Result<Vec<IndexFile>> {
-        if old_data_filters.len() != old_segments.len() {
-            return Err(Error::invalid_input(format!(
-                "inverted merge: expected one old-data filter per source segment \
-                 (segments={}, filters={})",
-                old_segments.len(),
-                old_data_filters.len()
-            )));
-        }
         let num_workers = resolve_num_workers(&self.params);
         let memory_limit_bytes = resolve_worker_memory_limit_bytes(&self.params, num_workers);
         let mut merged: Option<InnerBuilder> = None;
         let mut files = Vec::new();
-        let total = old_segments
-            .iter()
-            .map(|index| index.partitions.len() as u64)
-            .sum();
         self.progress
-            .stage_start("merge_fts_partitions", Some(total), "partitions")
+            .stage_start("merge_fts_partitions", total_partitions, "partitions")
             .await?;
         let mut processed = 0;
-        for (index, old_data_filter) in old_segments.iter().zip(old_data_filters) {
+        while let Some((index, old_data_filter)) = sources.try_next().await? {
             if old_data_filter.is_none() {
                 self.deleted_fragments
                     .extend(index.deleted_fragments().iter());
@@ -451,7 +476,7 @@ impl InvertedIndexBuilder {
                     .clone()
                     .into_builder_for_format(self.format_version)
                     .await?;
-                if let Some(filter) = old_data_filter {
+                if let Some(filter) = &old_data_filter {
                     partition_builder.filter_old_data(filter).await?;
                 }
                 if !partition_builder.is_empty() {
@@ -3134,10 +3159,8 @@ pub async fn merge_index_files(
 /// Finalize a staged build in place: copy or merge every staged partition
 /// into the index directory, publish the root metadata, then clear staging.
 ///
-/// Returns the final index files. When the root metadata already exists the
-/// staged files are left alone except for a best-effort cleanup, and the
-/// listed final files are returned, so a retry after a lost reply still gets
-/// the real file list.
+/// Returns the final index files. A build receipt binds those files after
+/// the root write. A retry checks the receipt before cleaning up staging.
 pub async fn merge_index_files_with_options(
     object_store: &ObjectStore,
     index_dir: &Path,
@@ -3145,18 +3168,7 @@ pub async fn merge_index_files_with_options(
     options: FinalizeOptions,
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<Vec<IndexFile>> {
-    let index_files = list_index_files(object_store, index_dir).await?;
-    let metadata_path = index_dir.clone().join(METADATA_FILE);
-    if object_store.exists(&metadata_path).await? {
-        let (staged, finalized): (Vec<_>, Vec<_>) = index_files
-            .into_iter()
-            .partition(|file| is_staged_path(&file.path));
-        let staged: Vec<String> = staged.into_iter().map(|file| file.path).collect();
-        delete_index_files_best_effort(&store, staged).await;
-        return Ok(finalized);
-    }
-
-    finalize_staged_partitions(object_store, store, None, &index_files, options, progress).await
+    staged_coverage::finalize_in_place(object_store, index_dir, store, options, progress).await
 }
 
 /// Finalize the partitions in `source` into a fresh, exclusively owned destination.
@@ -3204,6 +3216,9 @@ async fn list_index_files(object_store: &ObjectStore, index_dir: &Path) -> Resul
                     .strip_prefix(index_dir)
                     .map(|s| s.trim_start_matches('/').to_string())
                     .unwrap_or_else(|| meta.location.filename().unwrap_or("").to_string());
+                if staged_coverage::is_coordination_file(&relative_path) {
+                    continue;
+                }
                 index_files.push(IndexFile {
                     path: relative_path,
                     size_bytes: meta.size,
@@ -3542,16 +3557,6 @@ async fn finalize_staged_partitions(
     files.push(builder.write_metadata(dest.as_ref(), &final_ids).await?);
     progress.stage_progress("write_merged_metadata", 1).await?;
     progress.stage_complete("write_merged_metadata").await?;
-
-    if destination.is_none() {
-        let mut staged_paths = part_metadata_files;
-        for partition in &partitions {
-            for suffix in PARTITION_FILE_SUFFIXES {
-                staged_paths.push(staged_partition_file_path(partition.old_id, suffix));
-            }
-        }
-        delete_index_files_best_effort(&source, staged_paths).await;
-    }
 
     Ok(files)
 }

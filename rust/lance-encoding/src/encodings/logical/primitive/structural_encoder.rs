@@ -1111,6 +1111,46 @@ impl PrimitiveStructuralEncoder {
         })
     }
 
+    /// Compute the effective validity of every visible leaf slot (`def == 0` among `def <= max_visible_level`).
+    ///
+    /// Unlike [`Self::leaf_validity`], this intersects ancestor and leaf validity so layers like
+    /// `[AllValidItem, NullableItem]` (non-nullable leaf inside a nullable parent struct) still
+    /// exclude ancestor-null placeholder slots from per-value sampling and packing.
+    fn visible_row_validity(
+        repdef: &crate::repdef::SerializedRepDefs,
+        num_visible_items: usize,
+    ) -> Result<Option<BooleanBuffer>> {
+        let Some(def_levels) = repdef.definition_levels.as_deref() else {
+            return Ok(None);
+        };
+        let max_visible_level = repdef.max_visible_level.unwrap_or(u16::MAX);
+        // When `max_visible_level == 0` (e.g. `NullableList<AllValidItem>`), every visible slot
+        // already has `def == 0` and is valid.
+        if max_visible_level == 0 {
+            return Ok(None);
+        }
+        let mut validity = BooleanBufferBuilder::new(num_visible_items);
+        let mut has_invalid = false;
+        for &def in def_levels {
+            if def <= max_visible_level {
+                let is_valid = def == 0;
+                has_invalid |= !is_valid;
+                validity.append(is_valid);
+            }
+        }
+        if validity.len() != num_visible_items {
+            return Err(Error::internal(format!(
+                "Visible row validity count {} does not match {} visible items",
+                validity.len(),
+                num_visible_items
+            )));
+        }
+        if !has_invalid {
+            return Ok(None);
+        }
+        Ok(Some(validity.finish()))
+    }
+
     pub(super) fn leaf_validity(
         repdef: &crate::repdef::SerializedRepDefs,
         num_values: usize,
@@ -1582,6 +1622,25 @@ impl PrimitiveStructuralEncoder {
             ));
         }
 
+        let bytes_per_value = fixed.bits_per_value as usize / 8;
+        if repdef.bytes_per_word() == 0 && !repdef.has_repetition() {
+            let expected_len = (num_values as usize)
+                .checked_mul(bytes_per_value)
+                .ok_or_else(|| {
+                    Error::invalid_input("Full-zip fixed-width byte length overflows usize")
+                })?;
+            if fixed.data.len() != expected_len {
+                return Err(Error::invalid_input(format!(
+                    "Full-zip fixed-width buffer holds {} bytes, expected {expected_len}",
+                    fixed.data.len()
+                )));
+            }
+            return Ok(SerializedFullZip {
+                values: fixed.data,
+                repetition_index: None,
+            });
+        }
+
         let len = fixed.data.len() + repdef.bytes_per_word() * num_values as usize;
         let mut zipped_data = Vec::with_capacity(len);
 
@@ -1594,7 +1653,6 @@ impl PrimitiveStructuralEncoder {
         let mut rep_index_builder =
             BytepackedIntegerEncoder::with_capacity(num_values as usize + 1, max_rep_index_val);
 
-        let bytes_per_value = fixed.bits_per_value as usize / 8;
         let mut offset = 0;
 
         if bytes_per_value == 0 {
@@ -1918,7 +1976,7 @@ impl PrimitiveStructuralEncoder {
         let compressor: Arc<dyn PerValueCompressor> =
             Arc::from(compression_strategy.create_per_value(field, &data)?);
         let validity = if compressor.needs_row_validity() {
-            Self::leaf_validity(&repdef, data.num_values() as usize)?
+            Self::visible_row_validity(&repdef, data.num_values() as usize)?
         } else {
             None
         };
