@@ -49,6 +49,7 @@ use super::index::{
     Positions, PostingList, PostingListGroup, PostingListGroupStorage, PostingTailCodec,
     SharedPositionStream,
 };
+use super::search_memory::CacheBacking;
 use super::tokenizer::{LEGACY_BLOCK_SIZE, validate_block_size};
 
 // ---------------------------------------------------------------------------
@@ -393,7 +394,7 @@ fn serialize_compressed(
 }
 
 fn deserialize_compressed(r: &mut CacheEntryReader<'_>) -> Result<CompressedPostingList> {
-    let backing = super::search_memory::CacheBacking::new(r.encoded_entry());
+    let backing = CacheBacking::from_entry(r.encoded_entry());
     let header: CompressedPostingHeader = r.read_header()?;
     let posting_tail_codec = proto_to_posting_tail_codec(header.posting_tail_codec());
 
@@ -436,7 +437,7 @@ fn deserialize_compressed(r: &mut CacheEntryReader<'_>) -> Result<CompressedPost
         positions,
         impacts,
     )
-    .with_cache_backing(Some(backing)))
+    .with_cache_backing(backing))
 }
 
 // ---------------------------------------------------------------------------
@@ -502,8 +503,7 @@ impl CacheCodecImpl for PostingListGroup {
                 }
                 let mut group = Self::new_packed(batch, posting_tail_codec)?;
                 if let PostingListGroupStorage::Packed(packed) = &mut group.storage {
-                    packed.cache_backing =
-                        Some(super::search_memory::CacheBacking::new(r.encoded_entry()));
+                    packed.cache_backing = CacheBacking::from_entry(r.encoded_entry());
                 }
                 Ok(group)
             }
@@ -552,9 +552,9 @@ impl CacheCodecImpl for Positions {
     fn deserialize(r: &mut CacheEntryReader<'_>) -> Result<Self> {
         let header: PositionsHeader = r.read_header()?;
         let stream_codec = proto_to_position_stream_codec(header.position_stream_codec());
-        let backing = super::search_memory::CacheBacking::new(r.encoded_entry());
+        let backing = CacheBacking::from_entry(r.encoded_entry());
         read_position_sections(r, header.position_storage(), stream_codec)?
-            .map(|positions| Self(positions, Some(backing)))
+            .map(|positions| Self(positions, backing))
             .ok_or_else(|| {
                 Error::io("Positions cache entry cannot encode the None variant".to_string())
             })

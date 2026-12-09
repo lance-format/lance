@@ -6,6 +6,7 @@
 //! allocation charged, and refilling that capacity needs no new reservation.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex, Weak};
 
 use arrow_array::Array;
@@ -93,21 +94,23 @@ impl FtsSearchMemory {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct CacheBacking {
     start: usize,
-    len: usize,
+    // An empty range owns no buffers. Its zero length lets Option fit inline
+    // without a separate tag in every packed posting group.
+    len: NonZeroUsize,
     retained: usize,
 }
 
 impl CacheBacking {
-    pub(super) fn new((entry, retained): (&bytes::Bytes, usize)) -> Self {
-        Self {
+    pub(super) fn from_entry((entry, retained): (&bytes::Bytes, usize)) -> Option<Self> {
+        Some(Self {
             start: entry.as_ptr() as usize,
-            len: entry.len(),
+            len: NonZeroUsize::new(entry.len())?,
             retained,
-        }
+        })
     }
 
     fn owns(self, address: usize) -> bool {
-        address >= self.start && address - self.start < self.len
+        address >= self.start && address - self.start < self.len.get()
     }
 }
 
