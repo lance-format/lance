@@ -2972,7 +2972,7 @@ mod tests {
 
     #[tokio::test]
     async fn dataset_inline_take_preserves_metadata_errors_and_manifest_view_isolation() {
-        let base = super::super::cache::tests::dataset(false).await;
+        let mut base = super::super::cache::tests::dataset(false).await;
         let table_dir = tempfile::tempdir().unwrap();
         let base = base
             .deep_clone(table_dir.path().to_str().unwrap(), base.version_id(), None)

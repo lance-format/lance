@@ -3273,8 +3273,6 @@ async fn test_merge_rewriting_indexed_column_keeps_index_consistent() {
 /// stale index entries are blocked at query time.
 #[tokio::test]
 async fn test_data_replacement_populates_invalidated_bitmap() {
-    use object_store::path::Path;
-
     let schema = Arc::new(ArrowSchema::new(vec![
         ArrowField::new("id", DataType::Int32, false),
         ArrowField::new("value", DataType::Int32, true),

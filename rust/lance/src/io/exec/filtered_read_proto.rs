@@ -1438,7 +1438,7 @@ mod tests {
         let clone_uri = clone_path.to_str().unwrap();
         let batch = arrow_array::record_batch!(("id", Int32, [11, 22])).unwrap();
         let schema = batch.schema();
-        let source = Dataset::write(
+        let mut source = Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
             source_uri,
             None,
