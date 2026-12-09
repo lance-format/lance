@@ -31,7 +31,8 @@ use tokio::sync::OnceCell;
 
 use super::{FileFragment, FragReadConfig, FragmentOpenCache, GenericFileReader};
 use crate::overlay::{
-    OverlayReadPlanner, OverlayReadSelection, merge_overlay_batch, plan_overlays, resolve_overlays,
+    OverlayReadPlanner, OverlayReadSelection, estimate_overlay_reads, merge_overlay_batch,
+    plan_overlays, resolve_overlays,
 };
 use crate::rowids::{RowVersionKind, load_row_id_sequence, load_row_version_sequence};
 
@@ -321,13 +322,31 @@ impl FragmentReader {
     /// Estimates what [`Self::read_ranges`] loads for `ranges` (sorted and
     /// disjoint).
     pub async fn estimate_read(&self, ranges: Arc<[Range<u64>]>) -> Result<ReadEstimate> {
-        let estimates = futures::future::try_join_all(
+        let base = futures::future::try_join_all(
             self.readers
                 .iter()
                 .map(|reader| reader.estimate_read(ranges.clone(), reader.projection().clone())),
-        )
-        .await?;
-        Ok(estimates.into_iter().sum())
+        );
+        let overlays = async {
+            let Some(overlay) = &self.overlay else {
+                return Ok(ReadEstimate::default());
+            };
+            let selection = OverlayReadSelection::new(
+                &ReadBatchParams::Ranges(ranges.clone()),
+                self.num_physical_rows as u32,
+            )?;
+            let plans = resolve_overlays(
+                &overlay.planner,
+                &selection,
+                &self.fragment,
+                &overlay.read_config,
+                overlay.io_stats.clone(),
+            )
+            .await?;
+            estimate_overlay_reads(&plans, &ranges).await
+        };
+        let (base, overlays) = futures::try_join!(base, overlays)?;
+        Ok(base.into_iter().sum::<ReadEstimate>() + overlays)
     }
 }
 

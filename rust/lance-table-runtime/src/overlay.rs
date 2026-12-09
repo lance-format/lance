@@ -41,6 +41,7 @@ pub use selection::{OverlayBatchSelection, OverlayReadSelection};
 pub use writer::{OverlayWriter, WriteOverlayError};
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::{Array, ArrayRef, RecordBatch, StructArray};
@@ -51,6 +52,7 @@ use futures::StreamExt;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
+use lance_file::reader::ReadEstimate;
 use roaring::RoaringBitmap;
 
 use lance_table::format::DataFile;
@@ -906,6 +908,39 @@ pub async fn resolve_overlays(
         }
     }
     Ok(plans)
+}
+
+/// Estimate the encoded and decoded overlay values read alongside the base data.
+/// Ranking the ends of each range maps it to a dense range in the overlay file
+/// without enumerating the selected rows. Include possibly shadowed values so
+/// budgeting need not build per-row routing before the read is admitted.
+pub(crate) async fn estimate_overlay_reads(
+    plans: &[LoadedAtomicField],
+    ranges: &[Range<u64>],
+) -> Result<ReadEstimate> {
+    let estimates = futures::future::try_join_all(plans.iter().flat_map(|plan| {
+        plan.overlays_newest_first.iter().map(|overlay| async move {
+            let rank_before = |offset: u64| {
+                offset
+                    .checked_sub(1)
+                    .map_or(0, |previous| overlay.coverage.rank(previous as u32))
+            };
+            let overlay_ranges = ranges
+                .iter()
+                .map(|range| rank_before(range.start)..rank_before(range.end))
+                .filter(|range| !range.is_empty())
+                .collect::<Vec<_>>();
+            if overlay_ranges.is_empty() {
+                return Ok(ReadEstimate::default());
+            }
+            overlay
+                .reader
+                .estimate_read(overlay_ranges.into(), plan.fetch_projection.clone())
+                .await
+        })
+    }))
+    .await?;
+    Ok(estimates.into_iter().sum())
 }
 
 /// Resolve overlays for one base batch: route each relevant atomic field against the

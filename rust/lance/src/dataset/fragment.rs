@@ -1975,6 +1975,50 @@ pub(crate) mod tests {
             assert_eq!(col(&batch, "val").values(), &expected);
         }
 
+        #[tokio::test]
+        async fn estimate_read_includes_selected_overlay_values() {
+            let version = LanceFileVersion::V2_1;
+            let dataset = create_base_dataset(version).await;
+            let val_only = dataset.schema().project_by_ids(&[1], true);
+            let base = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&val_only, FragReadConfig::default())
+                .await
+                .unwrap();
+            let dataset = commit_overlay(
+                dataset,
+                "estimated",
+                0,
+                &[1],
+                OverlayCoverage::dense(bitmap([1, 3, 5])),
+                vec![i32_array([Some(100), Some(300), Some(500)])],
+                version,
+            )
+            .await;
+            let patched = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(&val_only, FragReadConfig::default())
+                .await
+                .unwrap();
+
+            let hits = vec![1..2, 5..6];
+            let base_hits = base.estimate_read(hits.clone().into()).await.unwrap();
+            let patched_hits = patched.estimate_read(hits.into()).await.unwrap();
+            assert!(patched_hits.bytes > base_hits.bytes);
+            assert_eq!(
+                patched_hits.known_decoded_bytes() - base_hits.known_decoded_bytes(),
+                2 * size_of::<i32>() as u64,
+            );
+
+            let misses = vec![2..3, 4..5];
+            assert_eq!(
+                patched.estimate_read(misses.clone().into()).await.unwrap(),
+                base.estimate_read(misses.into()).await.unwrap(),
+            );
+        }
+
         /// A `take` of a few rows must read only the overlay values those rows
         /// touch — not the whole column. Uses v2.1 (which slices pages on read) and
         /// an incompressible, all-covering overlay, so reading the full column would
