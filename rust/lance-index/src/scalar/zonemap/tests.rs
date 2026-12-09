@@ -7674,3 +7674,140 @@ async fn test_fixed_size_binary_zonemap_prunes() {
     );
     assert_eq!(matching_zones(SargableQuery::IsNull()), vec![1]);
 }
+
+/// Returns every address as it is and reports the fragments in `.0` as
+/// unchanged.
+#[derive(Debug)]
+struct UnchangedFragments(RoaringBitmap);
+
+#[async_trait::async_trait]
+impl lance_index_core::remapping::BatchRowIdRemapper for UnchangedFragments {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+        Ok(row_ids.iter().copied().map(Some).collect())
+    }
+
+    fn returns_fragment_unchanged(&self, fragment: u32) -> bool {
+        self.0.contains(fragment)
+    }
+}
+
+/// Returns every address as it is but keeps the default answer to
+/// `returns_fragment_unchanged`.
+#[derive(Debug)]
+struct DefaultAnswer;
+
+#[async_trait::async_trait]
+impl lance_index_core::remapping::BatchRowIdRemapper for DefaultAnswer {
+    async fn remap_row_ids(&self, row_ids: &[u64]) -> lance_core::Result<Vec<Option<u64>>> {
+        Ok(row_ids.iter().copied().map(Some).collect())
+    }
+}
+
+/// Fragment 0 holds two zones and a null, fragment 1 one zone and a null.
+fn remapped_source_values() -> Vec<Vec<Option<i32>>> {
+    vec![vec![Some(1), None, Some(3)], vec![Some(4), None]]
+}
+
+async fn source_with_batch_remapper(
+    remapper: Arc<dyn lance_index_core::remapping::BatchRowIdRemapper>,
+) -> Arc<ZoneMapIndex> {
+    let mut source = train_and_load::<Int32Type>(remapped_source_values()).await;
+    Arc::get_mut(&mut source).unwrap().batch_remapper = Some(remapper);
+    source
+}
+
+fn unchanged(fragments: &[u32]) -> Arc<dyn lance_index_core::remapping::BatchRowIdRemapper> {
+    Arc::new(UnchangedFragments(RoaringBitmap::from_iter(
+        fragments.iter().copied(),
+    )))
+}
+
+fn assert_remapping_refused<T>(result: lance_core::Result<T>) {
+    let Err(error) = result else {
+        panic!("a source with a batch remapper was merged");
+    };
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("does not support asynchronous row-ID remapping"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn test_merge_keeps_a_source_whose_remapper_leaves_its_addresses_unchanged() {
+    let source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let plain = train_and_load::<Int32Type>(remapped_source_values()).await;
+    let filter = RoaringBitmap::from_iter([0u32, 1]);
+    assert!(
+        source
+            .null_rows
+            .as_ref()
+            .is_some_and(|rows| !rows.is_empty())
+    );
+
+    let merged = collect_zonemap_sources(&[(source.as_ref(), &filter)]).unwrap();
+    let expected = collect_zonemap_sources(&[(plain.as_ref(), &filter)]).unwrap();
+    assert_eq!(merged.maps.len(), 3);
+    assert_eq!(merged.maps, expected.maps);
+    assert_eq!(merged.null_rows, source.null_rows);
+}
+
+#[tokio::test]
+async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unchanged() {
+    // A zone in a fragment the remapper does not vouch for, even one the
+    // filter leaves out, and even when the filter is empty.
+    let source = source_with_batch_remapper(unchanged(&[0])).await;
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32]),
+    )]));
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::new(),
+    )]));
+
+    // Every zone is vouched for, a null-row key is not.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    Arc::get_mut(&mut source)
+        .unwrap()
+        .null_rows
+        .as_mut()
+        .unwrap()
+        .insert(2u64 << 32);
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // A null-row entry selecting a whole fragment has no explicit addresses.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    Arc::get_mut(&mut source)
+        .unwrap()
+        .null_rows
+        .as_mut()
+        .unwrap()
+        .insert_fragment(0);
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // Nothing stored vouches for an empty source.
+    let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
+    let empty = Arc::get_mut(&mut source).unwrap();
+    empty.zones.clear();
+    empty.null_rows = Some(RowAddrTreeMap::new());
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+
+    // A remapper that does not answer keeps the refusal.
+    let source = source_with_batch_remapper(Arc::new(DefaultAnswer)).await;
+    assert_remapping_refused(collect_zonemap_sources(&[(
+        source.as_ref(),
+        &RoaringBitmap::from_iter([0u32, 1]),
+    )]));
+}

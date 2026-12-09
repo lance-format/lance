@@ -28,7 +28,9 @@ use lance_arrow::stats::StatisticsAccumulator;
 use lance_core::cache::{LanceCache, WeakLanceCache};
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_index_core::remapping::RowAddrTranslator;
-use lance_index_core::remapping::{BatchRowIdRemapper, remap_row_addrs_tree_map_async};
+use lance_index_core::remapping::{
+    BatchRowIdRemapper, remap_row_addrs_tree_map_async, stored_addresses_unchanged,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::sync::LazyLock;
@@ -1649,7 +1651,15 @@ pub fn collect_zonemap_sources(
     let mut zones = Vec::new();
     let mut merged_null_rows = store_null_bitmap.then(RowAddrTreeMap::new);
     for &(source, fragment_filter) in sources {
-        if source.batch_remapper.is_some() {
+        // A source whose stored addresses the remapper leaves unchanged needs
+        // no translation and takes the plain filter path below.
+        if let Some(remapper) = source.batch_remapper.as_deref()
+            && !stored_addresses_unchanged(
+                remapper,
+                source.zones.iter().map(|zone| zone.bound.fragment_id),
+                source.null_rows.as_ref(),
+            )
+        {
             return Err(Error::not_supported(
                 "this index maintenance operation does not support asynchronous row-ID remapping",
             ));
