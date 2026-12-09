@@ -180,6 +180,10 @@ pub(crate) struct TrainingScanOptions {
     expected_rows: Option<u64>,
     /// Decoded batches that may be in flight ahead of the consumer.
     batch_readahead: Option<usize>,
+    /// Fragments that may be read concurrently ahead of the consumer.
+    fragment_readahead: Option<usize>,
+    /// I/O buffer budget in bytes for the training scan.
+    io_buffer_size: Option<u64>,
 }
 
 /// Reads the rows a scalar index is built from: `column` projected as the
@@ -204,6 +208,12 @@ pub(crate) async fn scan_training_data(
     let mut scan = dataset.scan();
     if let Some(batch_readahead) = options.batch_readahead {
         scan.batch_readahead(batch_readahead);
+    }
+    if let Some(fragment_readahead) = options.fragment_readahead {
+        scan.fragment_readahead(fragment_readahead);
+    }
+    if let Some(io_buffer_size) = options.io_buffer_size {
+        scan.io_buffer_size(io_buffer_size);
     }
     #[cfg(test)]
     if let Ok(io_buffer_size) = TEST_TRAINING_IO_BUFFER_SIZE.try_with(|size| *size) {
@@ -338,6 +348,53 @@ pub(crate) async fn load_training_data(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FtsTrainingScanConfig {
+    pub(crate) batch_size_bytes: u64,
+    pub(crate) batch_readahead: usize,
+    pub(crate) fragment_readahead: Option<usize>,
+    pub(crate) io_buffer_size: Option<u64>,
+}
+
+pub(crate) fn resolve_fts_training_scan_config_for_limit(
+    params: &InvertedIndexParams,
+    constrained_cgroup_limit_bytes: Option<u64>,
+    available_cpus: usize,
+) -> FtsTrainingScanConfig {
+    const DEFAULT_BATCH_SIZE_BYTES: u64 = 16 * 1024 * 1024;
+    const MIN_CONSTRAINED_BATCH_SIZE_BYTES: u64 = 1024 * 1024;
+    const MIN_CONSTRAINED_IO_BUFFER_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_CONSTRAINED_IO_BUFFER_BYTES: u64 = 32 * 1024 * 1024;
+
+    if let Some(limit) = constrained_cgroup_limit_bytes {
+        let clamped_limit = limit.max(1);
+        let batch_size_bytes = (limit / 64)
+            .clamp(MIN_CONSTRAINED_BATCH_SIZE_BYTES, DEFAULT_BATCH_SIZE_BYTES)
+            .min(clamped_limit);
+        let io_buffer_size = (limit / 16)
+            .clamp(
+                MIN_CONSTRAINED_IO_BUFFER_BYTES,
+                MAX_CONSTRAINED_IO_BUFFER_BYTES,
+            )
+            .min(clamped_limit);
+        return FtsTrainingScanConfig {
+            batch_size_bytes,
+            batch_readahead: 1,
+            fragment_readahead: Some(1),
+            io_buffer_size: Some(io_buffer_size),
+        };
+    }
+
+    FtsTrainingScanConfig {
+        batch_size_bytes: DEFAULT_BATCH_SIZE_BYTES,
+        batch_readahead: resolve_num_workers(params)
+            .saturating_mul(2)
+            .min(available_cpus.max(1)),
+        fragment_readahead: None,
+        io_buffer_size: None,
+    }
+}
+
 pub(crate) async fn load_fts_training_data(
     dataset: &Dataset,
     resolved: &inverted::ResolvedFtsField,
@@ -347,6 +404,13 @@ pub(crate) async fn load_fts_training_data(
     fragment_ids: Option<Vec<u32>>,
     params: &InvertedIndexParams,
 ) -> Result<SendableRecordBatchStream> {
+    let scan_config = resolve_fts_training_scan_config_for_limit(
+        params,
+        lance_core::memory::constrained_cgroup_limit_bytes(
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        ),
+        get_num_compute_intensive_cpus(),
+    );
     // Row-count batching alone can retain large decoded text buffers in the
     // scanner and indexing workers. Keep explicit reader settings, and apply
     // a byte target only to this training scan, not to the caller's dataset.
@@ -358,7 +422,7 @@ pub(crate) async fn load_fts_training_data(
             .get_or_insert_with(Default::default),
     )
     .batch_size_bytes
-    .get_or_insert(16 * 1024 * 1024);
+    .get_or_insert(scan_config.batch_size_bytes);
     let scan_column = if resolved.has_lists() {
         resolved.root_column.as_str()
     } else {
@@ -374,11 +438,9 @@ pub(crate) async fn load_fts_training_data(
         TrainingScanOptions {
             // Allow decoding to overlap consumption without scaling speculative
             // input buffers to every CPU in a build with only a few workers.
-            batch_readahead: Some(
-                resolve_num_workers(params)
-                    .saturating_mul(2)
-                    .min(get_num_compute_intensive_cpus().max(1)),
-            ),
+            batch_readahead: Some(scan_config.batch_readahead),
+            fragment_readahead: scan_config.fragment_readahead,
+            io_buffer_size: scan_config.io_buffer_size,
             ..Default::default()
         },
     )
@@ -3480,5 +3542,23 @@ mod tests {
                 .unwrap();
             assert_eq!(inferred_no_files.type_url, expected_type_url);
         }
+    }
+
+    #[test]
+    fn test_fts_training_scan_config_constrained_vs_unconstrained() {
+        let params = InvertedIndexParams::default();
+
+        let constrained_256m =
+            super::resolve_fts_training_scan_config_for_limit(&params, Some(256 * 1024 * 1024), 16);
+        assert_eq!(constrained_256m.batch_size_bytes, 4 * 1024 * 1024);
+        assert_eq!(constrained_256m.batch_readahead, 1);
+        assert_eq!(constrained_256m.fragment_readahead, Some(1));
+        assert_eq!(constrained_256m.io_buffer_size, Some(16 * 1024 * 1024));
+
+        let unconstrained = super::resolve_fts_training_scan_config_for_limit(&params, None, 16);
+        assert_eq!(unconstrained.batch_size_bytes, 16 * 1024 * 1024);
+        assert!(unconstrained.batch_readahead >= 1 && unconstrained.batch_readahead <= 16);
+        assert_eq!(unconstrained.fragment_readahead, None);
+        assert_eq!(unconstrained.io_buffer_size, None);
     }
 }
