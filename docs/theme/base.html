@@ -32,6 +32,7 @@
 <meta name="description" content="{{ config.site_description }}">
 {% endif %}
 {% if page and page.canonical_url %}<link rel="canonical" href="{{ page.canonical_url }}">{% endif %}
+{% block extrahead %}{% endblock %}
 <link rel="icon" href="{{ 'logo/logo.png' | url }}">
 <link rel="stylesheet" href="{{ 'assets/tokens.css' | url }}">
 <link rel="stylesheet" href="{{ 'assets/site.css' | url }}">

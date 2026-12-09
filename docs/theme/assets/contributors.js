@@ -69,12 +69,14 @@
     var m = month(card.first);
     return m.charAt(0) + m.slice(1, 3).toLowerCase() + m.slice(3);
   }
-  // links point at the canonical page (lance.org), so a link copied from a
-  // preview or a mirror still works
+  // Shared links point at the card's own page on the canonical site
+  // (lance.org/community/contributors/<id>/), which carries the link preview
+  // (hooks/contributor_pages.py) and opens the card here; a link copied from
+  // a preview or a mirror still works.
   function cardUrl(card) {
     var canon = document.querySelector('link[rel="canonical"]');
     var base = canon ? canon.href.split(/[?#]/)[0] : location.origin + location.pathname;
-    return base + "?c=" + encodeURIComponent(card.id);
+    return base.replace(/\/?$/, "/") + encodeURIComponent(card.id) + "/";
   }
   function setUrl(search) {
     try { history.pushState({}, "", search || location.pathname + "#find"); } catch (e) { /* sandboxed */ }

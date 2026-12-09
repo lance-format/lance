@@ -6,6 +6,25 @@
     the assets. Data: community/contributors.json, built by
     docs/scripts/contributor_cards.py. -#}
 
+{#- Link previews. og.jpg, and a page with its own preview for every card
+    (community/contributors/<id>/), are written after the build by
+    hooks/contributor_pages.py. -#}
+{% block extrahead %}
+{%- set og_image = (config.site_url ~ 'community/contributors/og.jpg') if config.site_url else 'og.jpg' %}
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="{{ config.site_name }}">
+<meta property="og:title" content="{{ page.title }}">
+<meta property="og:description" content="{{ page.meta.description }}">
+{% if page.canonical_url %}<meta property="og:url" content="{{ page.canonical_url }}">{% endif %}
+<meta property="og:image" content="{{ og_image }}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{{ page.title }}">
+<meta name="twitter:description" content="{{ page.meta.description }}">
+<meta name="twitter:image" content="{{ og_image }}">
+{% endblock %}
+
 {% block container %}
   <link rel="stylesheet" href="{{ 'assets/contributors.css' | url }}">
   {{ super() }}
