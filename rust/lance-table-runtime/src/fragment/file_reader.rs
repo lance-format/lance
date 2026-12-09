@@ -15,13 +15,13 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::{RecordBatch, new_null_array};
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::future::{BoxFuture, try_join_all};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
-    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
+    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
@@ -81,6 +81,19 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
         _projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
         futures::future::ready(Ok(ReadEstimate::default())).boxed()
+    }
+
+    /// Estimate a read for a budget that learns from decoding. Readers with
+    /// per-file widths supply them alongside their metadata estimate.
+    #[doc(hidden)]
+    fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimates>> {
+        self.estimate_read(ranges, projection)
+            .map_ok(ReadEstimates::from)
+            .boxed()
     }
 
     /// Track contiguous decode units belonging to a planned whole-file read.

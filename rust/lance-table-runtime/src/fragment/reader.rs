@@ -19,7 +19,7 @@ use lance_core::{
     Error, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID_FIELD,
     ROW_LAST_UPDATED_AT_VERSION_FIELD, Result,
 };
-use lance_file::reader::ReadEstimate;
+use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::ReadBatchParams;
 use lance_table::rowids::RowIdSequence;
@@ -339,14 +339,22 @@ impl FragmentReader {
     /// Estimates what [`Self::read_ranges`] loads for `ranges` (sorted and
     /// disjoint).
     pub async fn estimate_read(&self, ranges: Arc<[Range<u64>]>) -> Result<ReadEstimate> {
-        let base = futures::future::try_join_all(
-            self.readers
-                .iter()
-                .map(|reader| reader.estimate_read(ranges.clone(), reader.projection().clone())),
-        );
+        Ok(self.estimate_read_for_budget(ranges).await?.initial())
+    }
+
+    /// Estimate the base and overlay reads while retaining the metadata
+    /// baseline for the budget's decode feedback.
+    #[doc(hidden)]
+    pub async fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+    ) -> Result<ReadEstimates> {
+        let base = futures::future::try_join_all(self.readers.iter().map(|reader| {
+            reader.estimate_read_for_budget(ranges.clone(), reader.projection().clone())
+        }));
         let overlays = async {
             let Some(overlay) = &self.overlay else {
-                return Ok(ReadEstimate::default());
+                return Ok(ReadEstimates::default());
             };
             let physical_rows = self.num_physical_rows as u32;
             if let Some(range) = ranges
@@ -367,7 +375,7 @@ impl FragmentReader {
             .await
         };
         let (base, overlays) = futures::try_join!(base, overlays)?;
-        Ok(base.into_iter().sum::<ReadEstimate>() + overlays)
+        base.into_iter().try_fold(overlays, ReadEstimates::try_add)
     }
 }
 

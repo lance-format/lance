@@ -2183,20 +2183,42 @@ impl FileMetadataProvider {
 pub struct ReadEstimate {
     /// Bytes on disk.
     pub bytes: u64,
-    /// Bytes the rows take once decoded. Fixed-width values take their width;
-    /// other pages count their bytes on disk.
+    /// Bytes the rows take once decoded. Pages of unknown decoded size count
+    /// their bytes on disk as a placeholder.
     pub decoded_bytes: u64,
-    /// The part of `bytes` whose decoded size the metadata does not give, such
-    /// as compressed or dictionary-encoded strings, counted at its size on
+    /// The part of `bytes` of unknown decoded size, counted at its size on
     /// disk in `decoded_bytes`.
     pub unknown_bytes: u64,
 }
 
 impl ReadEstimate {
-    /// The decoded bytes the metadata gives, without the unknown bytes'
-    /// placeholder.
+    /// The decoded bytes already sized, excluding the unknown bytes' placeholder.
     pub fn known_decoded_bytes(&self) -> u64 {
         self.decoded_bytes.saturating_sub(self.unknown_bytes)
+    }
+
+    fn try_add(self, other: Self) -> Result<Self> {
+        let overflow = || {
+            Error::invalid_input(format!(
+                "Read estimate exceeds u64 bytes when combining {self:?} and {other:?}"
+            ))
+        };
+        let bytes = self.bytes.checked_add(other.bytes).ok_or_else(&overflow)?;
+        let decoded_bytes = self
+            .decoded_bytes
+            .checked_add(other.decoded_bytes)
+            .ok_or_else(&overflow)?;
+        // Admission charges the encoded and decoded sides together.
+        bytes.checked_add(decoded_bytes).ok_or_else(&overflow)?;
+        let unknown_bytes = self
+            .unknown_bytes
+            .checked_add(other.unknown_bytes)
+            .ok_or_else(overflow)?;
+        Ok(Self {
+            bytes,
+            decoded_bytes,
+            unknown_bytes,
+        })
     }
 }
 
@@ -2215,6 +2237,47 @@ impl std::ops::Add for ReadEstimate {
 impl std::iter::Sum for ReadEstimate {
     fn sum<I: Iterator<Item = Self>>(iter: I) -> Self {
         iter.fold(Self::default(), |sum, estimate| sum + estimate)
+    }
+}
+
+/// Estimates of the same read for admission before and after decode feedback.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReadEstimates {
+    /// Metadata estimate, retaining all unknown bytes for scan feedback.
+    pub baseline: ReadEstimate,
+    /// Initial estimate when at least one unknown field has a width estimate.
+    /// This replaces those fields' placeholders and retains any other unknowns.
+    pub with_widths: Option<ReadEstimate>,
+}
+
+impl From<ReadEstimate> for ReadEstimates {
+    fn from(baseline: ReadEstimate) -> Self {
+        Self {
+            baseline,
+            with_widths: None,
+        }
+    }
+}
+
+impl ReadEstimates {
+    /// Estimate for an admission whose scan has no decode feedback yet.
+    pub fn initial(self) -> ReadEstimate {
+        self.with_widths.unwrap_or(self.baseline)
+    }
+
+    /// Combine independent reads, including metadata-only estimates on both sides.
+    pub fn try_add(self, other: Self) -> Result<Self> {
+        let baseline = self.baseline.try_add(other.baseline)?;
+        let with_widths = if self.with_widths.is_some() || other.with_widths.is_some() {
+            Some(self.initial().try_add(other.initial())?)
+        } else {
+            None
+        };
+        Ok(Self {
+            baseline,
+            with_widths,
+        })
     }
 }
 
@@ -2297,7 +2360,7 @@ impl DecodeEngine {
         ranges: &[Range<u64>],
         projection: &ReaderProjection,
         decoded_widths: &BTreeMap<i32, f64>,
-    ) -> Result<ReadEstimate> {
+    ) -> Result<ReadEstimates> {
         let (prepared, read_len) = self
             .read_projection
             .prepare(
@@ -2320,9 +2383,7 @@ impl DecodeEngine {
                 Some(1.0),
                 &mut leaves,
             );
-            if !decoded_widths.is_empty() {
-                field_columns.push((field.id, start..leaves.len()));
-            }
+            field_columns.push((field.id, start..leaves.len()));
         }
         // 2.0 files with nested fields do not have one column per leaf, so
         // their columns get no per-leaf facts.
@@ -2344,37 +2405,37 @@ impl DecodeEngine {
             estimate_read_in_ranges(columns, ranges, read_len, self.scheduler.coalesce_gap())
         };
         if leaves.is_empty() || field_columns.is_empty() || !list_structure.is_empty() {
-            return Ok(estimate_columns(0..projection.column_indices.len()));
+            return Ok(estimate_columns(0..projection.column_indices.len()).into());
         }
 
         let selected_rows: u64 = ranges
             .iter()
             .map(|range| range.end.min(read_len).saturating_sub(range.start))
             .sum();
-        let mut total = ReadEstimate::default();
+        // Round per field in both estimates so a width changes only the
+        // decoded portion, regardless of which fields have estimates.
+        let mut total = ReadEstimates::default();
         for (field_id, positions) in field_columns {
-            let mut estimate = estimate_columns(positions);
-            if estimate.unknown_bytes > 0
+            let baseline = estimate_columns(positions);
+            let mut estimates = ReadEstimates::from(baseline);
+            if baseline.unknown_bytes > 0
                 && let Some(width) = decoded_widths.get(&field_id)
             {
-                // The width describes the entire projected field (including
-                // any fixed-width children), so use it in place of the unknown
-                // bytes' disk-size placeholder while keeping the metadata floor.
+                // A width describes the entire projected field, including any
+                // fixed-width children. Keep the metadata's decoded floor.
                 let decoded = (selected_rows as f64 * width).ceil();
                 if !decoded.is_finite() || decoded >= u64::MAX as f64 || decoded < 0.0 {
                     return Err(Error::invalid_input(format!(
                         "Decoded width {width} for field {field_id} cannot size {selected_rows} rows"
                     )));
                 }
-                estimate.decoded_bytes = estimate.known_decoded_bytes().max(decoded as u64);
-                estimate.unknown_bytes = 0;
+                estimates.with_widths = Some(ReadEstimate {
+                    bytes: baseline.bytes,
+                    decoded_bytes: baseline.known_decoded_bytes().max(decoded as u64),
+                    unknown_bytes: 0,
+                });
             }
-            total.decoded_bytes = total
-                .decoded_bytes
-                .checked_add(estimate.decoded_bytes)
-                .ok_or_else(|| Error::invalid_input("Decoded read estimate exceeds u64 bytes"))?;
-            total.bytes += estimate.bytes;
-            total.unknown_bytes += estimate.unknown_bytes;
+            total = total.try_add(estimates)?;
         }
         Ok(total)
     }
@@ -3085,9 +3146,11 @@ impl FileReader {
         projection: Option<ReaderProjection>,
     ) -> Result<ReadEstimate> {
         let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
-        self.core
+        Ok(self
+            .core
             .estimate_read(ranges, &projection, &BTreeMap::new())
-            .await
+            .await?
+            .baseline)
     }
 
     pub async fn read_tasks(
@@ -3322,21 +3385,22 @@ impl ProjectedFileReader {
         projection: Option<ReaderProjection>,
     ) -> Result<ReadEstimate> {
         let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
-        self.core
+        Ok(self
+            .core
             .estimate_read(ranges, &projection, &BTreeMap::new())
-            .await
+            .await?
+            .baseline)
     }
 
-    /// Like [`Self::estimate_read`], with decoded bytes per row for projected
-    /// top-level fields whose page metadata cannot fully size their output.
-    /// Widths are keyed by field ID and must match the supplied projection.
+    /// Estimate a read with and without decoded bytes per row supplied for
+    /// top-level fields. Widths are keyed by field ID in the supplied projection.
     #[doc(hidden)]
     pub async fn estimate_read_with_decoded_widths(
         &self,
         ranges: &[Range<u64>],
         projection: ReaderProjection,
         decoded_widths: &BTreeMap<i32, f64>,
-    ) -> Result<ReadEstimate> {
+    ) -> Result<ReadEstimates> {
         self.core
             .estimate_read(ranges, &projection, decoded_widths)
             .await

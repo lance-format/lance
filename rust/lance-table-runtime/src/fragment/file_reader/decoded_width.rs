@@ -15,14 +15,24 @@ use lance_io::ReadBatchParams;
 
 #[derive(Debug)]
 struct ColumnWidthKey {
-    field_id: i32,
+    /// Physical field IDs in projection order, including the root.
+    field_ids: Vec<i32>,
     layout: DataType,
 }
 
 impl ColumnWidthKey {
     fn new(field: &Field) -> Self {
+        fn append_ids(field: &Field, ids: &mut Vec<i32>) {
+            ids.push(field.id);
+            for child in &field.children {
+                append_ids(child, ids);
+            }
+        }
+
+        let mut field_ids = Vec::new();
+        append_ids(field, &mut field_ids);
         Self {
-            field_id: field.id,
+            field_ids,
             layout: field.data_type(),
         }
     }
@@ -35,7 +45,10 @@ impl CacheKey for ColumnWidthKey {
     type ValueType = ColumnWidth;
 
     fn key(&self) -> Cow<'_, str> {
-        Cow::Owned(format!("decoded-width/{}/{:?}", self.field_id, self.layout))
+        Cow::Owned(format!(
+            "decoded-width/{:?}/{:?}",
+            self.field_ids, self.layout
+        ))
     }
 
     fn type_name() -> &'static str {
@@ -60,7 +73,8 @@ fn may_need_width(field: &Field) -> bool {
 
 /// One open file reader's observation, shared by its budgeted units. The
 /// file-scoped metadata cache receives only widths backed by complete physical
-/// coverage. The projected Arrow layout distinguishes pruned nested fields.
+/// coverage. Ordered field IDs distinguish physical projections that expose
+/// the same Arrow shape after a schema rename.
 #[derive(Debug)]
 pub(super) struct FileWidths {
     cache: LanceCache,

@@ -13,7 +13,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::LanceCache;
 use lance_core::datatypes::{
     BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_FIELDS, BlobKind, Field as LanceField, Schema,
@@ -22,7 +22,7 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use lance_file::reader::{ProjectedFileReader, ReadEstimate};
+use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
@@ -485,6 +485,16 @@ impl GenericFileReader for Reader {
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        self.estimate_read_for_budget(ranges, projection)
+            .map_ok(ReadEstimates::initial)
+            .boxed()
+    }
+
+    fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimates>> {
         async move {
             let physical_schema = legacy_blob_read_schema(&projection, &self.legacy_blobs);
             let projection = file_versions::reader_projection_from_field_ids(
@@ -492,14 +502,13 @@ impl GenericFileReader for Reader {
                 physical_schema.as_ref(),
                 self.field_id_to_column_idx.as_ref(),
             )?;
-            if let Some(widths) = &self.decoded_widths {
-                let widths = widths.load(physical_schema.as_ref()).await;
-                self.reader
-                    .estimate_read_with_decoded_widths(&ranges, projection, &widths)
-                    .await
-            } else {
-                self.reader.estimate_read(&ranges, Some(projection)).await
-            }
+            let widths = match &self.decoded_widths {
+                Some(widths) => widths.load(physical_schema.as_ref()).await,
+                None => BTreeMap::new(),
+            };
+            self.reader
+                .estimate_read_with_decoded_widths(&ranges, projection, &widths)
+                .await
         }
         .boxed()
     }
