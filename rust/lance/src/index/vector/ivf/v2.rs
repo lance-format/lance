@@ -3375,6 +3375,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         self.storage.load_partition(partition_id, io_stats).await
     }
 
+    pub(crate) fn storage(&self) -> &IvfQuantizationStorage<Q> {
+        &self.storage
+    }
+
     /// preprocess the query vector given the partition id.
     ///
     /// Internal API with no stability guarantees.
