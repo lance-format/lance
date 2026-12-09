@@ -5,7 +5,7 @@ mod create_index;
 mod rewrite;
 
 use super::*;
-use lance_table::transaction::action::Footprint;
+use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
     pub fn check_txn(&mut self, other_transaction: &Transaction, other_version: u64) -> Result<()> {
@@ -104,44 +104,65 @@ impl<'a> TransactionRebase<'a> {
         Ok(())
     }
 
-    /// Whether an action-based transaction conflicts with `other_transaction`.
+    /// Check this transaction against `committed`: the transactions committed
+    /// after `since`, in version order, ending at `latest`.
     ///
-    /// Reached from both directions: when the transaction being committed is
-    /// action-based, and when a concurrent one is.
-    ///
-    /// Two action sets are compared by footprint. Anything else -- a named
-    /// operation on the other side -- conflicts unconditionally. The two forms
-    /// describe a change in different vocabularies, and deciding whether a
-    /// named operation's post-image overlaps an action set's coordinates would
-    /// mean specifying every named operation in terms of coordinates. Until that
-    /// exists, a mixed pair fails closed rather than guessing.
+    /// An action set is checked once, against the change from `since` to
+    /// `latest` (see [`Footprint`]). Anything else is checked pair by pair, as
+    /// [`Self::check_txn`] does.
+    pub fn check_txns(
+        &mut self,
+        since: &Manifest,
+        latest: &Manifest,
+        committed: &[(u64, &Transaction)],
+    ) -> Result<()> {
+        if !matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
+            for (version, transaction) in committed {
+                self.check_txn(transaction, *version)?;
+            }
+            return Ok(());
+        }
+        let Some(&(latest_version, _)) = committed.last() else {
+            return Ok(());
+        };
+        let mut footprints = Vec::with_capacity(committed.len());
+        for (version, transaction) in committed {
+            // A named operation's footprint would be opaque and conflict in
+            // the window check too; failing here names it and its version.
+            let Operation::CompositeOperation(composite_operation) = &transaction.operation else {
+                return Err(self.retryable_conflict_err(transaction, *version));
+            };
+            footprints.push(Footprint::from(composite_operation));
+        }
+        match Footprint::of(&self.transaction).check(&Window::new(since, latest, footprints)) {
+            Verdict::Compatible => Ok(()),
+            Verdict::Conflict(reason) => {
+                Err(self.window_conflict_err(since.version, latest_version, &reason))
+            }
+        }
+    }
+
+    /// A pair where at least one side is an action set always conflicts: a
+    /// named operation has no footprint, and an action set is checked against
+    /// a whole window, which only [`Self::check_txns`] has.
     fn check_action_txn(
         &mut self,
         other_transaction: &Transaction,
         other_version: u64,
     ) -> Result<()> {
-        let (Operation::CompositeOperation(ours), Operation::CompositeOperation(theirs)) =
-            (&self.transaction.operation, &other_transaction.operation)
-        else {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        };
+        Err(self.retryable_conflict_err(other_transaction, other_version))
+    }
 
-        // Field ids only nest one way for good, so resolving them in both the
-        // read and the latest schema finds every relation either side named:
-        // a child added since the read, or a field dropped since.
-        let schemas = [self.read_schema.as_ref(), self.current_schema.as_ref()];
-        let footprint = |operation| {
-            schemas
-                .iter()
-                .flatten()
-                .fold(Footprint::from(operation), |footprint, schema| {
-                    footprint.with_field_ancestry(schema)
-                })
-        };
-        if footprint(ours).conflicts_with(&footprint(theirs)) {
-            return Err(self.retryable_conflict_err(other_transaction, other_version));
-        }
-        Ok(())
+    fn window_conflict_err(&self, since: u64, latest: u64, reason: &str) -> Error {
+        Error::retryable_commit_conflict_source(
+            latest,
+            format!(
+                "This {} transaction was preempted by the transactions committed after \
+                 version {since} up to version {latest}: {reason}. Please retry.",
+                self.transaction.operation
+            )
+            .into(),
+        )
     }
 
     fn check_delete_txn(

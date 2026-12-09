@@ -613,7 +613,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
 ) -> Result<CommitWindow<'a>> {
-    let checked_since = dataset.manifest.version;
+    let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
         TransactionReadSource::Storage
     } else {
@@ -643,7 +643,7 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, _)| *version)
         .collect::<HashSet<_>>();
-    let missing = (checked_since + 1..=dataset.manifest.version)
+    let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
         .collect::<Vec<_>>();
     if let Some(key) = append_idempotency_key {
@@ -670,7 +670,7 @@ async fn check_commit_window<'a>(
     )?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
-    if checked_since == read_version && missing.is_empty() {
+    if checked_since.version == read_version && missing.is_empty() {
         rebase.track_moved_files();
     }
     // A cleaned-up version may have replaced a key field; an identity
@@ -687,16 +687,22 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    for (other_version, other_transaction) in other_transactions.iter() {
-        if let Some(read_schema) = identity_fence {
+    if let Some(read_schema) = identity_fence {
+        for (other_version, other_transaction) in other_transactions.iter() {
             conflict_resolver::refuse_field_identity_change(
                 read_schema,
                 other_transaction,
                 *other_version,
             )?;
         }
-        rebase.check_txn(other_transaction, *other_version)?;
     }
+    let committed: Vec<(u64, &Transaction)> = other_transactions
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    // check_missing_versions ensured no commit up to `dataset` is missing,
+    // which an action set's window check relies on.
+    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
     Ok(CommitWindow {
         dataset,
         rebase,
