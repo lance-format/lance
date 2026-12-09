@@ -1383,4 +1383,487 @@ mod tests {
             "sparse_id_000001"
         );
     }
+
+    #[tokio::test]
+    async fn adaptive_packed_struct_dense_sparse_and_v22_isolation() {
+        use crate::constants::{
+            PACKED_STRUCT_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+            STRUCTURAL_ENCODING_SPARSE,
+        };
+        use crate::encoder::{ColumnIndexSequence, EncodingOptions, OutOfLineBuffers};
+        use crate::format::{metadata, pb23};
+        use crate::testing::{
+            TestCases, TestEncoding, check_round_trip_encoding_of_data, create_test_field_encoder,
+            test_encoding_strategy,
+        };
+        use arrow_array::{
+            Array, ArrayRef, ListArray, StringArray, StructArray, UInt8Array, UInt64Array,
+        };
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use arrow_schema::{DataType, Field as ArrowField, Fields};
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let packed_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("size", DataType::UInt64, false),
+            ArrowField::new("uri", DataType::Utf8, false),
+        ]
+        .into();
+
+        async fn encode_pages(
+            encoding: TestEncoding,
+            field: &Field,
+            array: ArrayRef,
+        ) -> Vec<crate::encoder::EncodedPage> {
+            let mut col_idx = ColumnIndexSequence::default();
+            let strategy = test_encoding_strategy(encoding);
+            let mut encoder = create_test_field_encoder(
+                strategy.as_ref(),
+                field,
+                &mut col_idx,
+                &EncodingOptions::default(),
+            )
+            .unwrap();
+            let mut ext = OutOfLineBuffers::new(0, 8);
+            let num_rows = array.len() as u64;
+            let mut tasks = encoder
+                .maybe_encode(
+                    array,
+                    &mut ext,
+                    crate::repdef::RepDefBuilder::default(),
+                    0,
+                    num_rows,
+                )
+                .unwrap();
+            tasks.extend(encoder.flush(&mut ext).unwrap());
+            let mut pages = Vec::with_capacity(tasks.len());
+            for task in tasks {
+                pages.push(task.await.unwrap());
+            }
+            pages
+        }
+
+        // Helper to build a dense/sparse packed struct array with optional nulls carrying conflicting placeholders.
+        let make_packed_struct = |uris: Vec<&str>,
+                                  kinds: Vec<u8>,
+                                  sizes: Vec<u64>,
+                                  nulls: Option<Vec<bool>>|
+         -> ArrayRef {
+            Arc::new(
+                StructArray::try_new(
+                    packed_fields.clone(),
+                    vec![
+                        Arc::new(UInt8Array::from(kinds)) as ArrayRef,
+                        Arc::new(UInt64Array::from(sizes)) as ArrayRef,
+                        Arc::new(StringArray::from(uris)) as ArrayRef,
+                    ],
+                    nulls.map(NullBuffer::from),
+                )
+                .unwrap(),
+            )
+        };
+
+        let dense_meta = HashMap::from([
+            (PACKED_STRUCT_META_KEY.to_string(), "true".to_string()),
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_FULLZIP.to_string(),
+            ),
+        ]);
+        let sparse_meta = HashMap::from([
+            (PACKED_STRUCT_META_KEY.to_string(), "true".to_string()),
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_string(),
+                STRUCTURAL_ENCODING_SPARSE.to_string(),
+            ),
+        ]);
+
+        // 1. Dense all-valid: fixed-width promoted (BitsPerValue(192) = 24 B/row, 1 buffer, 0 rep_index)
+        //    vs v2.2 (StructuralU32) which stays variable-width (BitsPerOffset, 2 buffers).
+        let fixed_arr = make_packed_struct(
+            vec!["blob_uuid_000001", "blob_uuid_000002", "blob_uuid_000003"],
+            vec![4, 4, 4],
+            vec![100, 200, 300],
+            None,
+        );
+        let dense_field = Field::try_from(
+            &ArrowField::new("item", DataType::Struct(packed_fields.clone()), false)
+                .with_metadata(dense_meta.clone()),
+        )
+        .unwrap();
+
+        let v23_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &dense_field,
+            fixed_arr.clone(),
+        )
+        .await;
+        assert_eq!(v23_pages.len(), 1);
+        assert_eq!(
+            v23_pages[0].data.len(),
+            1,
+            "v2.3 fixed-width promoted page must have 1 buffer (no rep_index)"
+        );
+        assert_eq!(v23_pages[0].data[0].len(), 3 * 24);
+        let PageEncoding::Planar(planar_layout) = &v23_pages[0].description else {
+            panic!("expected planar layout for v2.3");
+        };
+        let Some(pb23::value_plane::Codec::Zipped(zipped)) =
+            planar_layout.values.as_ref().and_then(|v| v.codec.as_ref())
+        else {
+            panic!("expected ZippedValues");
+        };
+        assert_eq!(
+            zipped.addressing,
+            Some(pb23::zipped_values::Addressing::BitsPerValue(192))
+        );
+
+        let v22_pages =
+            encode_pages(TestEncoding::StructuralU32, &dense_field, fixed_arr.clone()).await;
+        assert_eq!(v22_pages.len(), 1);
+        assert_eq!(
+            v22_pages[0].data.len(),
+            2,
+            "v2.2 must remain variable-width with rep_index"
+        );
+        let PageEncoding::Structural(v22_layout) = &v22_pages[0].description else {
+            panic!("expected structural layout for v2.2");
+        };
+        assert!(matches!(
+            v22_layout.layout.as_ref(),
+            Some(metadata::page_layout::Layout::FullZipLayout(fz))
+                if matches!(fz.details, Some(metadata::full_zip_layout::Details::BitsPerOffset(_)))
+        ));
+
+        check_round_trip_encoding_of_data(
+            vec![fixed_arr],
+            &TestCases::default()
+                .with_encodings([TestEncoding::StructuralU32, TestEncoding::StructuralSparse]),
+            dense_meta.clone(),
+        )
+        .await;
+
+        // 2. Dense B == 0 all-constant (0-byte Buffer 0, 1 buffer).
+        let const_arr = make_packed_struct(
+            vec!["pack_0.blob", "pack_0.blob", "pack_0.blob"],
+            vec![4, 4, 4],
+            vec![0, 0, 0],
+            None,
+        );
+        let const_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &dense_field,
+            const_arr.clone(),
+        )
+        .await;
+        assert_eq!(const_pages.len(), 1);
+        assert_eq!(const_pages[0].data.len(), 1);
+        assert_eq!(const_pages[0].data[0].len(), 0);
+        check_round_trip_encoding_of_data(
+            vec![const_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            dense_meta.clone(),
+        )
+        .await;
+
+        // 3. Dense nullable ([NullableItem]) with conflicting placeholder values in null slots.
+        let nullable_arr = make_packed_struct(
+            vec!["blob_uuid_000001", "", "blob_uuid_000003", "junk_len"],
+            vec![4, 0, 4, 9],
+            vec![10, 0, 30, 99],
+            Some(vec![true, false, true, false]),
+        );
+        let nullable_field = Field::try_from(
+            &ArrowField::new("item", DataType::Struct(packed_fields.clone()), true)
+                .with_metadata(dense_meta.clone()),
+        )
+        .unwrap();
+        let nullable_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &nullable_field,
+            nullable_arr.clone(),
+        )
+        .await;
+        assert_eq!(nullable_pages.len(), 1);
+        assert_eq!(nullable_pages[0].data.len(), 1);
+        // 4 items * 1 byte def control word + 4 visible items * 24 bytes = 100 bytes.
+        assert_eq!(nullable_pages[0].data[0].len(), 4 + 4 * 24);
+        check_round_trip_encoding_of_data(
+            vec![nullable_arr.clone()],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            dense_meta.clone(),
+        )
+        .await;
+
+        // 4. Dense [AllValidItem, NullableItem]: non-nullable packed struct inside nullable parent struct.
+        //    Parent-null rows carry conflicting child placeholders that visible_row_validity must exclude.
+        let outer_struct_fields: Fields = vec![
+            ArrowField::new("packed", DataType::Struct(packed_fields.clone()), false)
+                .with_metadata(dense_meta.clone()),
+        ]
+        .into();
+        let inner_non_null = make_packed_struct(
+            vec!["blob_uuid_000001", "", "blob_uuid_000003"],
+            vec![4, 0, 4],
+            vec![10, 0, 30],
+            None,
+        );
+        let parent_nullable: ArrayRef = Arc::new(
+            StructArray::try_new(
+                outer_struct_fields.clone(),
+                vec![inner_non_null],
+                Some(NullBuffer::from(vec![true, false, true])),
+            )
+            .unwrap(),
+        );
+        let outer_field = Field::try_from(&ArrowField::new(
+            "outer",
+            DataType::Struct(outer_struct_fields.clone()),
+            true,
+        ))
+        .unwrap();
+        let parent_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &outer_field,
+            parent_nullable.clone(),
+        )
+        .await;
+        assert_eq!(parent_pages.len(), 1);
+        let PageEncoding::Planar(parent_planar) = &parent_pages[0].description else {
+            panic!("expected planar layout for parent-nullable packed struct");
+        };
+        let Some(pb23::value_plane::Codec::Zipped(parent_zipped)) =
+            parent_planar.values.as_ref().and_then(|v| v.codec.as_ref())
+        else {
+            panic!("expected ZippedValues");
+        };
+        assert_eq!(
+            parent_zipped.addressing,
+            Some(pb23::zipped_values::Addressing::BitsPerValue(192)),
+            "[AllValidItem, NullableItem] must ignore parent-null placeholders and promote to fixed-width"
+        );
+        check_round_trip_encoding_of_data(
+            vec![parent_nullable],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            HashMap::new(),
+        )
+        .await;
+
+        // Also verify all-null parent struct ([AllValidItem, NullableItem] with 0 valid rows).
+        let all_null_parent_inner = make_packed_struct(vec!["", ""], vec![0, 0], vec![0, 0], None);
+        let all_null_parent: ArrayRef = Arc::new(
+            StructArray::try_new(
+                outer_struct_fields,
+                vec![all_null_parent_inner],
+                Some(NullBuffer::from(vec![false, false])),
+            )
+            .unwrap(),
+        );
+        check_round_trip_encoding_of_data(
+            vec![all_null_parent],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            HashMap::new(),
+        )
+        .await;
+
+        // 5. Dense pure repetition (bits_rep > 0, bits_def == 0): non-null non-empty List<PackedStruct>
+        //    for both B == 0 (all constant) and B > 0 (fixed-width promoted).
+        let list_item_field = Arc::new(
+            ArrowField::new("item", DataType::Struct(packed_fields.clone()), false)
+                .with_metadata(dense_meta.clone()),
+        );
+        for (vals, expected_bits) in [
+            (
+                make_packed_struct(
+                    vec!["pack_0.blob", "pack_0.blob", "pack_0.blob"],
+                    vec![4, 4, 4],
+                    vec![7, 7, 7],
+                    None,
+                ),
+                0_u32,
+            ),
+            (
+                make_packed_struct(
+                    vec!["blob_uuid_000001", "blob_uuid_000002", "blob_uuid_000003"],
+                    vec![4, 4, 4],
+                    vec![1, 2, 3],
+                    None,
+                ),
+                192_u32,
+            ),
+        ] {
+            let list_arr: ArrayRef = Arc::new(
+                ListArray::try_new(
+                    list_item_field.clone(),
+                    OffsetBuffer::new(vec![0_i32, 2, 3].into()),
+                    vals,
+                    None,
+                )
+                .unwrap(),
+            );
+            let list_field = Field::try_from(&ArrowField::new(
+                "lists",
+                DataType::List(list_item_field.clone()),
+                false,
+            ))
+            .unwrap();
+            let list_pages = encode_pages(
+                TestEncoding::StructuralSparse,
+                &list_field,
+                list_arr.clone(),
+            )
+            .await;
+            assert_eq!(list_pages.len(), 1);
+            // Pure repetition has Buffer 0 (cw + fixed data) + Buffer 1 (rep_index).
+            assert_eq!(list_pages[0].data.len(), 2);
+            assert_eq!(
+                list_pages[0].data[0].len(),
+                3 + 3 * (expected_bits as usize / 8)
+            );
+            check_round_trip_encoding_of_data(
+                vec![list_arr],
+                &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+                HashMap::new(),
+            )
+            .await;
+        }
+
+        // 6. Dense all-null ([NullableItem] all null) & Sparse NoValues.
+        let all_null_arr = make_packed_struct(
+            vec!["", ""],
+            vec![0, 0],
+            vec![0, 0],
+            Some(vec![false, false]),
+        );
+        let sparse_nullable_field = Field::try_from(
+            &ArrowField::new("item", DataType::Struct(packed_fields.clone()), true)
+                .with_metadata(sparse_meta.clone()),
+        )
+        .unwrap();
+        let no_val_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &sparse_nullable_field,
+            all_null_arr.clone(),
+        )
+        .await;
+        assert_eq!(no_val_pages.len(), 1);
+        let PageEncoding::Planar(no_val_layout) = &no_val_pages[0].description else {
+            panic!("expected planar layout");
+        };
+        assert!(matches!(
+            no_val_layout.values.as_ref().and_then(|v| v.codec.as_ref()),
+            Some(pb23::value_plane::Codec::None(_))
+        ));
+        check_round_trip_encoding_of_data(
+            vec![all_null_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            dense_meta,
+        )
+        .await;
+
+        // 7. Sparse flat nullable (B > 0 and B == 0) + Sparse List<PackedStruct> + Sparse Struct<PackedStruct>.
+        let sparse_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &sparse_nullable_field,
+            nullable_arr.clone(),
+        )
+        .await;
+        assert_eq!(sparse_pages.len(), 1);
+        let PageEncoding::Planar(sparse_layout) = &sparse_pages[0].description else {
+            panic!("expected planar layout");
+        };
+        assert!(sparse_layout.sparse().is_some());
+        let Some(pb23::value_plane::Codec::Zipped(sparse_zipped)) =
+            sparse_layout.values.as_ref().and_then(|v| v.codec.as_ref())
+        else {
+            panic!("expected sparse ZippedValues");
+        };
+        assert_eq!(
+            sparse_zipped.addressing,
+            Some(pb23::zipped_values::Addressing::BitsPerValue(192))
+        );
+        assert_eq!(sparse_pages[0].data[0].len(), 2 * 24);
+        check_round_trip_encoding_of_data(
+            vec![nullable_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            sparse_meta.clone(),
+        )
+        .await;
+
+        // Sparse all-constant (B == 0) with nulls -> Buffer 0 length == 0.
+        let sparse_const_arr = make_packed_struct(
+            vec!["pack_0.blob", "ignored", "pack_0.blob"],
+            vec![4, 0, 4],
+            vec![0, 99, 0],
+            Some(vec![true, false, true]),
+        );
+        let sparse_const_pages = encode_pages(
+            TestEncoding::StructuralSparse,
+            &sparse_nullable_field,
+            sparse_const_arr.clone(),
+        )
+        .await;
+        assert_eq!(sparse_const_pages.len(), 1);
+        assert_eq!(sparse_const_pages[0].data[0].len(), 0);
+        check_round_trip_encoding_of_data(
+            vec![sparse_const_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            sparse_meta.clone(),
+        )
+        .await;
+
+        // Sparse List<PackedStruct> (with null list, empty list, and valid lists).
+        let sparse_list_item = Arc::new(
+            ArrowField::new("item", DataType::Struct(packed_fields.clone()), true)
+                .with_metadata(sparse_meta.clone()),
+        );
+        let sparse_list_vals = make_packed_struct(
+            vec!["blob_uuid_000001", "ignored", "blob_uuid_000002"],
+            vec![4, 0, 4],
+            vec![11, 0, 22],
+            Some(vec![true, false, true]),
+        );
+        let sparse_list_arr: ArrayRef = Arc::new(
+            ListArray::try_new(
+                sparse_list_item,
+                OffsetBuffer::new(vec![0_i32, 0, 2, 2, 3].into()),
+                sparse_list_vals,
+                Some(NullBuffer::from(vec![true, true, false, true])),
+            )
+            .unwrap(),
+        );
+        check_round_trip_encoding_of_data(
+            vec![sparse_list_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            HashMap::new(),
+        )
+        .await;
+
+        // Sparse Struct<PackedStruct> (nullable outer struct).
+        let sparse_outer_fields: Fields = vec![
+            ArrowField::new("packed", DataType::Struct(packed_fields.clone()), true)
+                .with_metadata(sparse_meta),
+        ]
+        .into();
+        let sparse_outer_arr: ArrayRef = Arc::new(
+            StructArray::try_new(
+                sparse_outer_fields,
+                vec![make_packed_struct(
+                    vec!["blob_uuid_000001", "", "blob_uuid_000003"],
+                    vec![4, 0, 4],
+                    vec![10, 0, 30],
+                    Some(vec![true, true, true]),
+                )],
+                Some(NullBuffer::from(vec![true, false, true])),
+            )
+            .unwrap(),
+        );
+        check_round_trip_encoding_of_data(
+            vec![sparse_outer_arr],
+            &TestCases::default().with_encoding(TestEncoding::StructuralSparse),
+            HashMap::new(),
+        )
+        .await;
+    }
 }
