@@ -392,6 +392,10 @@
     <a href="../../design/using-datagen-store/">Using the datagen store</a>
         
     <a href="../../design/sql-owner-recovery/">SQL query owner recovery</a>
+        
+    <a href="../../design/sql-stage-cache/">SQL stage cache</a>
+        
+    <a href="../../design/sql-result-spool/">SQL result spool</a>
       </div>
     </details>
   </div>
@@ -598,7 +602,22 @@ scans rather than being loaded into memory first.</p>
 <tr>
 <td><code>SQL_JSON_MAX_ROWS</code> / <code>SQL_JSON_MAX_BYTES</code></td>
 <td>100 000 / 64 MiB</td>
-<td>Bounds of JSON results.</td>
+<td>Bounds of JSON results, and of one page of a replayable result.</td>
+</tr>
+<tr>
+<td><code>SQL_RESULT_SPOOL_DIR</code></td>
+<td>unset</td>
+<td>Opt in to replayable results, kept in this local directory (see <a href="#replayable-results">Replayable results</a>).</td>
+</tr>
+<tr>
+<td><code>SQL_RESULT_SPOOL_BYTES</code> / <code>SQL_RESULT_SPOOL_QUERY_BYTES</code></td>
+<td>10 GiB / <code>0</code> (a quarter of it)</td>
+<td>Bytes this node's replayable results, and one of them, may hold on disk.</td>
+</tr>
+<tr>
+<td><code>SQL_RESULT_SPOOL_TTL_SECONDS</code> / <code>SQL_RESULT_SPOOL_MAX_RESULTS</code></td>
+<td>3600 / 1 024</td>
+<td>How long a committed replayable result stays readable (at most 30 days), and how many results a node keeps at once.</td>
 </tr>
 <tr>
 <td><code>SQL_HISTORY_DIR</code></td>
@@ -1832,11 +1851,11 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 </tr>
 <tr>
 <td><code>GET /api/v1/queries/{id}/results</code></td>
-<td>The results, once: JSON by default, NDJSON with <code>?format=ndjson</code>.</td>
+<td>The results, once: JSON by default, NDJSON with <code>?format=ndjson</code>. A <a href="#replayable-results">replayable result</a> is read as often as asked, from any row.</td>
 </tr>
 <tr>
 <td><code>DELETE /api/v1/queries/{id}</code></td>
-<td>Cancel: stop execution and discard undelivered results.</td>
+<td>Cancel: stop execution and discard undelivered results. Deletes a committed replayable result.</td>
 </tr>
 <tr>
 <td><code>GET /api/v1/sql/ready</code></td>
@@ -1884,6 +1903,10 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 <tr>
 <td><code>format</code></td>
 <td><code>json</code> (default) or <code>ndjson</code>: the results format when the results request does not choose.</td>
+</tr>
+<tr>
+<td><code>replayable</code></td>
+<td><code>true</code> keeps the complete result on the node's disk, readable again from any row until it expires (see <a href="#replayable-results">Replayable results</a>). Needs <code>SQL_RESULT_SPOOL_DIR</code>; default <code>false</code>.</td>
 </tr>
 <tr>
 <td><code>execution</code></td>
@@ -1937,10 +1960,11 @@ plan's stages, for example <code>"distribution": {"distributed": true,
 "ready_workers": 2, "stages": [{"stage": 1, "tasks": 2}, {"stage": 2,
 "tasks": 2}]}</code>.</p>
 <p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
-<code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code> or
-<code>discarded</code>. <code>stats</code> reports planning, queueing, time to first batch and
-execution time in milliseconds, the rows produced and delivered, and where
-the query ran:</p>
+<code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code>,
+<code>spooled</code> (a committed replayable result) or <code>discarded</code>. A replayable query
+also reports <code>replay</code> (see <a href="#replayable-results">Replayable results</a>).
+<code>stats</code> reports planning, queueing, time to first batch and execution time in
+milliseconds, the rows produced and delivered, and where the query ran:</p>
 <table>
 <thead>
 <tr>
@@ -2000,7 +2024,8 @@ tasks round-robin over the ready members, starting one member further for each
 stage. Staged tasks are placed round-robin over the ready members, the owner
 included, and a retried task avoids the members it failed on.</p>
 <h3 id="results">Results<a class="headerlink" href="#results" title="Permanent link">&para;</a></h3>
-<p>Results are delivered once. A second results request gets <code>409
+<p>Results are delivered once, unless the query is
+<a href="#replayable-results">replayable</a>. A second results request gets <code>409
 results_consumed</code>; the query is never re-executed. Rows are arrays in schema
 order.</p>
 <p><strong>JSON</strong> (default) returns the complete result in one document:</p>
@@ -2036,6 +2061,78 @@ their release, honoring cancellation and the original deadline. A row that
 cannot fit reports an error terminal. These reservations cover encoded row
 buffers; schema/status envelopes, encoder metadata, HTTP transport allocations
 and total process RSS need separate accounting.</p>
+<h3 id="replayable-results">Replayable results<a class="headerlink" href="#replayable-results" title="Permanent link">&para;</a></h3>
+<p>A query submitted with <code>"replayable": true</code> writes its result to this node's
+result spool (<code>SQL_RESULT_SPOOL_DIR</code>) instead of holding it for one reader.
+Any number of requests can then read it, from any row, until it expires,
+which suits clients that page through a large result, resume a read that
+broke, or read the same result twice:</p>
+<table>
+<thead>
+<tr>
+<th>Request</th>
+<th>Returns</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>GET .../results?offset=N</code></td>
+<td>The JSON document of rows <code>N</code> onwards (all of them when <code>offset</code> is absent), within the JSON bounds, with <code>"offset": N</code>.</td>
+</tr>
+<tr>
+<td><code>GET .../results?offset=N&amp;limit=L</code></td>
+<td>One page of at most <code>L</code> rows (<code>1 ≤ L ≤ SQL_JSON_MAX_ROWS</code>), with <code>"offset"</code> and, while rows remain, <code>"next_offset"</code>, where the next page starts.</td>
+</tr>
+<tr>
+<td><code>GET .../results?format=ndjson&amp;offset=N</code></td>
+<td>An NDJSON stream from row <code>N</code>; its <code>schema</code> record has <code>"offset": N</code>, and <code>row_count</code> in the final record counts the rows of this read.</td>
+</tr>
+<tr>
+<td><code>DELETE /api/v1/queries/{id}</code></td>
+<td>Before the query ends, cancels it; once its result is committed, deletes the result. The query keeps its success.</td>
+</tr>
+</tbody>
+</table>
+<p>Readers do not wait for the query to finish: a read started while the query
+runs follows the result as it is written, and ends with the query's outcome.
+A result is complete only when its read ends with <code>complete</code> (NDJSON) or a
+JSON document without <code>next_offset</code>. An offset past the end of a committed
+result is <code>400 invalid_request</code>; an offset at its end reads no rows. <code>offset</code>
+and <code>limit</code> on a query that is not replayable are <code>400 invalid_request</code>, as
+is <code>limit</code> with NDJSON. Rows come in the order of the query's final plan, so a
+query that needs a stable order across reads and pages must say <code>ORDER BY</code>.</p>
+<p>The query's status reports the spool as <code>replay</code>:</p>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">"results"</span><span class="p">:</span><span class="w"> </span><span class="s2">"spooled"</span><span class="p">,</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="nt">"replay"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"committed"</span><span class="p">,</span><span class="w"> </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="mi">1000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">48318102</span><span class="p">,</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">           </span><span class="nt">"expires_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-12-09T09:00:00.000Z"</span><span class="p">}</span>
+</span></code></pre></div>
+<p><code>state</code> is <code>writing</code> (the query runs; reads follow it), <code>committed</code> (complete
+and readable until <code>expires_at</code>), <code>failed</code> (the query did not succeed; neither
+does any read, and <code>error</code> says why), or <code>discarded</code> (it expired, was deleted,
+or its node is stopping, with the reason in <code>error</code>). A result is committed
+only after its data and a manifest that describes it are synced to disk and
+the query's success is recorded, so a result that reads as committed is
+complete.</p>
+<p>Bounds: each batch is charged to <code>SQL_RESULT_SPOOL_BYTES</code> and the query's
+<code>SQL_RESULT_SPOOL_QUERY_BYTES</code> before it is written, and a batch that does not
+fit fails the query with <code>resources_exhausted</code>; nothing is truncated. A node
+keeps at most <code>SQL_RESULT_SPOOL_MAX_RESULTS</code> results, written or committed;
+past that, replayable submissions get <code>503 overloaded</code>. A committed result
+holds no open-query slot (<code>SQL_MAX_OPEN_QUERIES</code>) and is not subject to
+<code>SQL_RESULT_IDLE_TIMEOUT_MS</code>. It stays readable for
+<code>SQL_RESULT_SPOOL_TTL_SECONDS</code> from when its status first reads <code>committed</code>;
+a read under way when it expires or is deleted ends with <code>410 query_expired</code>
+(in NDJSON, an <code>error</code> record, also when the read was waiting on a slow
+client), and its files go once the last read stopped. Later requests get
+<code>410 query_expired</code>, or <code>503 shutting_down</code> once the node stopped. <code>GET
+/api/v1/sql/pool</code> reports the node's spool as <code>result_spool</code>: its bounds, the
+results it holds and their bytes.</p>
+<p>The spool is local to the node that owns the query, like the query itself:
+pool members forward result requests to the owner, and when the owner process
+restarts its replayable results go with it (<code>owner_lost</code>; a new process
+removes what earlier processes of its node left in the directory). See the
+<a href="../../design/sql-result-spool/">design</a> for the files, the commit and the
+lifetime rules.</p>
 <h3 id="value-encodings">Value encodings<a class="headerlink" href="#value-encodings" title="Permanent link">&para;</a></h3>
 <p>Values are encoded so that clients recover them exactly, including clients
 whose numbers are doubles. Each schema field reports its <code>encoding</code>:</p>
@@ -2191,7 +2288,7 @@ under <code>children</code>.</p>
 <tr>
 <td><code>query_expired</code></td>
 <td>410</td>
-<td>The results were not fetched in time.</td>
+<td>The results were not fetched in time, or a replayable result expired or was deleted.</td>
 </tr>
 <tr>
 <td><code>owner_lost</code></td>
@@ -2264,7 +2361,9 @@ cancelled, passes its deadline, or its results go unread for
 so an unread query holds no more than a few batches. Cancelling, a client that
 disconnects from an NDJSON stream, and node shutdown all stop the query's scans
 and release its resources. Finished queries keep their final status for an
-hour (up to 10 000 queries) so clients can still read it.</p>
+hour (up to 10 000 queries) so clients can still read it. A replayable query's
+committed result outlives the query until it expires or is deleted (see
+<a href="#replayable-results">Replayable results</a>).</p>
 <h3 id="durable-history">Durable history<a class="headerlink" href="#durable-history" title="Permanent link">&para;</a></h3>
 <p>Set <code>SQL_HISTORY_DIR</code> to retain diagnostics across owner-process restarts in
 all three modes. Each node uses <code>node-&lt;SQL_NODE_ID&gt;</code> below this directory and
@@ -2382,7 +2481,9 @@ error. Embedded synchronous <code>cancel</code>/<code>shutdown</code> users can 
 <code>flush_query_history</code>/<code>History::flush</code> for that acknowledgement.</p>
 <p>After a crash, unfinished execution is recorded as <code>owner_lost</code>. An already
 recorded execution success stays successful; if delivery was incomplete, its
-results become <code>discarded</code> and <code>owner_lost</code> is true. History does not rerun
+results become <code>discarded</code> and <code>owner_lost</code> is true. A replayable result
+committed to the spool (<code>spooled</code>) counts as delivered, although the spool
+itself does not survive the restart. History does not rerun
 queries, retain/replay result rows, or recover an owner. Old live
 status/results/cancel handles continue to return <code>owner_lost</code>. Availability
 depends on the node's retained directory; this is not replicated history or
@@ -2588,6 +2689,7 @@ SQL runtime or dataset opener, so the pools retain that recorder's handles.</p>
       <a class="ld-toc__h2" href="#api">API</a>
       <a class="ld-toc__h3" href="#submitting">Submitting</a>
       <a class="ld-toc__h3" href="#results">Results</a>
+      <a class="ld-toc__h3" href="#replayable-results">Replayable results</a>
       <a class="ld-toc__h3" href="#value-encodings">Value encodings</a>
       <a class="ld-toc__h3" href="#errors">Errors</a>
       <a class="ld-toc__h2" href="#query-lifecycle">Query lifecycle</a>
