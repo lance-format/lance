@@ -501,9 +501,13 @@ impl OrderedIndexScanExec {
         } else {
             0
         };
+        let visible_fragments = self.dataset.fragment_bitmap();
         let mut addrs = Vec::new();
-        for (&fragment, selection) in selected.iter() {
-            if !self.segments.iter().any(|s| s.scope.contains(fragment)) {
+        for (&fragment_id, selection) in selected.iter() {
+            // Index coverage can still include fragments removed by a delete.
+            if !visible_fragments.contains(fragment_id)
+                || !self.segments.iter().any(|s| s.scope.contains(fragment_id))
+            {
                 continue;
             }
             let RowAddrSelection::Partial(offsets) = selection else {
@@ -515,7 +519,7 @@ impl OrderedIndexScanExec {
             addrs.extend(
                 offsets
                     .iter()
-                    .map(|offset| u64::from(RowAddress::new_from_parts(fragment, offset))),
+                    .map(|offset| u64::from(RowAddress::new_from_parts(fragment_id, offset))),
             );
         }
         Some(addrs)

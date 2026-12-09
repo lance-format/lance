@@ -2127,6 +2127,8 @@ mod tests {
                         0 => 1,
                         1..=11 => 3,
                         12..=24 => 4,
+                        64 => 5,
+                        65 | 128 => 6,
                         _ => 0,
                     })
                     .collect::<Vec<_>>()
@@ -2169,6 +2171,12 @@ mod tests {
         check(&dataset, "cat = 2", &[], 0, None, None).await;
         check(&dataset, "cat = 1", &[Some(0)], 1, None, None).await;
         check(&dataset, "cat = 1 AND ts > 0", &[], 1, None, None).await;
+
+        // Removing a whole fragment leaves its addresses in both indices.
+        dataset.delete("ts >= 64 AND ts < 128").await.unwrap();
+        assert!(!dataset.fragment_bitmap().contains(1));
+        check(&dataset, "cat = 5", &[], 0, None, None).await;
+        check(&dataset, "cat = 6", &[Some(128)], 1, None, None).await;
 
         let extra = arrow_array::record_batch!(
             ("ts", Int32, [Some(300), None, Some(400), Some(350)]),
