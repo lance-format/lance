@@ -793,7 +793,8 @@ impl PlanarSparseScheduler {
                     &v.full_zip(vec![metadata::RepDefLayer::RepdefAllValidItem as i32], None)?,
                     decompressors,
                 )?;
-                scheduler.enable_cache = true;
+                scheduler.cache_policy =
+                    super::super::fullzip_decode::ZippedCachePolicy::RepIndexOnly;
                 ValueStorage::Zipped {
                     scheduler,
                     num_values: v.num_items,
@@ -845,6 +846,17 @@ impl PlanarSparseScheduler {
         self
     }
 
+    pub(in crate::encodings::logical::primitive) fn with_value_tile_cache(
+        mut self,
+        enabled: bool,
+    ) -> Self {
+        if enabled && let ValueStorage::Zipped { scheduler, .. } = &mut self.values {
+            scheduler.cache_policy =
+                super::super::fullzip_decode::ZippedCachePolicy::IndexAndValueTiles;
+        }
+        self
+    }
+
     fn value_scheduler(&self) -> Option<&dyn StructuralPageScheduler> {
         match &self.values {
             ValueStorage::Indexed(s) => Some(s),
@@ -857,8 +869,10 @@ impl PlanarSparseScheduler {
 
 impl StructuralPageScheduler for PlanarSparseScheduler {
     fn set_cache(&mut self, cache: &Arc<LanceCache>) {
-        if let ValueStorage::Indexed(scheduler) = &mut self.values {
-            scheduler.set_cache(cache);
+        match &mut self.values {
+            ValueStorage::Indexed(scheduler) => scheduler.set_cache(cache),
+            ValueStorage::Zipped { scheduler, .. } => scheduler.set_cache(cache),
+            _ => {}
         }
     }
 
@@ -1056,6 +1070,15 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         ranges: &[Range<u64>],
         io: &Arc<dyn EncodingsIo>,
     ) -> Result<Vec<PageLoadTask>> {
+        self.schedule_ranges_with_tile_budget(ranges, io, None)
+    }
+
+    fn schedule_ranges_with_tile_budget(
+        &self,
+        ranges: &[Range<u64>],
+        io: &Arc<dyn EncodingsIo>,
+        tile_fill_budget: Option<&Arc<std::sync::atomic::AtomicU64>>,
+    ) -> Result<Vec<PageLoadTask>> {
         let state = self
             .state
             .as_ref()
@@ -1080,6 +1103,8 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
                 Ok(r.start / self.row_scale..r.end / self.row_scale)
             })
             .collect::<Result<Vec<_>>>()?;
+        let is_full_outer_page =
+            ranges.len() == 1 && ranges[0].start == 0 && ranges[0].end == self.rows;
         let selection = slice_sparse_plan(&state.plan, &ranges, self.rows)?;
         let selected = select_position_set(
             &state.positions,
@@ -1090,10 +1115,19 @@ impl StructuralPageScheduler for PlanarSparseScheduler {
         let tasks = if selected.positions.is_empty() {
             vec![]
         } else {
-            self.value_scheduler()
-                .map(|s| s.schedule_ranges(&selected.ordinal_ranges, io))
-                .transpose()?
-                .unwrap_or_default()
+            match &self.values {
+                ValueStorage::Zipped { scheduler, .. } => scheduler.schedule_ranges_sparse(
+                    &selected.ordinal_ranges,
+                    io,
+                    tile_fill_budget,
+                    !is_full_outer_page,
+                )?,
+                _ => self
+                    .value_scheduler()
+                    .map(|s| s.schedule_ranges(&selected.ordinal_ranges, io))
+                    .transpose()?
+                    .unwrap_or_default(),
+            }
         };
         let scalar = match &self.values {
             ValueStorage::Constant(s) => Some(s.clone()),

@@ -549,6 +549,17 @@ tokio::task_local! {
     static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
 }
 
+/// Result of a synchronous in-memory cache probe.
+#[derive(Debug)]
+pub enum ImmediateCacheLookup<T> {
+    /// Entry was found synchronously in memory.
+    Hit(Arc<T>),
+    /// Backend confirmed synchronously that the entry is absent.
+    Miss,
+    /// Backend requires an asynchronous lookup (for example Moka or a tiered disk cache).
+    Deferred,
+}
+
 impl LanceCache {
     /// Reuse existing hits and load misses without admitting new entries to this backend.
     /// The operation must await its cache work in the current task.
@@ -1098,16 +1109,62 @@ impl LanceCache {
         K: CacheKey,
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
+        match self.probe_immediate_with_key_inner(cache_key, false) {
+            ImmediateCacheLookup::Hit(value) => Some(value),
+            ImmediateCacheLookup::Miss | ImmediateCacheLookup::Deferred => None,
+        }
+    }
+
+    /// Synchronous cache probe that distinguishes a confirmed in-memory miss
+    /// from an async-only backend ([`ImmediateCacheLookup::Deferred`]).
+    ///
+    /// Records miss telemetry on confirmed synchronous misses so callers that
+    /// bypass `get_with_key` on `Miss` preserve cache hit/miss accounting.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        self.probe_immediate_with_key_inner(cache_key, true)
+    }
+
+    fn probe_immediate_with_key_inner<K>(
+        &self,
+        cache_key: &K,
+        record_miss: bool,
+    ) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
         let key = self.sized_key(cache_key);
         let codec = cache_key.codec_for_key();
-        let ImmediateCacheRead::Ready(Some(entry)) = self.state.backend.get_immediate(&key, codec)
-        else {
-            return None;
-        };
-        let by_type = self.state.type_activity.get(K::stable_type_id());
-        self.state.record_warm_attempt(by_type, self.origin);
-        self.record_prewarm_hit(key, true);
-        self.lookup_result(Some(entry), by_type, K::stable_type_id(), true)
+        match self.state.backend.get_immediate(&key, codec) {
+            ImmediateCacheRead::Ready(Some(entry)) => {
+                let by_type = self.state.type_activity.get(K::stable_type_id());
+                self.state.record_warm_attempt(by_type, self.origin);
+                self.record_prewarm_hit(key, true);
+                match self.lookup_result(Some(entry), by_type, K::stable_type_id(), true) {
+                    Some(value) => ImmediateCacheLookup::Hit(value),
+                    None => ImmediateCacheLookup::Miss,
+                }
+            }
+            ImmediateCacheRead::Ready(None) => {
+                if record_miss {
+                    let by_type = self.state.type_activity.get(K::stable_type_id());
+                    self.state.record_warm_attempt(by_type, self.origin);
+                    self.record_prewarm_hit(key, false);
+                    let _ = self.lookup_result::<K::ValueType>(
+                        None,
+                        by_type,
+                        K::stable_type_id(),
+                        true,
+                    );
+                }
+                ImmediateCacheLookup::Miss
+            }
+            ImmediateCacheRead::Deferred => ImmediateCacheLookup::Deferred,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
@@ -1626,6 +1683,19 @@ impl WeakLanceCache {
         K::ValueType: DeepSizeOf + Send + Sync + 'static,
     {
         self.upgrade()?.try_get_immediate_with_key(cache_key)
+    }
+
+    /// Synchronous cache probe; returns [`ImmediateCacheLookup::Miss`] if the
+    /// underlying cache has already been dropped.
+    pub fn probe_immediate_with_key<K>(&self, cache_key: &K) -> ImmediateCacheLookup<K::ValueType>
+    where
+        K: CacheKey,
+        K::ValueType: DeepSizeOf + Send + Sync + 'static,
+    {
+        match self.upgrade() {
+            Some(cache) => cache.probe_immediate_with_key(cache_key),
+            None => ImmediateCacheLookup::Miss,
+        }
     }
 
     pub async fn get_with_key<K>(&self, cache_key: &K) -> Option<Arc<K::ValueType>>
