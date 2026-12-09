@@ -1075,7 +1075,6 @@ async fn test_forced_external_multi_spill_runs_duplicate_left_keys_and_oversized
     let opts = MergeJoinOptions {
         execution_options,
         strategy: MergeJoinStrategy::SortMerge,
-        max_hash_rows: 0,
         max_hash_bytes: 0,
         execution_batch_size: EXECUTION_BATCH_SIZE,
         sort_spill_reservation_bytes: None,
@@ -1222,7 +1221,6 @@ async fn test_spilling_disabled_and_temp_quota_failure_cleanup() {
     let opts = MergeJoinOptions {
         execution_options: low_disk,
         strategy: MergeJoinStrategy::SortMerge,
-        max_hash_rows: 0,
         max_hash_bytes: 0,
         execution_batch_size: EXECUTION_BATCH_SIZE,
         sort_spill_reservation_bytes: None,
@@ -1581,7 +1579,7 @@ async fn test_unmatched_wide_fixed_size_list_chunks_within_budget(
             .await
             .unwrap();
         let addrs = UInt64Array::from_iter_values(0..num_rows as u64);
-        let (chunk, next_pos) = cursor
+        let (chunk, next_pos, _) = cursor
             .materialize_next_v2_chunk(&ds, 0, &addrs, 0, 512 * 1024, Some(256 * 1024))
             .await
             .unwrap();
@@ -1978,5 +1976,824 @@ async fn test_hash_blob_key_lookup_chunks_by_blob_size_budget() {
             Some("m_empty"),
             Some("m3"),
         ])
+    );
+}
+
+#[test]
+fn test_selection_workspace_budget_for_composite_types() {
+    use arrow_array::{BooleanArray, FixedSizeListArray, ListArray};
+    use arrow_buffer::OffsetBuffer;
+
+    let n = 32_768usize;
+    let bool_values: ArrayRef = Arc::new(BooleanArray::from(vec![true; n]));
+    let list_bool = ListArray::new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        OffsetBuffer::new(vec![0i32, n as i32].into()),
+        bool_values.clone(),
+        None,
+    );
+    // Output is ~4 KiB, but Arrow `interleave` allocates 32,768 * 16 B = 512 KiB of child indices.
+    let list_ws = selection_workspace_bytes(&list_bool, 0, 1);
+    assert_eq!(list_ws, n * std::mem::size_of::<(usize, usize)>());
+    assert!(array_range_peak_bytes(&list_bool, 0, 1) >= 512 * 1024 + 4096);
+
+    // Primitive `List<Int32>` uses Arrow's direct slice copy without child-index expansion.
+    let int_values: ArrayRef = Arc::new(Int32Array::from(vec![7i32; n]));
+    let list_int = ListArray::new(
+        Arc::new(Field::new("item", DataType::Int32, true)),
+        OffsetBuffer::new(vec![0i32, n as i32].into()),
+        int_values,
+        None,
+    );
+    assert_eq!(selection_workspace_bytes(&list_int, 0, 1), 0);
+
+    // `FixedSizeList<Boolean, 32768>` expands child indices on BOTH matched and NULL rows.
+    let fsl_bool = FixedSizeListArray::try_new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        n as i32,
+        bool_values,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        selection_workspace_bytes(&fsl_bool, 0, 1),
+        n * std::mem::size_of::<(usize, usize)>()
+    );
+    assert!(
+        null_output_row_bytes(fsl_bool.data_type()) >= n * std::mem::size_of::<(usize, usize)>()
+    );
+
+    // `FixedSizeList<Float32, 1536>` accounts for `take`'s `u32` child index expansion.
+    let fsl_f32_dt =
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 1536);
+    assert!(null_output_row_bytes(&fsl_f32_dt) >= 1536 * (4 + std::mem::size_of::<u32>()));
+}
+
+#[tokio::test]
+async fn test_merge_list_boolean_reproducer_bounded_hash_and_external() {
+    use arrow_array::{BooleanArray, FixedSizeListArray, ListArray};
+    use arrow_buffer::OffsetBuffer;
+
+    let n = 32_768usize;
+    let num_left = 1024usize;
+    let list_bool_field = Field::new(
+        "mask",
+        DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+        true,
+    );
+    let fsl_bool_field = Field::new(
+        "fixed_mask",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            n as i32,
+        ),
+        true,
+    );
+    let rhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        list_bool_field,
+        fsl_bool_field,
+    ]));
+
+    let bool_pattern: Vec<bool> = (0..n).map(|i| i % 3 == 0).collect();
+    let list_bool = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        OffsetBuffer::new(vec![0i32, n as i32].into()),
+        Arc::new(BooleanArray::from(bool_pattern.clone())),
+        None,
+    ));
+    let fsl_bool = Arc::new(
+        FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            n as i32,
+            Arc::new(BooleanArray::from(bool_pattern)),
+            None,
+        )
+        .unwrap(),
+    );
+    let rhs_batch = RecordBatch::try_new(
+        rhs_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0i32])), list_bool, fsl_bool],
+    )
+    .unwrap();
+
+    // Verify per-row peak cost forces <= 16 rows/chunk under a 16 MiB budget
+    // (128 MiB pool / 8), preventing Arrow `interleave`'s 512 MiB temporary workspace.
+    let payload_only = rhs_batch.project(&[1, 2]).unwrap();
+    let row_peak = full_batch_row_bytes(&payload_only, 0);
+    let budget = 16 * 1024 * 1024usize;
+    assert!(
+        row_peak >= 2 * n * std::mem::size_of::<(usize, usize)>(),
+        "expected >= 1 MiB/row peak workspace across both Boolean list columns, got {row_peak}"
+    );
+    assert!(
+        budget / row_peak <= 16,
+        "expected <= 16 rows per 16 MiB chunk, got {}",
+        budget / row_peak
+    );
+
+    for strategy in [MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge] {
+        let dir = TempStrDir::default();
+        let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let left_batch = RecordBatch::try_new(
+            left_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![0i32; num_left]))],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            make_reader(left_schema, vec![left_batch]),
+            dir.as_ref(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Stable),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Exercise deleted-row restoration alongside Boolean FixedSizeList & List columns.
+        ds.delete("id = 0 AND _rowid % 64 = 0").await.unwrap();
+        let expected_live = ds.count_rows(None).await.unwrap();
+        assert_eq!(expected_live, num_left - num_left / 64);
+
+        let mut opts = MergeJoinOptions::resolve_default();
+        opts.strategy = strategy;
+        opts.execution_options.mem_pool_size = Some(128 * 1024 * 1024);
+
+        merge_dataset_with_options(
+            &mut ds,
+            make_reader(rhs_schema.clone(), vec![rhs_batch.clone()]),
+            "id",
+            "id",
+            opts,
+        )
+        .await
+        .unwrap();
+
+        ds.validate().await.unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), expected_live);
+        let sample = ds
+            .scan()
+            .limit(Some(4), None)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let masks = sample["mask"].as_list::<i32>();
+        let fixed_masks = sample["fixed_mask"].as_fixed_size_list();
+        for row in 0..sample.num_rows() {
+            let m = masks.value(row);
+            let fm = fixed_masks.value(row);
+            assert_eq!(m.len(), n);
+            assert_eq!(fm.len(), n);
+            let mb = m.as_boolean();
+            let fmb = fm.as_boolean();
+            assert!(mb.value(0));
+            assert!(!mb.value(1));
+            assert!(fmb.value(0));
+            assert!(!fmb.value(1));
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_legacy_v1_list_boolean_with_many_deletions_is_not_falsely_rejected() {
+    use arrow_array::{BooleanArray, ListArray};
+    use arrow_buffer::OffsetBuffer;
+
+    // 1 live List<Boolean> (32,768 elements = ~4 KiB) + 255 deleted rows in a Legacy V1 row group:
+    // Phase 1 live interleave needs ~516 KiB once; Phase 2 V1 `take_list` copies ~1 MiB of packed
+    // booleans across all 256 rows (no child-index expansion). Both fit easily under a 16 MiB pool.
+    let n = 32_768usize;
+    let rhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        Field::new(
+            "mask",
+            DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+            true,
+        ),
+    ]));
+    let list_bool = Arc::new(ListArray::new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        OffsetBuffer::new(vec![0i32, n as i32].into()),
+        Arc::new(BooleanArray::from(vec![true; n])),
+        None,
+    ));
+    let rhs_batch = RecordBatch::try_new(
+        rhs_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0i32])), list_bool],
+    )
+    .unwrap();
+
+    for strategy in [MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge] {
+        let dir = TempStrDir::default();
+        let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let left_batch = RecordBatch::try_new(
+            left_schema.clone(),
+            vec![Arc::new(Int32Array::from((0..256i32).collect::<Vec<_>>()))],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            make_reader(left_schema, vec![left_batch]),
+            dir.as_ref(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        ds.delete("id > 0").await.unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), 1);
+
+        let mut opts = MergeJoinOptions::resolve_default();
+        opts.strategy = strategy;
+        opts.execution_options.mem_pool_size = Some(16 * 1024 * 1024);
+
+        merge_dataset_with_options(
+            &mut ds,
+            make_reader(rhs_schema.clone(), vec![rhs_batch.clone()]),
+            "id",
+            "id",
+            opts,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(ds.count_rows(None).await.unwrap(), 1);
+        let out = ds.scan().try_into_batch().await.unwrap();
+        assert_eq!(out["mask"].as_list::<i32>().value(0).len(), n);
+    }
+}
+
+#[tokio::test]
+async fn test_auto_strategy_is_byte_budgeted_without_arbitrary_row_cliff() {
+    let n = 260_000usize;
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("val", DataType::Int64, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+            Arc::new(Int64Array::from_iter_values(0..n as i64)),
+        ],
+    )
+    .unwrap();
+
+    // Under default 256 MiB budget, 260k narrow rows (~37 MB estimated) stay on Hash.
+    let opts = MergeJoinOptions::from_cgroup_limit(None);
+    let prepared = prepare_rhs(
+        make_reader(schema.clone(), vec![batch.clone()]),
+        "id",
+        &opts,
+    )
+    .await
+    .unwrap();
+    assert!(
+        matches!(prepared, PreparedRhs::InMemory(_, _)),
+        "260k narrow rows fitting in hash_byte_budget should stay on in-memory Hash"
+    );
+
+    // Under a tight 16 MiB budget, the same 260k rows (~37 MB estimated) switch to External.
+    let mut tight = opts;
+    tight.max_hash_bytes = 16 * 1024 * 1024;
+    let prepared_tight = prepare_rhs(make_reader(schema, vec![batch]), "id", &tight)
+        .await
+        .unwrap();
+    assert!(
+        matches!(prepared_tight, PreparedRhs::External(_, _)),
+        "260k narrow rows exceeding hash_byte_budget must switch to External"
+    );
+}
+
+#[tokio::test]
+async fn test_auto_strategy_switches_to_external_for_expanding_dictionary_struct_keys() {
+    use arrow_array::{DictionaryArray, StructArray};
+
+    // 300,000 struct keys with a shared 4 KiB dictionary string + unique int32:
+    // compressed Arrow buffers are ~2.4 MiB, but `HashJoiner` expands the 4 KiB string into
+    // every `OwnedRow` (> 1.1 GiB). `prepare_rhs` must detect this and select External.
+    let n = 300_000usize;
+    let dict_values: ArrayRef = Arc::new(StringArray::from(vec!["x".repeat(4096)]));
+    let dict_keys = Int32Array::from(vec![0i32; n]);
+    let dict_array: ArrayRef = Arc::new(DictionaryArray::new(dict_keys, dict_values));
+    let id_array: ArrayRef = Arc::new(Int32Array::from_iter_values(0..n as i32));
+    let key_fields = vec![
+        Arc::new(Field::new("prefix", dict_array.data_type().clone(), false)),
+        Arc::new(Field::new("seq", DataType::Int32, false)),
+    ];
+    let struct_key: ArrayRef = Arc::new(StructArray::new(
+        key_fields.clone().into(),
+        vec![dict_array, id_array],
+        None,
+    ));
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("k", DataType::Struct(key_fields.into()), false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![struct_key, Arc::new(Int32Array::from(vec![1i32; n]))],
+    )
+    .unwrap();
+
+    let opts = MergeJoinOptions::from_cgroup_limit(None);
+    let prepared = prepare_rhs(make_reader(schema, vec![batch]), "k", &opts)
+        .await
+        .unwrap();
+    assert!(
+        matches!(prepared, PreparedRhs::External(_, _)),
+        "expanding dictionary struct key (> 1.1 GiB after OwnedRow expansion) must switch to External"
+    );
+}
+
+#[tokio::test]
+async fn test_legacy_v1_zero_deletions_and_sequential_multi_col_interleave_not_falsely_rejected() {
+    use arrow_array::{BooleanArray, FixedSizeListArray, ListArray, UInt8Array};
+    use arrow_buffer::OffsetBuffer;
+
+    // Case 1: Deletion-free Legacy V1 row group of 1,024 x FixedSizeList<UInt8, 4096> (~4 MiB output).
+    // `add_blanks` is a no-op when `deleted_in_group == 0`, so unused 16 MiB `take` child indices
+    // must NOT be charged against the 16 MiB pool budget.
+    {
+        let n = 1024usize;
+        let width = 4096i32;
+        let fsl_field = Field::new(
+            "bytes",
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, false)), width),
+            true,
+        );
+        let rhs_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            fsl_field,
+        ]));
+        let rhs_batch = RecordBatch::try_new(
+            rhs_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0i32])),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::UInt8, false)),
+                        width,
+                        Arc::new(UInt8Array::from(vec![7u8; width as usize])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+
+        for strategy in [MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge] {
+            let dir = TempStrDir::default();
+            let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "id",
+                DataType::Int32,
+                false,
+            )]));
+            let left_batch = RecordBatch::try_new(
+                left_schema.clone(),
+                vec![Arc::new(Int32Array::from(vec![0i32; n]))],
+            )
+            .unwrap();
+            let mut ds = Dataset::write(
+                make_reader(left_schema, vec![left_batch]),
+                dir.as_ref(),
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::Legacy),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            let mut opts = MergeJoinOptions::resolve_default();
+            opts.strategy = strategy;
+            opts.execution_options.mem_pool_size = Some(16 * 1024 * 1024);
+            merge_dataset_with_options(
+                &mut ds,
+                make_reader(rhs_schema.clone(), vec![rhs_batch.clone()]),
+                "id",
+                "id",
+                opts,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ds.count_rows(None).await.unwrap(), n);
+        }
+    }
+
+    // Case 2: External Legacy V1 with 10 live rows and TWO List<Boolean> (65,536 elements each).
+    // `interleave_payload_with_nulls` interleaves one column at a time (peak 10 MiB workspace,
+    // NOT 20 MiB), so this must succeed under a 16 MiB pool budget.
+    {
+        let n_elems = 65_536usize;
+        let num_live = 10usize;
+        let list_dt = DataType::List(Arc::new(Field::new("item", DataType::Boolean, true)));
+        let rhs_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("m1", list_dt.clone(), true),
+            Field::new("m2", list_dt, true),
+        ]));
+        let make_list = || {
+            Arc::new(ListArray::new(
+                Arc::new(Field::new("item", DataType::Boolean, true)),
+                OffsetBuffer::new(vec![0i32, n_elems as i32].into()),
+                Arc::new(BooleanArray::from(vec![true; n_elems])),
+                None,
+            )) as ArrayRef
+        };
+        let rhs_batch = RecordBatch::try_new(
+            rhs_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0i32])),
+                make_list(),
+                make_list(),
+            ],
+        )
+        .unwrap();
+
+        let dir = TempStrDir::default();
+        let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let left_batch = RecordBatch::try_new(
+            left_schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![0i32; num_live]))],
+        )
+        .unwrap();
+        let mut ds = Dataset::write(
+            make_reader(left_schema, vec![left_batch]),
+            dir.as_ref(),
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut opts = MergeJoinOptions::resolve_default();
+        opts.strategy = MergeJoinStrategy::SortMerge;
+        opts.execution_options.mem_pool_size = Some(16 * 1024 * 1024);
+        merge_dataset_with_options(
+            &mut ds,
+            make_reader(rhs_schema, vec![rhs_batch]),
+            "id",
+            "id",
+            opts,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.count_rows(None).await.unwrap(), num_live);
+    }
+
+    // Case 3: Both Hash V1 and External V1 with 1 live row, 511 deleted rows, and TWO
+    // FixedSizeList<UInt8, 4096> payload columns. `add_blanks` processes one column at a time
+    // (4 MiB output + 8 MiB single-column take workspace = 12 MiB <= 16 MiB pool).
+    {
+        let width = 4096i32;
+        let fsl_dt =
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::UInt8, false)), width);
+        let rhs_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("b1", fsl_dt.clone(), true),
+            Field::new("b2", fsl_dt, true),
+        ]));
+        let make_fsl = || {
+            Arc::new(
+                FixedSizeListArray::try_new(
+                    Arc::new(Field::new("item", DataType::UInt8, false)),
+                    width,
+                    Arc::new(UInt8Array::from(vec![3u8; width as usize])),
+                    None,
+                )
+                .unwrap(),
+            ) as ArrayRef
+        };
+        let rhs_batch = RecordBatch::try_new(
+            rhs_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![0i32])),
+                make_fsl(),
+                make_fsl(),
+            ],
+        )
+        .unwrap();
+
+        for strategy in [MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge] {
+            let dir = TempStrDir::default();
+            let left_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+                "id",
+                DataType::Int32,
+                false,
+            )]));
+            let left_batch = RecordBatch::try_new(
+                left_schema.clone(),
+                vec![Arc::new(Int32Array::from((0..512i32).collect::<Vec<_>>()))],
+            )
+            .unwrap();
+            let mut ds = Dataset::write(
+                make_reader(left_schema, vec![left_batch]),
+                dir.as_ref(),
+                Some(WriteParams {
+                    data_storage_version: Some(LanceFileVersion::Legacy),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+            ds.delete("id > 0").await.unwrap();
+            let mut opts = MergeJoinOptions::resolve_default();
+            opts.strategy = strategy;
+            opts.execution_options.mem_pool_size = Some(16 * 1024 * 1024);
+            merge_dataset_with_options(
+                &mut ds,
+                make_reader(rhs_schema.clone(), vec![rhs_batch.clone()]),
+                "id",
+                "id",
+                opts,
+            )
+            .await
+            .unwrap();
+            assert_eq!(ds.count_rows(None).await.unwrap(), 1);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_shared_buffer_keys_sliced_ree_keys_and_stage2_dict_key_chunking() {
+    use arrow_array::{DictionaryArray, RunArray, StructArray};
+
+    // 1. 300 batches reusing one shared 1,000 x 4 KiB string array inside `Struct<Utf8, Int32>`:
+    // `MemoryAccumulator` counts the shared string buffer once (~4 MiB), but `HashJoiner` expands
+    // 300,000 independent `OwnedRow` keys (> 1.1 GiB). `prepare_rhs` must select External.
+    let shared_strings: ArrayRef = Arc::new(StringArray::from(
+        (0..1000)
+            .map(|i| format!("{i:04}{}", "a".repeat(4092)))
+            .collect::<Vec<_>>(),
+    ));
+    let key_fields = vec![
+        Arc::new(Field::new("s", DataType::Utf8, false)),
+        Arc::new(Field::new("b", DataType::Int32, false)),
+    ];
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("k", DataType::Struct(key_fields.clone().into()), false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let batches: Vec<RecordBatch> = (0..300)
+        .map(|batch_idx| {
+            let struct_key: ArrayRef = Arc::new(StructArray::new(
+                key_fields.clone().into(),
+                vec![
+                    shared_strings.clone(),
+                    Arc::new(Int32Array::from(vec![batch_idx; 1000])),
+                ],
+                None,
+            ));
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    struct_key,
+                    Arc::new(Int32Array::from(vec![batch_idx; 1000])),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let opts = MergeJoinOptions::from_cgroup_limit(None);
+    let prepared = prepare_rhs(make_reader(schema, batches), "k", &opts)
+        .await
+        .unwrap();
+    assert!(
+        matches!(prepared, PreparedRhs::External(_, _)),
+        "shared Arrow string buffers expanded across 300 batches must switch to External"
+    );
+
+    // 2. Sliced RunEndEncoded key starting in a wide-string run must respect `run_array.offset()`.
+    let run_ends = Int32Array::from(vec![100, 100_100]);
+    let run_values = StringArray::from(vec!["a".to_string(), "w".repeat(4096)]);
+    let ree = RunArray::try_new(&run_ends, &run_values).unwrap();
+    let sliced_ree = ree.slice(100, 50_000);
+    let estimated = expanded_key_bytes(&sliced_ree);
+    assert!(
+        estimated >= 50_000 * 4096,
+        "sliced REE starting in 4 KiB run must price >= 200 MB, got {estimated}"
+    );
+
+    // 3. Stage-2 external chunking must price Dictionary keys by expanded value bytes (not index
+    // width), splitting a 2,000-row x 4 KiB dictionary batch under a 1 MiB input cap.
+    let dict_vals: ArrayRef = Arc::new(StringArray::from(vec!["d".repeat(4096)]));
+    let dict_keys = Int32Array::from(vec![0i32; 2000]);
+    let dict_arr: ArrayRef = Arc::new(DictionaryArray::new(dict_keys, dict_vals));
+    let dict_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("k", dict_arr.data_type().clone(), false),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let dict_batch = RecordBatch::try_new(
+        dict_schema.clone(),
+        vec![dict_arr, Arc::new(Int32Array::from(vec![1i32; 2000]))],
+    )
+    .unwrap();
+    let session = new_session_context(&opts.execution_options);
+    let split = materialize_split_rhs_stream(
+        reader_to_stream(make_reader(dict_schema, vec![dict_batch])),
+        0,
+        &[1],
+        "__k".to_string(),
+        "__r".to_string(),
+        session.runtime_env(),
+        1024 * 1024, // 1 MiB input_batch_cap -> 2,000 x 4 KiB (~8 MiB) must split into >= 8 chunks
+        64 * 1024 * 1024,
+    )
+    .await
+    .unwrap();
+    let mut narrow_stream = split.narrow_keys.into_stream().unwrap();
+    let mut chunk_count = 0usize;
+    let mut total_rows = 0usize;
+    while let Some(b) = narrow_stream.next().await {
+        let b = b.unwrap();
+        chunk_count += 1;
+        total_rows += b.num_rows();
+        assert!(
+            b.num_rows() <= 260,
+            "Stage-2 dict key chunk must stay <= ~1 MiB (<= 260 rows), got {} rows",
+            b.num_rows()
+        );
+    }
+    assert_eq!(total_rows, 2000);
+    assert!(
+        chunk_count >= 8,
+        "expected >= 8 Stage-2 chunks for 8 MiB expanded dict keys under 1 MiB cap, got {chunk_count}"
+    );
+
+    // 4. `List<Boolean>` join keys must be priced using `arrow_row` block-framed length (~5 KiB
+    // per 512-boolean row, not 64 packed bytes) so Auto selects External and Stage 2 splits.
+    let list_bool_len = 512usize;
+    let list_bool_rows = 300usize;
+    let offsets: Vec<i32> = (0..=list_bool_rows)
+        .map(|i| (i * list_bool_len) as i32)
+        .collect();
+    let list_bool = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        arrow_buffer::OffsetBuffer::new(offsets.into()),
+        Arc::new(arrow_array::BooleanArray::from(vec![
+            true;
+            list_bool_rows
+                * list_bool_len
+        ])),
+        None,
+    );
+    let actual_encoded = encode_key_column(&(Arc::new(list_bool.clone()) as ArrayRef)).unwrap();
+    let actual_bytes = actual_encoded
+        .as_binary::<i64>()
+        .value_offsets()
+        .last()
+        .copied()
+        .unwrap_or(0) as usize;
+    let estimated_bytes = expanded_key_bytes(&list_bool);
+    assert!(
+        estimated_bytes >= actual_bytes,
+        "expanded_key_bytes ({estimated_bytes}) must upper-bound arrow_row List<Boolean> length ({actual_bytes})"
+    );
+
+    // 5. Compacting a sliced dictionary key drops unreferenced dictionary values before RowConverter.
+    let big_dict_vals: ArrayRef = Arc::new(StringArray::from(
+        (0..10_000)
+            .map(|i| format!("val-{i:06}"))
+            .collect::<Vec<_>>(),
+    ));
+    let big_dict_keys = Int32Array::from_iter_values(0..10_000i32);
+    let big_dict: ArrayRef = Arc::new(DictionaryArray::new(big_dict_keys, big_dict_vals));
+    let tiny_slice = big_dict.slice(5_000, 3);
+    let compacted = compact_key_dictionaries(tiny_slice.clone()).unwrap();
+    assert_eq!(compacted.as_any_dictionary().values().len(), 3);
+    assert_eq!(
+        encode_key_column(&tiny_slice).unwrap().as_ref(),
+        encode_key_column(&compacted).unwrap().as_ref()
+    );
+
+    // 6. Legacy V1 phase 2 includes the live input batch alongside restored output: 48 MiB of
+    // live fixed-width values + 1 deleted row exceeds a 64 MiB budget (>= 96 MiB simultaneous).
+    let peak_with_del = legacy_v1_peak_bytes(48 * 1024 * 1024, 0, 4096, &[0], &[0], 12_288, 1);
+    assert!(
+        peak_with_del > 64 * 1024 * 1024,
+        "Legacy V1 phase 2 with 48 MiB live batch + 1 deleted row must exceed 64 MiB, got {peak_with_del}"
+    );
+
+    // 7. 33-byte UTF-8 keys pad to 70 bytes in arrow_row (32-byte block alignment) — verify exact
+    // upper bound against live RowConverter output.
+    let utf8_33: ArrayRef = Arc::new(StringArray::from(vec!["a".repeat(33); 100]));
+    let utf8_33_actual = encode_key_column(&utf8_33)
+        .unwrap()
+        .as_binary::<i64>()
+        .value_offsets()
+        .last()
+        .copied()
+        .unwrap_or(0) as usize;
+    let utf8_33_est = expanded_key_bytes(utf8_33.as_ref());
+    assert_eq!(utf8_33_actual, 100 * 70);
+    assert!(
+        utf8_33_est >= utf8_33_actual,
+        "33-byte UTF-8 estimate ({utf8_33_est}) must >= arrow_row actual ({utf8_33_actual})"
+    );
+
+    // 8. Null dictionary keys emit the encoded null of the value type (e.g. 4,097 B for
+    // FixedSizeBinary(4096)), not 1 byte.
+    let fsb_vals: ArrayRef = Arc::new(
+        arrow_array::FixedSizeBinaryArray::try_from_iter(std::iter::once(vec![0u8; 4096])).unwrap(),
+    );
+    let null_dict_keys = Int32Array::from(vec![None; 10]);
+    let null_dict: ArrayRef = Arc::new(DictionaryArray::new(null_dict_keys, fsb_vals));
+    let null_dict_actual = encode_key_column(&null_dict)
+        .unwrap()
+        .as_binary::<i64>()
+        .value_offsets()
+        .last()
+        .copied()
+        .unwrap_or(0) as usize;
+    let null_dict_est = expanded_key_bytes(null_dict.as_ref());
+    assert_eq!(null_dict_actual, 10 * 4097);
+    assert!(
+        null_dict_est >= null_dict_actual,
+        "null FixedSizeBinary(4096) dict key estimate ({null_dict_est}) must >= actual ({null_dict_actual})"
+    );
+
+    // 9. `HashJoiner` compacts sliced dictionary join keys before concurrent `RowConverter`
+    // encoding and produces exact lookup matches across batches sharing a large dictionary.
+    let shared_vals: ArrayRef = Arc::new(StringArray::from(
+        (0..4096)
+            .map(|i| format!("shared-dict-key-{i:06}-{}", "z".repeat(20)))
+            .collect::<Vec<_>>(),
+    ));
+    let dict_join_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new(
+            "k",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new("v", DataType::Int32, false),
+    ]));
+    let mut dict_batches = Vec::new();
+    for batch_idx in 0..8usize {
+        let start = (batch_idx * 32) as i32;
+        let keys = Int32Array::from_iter_values(start..start + 32);
+        let vals = Int32Array::from_iter_values((start * 10)..(start * 10 + 32));
+        dict_batches.push(
+            RecordBatch::try_new(
+                dict_join_schema.clone(),
+                vec![
+                    Arc::new(DictionaryArray::new(keys, shared_vals.clone())),
+                    Arc::new(vals),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let joiner = HashJoiner::try_new(make_reader(dict_join_schema, dict_batches), "k")
+        .await
+        .unwrap();
+    let probe_keys: ArrayRef = Arc::new(DictionaryArray::new(
+        Int32Array::from(vec![0, 32, 224, 255, 4000]),
+        shared_vals,
+    ));
+    let resolved = joiner.lookup_indices(probe_keys).unwrap();
+    assert_eq!(resolved, vec![(0, 0), (1, 0), (7, 0), (7, 31), (8, 0)]);
+
+    // 10. Legacy V1 `take_bytes` allocates a temporary `Vec<(usize, usize)>` (16 B per valid
+    // output row) when any output row is null. With 2 live Utf8 rows ("x", null) and 1,000,000
+    // deletions, peak exceeds 16 MiB (16 MB source_ranges + 5 MB output + 4 MB indices).
+    let utf8_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "s",
+        DataType::Utf8,
+        true,
+    )]));
+    let utf8_batch = RecordBatch::try_new(
+        utf8_schema.clone(),
+        vec![Arc::new(StringArray::from(vec![Some("x"), None]))],
+    )
+    .unwrap();
+    let v1_err = check_legacy_v1_hash_budget(
+        &[utf8_batch],
+        &[(0, 0), (0, 1)],
+        1_000_000,
+        16 * 1024 * 1024,
+        utf8_schema.as_ref(),
+    )
+    .unwrap_err();
+    assert!(
+        v1_err
+            .to_string()
+            .contains("exceeding the merge memory budget"),
+        "expected Legacy V1 Utf8 take_bytes workspace guard to reject 1M deletions under 16 MiB, got: {v1_err}"
     );
 }

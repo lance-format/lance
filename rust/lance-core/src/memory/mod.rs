@@ -128,6 +128,37 @@ pub fn release_file_page_cache(path: &std::path::Path) {
     let _ = path;
 }
 
+/// Best-effort OS page-cache eviction for an already-synced clean prefix `[0, len)` of a local
+/// file on Linux without calling `fdatasync`.
+///
+/// Used at spill read boundaries to drop already-consumed clean pages while leaving upcoming
+/// kernel readahead pages intact. Passing `len == 0` (or a value exceeding `libc::off_t::MAX`)
+/// advises over the entire file.
+#[doc(hidden)]
+pub fn evict_clean_file_page_cache(path: &std::path::Path, len: u64) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        if let Ok(handle) = std::fs::File::open(path) {
+            let advisory_len = libc::off_t::try_from(len).unwrap_or(0);
+            // SAFETY: `handle` is a valid open file descriptor for the duration of the call;
+            // `POSIX_FADV_DONTNEED` is purely advisory and does not affect memory safety.
+            let _ = unsafe {
+                libc::posix_fadvise(
+                    handle.as_raw_fd(),
+                    0,
+                    advisory_len,
+                    libc::POSIX_FADV_DONTNEED,
+                )
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (path, len);
+    }
+}
+
 /// Best-effort return of unused glibc arena pages to the OS on GNU/Linux.
 #[doc(hidden)]
 pub fn trim_glibc_heap() {

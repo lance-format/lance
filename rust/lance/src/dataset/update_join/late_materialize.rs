@@ -533,10 +533,18 @@ impl PayloadMaterializationState {
 }
 
 fn payload_row_size(batch: &RecordBatch, row: usize) -> DataFusionResult<usize> {
-    batch.columns().iter().try_fold(0usize, |total, column| {
-        let size = array_size(&column.slice(row, 1))?;
-        Ok(total.saturating_add(size.max(1)))
-    })
+    batch
+        .columns()
+        .iter()
+        .try_fold(std::mem::size_of::<(usize, usize)>(), |total, column| {
+            let size = array_size(&column.slice(row, 1))?;
+            let workspace = crate::dataset::merge_join::interleave_selection_workspace_bytes(
+                column.as_ref(),
+                row,
+                1,
+            );
+            Ok(total.saturating_add(size.max(1)).saturating_add(workspace))
+        })
 }
 
 #[cfg(test)]
@@ -840,5 +848,70 @@ mod tests {
         assert_eq!(output.len(), 1);
         assert_eq!(output[0].num_rows(), 1);
         assert!(logical_batch_size(&output[0]) <= MAX_BYTES);
+    }
+
+    #[tokio::test]
+    async fn test_materialization_bounds_list_boolean_interleave_workspace() {
+        use arrow_array::{BooleanArray, ListArray};
+        use arrow_buffer::OffsetBuffer;
+
+        // 65,536-element List<Boolean>: ~8 KiB physical output, but 1 MiB temporary
+        // `Vec<(usize, usize)>` child-index workspace per replicated row in `interleave_batches`.
+        let n = 65_536usize;
+        let mappings = 200usize;
+        let budget = 16 * 1024 * 1024usize;
+        let payload_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "mask",
+            DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+            true,
+        )]));
+        let full_payload_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(
+                "mask",
+                DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+                true,
+            ),
+            Field::new("row_id", DataType::UInt64, false),
+        ]));
+        let list_bool = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", DataType::Boolean, true)),
+            OffsetBuffer::new(vec![0i32, n as i32].into()),
+            Arc::new(BooleanArray::from(vec![true; n])),
+            None,
+        ));
+        let payload = RecordBatch::try_new(
+            full_payload_schema,
+            vec![list_bool, Arc::new(UInt64Array::from(vec![0u64]))],
+        )
+        .unwrap();
+        let mapping = mapping_batch(&vec![0u64; mappings]);
+        let output = materialize_payloads_allowing_oversized_row(
+            batches(mapping.schema(), vec![mapping]),
+            batches(payload.schema(), vec![payload]),
+            "row_id",
+            payload_schema,
+            budget,
+        )
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+
+        assert_eq!(
+            output.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            mappings
+        );
+        assert!(
+            output.len() >= 13,
+            "expected >= 13 bounded chunks across 200 x 1 MiB interleave rows under 16 MiB budget, got {}",
+            output.len()
+        );
+        for batch in &output {
+            assert!(
+                batch.num_rows() <= 16,
+                "each late-materialization chunk must stay <= 16 rows (<= 16 MiB interleave workspace), got {}",
+                batch.num_rows()
+            );
+        }
     }
 }

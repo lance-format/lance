@@ -36,6 +36,7 @@ pub struct HashJoiner {
 }
 
 fn column_to_rows(column: ArrayRef) -> Result<Rows> {
+    let column = super::merge_join::compact_key_dictionaries(column)?;
     let row_converter = RowConverter::new(vec![SortField::new(column.data_type().clone())])?;
     let rows = row_converter.convert_columns(&[column])?;
     Ok(rows)

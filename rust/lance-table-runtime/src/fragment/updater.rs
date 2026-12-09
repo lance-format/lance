@@ -21,8 +21,8 @@ use crate::{FileFragment, FragReadConfig, FragmentReader, Table};
 
 mod blanks;
 use blanks::{
-    BlankPlan, add_blanks, add_blanks_with_plans, batch_blank_row_bytes, blank_plans,
-    compact_blank_source,
+    BlankPlan, RestoredSubChunk, add_blanks, add_blanks_with_plans, batch_blank_row_bytes,
+    blank_plans, compact_blank_source, plan_inter_live_subchunks,
 };
 
 /// Update or insert a new column.
@@ -467,18 +467,14 @@ impl Updater {
             if let Some(blank_source) = self.blank_source.clone()
                 && self.deletion_restorer.has_pending_blanks()
             {
-                let plans = blank_plans(
-                    &blank_source,
-                    self.deletion_restorer.storage_version,
-                    Some(&write_schema),
-                )?;
-                let per_blank_bytes = batch_blank_row_bytes(&blank_source, &plans);
-                let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
-                    .unwrap_or(u32::MAX)
-                    .min(self.deletion_restorer.max_output_rows.get());
                 let pending = self.deletion_restorer.take_all_pending_blanks();
-                self.write_blank_run_bounded(&blank_source, &plans, pending, max_blank_rows)
-                    .await?;
+                self.flush_blank_run_bounded(
+                    &blank_source,
+                    Some(&write_schema),
+                    pending,
+                    max_restored_bytes,
+                )
+                .await?;
             }
             return Ok(());
         }
@@ -488,38 +484,38 @@ impl Updater {
             self.deletion_restorer.storage_version,
             Some(&write_schema),
         )?;
-        let per_blank_bytes = batch_blank_row_bytes(&chunk, &plans);
-        let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
-            .unwrap_or(u32::MAX)
-            .min(self.deletion_restorer.max_output_rows.get());
-
-        if self.blank_source.is_none() && !self.deletion_restorer.is_exhausted() {
-            let compacted = compact_blank_source(
-                &chunk.slice(0, 1),
-                self.deletion_restorer.storage_version,
-                Some(&write_schema),
-            )?;
-            self.blank_source = Some(compacted);
-        }
+        let blank_source_for_runs = if self.deletion_restorer.has_pending_blanks()
+            || !self.deletion_restorer.is_exhausted()
+        {
+            match self.blank_source.clone() {
+                Some(source) => Some(source),
+                None => {
+                    let compacted = compact_blank_source(
+                        &chunk.slice(0, 1),
+                        self.deletion_restorer.storage_version,
+                        Some(&write_schema),
+                    )?;
+                    self.blank_source = Some(compacted.clone());
+                    Some(compacted)
+                }
+            }
+        } else {
+            None
+        };
 
         // Flush any blanks deferred by earlier empty batches in bounded chunks.
         if self.deletion_restorer.has_pending_blanks() {
-            let blank_source = match self.blank_source.clone() {
-                Some(source) => source,
-                None => compact_blank_source(
-                    &chunk.slice(0, 1),
-                    self.deletion_restorer.storage_version,
-                    Some(&write_schema),
-                )?,
-            };
-            let source_plans = blank_plans(
-                &blank_source,
-                self.deletion_restorer.storage_version,
-                Some(&write_schema),
-            )?;
+            let blank_source = blank_source_for_runs
+                .as_ref()
+                .expect("blank source initialized when pending blanks exist");
             let pending = self.deletion_restorer.take_all_pending_blanks();
-            self.write_blank_run_bounded(&blank_source, &source_plans, pending, max_blank_rows)
-                .await?;
+            self.flush_blank_run_bounded(
+                blank_source,
+                Some(&write_schema),
+                pending,
+                max_restored_bytes,
+            )
+            .await?;
         }
 
         // Split any contiguous leading deleted rows before live row 0 of `chunk` into
@@ -530,24 +526,14 @@ impl Updater {
             .deletion_restorer
             .drain_contiguous_deleted_run(remaining_physical)?;
         if leading_deleted > 0 {
-            let blank_source = match self.blank_source.clone() {
-                Some(source) => source,
-                None => compact_blank_source(
-                    &chunk.slice(0, 1),
-                    self.deletion_restorer.storage_version,
-                    Some(&write_schema),
-                )?,
-            };
-            let source_plans = blank_plans(
-                &blank_source,
-                self.deletion_restorer.storage_version,
+            let blank_source = blank_source_for_runs
+                .as_ref()
+                .expect("blank source initialized when restorer is not exhausted");
+            self.flush_blank_run_bounded(
+                blank_source,
                 Some(&write_schema),
-            )?;
-            self.write_blank_run_bounded(
-                &blank_source,
-                &source_plans,
                 leading_deleted,
-                max_blank_rows,
+                max_restored_bytes,
             )
             .await?;
             self.batch_chunks_physical_rows = self
@@ -577,12 +563,45 @@ impl Updater {
             .ok_or_else(|| {
                 Error::internal("Fragment Updater: restored row count overflow".to_string())
             })?;
-        let to_write = if inter_live_deleted.is_empty() {
-            chunk
+        if inter_live_deleted.is_empty() {
+            self.write_batches(&[chunk]).await?;
         } else {
-            add_blanks_with_plans(chunk, &inter_live_deleted, &plans)?
-        };
-        self.write_batches(&[to_write]).await?;
+            let steps =
+                plan_inter_live_subchunks(&chunk, &plans, &inter_live_deleted, max_restored_bytes);
+            for step in steps {
+                match step {
+                    RestoredSubChunk::BlankRun(count) => {
+                        let blank_source = blank_source_for_runs
+                            .as_ref()
+                            .expect("blank source initialized for inter-live blank run");
+                        self.flush_blank_run_bounded(
+                            blank_source,
+                            Some(&write_schema),
+                            count,
+                            max_restored_bytes,
+                        )
+                        .await?;
+                    }
+                    RestoredSubChunk::Live {
+                        start,
+                        len,
+                        inter_live_offsets,
+                    } => {
+                        let sub = if start == 0 && len == chunk.num_rows() {
+                            chunk.clone()
+                        } else {
+                            chunk.slice(start, len)
+                        };
+                        let to_write = if inter_live_offsets.is_empty() {
+                            sub
+                        } else {
+                            add_blanks_with_plans(sub, &inter_live_offsets, &plans)?
+                        };
+                        self.write_batches(&[to_write]).await?;
+                    }
+                }
+            }
+        }
         self.deletion_restorer
             .advance_current_row_id(restored_rows)?;
         self.batch_chunks_physical_rows = self
@@ -632,20 +651,11 @@ impl Updater {
                             .to_string(),
                     )
                 })?;
-                let plans = blank_plans(
+                self.flush_blank_run_bounded(
                     &blank_source,
-                    self.deletion_restorer.storage_version,
                     write_schema.as_ref(),
-                )?;
-                let per_blank_bytes = batch_blank_row_bytes(&blank_source, &plans);
-                let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
-                    .unwrap_or(u32::MAX)
-                    .min(max_output_rows);
-                self.write_blank_run_bounded(
-                    &blank_source,
-                    &plans,
                     trailing_deleted,
-                    max_blank_rows,
+                    max_restored_bytes,
                 )
                 .await?;
             }
@@ -658,6 +668,26 @@ impl Updater {
         self.batch_chunks_physical_rows = 0;
         self.last_input = None;
         Ok(())
+    }
+
+    async fn flush_blank_run_bounded(
+        &mut self,
+        blank_source: &RecordBatch,
+        write_schema: Option<&Schema>,
+        total_blanks: u32,
+        max_restored_bytes: usize,
+    ) -> Result<()> {
+        let plans = blank_plans(
+            blank_source,
+            self.deletion_restorer.storage_version,
+            write_schema,
+        )?;
+        let per_blank_bytes = batch_blank_row_bytes(blank_source, &plans);
+        let max_blank_rows = u32::try_from((max_restored_bytes / per_blank_bytes).max(1))
+            .unwrap_or(u32::MAX)
+            .min(self.deletion_restorer.max_output_rows.get());
+        self.write_blank_run_bounded(blank_source, &plans, total_blanks, max_blank_rows)
+            .await
     }
 
     /// Update one input batch with output split across several batches.

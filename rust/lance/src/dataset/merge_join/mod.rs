@@ -9,23 +9,31 @@
 //! Large or wide inputs automatically switch to a spillable external sort-merge join with
 //! late payload materialization governed by DataFusion's `MemoryPool` and `DiskManager`.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
-use arrow_array::builder::LargeBinaryBuilder;
+use arrow_array::builder::{LargeBinaryBuilder, PrimitiveBuilder};
 use arrow_array::cast::AsArray;
-use arrow_array::{
-    Array, ArrayRef, LargeBinaryArray, RecordBatch, RecordBatchIterator, RecordBatchReader,
-    UInt64Array, new_null_array,
+use arrow_array::types::{
+    ArrowDictionaryKeyType, Int8Type, Int16Type, Int32Type, Int64Type, UInt8Type, UInt16Type,
+    UInt32Type, UInt64Type,
 };
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, FixedSizeListArray, GenericListArray, LargeBinaryArray,
+    MapArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StructArray, UInt64Array,
+    new_null_array,
+};
+use arrow_buffer::{ArrowNativeType, OffsetBuffer};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{
     DataType, Field as ArrowField, FieldRef, Schema as ArrowSchema, SchemaRef, SortOptions,
 };
 use arrow_select::interleave::interleave;
+use arrow_select::take::take;
 use datafusion::common::{JoinType, NullEquality, config::ConfigNonZeroUsize};
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
+use datafusion::execution::SessionStateBuilder;
 #[cfg(test)]
 use datafusion::execution::context::SessionContext;
 use datafusion::execution::runtime_env::RuntimeEnv;
@@ -42,10 +50,7 @@ use futures::{StreamExt, stream};
 use lance_arrow::deepcopy::deep_copy_batch_sliced;
 use lance_arrow::memory::MemoryAccumulator;
 use lance_core::datatypes::{BlobHandling, OnMissing, OnTypeMismatch, Schema};
-use lance_core::memory::{
-    cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes, release_file_page_cache,
-    trim_glibc_heap,
-};
+use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_datafusion::exec::{
@@ -65,14 +70,33 @@ use super::update_join::late_materialize::{
     materialize_payloads_allowing_oversized_row, unique_column_name,
 };
 
+mod accounting;
+mod spill;
+pub(super) use accounting::interleave_selection_workspace_bytes;
+use accounting::{
+    array_range_bytes, array_range_peak_bytes, batch_row_bytes, check_legacy_v1_hash_budget,
+    check_legacy_v1_restored_budget, col_32bit_offset_row_bytes, expanded_key_bytes,
+    expanded_key_range_bytes, full_batch_row_bytes, hash_entry_bytes, legacy_v1_peak_bytes,
+    null_interleave_workspace_bytes, null_take_workspace_bytes, schema_null_output_row_bytes,
+    schema_null_physical_row_bytes, take_selection_workspace_bytes,
+};
+#[cfg(test)]
+use accounting::{null_output_row_bytes, selection_workspace_bytes};
+use spill::{
+    build_stage6_runtime_env, maybe_trim_allocator_after_wide_chunk,
+    release_new_fragment_data_files_page_cache, release_spill_file_page_cache_async,
+};
+
 /// Row count used by scans, DataFusion operators, and the fragment updater.
 const EXECUTION_BATCH_SIZE: usize = 256;
 /// Default DataFusion memory pool per external-merge execution partition on unconstrained hosts.
 const DEFAULT_EXTERNAL_MEMORY_POOL_SIZE_PER_PARTITION: u64 = 256 * 1024 * 1024;
 /// Floor for the cgroup-scaled fallback pool so narrow sorts retain usable headroom.
 const MIN_CGROUP_POOL_SIZE: u64 = 32 * 1024 * 1024;
-/// Default maximum RHS row count eligible for Auto's in-memory hash path.
-const DEFAULT_MAX_HASH_ROWS: usize = 250_000;
+/// Estimated per-row heap and bucket overhead inside `HashJoiner`'s
+/// `DashMap<OwnedRow, (usize, usize)>` (separate `Box<[u8]>` allocation per key,
+/// key/value slot, and hashbrown load/resize slack).
+const HASH_JOINER_ROW_OVERHEAD_BYTES: usize = 112;
 /// Upper bound on Auto's hash byte threshold even when a larger memory pool is configured.
 const DEFAULT_MAX_HASH_BYTES_CAP: usize = 1024 * 1024 * 1024;
 /// Upper bound for each sort's non-spillable merge reservation.
@@ -102,7 +126,6 @@ pub(super) enum MergeJoinStrategy {
 pub(super) struct MergeJoinOptions {
     pub(super) execution_options: LanceExecutionOptions,
     pub(super) strategy: MergeJoinStrategy,
-    pub(super) max_hash_rows: usize,
     pub(super) max_hash_bytes: usize,
     pub(super) execution_batch_size: usize,
     pub(super) sort_spill_reservation_bytes: Option<usize>,
@@ -147,7 +170,6 @@ impl MergeJoinOptions {
         Self {
             execution_options,
             strategy: MergeJoinStrategy::Auto,
-            max_hash_rows: DEFAULT_MAX_HASH_ROWS,
             max_hash_bytes,
             execution_batch_size: EXECUTION_BATCH_SIZE,
             sort_spill_reservation_bytes: None,
@@ -245,171 +267,6 @@ impl LocalMaterializedStream {
                 Ok(Box::pin(RecordBatchStreamAdapter::new(schema, output)))
             }
         }
-    }
-}
-
-/// Best-effort writeback and OS page-cache eviction for a completed Stage-2 spill chunk.
-///
-/// Inside tight Linux cgroup v2 containers (`memory.max` with `memory.swap.max=0`), sequential
-/// multi-hundred-MiB spill writes can accumulate dirty page cache faster than kernel background
-/// writeback and trigger a memcg OOM-kill even while anonymous RSS is tiny. Flushing and advising
-/// `POSIX_FADV_DONTNEED` per rolled chunk bounds dirty page cache and evicts clean spill pages.
-fn release_spill_file_page_cache(file: &Arc<dyn SpillFile>) {
-    if let Some(path) = file.path() {
-        release_file_page_cache(path);
-    }
-    trim_glibc_heap();
-}
-
-async fn release_spill_file_page_cache_async(file: Arc<dyn SpillFile>) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    let _ = tokio::task::spawn_blocking(move || release_spill_file_page_cache(&file)).await;
-}
-
-/// Best-effort writeback & page-cache eviction for newly written local `.lance` data files
-/// after a wide fragment merge (`>= 32 MiB`) so consecutive wide fragments do not accumulate
-/// hundreds of MiB of dirty page cache inside a tight Linux cgroup v2 container.
-async fn release_new_fragment_data_files_page_cache(
-    dataset: &Dataset,
-    original_fragment: &FileFragment,
-    updated_fragment: &Fragment,
-    bytes_written: usize,
-) {
-    if !cfg!(target_os = "linux") || bytes_written < 32 * 1024 * 1024 {
-        return;
-    }
-    let existing_paths: std::collections::HashSet<&str> = original_fragment
-        .metadata()
-        .files
-        .iter()
-        .map(|f| f.path.as_str())
-        .collect();
-    let mut local_paths: Vec<std::path::PathBuf> = Vec::new();
-    for file in &updated_fragment.files {
-        if !existing_paths.contains(file.path.as_str())
-            && let Ok(store) = dataset.object_store(file.base_id).await
-            && store.has_direct_local_paths()
-        {
-            let base_dir = match file.base_id {
-                Some(_) => continue,
-                None => dataset.data_dir(),
-            };
-            let obj_path = base_dir.join(file.path.as_str());
-            if let Ok(Some(local)) = store.canonicalize_local_path(&obj_path).await {
-                local_paths.push(local);
-            }
-        }
-    }
-    if !local_paths.is_empty() {
-        let _ = tokio::task::spawn_blocking(move || {
-            for path in local_paths {
-                release_file_page_cache(&path);
-            }
-            trim_glibc_heap();
-        })
-        .await;
-    }
-}
-
-struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
-
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        if let Some(handle) = self.0.take() {
-            handle.abort();
-        }
-    }
-}
-
-/// Best-effort writeback, OS page-cache eviction, and glibc arena trim for all spill files
-/// inside this operation's private DataFusion `DiskManager` directory.
-fn release_spill_dir_page_cache_and_trim(spill_dir: &std::path::Path) {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
-    if let Ok(entries) = std::fs::read_dir(spill_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                release_file_page_cache(&path);
-            }
-        }
-    }
-    trim_glibc_heap();
-}
-
-fn wrap_stage6_spill_flush_stream(
-    input: SendableRecordBatchStream,
-    runtime: Arc<RuntimeEnv>,
-    spill_dir: Option<std::path::PathBuf>,
-    flush_interval_bytes: usize,
-) -> SendableRecordBatchStream {
-    let schema = input.schema();
-    struct Stage6FlushState {
-        input: SendableRecordBatchStream,
-        runtime: Arc<RuntimeEnv>,
-        spill_dir: Option<std::path::PathBuf>,
-        flush_interval_bytes: usize,
-        emitted_since_flush: usize,
-        last_spill_bytes: u64,
-    }
-    let state = Stage6FlushState {
-        input,
-        runtime,
-        spill_dir,
-        flush_interval_bytes: flush_interval_bytes.max(16 * 1024 * 1024),
-        emitted_since_flush: 0,
-        last_spill_bytes: 0,
-    };
-    let output = stream::try_unfold(state, |mut state| async move {
-        let Some(batch) = state.input.next().await else {
-            if let Some(dir) = state.spill_dir.clone() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    release_spill_dir_page_cache_and_trim(&dir);
-                })
-                .await;
-            }
-            return Ok(None);
-        };
-        let batch = batch?;
-        state.emitted_since_flush = state
-            .emitted_since_flush
-            .saturating_add(batch.get_array_memory_size());
-        let cur_spill = state.runtime.disk_manager.spilling_progress().current_bytes;
-        let spill_delta = cur_spill.saturating_sub(state.last_spill_bytes);
-        if state.emitted_since_flush >= state.flush_interval_bytes
-            || spill_delta >= state.flush_interval_bytes as u64
-        {
-            state.emitted_since_flush = 0;
-            state.last_spill_bytes = cur_spill;
-            if let Some(dir) = state.spill_dir.clone() {
-                let _ = tokio::task::spawn_blocking(move || {
-                    release_spill_dir_page_cache_and_trim(&dir);
-                })
-                .await;
-            } else {
-                maybe_trim_allocator_after_wide_chunk(
-                    state.flush_interval_bytes,
-                    state.flush_interval_bytes,
-                );
-            }
-        }
-        Ok(Some((batch, state)))
-    });
-    Box::pin(RecordBatchStreamAdapter::new(schema, output))
-}
-
-/// Best-effort return of freed glibc arena pages after releasing large wide chunks.
-///
-/// On multi-core GNU/Linux hosts, `tokio::task::spawn_blocking` and encoder worker threads
-/// allocate multi-MiB chunks in distinct glibc arenas and raise glibc's dynamic mmap threshold,
-/// retaining hundreds of MiB of freed buffers across wide-column writes unless trimmed.
-#[inline]
-fn maybe_trim_allocator_after_wide_chunk(bytes_released: usize, budget: usize) {
-    if bytes_released >= (budget / 2).max(4 * 1024 * 1024) {
-        trim_glibc_heap();
     }
 }
 
@@ -714,6 +571,7 @@ async fn prepare_rhs(
     let mut prefetched = Vec::new();
     let mut all_buffers = MemoryAccumulator::default();
     let mut key_buffers = MemoryAccumulator::default();
+    let mut logical_key_bytes_total = 0usize;
     let mut row_count = 0usize;
     let mut saw_any_batch = false;
 
@@ -727,24 +585,28 @@ async fn prepare_rhs(
             continue;
         }
         all_buffers.record_batch(&batch);
-        key_buffers.record_array(batch.column(key_index).as_ref());
+        let key_col = batch.column(key_index).as_ref();
+        key_buffers.record_array(key_col);
+        // `HashJoiner` materializes an independent `OwnedRow` per RHS row, expanding both
+        // dictionary/run-end keys AND shared Arrow buffers reused across batches.
+        logical_key_bytes_total =
+            logical_key_bytes_total.saturating_add(expanded_key_bytes(key_col));
+        let effective_key_bytes = key_buffers.total().max(logical_key_bytes_total);
         let next_row_count = row_count.checked_add(batch.num_rows());
         let estimated_bytes = next_row_count.and_then(|rows| {
-            key_buffers
-                .total()
+            effective_key_bytes
                 .checked_mul(2)
                 .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
                 .and_then(|buffer_bytes| {
-                    rows.checked_mul(64)
+                    rows.checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
                         .and_then(|row_bytes| buffer_bytes.checked_add(row_bytes))
                 })
         });
         prefetched.push(batch);
 
         let is_within_limits = match options.strategy {
-            MergeJoinStrategy::Auto => next_row_count
-                .zip(estimated_bytes)
-                .map(|(rows, bytes)| rows <= options.max_hash_rows && bytes <= hash_byte_budget)
+            MergeJoinStrategy::Auto => estimated_bytes
+                .map(|bytes| bytes <= hash_byte_budget)
                 .unwrap_or(false),
             #[cfg(test)]
             MergeJoinStrategy::Hash => true,
@@ -779,13 +641,13 @@ async fn prepare_rhs(
         return Err(Error::invalid_input("HashJoiner: No data".to_string()));
     }
 
-    let estimated_bytes = key_buffers
-        .total()
+    let effective_key_bytes = key_buffers.total().max(logical_key_bytes_total);
+    let estimated_bytes = effective_key_bytes
         .checked_mul(2)
         .and_then(|key_bytes| all_buffers.total().checked_add(key_bytes))
         .and_then(|buffer_bytes| {
             row_count
-                .checked_mul(64)
+                .checked_mul(HASH_JOINER_ROW_OVERHEAD_BYTES)
                 .and_then(|row_bytes| buffer_bytes.checked_add(row_bytes))
         })
         .unwrap_or(usize::MAX);
@@ -1046,7 +908,10 @@ async fn merge_single_fragment_hash(
                     updater
                         .write_batch_chunk_bounded(chunk, output_batch_budget)
                         .await?;
-                    maybe_trim_allocator_after_wide_chunk(chunk_bytes, output_batch_budget);
+                    maybe_trim_allocator_after_wide_chunk(
+                        chunk_bytes.max(chunk_live_bytes),
+                        output_batch_budget,
+                    );
                     chunk_start = row_idx;
                     chunk_live_bytes = row_bytes;
                     chunk_inter_deleted = 0;
@@ -1069,7 +934,10 @@ async fn merge_single_fragment_hash(
                 updater
                     .write_batch_chunk_bounded(chunk, output_batch_budget)
                     .await?;
-                maybe_trim_allocator_after_wide_chunk(chunk_bytes, output_batch_budget);
+                maybe_trim_allocator_after_wide_chunk(
+                    chunk_bytes.max(chunk_live_bytes),
+                    output_batch_budget,
+                );
             }
             updater.finish_batch_chunks(output_batch_budget).await?;
         }
@@ -1374,16 +1242,6 @@ async fn run_external_merge_inner(
     .await?;
 
     // Stage 6: Late payload materialization & byte-derived ROW_ADDR sort.
-    // Capture this operation's private DataFusion spill directory (if any spill file exists)
-    // before transferring sole ownership of the rolled payload spill files.
-    let session_spill_dir = match &payloads.storage {
-        LocalStreamStorage::Spill { files, .. } => files
-            .front()
-            .and_then(|f| f.path())
-            .and_then(|p| p.parent())
-            .map(std::path::Path::to_path_buf),
-        LocalStreamStorage::Memory(_) => None,
-    };
     let payload_reader = payloads.into_stream()?;
     let patches = materialize_payloads_allowing_oversized_row(
         sorted_patch_mapping_stream,
@@ -1430,51 +1288,18 @@ async fn run_external_merge_inner(
             "Derived wide_sort_batch_size must be greater than zero, got {wide_sort_batch_size}"
         ))
     })?;
-    let wide_sort_task_context = wide_sort_state.task_ctx();
-
     let flush_interval_bytes =
         materialization_memory_limit.clamp(16 * 1024 * 1024, 32 * 1024 * 1024);
-    // Keep a scoped background flusher alive across Stage 6 + Stage 7 for wide payloads so
-    // `SortExec`'s internal multi-pass intermediate merge also flushes dirty spill pages and
-    // trims glibc arenas while neither input nor output streams are yielding batches.
-    let _stage6_spill_flusher = if max_payload_row_bytes >= 64 * 1024
-        && let Some(dir) = session_spill_dir.clone()
-    {
-        let dm = task_context.runtime_env().disk_manager.clone();
-        Some(AbortOnDrop(Some(tokio::spawn(async move {
-            let mut last_bytes = dm.spilling_progress().current_bytes;
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let cur_bytes = dm.spilling_progress().current_bytes;
-                if cur_bytes != last_bytes {
-                    last_bytes = cur_bytes;
-                    let dir_clone = dir.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        release_spill_dir_page_cache_and_trim(&dir_clone);
-                    })
-                    .await;
-                }
-            }
-        }))))
-    } else {
-        None
-    };
-    let patches = wrap_stage6_spill_flush_stream(
-        patches,
-        task_context.runtime_env(),
-        session_spill_dir.clone(),
-        flush_interval_bytes,
-    );
+    let stage6_runtime =
+        build_stage6_runtime_env(&task_context.runtime_env(), flush_interval_bytes)?;
+    let wide_sort_task_context = SessionStateBuilder::new_from_existing(wide_sort_state)
+        .with_runtime_env(stage6_runtime)
+        .build()
+        .task_ctx();
+
     let unsorted_patches = Arc::new(OneShotExec::new(patches)) as Arc<dyn ExecutionPlan>;
     let sorted_patches = sort_by_column(unsorted_patches, ROW_ADDR, wide_sort_output_budget)?;
-    let patch_stream = wrap_stage6_spill_flush_stream(
-        sorted_patches.execute(0, wide_sort_task_context)?,
-        task_context.runtime_env(),
-        session_spill_dir,
-        flush_interval_bytes,
-    );
+    let patch_stream = sorted_patches.execute(0, wide_sort_task_context)?;
 
     // Stage 7: Linear multi-fragment streaming write sorted by ascending `fragment.id()`.
     let mut ordered_fragments = fragments
@@ -1648,7 +1473,7 @@ async fn write_fragment_external(
 
             let mut row_pos = 0usize;
             while row_pos < live_rows {
-                let (chunk, next_pos) = patch_cursor
+                let (chunk, next_pos, peak_chunk_bytes) = patch_cursor
                     .materialize_next_v2_chunk(
                         dataset,
                         frag_id,
@@ -1666,7 +1491,10 @@ async fn write_fragment_external(
                 updater
                     .write_batch_chunk_bounded(chunk, output_batch_budget)
                     .await?;
-                maybe_trim_allocator_after_wide_chunk(chunk_bytes, output_batch_budget);
+                maybe_trim_allocator_after_wide_chunk(
+                    chunk_bytes.max(peak_chunk_bytes),
+                    output_batch_budget,
+                );
                 row_pos = next_pos;
             }
             updater.finish_batch_chunks(output_batch_budget).await?;
@@ -1694,9 +1522,156 @@ async fn write_fragment_external(
     }
 }
 
+fn key_contains_dictionary(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Dictionary(_, _) => true,
+        DataType::Struct(fields) => fields
+            .iter()
+            .any(|field| key_contains_dictionary(field.data_type())),
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => key_contains_dictionary(field.data_type()),
+        _ => false,
+    }
+}
+
+/// Compacts a `DictionaryArray<K>` using `O(dict.len())` workspace (never allocating
+/// `O(dict.values().len())`) so a small slice backed by a multi-million-entry dictionary
+/// drops unreferenced values cheaply before `RowConverter`.
+fn compact_dictionary_array<K: ArrowDictionaryKeyType>(
+    dict: &DictionaryArray<K>,
+) -> Result<ArrayRef> {
+    let keys = dict.keys();
+    let mut remap: HashMap<usize, usize> = HashMap::with_capacity(keys.len().min(1024));
+    let mut used_value_indices: Vec<u64> = Vec::with_capacity(keys.len().min(1024));
+    let mut new_keys = PrimitiveBuilder::<K>::with_capacity(keys.len());
+
+    for row in 0..keys.len() {
+        if keys.is_valid(row) {
+            let old_idx = keys.value(row).as_usize();
+            let new_idx = *remap.entry(old_idx).or_insert_with(|| {
+                let assigned = used_value_indices.len();
+                used_value_indices.push(old_idx as u64);
+                assigned
+            });
+            let new_key = K::Native::from_usize(new_idx).ok_or_else(|| {
+                Error::internal(format!(
+                    "Compacted dictionary key index {new_idx} overflowed dictionary key type"
+                ))
+            })?;
+            new_keys.append_value(new_key);
+        } else {
+            new_keys.append_null();
+        }
+    }
+
+    let take_indices = UInt64Array::from(used_value_indices);
+    let compacted_values = take(dict.values().as_ref(), &take_indices, None)?;
+    let compacted_values = compact_key_dictionaries(compacted_values)?;
+    Ok(Arc::new(DictionaryArray::<K>::try_new(
+        new_keys.finish(),
+        compacted_values,
+    )?))
+}
+
+/// Garbage-collects unreferenced dictionary values on a sliced key chunk using `O(chunk.len())`
+/// workspace before passing it to `arrow_row::RowConverter`, which otherwise encodes every value
+/// in the retained dictionary values array on every chunk.
+pub(super) fn compact_key_dictionaries(array: ArrayRef) -> Result<ArrayRef> {
+    if !key_contains_dictionary(array.data_type()) {
+        return Ok(array);
+    }
+    match array.data_type() {
+        DataType::Dictionary(key_type, _) => match key_type.as_ref() {
+            DataType::Int8 => compact_dictionary_array(array.as_dictionary::<Int8Type>()),
+            DataType::Int16 => compact_dictionary_array(array.as_dictionary::<Int16Type>()),
+            DataType::Int32 => compact_dictionary_array(array.as_dictionary::<Int32Type>()),
+            DataType::Int64 => compact_dictionary_array(array.as_dictionary::<Int64Type>()),
+            DataType::UInt8 => compact_dictionary_array(array.as_dictionary::<UInt8Type>()),
+            DataType::UInt16 => compact_dictionary_array(array.as_dictionary::<UInt16Type>()),
+            DataType::UInt32 => compact_dictionary_array(array.as_dictionary::<UInt32Type>()),
+            DataType::UInt64 => compact_dictionary_array(array.as_dictionary::<UInt64Type>()),
+            _ => Ok(array),
+        },
+        DataType::Struct(_) => {
+            let s = array.as_struct();
+            let columns = s
+                .columns()
+                .iter()
+                .cloned()
+                .map(compact_key_dictionaries)
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new_with_length(
+                s.fields().clone(),
+                columns,
+                s.nulls().cloned(),
+                s.len(),
+            )?))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let values = compact_key_dictionaries(fsl.values().clone())?;
+            Ok(Arc::new(FixedSizeListArray::try_new_with_length(
+                field.clone(),
+                *size,
+                values,
+                fsl.nulls().cloned(),
+                fsl.len(),
+            )?))
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let start = offsets[0].max(0) as usize;
+            let end = offsets[list.len()].max(0) as usize;
+            let rebased: Vec<i32> = offsets.iter().map(|&o| o - offsets[0]).collect();
+            let values = compact_key_dictionaries(list.values().slice(start, end - start))?;
+            Ok(Arc::new(GenericListArray::<i32>::try_new(
+                field.clone(),
+                OffsetBuffer::new(rebased.into()),
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let start = offsets[0].max(0) as usize;
+            let end = offsets[list.len()].max(0) as usize;
+            let rebased: Vec<i64> = offsets.iter().map(|&o| o - offsets[0]).collect();
+            let values = compact_key_dictionaries(list.values().slice(start, end - start))?;
+            Ok(Arc::new(GenericListArray::<i64>::try_new(
+                field.clone(),
+                OffsetBuffer::new(rebased.into()),
+                values,
+                list.nulls().cloned(),
+            )?))
+        }
+        DataType::Map(entries_field, ordered) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let start = offsets[0].max(0) as usize;
+            let end = offsets[map.len()].max(0) as usize;
+            let rebased: Vec<i32> = offsets.iter().map(|&o| o - offsets[0]).collect();
+            let sliced_entries: ArrayRef = Arc::new(map.entries().slice(start, end - start));
+            let entries = compact_key_dictionaries(sliced_entries)?;
+            Ok(Arc::new(MapArray::try_new(
+                entries_field.clone(),
+                OffsetBuffer::new(rebased.into()),
+                entries.as_struct().clone(),
+                map.nulls().cloned(),
+                *ordered,
+            )?))
+        }
+        _ => Ok(array),
+    }
+}
+
 fn encode_key_column(column: &ArrayRef) -> Result<ArrayRef> {
+    let column = compact_key_dictionaries(column.clone())?;
     let converter = RowConverter::new(vec![SortField::new(column.data_type().clone())])?;
-    let rows = converter.convert_columns(std::slice::from_ref(column))?;
+    let rows = converter.convert_columns(std::slice::from_ref(&column))?;
     let total_bytes: usize = rows.iter().map(|row| row.as_ref().len()).sum();
     let mut builder = LargeBinaryBuilder::with_capacity(column.len(), total_bytes);
     for row in rows.iter() {
@@ -1815,7 +1790,7 @@ async fn materialize_split_rhs_stream(
                 let row_payload_bytes = batch_row_bytes(&batch, payload_indices, end);
                 max_payload_row_bytes = max_payload_row_bytes.max(row_payload_bytes);
                 let row_total_bytes = row_payload_bytes
-                    .saturating_add(array_range_bytes(
+                    .saturating_add(expanded_key_range_bytes(
                         batch.column(right_key_index).as_ref(),
                         end,
                         1,
@@ -2239,7 +2214,7 @@ impl SortedMergePatchCursor {
         start_pos: usize,
         max_chunk_bytes: usize,
         cached_blank_row_bytes: Option<usize>,
-    ) -> Result<(RecordBatch, usize)> {
+    ) -> Result<(RecordBatch, usize, usize)> {
         let null_row_bytes = schema_null_output_row_bytes(self.payload_schema.as_ref());
         let mut source_batches: Vec<RecordBatch> = Vec::new();
         let mut indices: Vec<Option<(usize, usize)>> = Vec::new();
@@ -2312,7 +2287,7 @@ impl SortedMergePatchCursor {
             &source_batches,
             &indices,
         )?;
-        Ok((batch, pos))
+        Ok((batch, pos, chunk_live_bytes))
     }
 
     fn peek_matched_row_bytes(&self, original_value: u64) -> usize {
@@ -2326,13 +2301,50 @@ impl SortedMergePatchCursor {
         if patch_addresses.value(self.current_position) != original_value {
             return 0;
         }
-        (1..patch_batch.num_columns()).fold(0usize, |acc, col_idx| {
-            acc.saturating_add(array_range_bytes(
-                patch_batch.column(col_idx).as_ref(),
-                self.current_position,
-                1,
-            ))
-        })
+        (1..patch_batch.num_columns()).fold(
+            std::mem::size_of::<(usize, usize)>(),
+            |acc, col_idx| {
+                acc.saturating_add(array_range_peak_bytes(
+                    patch_batch.column(col_idx).as_ref(),
+                    self.current_position,
+                    1,
+                ))
+            },
+        )
+    }
+
+    fn peek_matched_legacy_v1_row_cost(
+        &self,
+        original_value: u64,
+        null_col_interleave_ws: &[usize],
+        null_col_take_ws: &[usize],
+    ) -> Option<(usize, Vec<usize>, Vec<usize>)> {
+        let patch_batch = self.current_batch.as_ref()?;
+        let patch_addresses = patch_batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<UInt64Array>()?;
+        if patch_addresses.value(self.current_position) != original_value {
+            return None;
+        }
+        let num_payload_cols = patch_batch.num_columns().saturating_sub(1);
+        let mut output_bytes = 0usize;
+        let mut col_il_ws = Vec::with_capacity(num_payload_cols);
+        let mut col_tk_ws = Vec::with_capacity(num_payload_cols);
+        for col_idx in 1..patch_batch.num_columns() {
+            let col = patch_batch.column(col_idx).as_ref();
+            output_bytes =
+                output_bytes.saturating_add(array_range_bytes(col, self.current_position, 1));
+            col_il_ws.push(
+                interleave_selection_workspace_bytes(col, self.current_position, 1)
+                    .max(null_col_interleave_ws[col_idx - 1]),
+            );
+            col_tk_ws.push(
+                take_selection_workspace_bytes(col, self.current_position, 1)
+                    .max(null_col_take_ws[col_idx - 1]),
+            );
+        }
+        Some((output_bytes, col_il_ws, col_tk_ws))
     }
 
     fn peek_new_source_bytes(
@@ -2364,15 +2376,32 @@ impl SortedMergePatchCursor {
         deleted_in_group: u32,
         pool_size: usize,
     ) -> Result<RecordBatch> {
-        let null_row_bytes = schema_null_output_row_bytes(self.payload_schema.as_ref());
+        let null_output = schema_null_physical_row_bytes(self.payload_schema.as_ref());
+        let null_col_interleave_ws: Vec<usize> = self
+            .payload_schema
+            .fields()
+            .iter()
+            .map(|f| null_interleave_workspace_bytes(f.data_type()))
+            .collect();
+        let null_col_take_ws: Vec<usize> = self
+            .payload_schema
+            .fields()
+            .iter()
+            .map(|f| null_take_workspace_bytes(f.data_type()))
+            .collect();
         let mut source_batches: Vec<RecordBatch> = Vec::new();
         let mut indices: Vec<Option<(usize, usize)>> = Vec::with_capacity(addresses.len());
         let mut local_patch_source: Option<(u64, usize)> = None;
         let mut source_batch_bytes = 0usize;
 
         let num_cols = self.payload_schema.fields().len();
-        let mut sum_live_bytes = 0usize;
-        let mut row0_bytes = 0usize;
+        let mut sum_live_output = 0usize;
+        let mut row0_output = 0usize;
+        // Both `interleave_payload_with_nulls` and `add_blanks_with_plans` process one payload
+        // column at a time, so peak temporary workspace is the per-column max, not the sum.
+        let mut sum_col_interleave_ws = vec![0usize; num_cols];
+        let mut sum_col_take_ws = vec![0usize; num_cols];
+        let mut row0_col_take_ws = vec![0usize; num_cols];
         let mut sum_32bit_col_bytes = vec![0u64; num_cols];
         let mut row0_32bit_col_bytes = vec![0u64; num_cols];
 
@@ -2383,12 +2412,22 @@ impl SortedMergePatchCursor {
                 )));
             }
             let original_value = addresses.value(row_idx);
-            // Enforce both running source-batch retention and restored-output budgets BEFORE
-            // retaining another matched patch batch so an oversized Legacy V1 row group fails
-            // fast with `NotSupported` instead of exhausting memory.
-            let next_row_bytes = self
-                .peek_matched_row_bytes(original_value)
-                .max(null_row_bytes);
+            // Enforce both running source-batch retention and two-phase (sequential-column
+            // interleave / V1 take) memory budgets BEFORE retaining another matched patch batch
+            // so an oversized Legacy V1 row group fails fast with `NotSupported`.
+            let (next_output, next_col_il_ws, next_col_tk_ws) = match self
+                .peek_matched_legacy_v1_row_cost(
+                    original_value,
+                    &null_col_interleave_ws,
+                    &null_col_take_ws,
+                ) {
+                Some((out, col_il, col_tk)) => (out.max(null_output), col_il, col_tk),
+                None => (
+                    null_output,
+                    null_col_interleave_ws.clone(),
+                    null_col_take_ws.clone(),
+                ),
+            };
             let next_source_bytes = self.peek_new_source_bytes(original_value, local_patch_source);
             let projected_source_bytes = source_batch_bytes.saturating_add(next_source_bytes);
             if next_source_bytes > 0 && projected_source_bytes > pool_size {
@@ -2398,17 +2437,43 @@ impl SortedMergePatchCursor {
                      bytes. Upgrade to Lance V2 format or increase LANCE_MEM_POOL_SIZE."
                 )));
             }
-            let projected_live_bytes = sum_live_bytes.saturating_add(next_row_bytes);
-            let projected_row0_bytes = if row_idx == 0 {
-                next_row_bytes
+            let projected_live_output = sum_live_output.saturating_add(next_output);
+            let projected_row0_output = if row_idx == 0 {
+                next_output
             } else {
-                row0_bytes
+                row0_output
             };
-            let projected_restored = projected_live_bytes
-                .saturating_add((deleted_in_group as usize).saturating_mul(projected_row0_bytes));
-            if projected_restored > pool_size {
+            let projected_interleave_ws = sum_col_interleave_ws
+                .iter()
+                .zip(&next_col_il_ws)
+                .map(|(&acc, &delta)| acc.saturating_add(delta))
+                .max()
+                .unwrap_or(0)
+                .saturating_add(
+                    (row_idx + 1).saturating_mul(std::mem::size_of::<(usize, usize)>()),
+                );
+            let projected_col_take_ws: Vec<usize> = sum_col_take_ws
+                .iter()
+                .zip(&next_col_tk_ws)
+                .map(|(&acc, &delta)| acc.saturating_add(delta))
+                .collect();
+            let projected_row0_take_ws = if row_idx == 0 {
+                &next_col_tk_ws
+            } else {
+                &row0_col_take_ws
+            };
+            let projected_peak = legacy_v1_peak_bytes(
+                projected_live_output,
+                projected_interleave_ws,
+                projected_row0_output,
+                &projected_col_take_ws,
+                projected_row0_take_ws,
+                row_idx + 1,
+                deleted_in_group,
+            );
+            if projected_peak > pool_size {
                 return Err(Error::not_supported(format!(
-                    "Legacy V1 merge row group requires {projected_restored} bytes after restoring \
+                    "Legacy V1 merge row group requires {projected_peak} bytes after restoring \
                      {deleted_in_group} deleted rows, exceeding the merge memory budget of \
                      {pool_size} bytes. Upgrade to Lance V2 format or increase LANCE_MEM_POOL_SIZE."
                 )));
@@ -2423,28 +2488,66 @@ impl SortedMergePatchCursor {
                     &mut source_batch_bytes,
                 )
                 .await?;
-            let mut row_bytes = 0usize;
-            if let Some((src_idx, src_row)) = matched {
+            let row_output = if let Some((src_idx, src_row)) = matched {
                 let src = &source_batches[src_idx];
+                let mut output_bytes = 0usize;
                 for (col_idx, col) in src.columns().iter().enumerate() {
-                    let b = array_range_bytes(col.as_ref(), src_row, 1);
-                    row_bytes = row_bytes.saturating_add(b);
-                    let off_bytes = col_32bit_offset_row_bytes(col.as_ref(), src_row);
+                    let col_ref = col.as_ref();
+                    output_bytes =
+                        output_bytes.saturating_add(array_range_bytes(col_ref, src_row, 1));
+                    let col_il = interleave_selection_workspace_bytes(col_ref, src_row, 1)
+                        .max(null_col_interleave_ws[col_idx]);
+                    sum_col_interleave_ws[col_idx] =
+                        sum_col_interleave_ws[col_idx].saturating_add(col_il);
+                    let col_tk = take_selection_workspace_bytes(col_ref, src_row, 1)
+                        .max(null_col_take_ws[col_idx]);
+                    sum_col_take_ws[col_idx] = sum_col_take_ws[col_idx].saturating_add(col_tk);
+                    if row_idx == 0 {
+                        row0_col_take_ws[col_idx] = col_tk;
+                    }
+                    let off_bytes = col_32bit_offset_row_bytes(col_ref, src_row);
                     sum_32bit_col_bytes[col_idx] =
                         sum_32bit_col_bytes[col_idx].saturating_add(off_bytes);
                     if row_idx == 0 {
                         row0_32bit_col_bytes[col_idx] = off_bytes;
                     }
                 }
-            }
-            row_bytes = row_bytes.max(null_row_bytes);
+                output_bytes.max(null_output)
+            } else {
+                for col_idx in 0..num_cols {
+                    sum_col_interleave_ws[col_idx] = sum_col_interleave_ws[col_idx]
+                        .saturating_add(null_col_interleave_ws[col_idx]);
+                    let col_tk = null_col_take_ws[col_idx];
+                    sum_col_take_ws[col_idx] = sum_col_take_ws[col_idx].saturating_add(col_tk);
+                    if row_idx == 0 {
+                        row0_col_take_ws[col_idx] = col_tk;
+                    }
+                }
+                null_output
+            };
             if row_idx == 0 {
-                row0_bytes = row_bytes;
+                row0_output = row_output;
             }
-            sum_live_bytes = sum_live_bytes.saturating_add(row_bytes);
+            sum_live_output = sum_live_output.saturating_add(row_output);
+            let live_interleave_ws = sum_col_interleave_ws
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .saturating_add(
+                    (row_idx + 1).saturating_mul(std::mem::size_of::<(usize, usize)>()),
+                );
+            let total_peak = legacy_v1_peak_bytes(
+                sum_live_output,
+                live_interleave_ws,
+                row0_output,
+                &sum_col_take_ws,
+                &row0_col_take_ws,
+                row_idx + 1,
+                deleted_in_group,
+            );
             check_legacy_v1_restored_budget(
-                sum_live_bytes,
-                row0_bytes,
+                total_peak,
                 &sum_32bit_col_bytes,
                 &row0_32bit_col_bytes,
                 deleted_in_group,
@@ -2454,9 +2557,27 @@ impl SortedMergePatchCursor {
             indices.push(matched);
         }
 
+        let final_interleave_ws = sum_col_interleave_ws
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(
+                addresses
+                    .len()
+                    .saturating_mul(std::mem::size_of::<(usize, usize)>()),
+            );
+        let final_peak = legacy_v1_peak_bytes(
+            sum_live_output,
+            final_interleave_ws,
+            row0_output,
+            &sum_col_take_ws,
+            &row0_col_take_ws,
+            addresses.len(),
+            deleted_in_group,
+        );
         check_legacy_v1_restored_budget(
-            sum_live_bytes,
-            row0_bytes,
+            final_peak,
             &sum_32bit_col_bytes,
             &row0_32bit_col_bytes,
             deleted_in_group,
@@ -2518,292 +2639,6 @@ fn interleave_payload_with_nulls(
     }
 
     Ok(RecordBatch::try_new(payload_schema.clone(), columns)?)
-}
-
-fn check_legacy_v1_hash_budget(
-    batches: &[RecordBatch],
-    indices: &[(usize, usize)],
-    deleted_in_group: u32,
-    pool_size: usize,
-    out_schema: &ArrowSchema,
-) -> Result<()> {
-    let null_index = batches.len();
-    let null_row_bytes = schema_null_output_row_bytes(out_schema);
-    let num_cols = out_schema.fields().len();
-    let mut sum_live_bytes = 0usize;
-    let mut row0_bytes = 0usize;
-    let mut sum_32bit_col_bytes = vec![0u64; num_cols];
-    let mut row0_32bit_col_bytes = vec![0u64; num_cols];
-
-    for (idx_pos, &(batch_i, row_i)) in indices.iter().enumerate() {
-        let mut row_bytes = 0usize;
-        if batch_i < null_index {
-            let batch = &batches[batch_i];
-            for (col_idx, col) in batch.columns().iter().enumerate() {
-                let b = array_range_bytes(col.as_ref(), row_i, 1);
-                row_bytes = row_bytes.saturating_add(b);
-                let off_bytes = col_32bit_offset_row_bytes(col.as_ref(), row_i);
-                sum_32bit_col_bytes[col_idx] =
-                    sum_32bit_col_bytes[col_idx].saturating_add(off_bytes);
-                if idx_pos == 0 {
-                    row0_32bit_col_bytes[col_idx] = off_bytes;
-                }
-            }
-        }
-        row_bytes = row_bytes.max(null_row_bytes);
-        if idx_pos == 0 {
-            row0_bytes = row_bytes;
-        }
-        sum_live_bytes = sum_live_bytes.saturating_add(row_bytes);
-    }
-
-    check_legacy_v1_restored_budget(
-        sum_live_bytes,
-        row0_bytes,
-        &sum_32bit_col_bytes,
-        &row0_32bit_col_bytes,
-        deleted_in_group,
-        pool_size,
-        out_schema,
-    )
-}
-
-fn check_legacy_v1_restored_budget(
-    sum_live_bytes: usize,
-    row0_bytes: usize,
-    sum_32bit_col_bytes: &[u64],
-    row0_32bit_col_bytes: &[u64],
-    deleted_in_group: u32,
-    pool_size: usize,
-    schema: &ArrowSchema,
-) -> Result<()> {
-    let total_restored =
-        sum_live_bytes.saturating_add((deleted_in_group as usize).saturating_mul(row0_bytes));
-    if total_restored > pool_size {
-        return Err(Error::not_supported(format!(
-            "Legacy V1 merge row group requires {total_restored} bytes after restoring \
-             {deleted_in_group} deleted rows, exceeding the merge memory budget of {pool_size} \
-             bytes. Upgrade to Lance V2 format or increase LANCE_MEM_POOL_SIZE."
-        )));
-    }
-    for (col_idx, field) in schema.fields().iter().enumerate() {
-        let total_col = sum_32bit_col_bytes[col_idx].saturating_add(
-            (deleted_in_group as u64).saturating_mul(row0_32bit_col_bytes[col_idx]),
-        );
-        if total_col > i32::MAX as u64 {
-            return Err(Error::not_supported(format!(
-                "Legacy V1 merge row group column '{}' requires {total_col} bytes after restoring \
-                 {deleted_in_group} deleted rows, exceeding the 32-bit Arrow offset limit ({}). \
-                 Upgrade to Lance V2 format.",
-                field.name(),
-                i32::MAX
-            )));
-        }
-    }
-    Ok(())
-}
-
-fn schema_null_output_row_bytes(schema: &ArrowSchema) -> usize {
-    schema.fields().iter().fold(0usize, |acc, field| {
-        acc.saturating_add(null_output_row_bytes(field.data_type()))
-    })
-}
-
-/// Physical byte allocation incurred by Arrow `interleave` for a single NULL output row
-/// of `data_type`. Fixed-size composite types such as `FixedSizeList<Float32>` and
-/// `FixedSizeBinary` allocate full child/value slots even for NULL rows.
-fn null_output_row_bytes(data_type: &DataType) -> usize {
-    match data_type {
-        DataType::Null => 0,
-        DataType::Boolean => 1,
-        dt if dt.primitive_width().is_some() => dt.primitive_width().unwrap_or(1),
-        DataType::FixedSizeBinary(width) => ((*width).max(0) as usize).max(1),
-        DataType::FixedSizeList(field, size) => ((*size).max(0) as usize)
-            .saturating_mul(null_output_row_bytes(field.data_type()))
-            .saturating_add(1),
-        DataType::Struct(fields) => fields.iter().fold(1usize, |acc, field| {
-            acc.saturating_add(null_output_row_bytes(field.data_type()))
-        }),
-        DataType::Utf8 | DataType::Binary | DataType::List(_) => std::mem::size_of::<i32>(),
-        DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => {
-            std::mem::size_of::<i64>()
-        }
-        DataType::Utf8View | DataType::BinaryView => 16,
-        DataType::ListView(_) | DataType::Map(_, _) => std::mem::size_of::<i32>() * 2,
-        DataType::LargeListView(_) => std::mem::size_of::<i64>() * 2,
-        DataType::Dictionary(key_type, _) => key_type.primitive_width().unwrap_or(4),
-        DataType::RunEndEncoded(run_ends, values) => run_ends
-            .data_type()
-            .primitive_width()
-            .unwrap_or(4)
-            .saturating_add(null_output_row_bytes(values.data_type())),
-        DataType::Union(fields, _) => fields
-            .iter()
-            .map(|(_, field)| null_output_row_bytes(field.data_type()))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1),
-        _ => 16,
-    }
-}
-
-fn hash_entry_bytes(
-    batches: &[RecordBatch],
-    batch_i: usize,
-    row_i: usize,
-    null_row_bytes: usize,
-) -> usize {
-    if batch_i >= batches.len() {
-        return null_row_bytes;
-    }
-    full_batch_row_bytes(&batches[batch_i], row_i).max(null_row_bytes)
-}
-
-fn full_batch_row_bytes(batch: &RecordBatch, row: usize) -> usize {
-    batch.columns().iter().fold(0usize, |acc, col| {
-        acc.saturating_add(array_range_bytes(col.as_ref(), row, 1))
-    })
-}
-
-fn batch_row_bytes(batch: &RecordBatch, indices: &[usize], row: usize) -> usize {
-    indices.iter().fold(0usize, |acc, &col_idx| {
-        acc.saturating_add(array_range_bytes(batch.column(col_idx).as_ref(), row, 1))
-    })
-}
-
-/// Returns the byte/child-element contribution of `row` to any 32-bit offset buffer of `array`.
-fn col_32bit_offset_row_bytes(array: &dyn Array, row: usize) -> u64 {
-    if row >= array.len() {
-        return 0;
-    }
-    match array.data_type() {
-        DataType::Utf8 => {
-            let offsets = array.as_string::<i32>().value_offsets();
-            (offsets[row + 1] - offsets[row]).max(0) as u64
-        }
-        DataType::Binary => {
-            let offsets = array.as_binary::<i32>().value_offsets();
-            (offsets[row + 1] - offsets[row]).max(0) as u64
-        }
-        DataType::List(_) => {
-            let offsets = array.as_list::<i32>().value_offsets();
-            (offsets[row + 1] - offsets[row]).max(0) as u64
-        }
-        DataType::Map(_, _) => {
-            let offsets = array.as_map().value_offsets();
-            (offsets[row + 1] - offsets[row]).max(0) as u64
-        }
-        _ => 0,
-    }
-}
-
-fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
-    if len == 0 || start >= array.len() {
-        return 0;
-    }
-    let len = len.min(array.len() - start);
-    let end = start + len;
-    match array.data_type() {
-        DataType::Null => 0,
-        DataType::Boolean => len.div_ceil(8).max(1),
-        dt if dt.primitive_width().is_some() => {
-            len.saturating_mul(dt.primitive_width().unwrap_or(1))
-        }
-        DataType::FixedSizeBinary(width) => len.saturating_mul((*width).max(0) as usize).max(len),
-        DataType::Utf8 => {
-            let offsets = array.as_string::<i32>().value_offsets();
-            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
-            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
-        }
-        DataType::LargeUtf8 => {
-            let offsets = array.as_string::<i64>().value_offsets();
-            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
-            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
-        }
-        DataType::Binary => {
-            let offsets = array.as_binary::<i32>().value_offsets();
-            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
-            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
-        }
-        DataType::LargeBinary => {
-            let offsets = array.as_binary::<i64>().value_offsets();
-            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
-            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
-        }
-        DataType::Utf8View => {
-            let views = array.as_string_view();
-            let mut total = len.saturating_mul(16);
-            for idx in start..end {
-                if views.is_valid(idx) {
-                    let bytes = views.value(idx).len();
-                    if bytes > 12 {
-                        total = total.saturating_add(bytes);
-                    }
-                }
-            }
-            total
-        }
-        DataType::BinaryView => {
-            let views = array.as_binary_view();
-            let mut total = len.saturating_mul(16);
-            for idx in start..end {
-                if views.is_valid(idx) {
-                    let bytes = views.value(idx).len();
-                    if bytes > 12 {
-                        total = total.saturating_add(bytes);
-                    }
-                }
-            }
-            total
-        }
-        DataType::FixedSizeList(_, size) => {
-            let fsl = array.as_fixed_size_list();
-            let stride = (*size).max(0) as usize;
-            array_range_bytes(
-                fsl.values().as_ref(),
-                start.saturating_mul(stride),
-                len.saturating_mul(stride),
-            )
-            .saturating_add(len.div_ceil(8))
-        }
-        DataType::List(_) => {
-            let list = array.as_list::<i32>();
-            let offsets = list.value_offsets();
-            let child_start = offsets[start].max(0) as usize;
-            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
-            array_range_bytes(list.values().as_ref(), child_start, child_len)
-                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
-        }
-        DataType::LargeList(_) => {
-            let list = array.as_list::<i64>();
-            let offsets = list.value_offsets();
-            let child_start = offsets[start].max(0) as usize;
-            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
-            array_range_bytes(list.values().as_ref(), child_start, child_len)
-                .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
-        }
-        DataType::Map(_, _) => {
-            let map = array.as_map();
-            let offsets = map.value_offsets();
-            let child_start = offsets[start].max(0) as usize;
-            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
-            array_range_bytes(map.entries(), child_start, child_len)
-                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
-        }
-        DataType::Struct(_) => {
-            let struct_array = array.as_struct();
-            struct_array
-                .columns()
-                .iter()
-                .fold(len.div_ceil(8), |acc, child| {
-                    acc.saturating_add(array_range_bytes(child.as_ref(), start, len))
-                })
-        }
-        DataType::Dictionary(key_type, _) => {
-            len.saturating_mul(key_type.primitive_width().unwrap_or(4))
-        }
-        _ => array.slice(start, len).get_array_memory_size(),
-    }
 }
 
 fn external_input_batch_cap(pool_size: usize) -> usize {
