@@ -532,7 +532,9 @@ impl GenericFileReader for Reader {
 
     fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {
         Box::new(Self {
-            reader: Arc::new(self.reader.with_io_stats(stats)),
+            reader: Arc::new(self.reader.with_io_stats(stats.clone())),
+            // Takes with an explicit priority use this scheduler to build their I/O handle.
+            file_scheduler: self.file_scheduler.with_io_stats(stats),
             ..self.clone()
         })
     }

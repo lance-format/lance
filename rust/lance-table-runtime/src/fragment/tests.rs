@@ -480,11 +480,13 @@ mod open_cache {
 
     use lance_core::datatypes::Schema;
     use lance_file::version::ConcreteFileVersion;
+    use lance_io::scheduler::IoStats;
     use lance_table::format::DataFile;
     use rstest::rstest;
 
     use super::super::FileFragment;
     use super::super::open_cache::FileOpenState;
+    use crate::FragReadConfig;
     use crate::fragment::FragmentOpenCache;
     use crate::test_util::test_commit_table;
 
@@ -688,11 +690,13 @@ mod open_cache {
         assert_eq!(cache.num_entries(), 0);
     }
 
+    #[rstest]
+    #[case::range(false)]
+    #[case::priority_take(true)]
     #[tokio::test]
-    async fn test_open_with_io_stats_and_shared_reader_isolate_concurrent_reads() {
-        use crate::FragReadConfig;
-        use lance_io::scheduler::IoStats;
-
+    async fn test_open_with_io_stats_and_shared_reader_isolate_concurrent_reads(
+        #[case] priority_take: bool,
+    ) {
         let (table, fragment, _) = first_file(1).await;
         let projection = table.schema().clone();
         let open_stats = IoStats::new();
@@ -711,11 +715,20 @@ mod open_cache {
         let stats_b = IoStats::new();
         let reader_a = shared.with_io_stats(stats_a.recorder());
         let reader_b = shared.with_io_stats(stats_b.recorder());
+        assert_eq!(stats_a.snapshot().iops, 0);
+        assert_eq!(stats_b.snapshot().iops, 0);
 
-        let (batch_a, batch_b) = tokio::join!(
-            reader_a.read_range_as_batch(0..3),
-            reader_b.read_range_as_batch(3..10),
-        );
+        let (batch_a, batch_b) = if priority_take {
+            tokio::join!(
+                reader_a.take_as_batch(&[0, 1, 2], Some(1)),
+                reader_b.take_as_batch(&[3, 4, 5, 6, 7, 8, 9], Some(2)),
+            )
+        } else {
+            tokio::join!(
+                reader_a.read_range_as_batch(0..3),
+                reader_b.read_range_as_batch(3..10),
+            )
+        };
         assert_eq!(batch_a.unwrap().num_rows(), 3);
         assert_eq!(batch_b.unwrap().num_rows(), 7);
 
