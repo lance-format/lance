@@ -2075,7 +2075,7 @@ pub(crate) mod tests {
                     block_size: Some(BLOCK_SIZE),
                     ..Default::default()
                 })
-                .with_metadata_cache_size(0)
+                .with_metadata_cache_size_bytes(0)
                 .load()
                 .await
                 .unwrap();
