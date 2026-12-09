@@ -111,6 +111,92 @@ pub async fn read_stream_with_meta(
     ))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+const LOCAL_STREAM_CHUNK_SIZE: usize = 4 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn maybe_spawn_blocking_io<F, T>(f: F) -> Result<T>
+where
+    F: FnOnce() -> Result<T> + Send + 'static,
+    T: Send + 'static,
+{
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) => {
+            handle
+                .spawn_blocking(f)
+                .await
+                .map_err(|err| object_store::Error::Generic {
+                    store: "LocalFileSystem",
+                    source: Box::new(err),
+                })?
+        }
+        Err(_) => f(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn stream_local_file_range(file: std::fs::File, range: Range<u64>) -> ByteStream {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let remaining = range.end.saturating_sub(range.start);
+    let seek_to = Some(range.start);
+    stream::try_unfold(
+        (file, seek_to, remaining),
+        |(mut file, seek_to, remaining)| async move {
+            if remaining == 0 {
+                return Ok(None);
+            }
+            let to_read = remaining.min(LOCAL_STREAM_CHUNK_SIZE as u64);
+            let cap = usize::try_from(to_read).map_err(|err| object_store::Error::Generic {
+                store: "LocalFileSystem",
+                source: Box::new(err),
+            })?;
+            maybe_spawn_blocking_io(move || {
+                if let Some(offset) = seek_to {
+                    file.seek(SeekFrom::Start(offset)).map_err(|err| {
+                        object_store::Error::Generic {
+                            store: "LocalFileSystem",
+                            source: Box::new(err),
+                        }
+                    })?;
+                }
+                let mut buf = Vec::with_capacity(cap);
+                let read = (&mut file)
+                    .take(to_read)
+                    .read_to_end(&mut buf)
+                    .map_err(|err| object_store::Error::Generic {
+                        store: "LocalFileSystem",
+                        source: Box::new(err),
+                    })?;
+                if read == 0 {
+                    // End the inner stream on premature EOF so StreamingDownload::next
+                    // preserves its exact truncation error / retry semantics.
+                    return Ok(None);
+                }
+                Ok(Some((
+                    Bytes::from(buf),
+                    (file, None, remaining - read as u64),
+                )))
+            })
+            .await
+        },
+    )
+    .boxed()
+}
+
+fn get_result_into_stream(result: GetResult) -> ByteStream {
+    // `object_store::GetResult::into_stream` reads local files in 8 KiB
+    // `spawn_blocking` chunks (plus a separate blocking `seek`), turning a
+    // multi-megabyte local manifest read into hundreds of serial round-trips.
+    // Stream local file payloads in bounded 4 MiB chunks instead while
+    // preserving non-Tokio callers via `maybe_spawn_blocking_io`.
+    #[cfg(not(target_arch = "wasm32"))]
+    if let object_store::GetResultPayload::File(file, _path) = result.payload {
+        return stream_local_file_range(file, result.range);
+    }
+    result.into_stream()
+}
+
 async fn open_download(request: GetRequest, mut retries: usize) -> Result<StreamingDownload> {
     let result = request_with_retry(&request, &mut retries).await?;
     if request.options.extensions.get::<SnapshotGet>().is_some()
@@ -148,7 +234,7 @@ async fn open_download(request: GetRequest, mut retries: usize) -> Result<Stream
         remaining: expected_range,
         meta: result.meta.clone(),
         conditions: result.extensions.get::<ConditionalGetSupport>().copied(),
-        body: result.into_stream(),
+        body: get_result_into_stream(result),
         retries,
     })
 }
@@ -260,7 +346,7 @@ impl StreamingDownload {
                 ))
                 .into());
             }
-            self.body = result.into_stream();
+            self.body = get_result_into_stream(result);
         }
     }
 }
@@ -662,5 +748,91 @@ mod tests {
         assert!(error.to_string().contains("body"), "{error}");
         assert!(stream.next().await.is_none());
         assert_eq!(server.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod local_tests {
+    use super::*;
+    use crate::object_reader::CloudObjectReader;
+    use crate::traits::Reader;
+    use object_store::local::LocalFileSystem;
+
+    #[tokio::test]
+    async fn local_file_streaming_reads_small_large_and_ranged_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("blob.bin");
+        // > LOCAL_STREAM_CHUNK_SIZE (4 MiB) to exercise multi-chunk local streaming.
+        let total_len = LOCAL_STREAM_CHUNK_SIZE + 123_456;
+        let payload: Vec<u8> = (0..total_len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let path = Path::from("blob.bin");
+
+        // Sub-chunk range starting at a non-zero offset.
+        let range = 17..4096 + 33;
+        let (bytes, meta) = read_with_meta(
+            store.clone(),
+            &path,
+            GetOptions {
+                range: Some(GetRange::Bounded(range.start as u64..range.end as u64)),
+                ..Default::default()
+            },
+            0,
+        )
+        .await
+        .unwrap();
+        assert_eq!(meta.size, total_len as u64);
+        assert_eq!(bytes.as_ref(), &payload[range]);
+
+        // Full > 4 MiB file streams across multiple chunks cleanly.
+        let (full, _) = read_with_meta(store.clone(), &path, GetOptions::default(), 0)
+            .await
+            .unwrap();
+        assert_eq!(full.as_ref(), payload.as_slice());
+
+        // Premature EOF terminates the local file stream cleanly so
+        // StreamingDownload::next can surface its truncation error.
+        let file = std::fs::File::open(&file_path).unwrap();
+        let mut truncated = stream_local_file_range(file, 0..(total_len as u64 + 64));
+        let mut received = 0usize;
+        while let Some(chunk) = truncated.next().await {
+            received += chunk.unwrap().len();
+        }
+        assert_eq!(received, total_len);
+    }
+
+    #[test]
+    fn local_file_streaming_works_outside_tokio_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let payload: Vec<u8> = (0..100_000).map(|i| (i % 241) as u8).collect();
+        std::fs::write(dir.path().join("outside.bin"), &payload).unwrap();
+
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(dir.path()).unwrap());
+        let reader = CloudObjectReader::new(
+            store,
+            Path::from("outside.bin"),
+            4096,
+            Some(payload.len()),
+            0,
+        )
+        .unwrap();
+
+        let range = 1337..65_432;
+        let collected = futures::executor::block_on(async {
+            let mut stream = reader
+                .get_range_stream_u64(range.start as u64..range.end as u64)
+                .await
+                .unwrap();
+            let mut out = Vec::new();
+            while let Some(chunk) = stream.next().await {
+                out.extend_from_slice(&chunk.unwrap());
+            }
+            out
+        });
+        assert_eq!(collected, &payload[range]);
     }
 }

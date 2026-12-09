@@ -2012,6 +2012,13 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        fragments: Optional[Iterable[LanceFragment]] = None,
+        index_segments: Optional[Iterable[Union[str, uuid.UUID]]] = None,
+        fast_search: Optional[bool] = None,
+        include_deleted_rows: Optional[bool] = None,
+        scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
+        row_addr_allowlist: Optional[bytes] = None,
+        row_addr_blocklist: Optional[bytes] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -2051,6 +2058,13 @@ class LanceDataset(pa.dataset.Dataset):
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
+            fragments=fragments,
+            index_segments=index_segments,
+            fast_search=fast_search,
+            include_deleted_rows=include_deleted_rows,
+            scan_stats_callback=scan_stats_callback,
+            row_addr_allowlist=row_addr_allowlist,
+            row_addr_blocklist=row_addr_blocklist,
         ).to_batches()
 
     def sample(
@@ -2143,7 +2157,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def take_row_ids(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
@@ -2161,8 +2175,10 @@ class LanceDataset(pa.dataset.Dataset):
 
         Parameters
         ----------
-        row_ids : list of int or pyarrow.Array
-            Row IDs to select. Duplicate IDs produce duplicate rows.
+        row_ids : list of int, pyarrow.Array or pyarrow.ChunkedArray
+            Row IDs to select. Duplicate IDs produce duplicate rows. Arrow
+            integers, such as a ``_rowid`` column, are read without converting
+            each value to Python.
         columns: list of str, or dict of str to str default None
             List of column names to be fetched.
             Or a dictionary of column names to SQL expressions.
@@ -2192,7 +2208,7 @@ class LanceDataset(pa.dataset.Dataset):
         ... )
         >>> row_ids = ds.to_table(
         ...     columns=[], filter="a > 1", with_row_id=True
-        ... )["_rowid"].to_pylist()
+        ... )["_rowid"]
         >>> ds.take_row_ids(row_ids, columns=["b"]).to_pydict()
         {'b': ['y', 'z']}
         """
@@ -2213,7 +2229,7 @@ class LanceDataset(pa.dataset.Dataset):
 
     def _take_rows(
         self,
-        row_ids: Union[List[int], pa.Array],
+        row_ids: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
@@ -3741,6 +3757,10 @@ class LanceDataset(pa.dataset.Dataset):
                 field_type = field_type.storage_type
 
             if index_type in ["BTREE", "BITMAP"]:
+                # Dictionary columns (e.g. pandas categoricals) are indexed by
+                # their values, so validate the value type.
+                if pa.types.is_dictionary(field_type):
+                    field_type = field_type.value_type
                 if (
                     not pa.types.is_integer(field_type)
                     and not pa.types.is_floating(field_type)

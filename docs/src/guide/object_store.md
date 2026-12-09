@@ -339,6 +339,11 @@ The following keys can be used as both environment variables or keys in the
 | `aws_sse_kms_key_id`                                                | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
 | `aws_sse_bucket_key_enabled`                                        | Whether to use bucket keys for server-side encryption.                                                                                           |
 
+With conditional PUT enabled, the native S3 client sends `If-None-Match: *`
+when writing an ordinary V2 dataset data file under a generated name in a
+single PUT. On a store that honors this precondition, the request fails if
+the destination already exists.
+
 For ordinary `s3://` buckets, Lance still discovers the bucket region when neither
 `aws_region` / `region` nor a custom endpoint is set. The profile's region is used
 only when a custom endpoint is configured.

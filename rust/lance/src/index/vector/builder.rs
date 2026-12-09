@@ -114,6 +114,7 @@ const REASSIGN_RANGE: usize = 64;
 mod input;
 mod ivf_update;
 pub(super) mod pipeline;
+mod streaming;
 
 /// Training vectors sampled per centroid when a partition is split.
 const SPLIT_SAMPLE_RATE: usize = 256;
@@ -140,15 +141,60 @@ static CONSTRAINED_SPLIT_SHUFFLE: Semaphore = Semaphore::const_new(1);
 pub(in crate::index) fn constrained_vector_batch_bytes_for_limit(
     memory_limit: Option<u64>,
 ) -> Option<usize> {
-    let limit = memory_limit?;
+    let limit = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit)?;
     // Leave room for decoding, transform copies, cached pages and the
     // allocator. Keep the normal pipeline on workers with at least 2 GiB.
-    let batch_bytes = (limit / 64).max(1);
-    (batch_bytes < RAW_VECTOR_FETCH_BYTES as u64).then_some(batch_bytes as usize)
+    Some((limit / 64).clamp(1, RAW_VECTOR_FETCH_BYTES as u64) as usize)
 }
 
 pub(in crate::index) fn constrained_vector_batch_bytes() -> Option<usize> {
     constrained_vector_batch_bytes_for_limit(lance_core::memory::cgroup_memory_limit_bytes())
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn parse_meminfo_total_bytes(meminfo: &str) -> Option<u64> {
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let mut parts = rest.split_whitespace();
+            return match (parts.next(), parts.next()) {
+                (Some(num), Some("kB")) => num.parse::<u64>().ok()?.checked_mul(1024),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn host_memory_total_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_meminfo_total_bytes(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+pub(in crate::index) fn effective_memory_limit_bytes_from(
+    cgroup_limit: Option<u64>,
+    host_total: Option<u64>,
+) -> Option<u64> {
+    match (cgroup_limit, host_total) {
+        (Some(cg), Some(host)) => Some(cg.min(host)),
+        (Some(cg), None) => Some(cg),
+        (None, Some(host)) => Some(host),
+        (None, None) => None,
+    }
+}
+
+/// Tightest finite memory ceiling for this process: the cgroup limit when set,
+/// bounded by (or falling back to) Linux host `MemTotal` when uncapped.
+pub(in crate::index) fn effective_memory_limit_bytes() -> Option<u64> {
+    effective_memory_limit_bytes_from(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        host_memory_total_bytes(),
+    )
 }
 
 pub(super) fn constrained_split_sample_bytes_for_limit(memory_limit: Option<u64>) -> Option<usize> {
@@ -231,20 +277,114 @@ struct PartitionSplit {
 const PARTITION_BUILD_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 /// Bound ready-map overhead even when many consecutive partitions are empty.
 const PARTITION_BUILD_ENTRIES_PER_WORKER: usize = 2;
+/// Minimum decoded partition window size under a constrained cgroup.
+const MIN_CONSTRAINED_PARTITION_WINDOW_BYTES: usize = 1024 * 1024;
+/// Minimum decoded partition build budget under a constrained cgroup.
+const MIN_CONSTRAINED_PARTITION_BUILD_BUDGET_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum outer concurrent HNSW partition builds on uncapped / large hosts.
+/// `HNSW::index_vectors` already parallelizes graph construction internally
+/// across Rayon threads, so bounding outer partition concurrency avoids
+/// 16x-96x graph working-set amplification while retaining read/build overlap.
+const MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY: usize = 4;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FreshPartitionBuildLimits {
     window_bytes: usize,
     decoded_budget_bytes: usize,
+    window_concurrency: usize,
+    partition_concurrency: usize,
+    max_entries: usize,
 }
 
 impl Default for FreshPartitionBuildLimits {
     fn default() -> Self {
+        let cpus = get_num_compute_intensive_cpus().max(1);
         Self {
             window_bytes: DEFAULT_PARTITION_WINDOW_BYTES,
             decoded_budget_bytes: PARTITION_BUILD_BUDGET_BYTES,
+            window_concurrency: cpus,
+            partition_concurrency: cpus,
+            max_entries: cpus.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER),
         }
     }
+}
+
+impl FreshPartitionBuildLimits {
+    #[cfg(test)]
+    fn for_memory_limit(memory_limit: Option<u64>) -> Self {
+        fresh_partition_build_limits_for_limit(
+            memory_limit,
+            false,
+            get_num_compute_intensive_cpus(),
+        )
+    }
+}
+
+fn fresh_partition_build_limits_for_limit(
+    memory_limit: Option<u64>,
+    is_hnsw: bool,
+    cpus: usize,
+) -> FreshPartitionBuildLimits {
+    let cpus = cpus.max(1);
+    if let Some(limit) = lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        let (window_divisor, budget_divisor) = if is_hnsw { (64, 32) } else { (32, 16) };
+        let window_bytes = (limit / window_divisor).clamp(
+            MIN_CONSTRAINED_PARTITION_WINDOW_BYTES as u64,
+            DEFAULT_PARTITION_WINDOW_BYTES as u64,
+        ) as usize;
+        let decoded_budget_bytes = (limit / budget_divisor)
+            .clamp(
+                MIN_CONSTRAINED_PARTITION_BUILD_BUDGET_BYTES as u64,
+                PARTITION_BUILD_BUDGET_BYTES as u64,
+            )
+            .max(window_bytes as u64) as usize;
+        return FreshPartitionBuildLimits {
+            window_bytes,
+            decoded_budget_bytes,
+            window_concurrency: 1,
+            partition_concurrency: 1,
+            max_entries: PARTITION_BUILD_ENTRIES_PER_WORKER,
+        };
+    }
+    if is_hnsw {
+        let window_bytes = memory_limit.map_or(DEFAULT_PARTITION_WINDOW_BYTES, |limit| {
+            (limit / 16).clamp(
+                MIN_CONSTRAINED_PARTITION_WINDOW_BYTES as u64,
+                DEFAULT_PARTITION_WINDOW_BYTES as u64,
+            ) as usize
+        });
+        let decoded_budget_bytes = memory_limit.map_or(PARTITION_BUILD_BUDGET_BYTES, |limit| {
+            (limit / 8)
+                .clamp(
+                    MIN_CONSTRAINED_PARTITION_BUILD_BUDGET_BYTES as u64,
+                    PARTITION_BUILD_BUDGET_BYTES as u64,
+                )
+                .max(window_bytes as u64) as usize
+        });
+        let concurrency = cpus.clamp(1, MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY);
+        return FreshPartitionBuildLimits {
+            window_bytes,
+            decoded_budget_bytes,
+            window_concurrency: concurrency,
+            partition_concurrency: concurrency,
+            max_entries: concurrency.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER),
+        };
+    }
+    FreshPartitionBuildLimits {
+        window_bytes: DEFAULT_PARTITION_WINDOW_BYTES,
+        decoded_budget_bytes: PARTITION_BUILD_BUDGET_BYTES,
+        window_concurrency: cpus,
+        partition_concurrency: cpus,
+        max_entries: cpus.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER),
+    }
+}
+
+fn fresh_partition_build_limits(is_hnsw: bool) -> FreshPartitionBuildLimits {
+    fresh_partition_build_limits_for_limit(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+        is_hnsw,
+        get_num_compute_intensive_cpus(),
+    )
 }
 
 /// Build a new centroid array that incorporates the results of partition splits.
@@ -572,9 +712,30 @@ fn partition_window_entry_limit(
     }
 }
 
+enum PartitionBuildPayload {
+    Built(Option<BuiltPartition>),
+    Streamed(streaming::StreamPartitionWriterFn),
+}
+
 struct PartitionBuildResult {
     partition_id: usize,
-    built: Option<BuiltPartition>,
+    payload: PartitionBuildPayload,
+}
+
+impl PartitionBuildResult {
+    fn built(partition_id: usize, built: Option<BuiltPartition>) -> Self {
+        Self {
+            partition_id,
+            payload: PartitionBuildPayload::Built(built),
+        }
+    }
+
+    fn streamed(partition_id: usize, writer_fn: streaming::StreamPartitionWriterFn) -> Self {
+        Self {
+            partition_id,
+            payload: PartitionBuildPayload::Streamed(writer_fn),
+        }
+    }
 }
 
 /// A built partition, already converted to the batches `merge_partitions` writes.
@@ -908,6 +1069,17 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         mapping: RowAddrTranslator,
         owned_fragments: Option<&RoaringBitmap>,
     ) -> Result<Vec<IndexFile>> {
+        self.remap_with_stream_threshold(mapping, owned_fragments, None, None)
+            .await
+    }
+
+    pub(crate) async fn remap_with_stream_threshold(
+        &mut self,
+        mapping: RowAddrTranslator,
+        owned_fragments: Option<&RoaringBitmap>,
+        stream_threshold_override: Option<usize>,
+        streamed_partition_counter: Option<Arc<std::sync::atomic::AtomicUsize>>,
+    ) -> Result<Vec<IndexFile>> {
         if self.existing_indices.is_empty() {
             return Err(Error::invalid_input(
                 "No existing indices available for remapping",
@@ -920,11 +1092,68 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         log::info!("remap {} partitions", ivf.num_partitions());
         let existing_index = self.existing_indices[0].index.clone();
         let owned_fragments = owned_fragments.cloned().map(Arc::new);
+        let remap_concurrency = if constrained_vector_batch_bytes().is_some() {
+            1
+        } else {
+            get_num_compute_intensive_cpus()
+        };
+        let flat_rq_stream_ctx = if self.transpose_codes
+            && S::name() == lance_index::vector::flat::index::FlatIndex::name()
+            && Q::quantization_type() == QuantizationType::Rabit
+        {
+            let quantizer = self
+                .quantizer
+                .as_ref()
+                .ok_or_else(|| Error::invalid_input("quantizer not set before remapping"))?;
+            let mut storage_fields = vec![ROW_ID_FIELD.clone(), quantizer.field()];
+            storage_fields.extend(quantizer.extra_fields());
+            let storage_schema = Arc::new(arrow_schema::Schema::new(storage_fields));
+            let row_bytes =
+                lance_index::vector::shared::partition_writer::estimate_schema_row_bytes(
+                    &storage_schema,
+                );
+            let threshold_bytes = stream_threshold_override.unwrap_or_else(|| {
+                streaming::flat_rq_remap_stream_threshold_bytes(
+                    lance_core::memory::cgroup_memory_limit_bytes(),
+                    remap_concurrency,
+                )
+            });
+            Some((storage_schema, row_bytes, threshold_bytes))
+        } else {
+            None
+        };
+
         let build_iter = (0..ivf.num_partitions()).map(move |part_id| {
             let existing_index = existing_index.clone();
             let mapping = mapping.clone();
             let owned_fragments = owned_fragments.clone();
+            let streamed_partition_counter = streamed_partition_counter.clone();
+            // `partition_size` reads the auxiliary storage row count (unlike
+            // `ivf_model().lengths`, which is 0 for `FlatIndex` sub-indices).
+            let part_rows = existing_index.partition_size(part_id);
+            let stream_schema =
+                flat_rq_stream_ctx
+                    .as_ref()
+                    .and_then(|(schema, row_bytes, threshold_bytes)| {
+                        (part_rows > 0 && part_rows.saturating_mul(*row_bytes) > *threshold_bytes)
+                            .then(|| Arc::clone(schema))
+                    });
             async move {
+                if let Some(storage_schema) = stream_schema {
+                    if let Some(counter) = streamed_partition_counter {
+                        counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let writer_fn = streaming::make_remap_flat_rq_stream_writer::<S, Q>(
+                        existing_index,
+                        part_id,
+                        mapping,
+                        owned_fragments,
+                        storage_schema,
+                    );
+                    return Result::Ok(Budgeted::untracked(PartitionBuildResult::streamed(
+                        part_id, writer_fn,
+                    )));
+                }
                 let ivf_index = existing_index
                     .as_any()
                     .downcast_ref::<IVFIndex<S, Q>>()
@@ -965,12 +1194,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
                     let index = part.index.remap(mapping, &storage)?;
                     (storage, index)
                 };
-                Result::Ok(Budgeted::untracked(PartitionBuildResult {
-                    partition_id: part_id,
-                    built: Some(BuiltPartition::new::<S, Q>(storage, index, 0.0)?),
-                }))
+                Result::Ok(Budgeted::untracked(PartitionBuildResult::built(
+                    part_id,
+                    Some(BuiltPartition::new::<S, Q>(storage, index, 0.0)?),
+                )))
             }
         });
+        let build_stream: BuildStream =
+            stream::iter(build_iter).buffered(remap_concurrency).boxed();
 
         // `merge_partitions` is the bulk of this future; `remap_streaming`/`remap`
         // and the 11-arm v3 dispatch (`remap_index_file_v3`) each carry a copy
@@ -978,14 +1209,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IvfIndexBuilder<S, Q> 
         // `block_on` on the calling thread, which overflowed the Windows
         // main-thread stack in CI (dev-profile wheel, opt-level 0, where every
         // awaited future is also a separate stack temporary of its caller).
-        let files = Box::pin(
-            self.write_partitions(
-                stream::iter(build_iter)
-                    .buffered(get_num_compute_intensive_cpus())
-                    .boxed(),
-            ),
-        )
-        .await?;
+        let files = Box::pin(self.write_partitions(build_stream)).await?;
         Ok(files)
     }
 
@@ -1242,19 +1466,29 @@ fn effective_target_partition_size<S: IvfSubIndex, Q: Quantization>(
     }
 }
 
+type OversizedPartitionStreamFn =
+    Arc<dyn Fn(Arc<dyn ShuffleReader>, usize) -> streaming::StreamPartitionWriterFn + Send + Sync>;
+
 fn build_fresh_partitions_windowed(
     reader: Arc<dyn ShuffleReader>,
     num_partitions: usize,
     build_partition: BuildPartitionFn,
     limits: FreshPartitionBuildLimits,
+    stream_oversized_flat: Option<OversizedPartitionStreamFn>,
 ) -> Result<BuildStream> {
-    let concurrency = get_num_compute_intensive_cpus().max(1);
-    let max_entries = concurrency.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER);
-    let cpu_permits = Arc::new(Semaphore::new(concurrency));
+    let compute_cpus = get_num_compute_intensive_cpus().max(1);
+    let window_concurrency = limits.window_concurrency.min(compute_cpus).max(1);
+    let partition_concurrency = limits.partition_concurrency.min(compute_cpus).max(1);
+    let max_entries = limits
+        .max_entries
+        .max(1)
+        .min(partition_concurrency.saturating_mul(PARTITION_BUILD_ENTRIES_PER_WORKER));
+    let cpu_permits = Arc::new(Semaphore::new(partition_concurrency));
     let jobs = stream::try_unfold(0usize, move |next_partition_id| {
         let reader = reader.clone();
         let build_partition = build_partition.clone();
         let cpu_permits = cpu_permits.clone();
+        let stream_oversized_flat = stream_oversized_flat.clone();
         async move {
             if next_partition_id == num_partitions {
                 return Ok(None);
@@ -1274,11 +1508,43 @@ fn build_fresh_partitions_windowed(
             }
             let next_partition_id = plan.partition_range.end;
             let planned_range = plan.partition_range;
+
+            // Oversized singleton for FlatIndex: bypass `read_partition_window`
+            // so neither the shuffle reader nor `StorageBuilder::build`
+            // materializes the full partition in memory. `BoundedPartitionStream`
+            // admits this job only when `current_entries == 0` and holds its
+            // permit until `merge_partitions` finishes streaming the partition.
+            if planned_range.len() == 1
+                && plan.estimated_decoded_bytes > limits.decoded_budget_bytes
+                && let Some(make_stream_writer) = stream_oversized_flat
+            {
+                let partition_id = planned_range.start;
+                let job = WeightedJob::with_permit(
+                    plan.estimated_decoded_bytes,
+                    move |admission| async move {
+                        let writer_fn = make_stream_writer(reader, partition_id);
+                        let entry_permits = Arc::new(Semaphore::new(1));
+                        let entry_permit = entry_permits.acquire_owned().await.map_err(|_| {
+                            Error::internal("partition entry semaphore was closed")
+                        })?;
+                        let builds: FreshWindowBuildStream = stream::once(async move {
+                            Ok((
+                                PartitionBuildResult::streamed(partition_id, writer_fn),
+                                entry_permit,
+                            ))
+                        })
+                        .boxed();
+                        Ok::<(FreshWindowBuildStream, _), Error>((builds, admission))
+                    },
+                );
+                return Ok(Some((job, next_partition_id)));
+            }
+
             let window_entry_limit = partition_window_entry_limit(
                 &planned_range,
                 num_partitions,
                 max_entries,
-                concurrency,
+                window_concurrency,
             );
             let job = WeightedJob::with_permit(
                 plan.estimated_decoded_bytes,
@@ -1383,15 +1649,12 @@ fn build_fresh_partitions_windowed(
                                     spawn_cpu(move || build_partition(partition_id, input.batches, loss, Vec::new()))
                                 .await?;
                                 Ok::<_, Error>((
-                                    PartitionBuildResult {
-                                        partition_id,
-                                        built,
-                                    },
+                                    PartitionBuildResult::built(partition_id, built),
                                     entry_permit,
                                 ))
                             }
                         })
-                        .try_buffer_unordered(concurrency)
+                        .try_buffer_unordered(partition_concurrency)
                         .boxed();
                     Ok::<(FreshWindowBuildStream, _), Error>((builds, admission))
                 },
@@ -1403,12 +1666,12 @@ fn build_fresh_partitions_windowed(
 
     let windows = BoundedPartitionStream::try_new(
         jobs,
-        concurrency,
+        window_concurrency,
         limits.decoded_budget_bytes,
         // One admission entry per outstanding window. Together with each
         // window's entry limit above, this bounds partition results by
         // `max_entries` even after an inner stream has finished.
-        concurrency,
+        window_concurrency,
     )?;
     Ok(windows
         .map_ok(|window| {
@@ -1424,7 +1687,7 @@ fn build_fresh_partitions_windowed(
                 entry_permit: Some(entry_permit),
             })
         })
-        .try_flatten_unordered(Some(concurrency))
+        .try_flatten_unordered(Some(window_concurrency))
         .boxed())
 }
 
@@ -1545,6 +1808,35 @@ struct MergeTarget<'a> {
     write_pipeline_depth: usize,
 }
 
+/// Heuristic ceiling on estimated `auxiliary.idx` page descriptors
+/// (`num_partitions * num_storage_cols`) for default-on per-partition page
+/// colocation on `IVF_PQ` and `IVF_RQ` indexes.
+const MAX_COLOCATED_AUX_PAGES: usize = 65_536;
+
+fn should_colocate_partition_pages(
+    index_type: &str,
+    num_partitions: usize,
+    num_storage_cols: usize,
+) -> bool {
+    // Strictly scoped to flat-subindex IVF_PQ and IVF_RQ; HNSW variants
+    // (IVF_HNSW_PQ, IVF_HNSW_RQ, etc.) and IVF_FLAT stay excluded even under
+    // env override.
+    if !matches!(index_type, "IVF_PQ" | "IVF_RQ") {
+        return false;
+    }
+    match std::env::var("LANCE_IVF_COLOCATE_PARTITION_PAGES") {
+        Ok(value) => !matches!(
+            value.trim(),
+            "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+        ),
+        Err(_) => {
+            num_partitions > 0
+                && num_storage_cols > 0
+                && num_partitions.saturating_mul(num_storage_cols) <= MAX_COLOCATED_AUX_PAGES
+        }
+    }
+}
+
 #[instrument(name = "merge_partitions", level = "debug", skip_all)]
 async fn merge_partitions(
     ivf: &IvfModel,
@@ -1579,7 +1871,11 @@ async fn merge_partitions(
     let storage_path = index_dir.clone().join(INDEX_AUXILIARY_FILE_NAME);
     let index_path = index_dir.clone().join(INDEX_FILE_NAME);
 
-    let writer_options = FileWriterOptions::default();
+    let writer_options = FileWriterOptions {
+        data_cache_bytes: constrained_vector_batch_bytes().map(|bytes| bytes as u64),
+        ..Default::default()
+    };
+    let num_storage_cols = storage_fields.len();
     let mut storage_writer = if is_flat {
         None
     } else {
@@ -1604,6 +1900,8 @@ async fn merge_partitions(
     let mut partition_index_metadata = Vec::with_capacity(ivf.num_partitions());
 
     let num_partitions = ivf.num_partitions();
+    let colocate_partition_pages =
+        should_colocate_partition_pages(&index_type_str, num_partitions, num_storage_cols);
     let mut ordered_results = OrderedPartitionResults::new(num_partitions);
     let mut total_loss = 0.0;
     log::info!("merging {} partitions", num_partitions);
@@ -1613,7 +1911,7 @@ async fn merge_partitions(
 
         while let Some((partition_id, result)) = ordered_results.pop_next() {
             let Budgeted {
-                value: PartitionBuildResult { built: part, .. },
+                value: PartitionBuildResult { payload, .. },
                 permit: _permit,
                 entry_permit: _entry_permit,
             } = result;
@@ -1621,6 +1919,28 @@ async fn merge_partitions(
             progress
                 .stage_progress("merge_partitions", completed_partitions as u64)
                 .await?;
+            let part = match payload {
+                PartitionBuildPayload::Built(part) => part,
+                PartitionBuildPayload::Streamed(stream_fn) => {
+                    let (updated_writer, written_rows, loss) = stream_fn(
+                        storage_writer,
+                        colocate_partition_pages,
+                        writer_options.clone(),
+                    )
+                    .await?;
+                    storage_writer = updated_writer;
+                    total_loss += loss;
+                    storage_ivf.add_partition(u32::try_from(written_rows).map_err(|_| {
+                        Error::index(format!(
+                            "partition {} exceeds u32 row capacity",
+                            partition_id
+                        ))
+                    })?);
+                    index_ivf.add_partition(0);
+                    partition_index_metadata.push(empty_partition_metadata.clone());
+                    continue;
+                }
+            };
             let Some(BuiltPartition {
                 storage_batches,
                 index_batch,
@@ -1689,6 +2009,9 @@ async fn merge_partitions(
                         let writer = storage_writer
                             .as_mut()
                             .expect("storage writer must be initialized before write");
+                        if colocate_partition_pages && batch.num_rows() > 0 {
+                            writer.prepare_for_flush();
+                        }
                         if write_pipeline_depth == 0 {
                             writer.write_batch(&batch).await?;
                         } else {
@@ -1890,6 +2213,8 @@ async fn shuffle_transformed(
             .map_err(|err| Error::internal(format!("split shuffle read task failed: {err}")))?
         });
         (data.boxed(), 1)
+    } else if constrained_vector_batch_bytes().is_some() {
+        (data, 1)
     } else {
         (data, get_num_compute_intensive_cpus())
     };
@@ -2369,6 +2694,48 @@ mod tests {
     };
     use tokio::sync::Notify;
 
+    #[test]
+    #[serial_test::serial]
+    fn test_should_colocate_partition_pages_scope_and_cap() {
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+        // IVF_PQ and IVF_RQ obey the heuristic page cap (65,536).
+        assert!(should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(should_colocate_partition_pages("IVF_RQ", 8192, 8));
+        assert!(!should_colocate_partition_pages("IVF_RQ", 8193, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 32768, 2));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 32769, 2));
+
+        // HNSW variants and IVF_FLAT stay excluded below threshold by default.
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+        assert!(!should_colocate_partition_pages("IVF_FLAT", 128, 2));
+
+        // Env override = 1 forces IVF_PQ/IVF_RQ above cap, but STILL excludes HNSW variants.
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "1");
+        }
+        assert!(should_colocate_partition_pages("IVF_RQ", 65536, 8));
+        assert!(should_colocate_partition_pages("IVF_PQ", 65536, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_PQ", 128, 2));
+        assert!(!should_colocate_partition_pages("IVF_HNSW_RQ", 128, 8));
+
+        // Env override = 0 disables colocation even below cap.
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::set_var("LANCE_IVF_COLOCATE_PARTITION_PAGES", "0");
+        }
+        assert!(!should_colocate_partition_pages("IVF_RQ", 4096, 8));
+        assert!(!should_colocate_partition_pages("IVF_PQ", 4096, 2));
+        // SAFETY: Serialized via #[serial_test::serial].
+        unsafe {
+            std::env::remove_var("LANCE_IVF_COLOCATE_PARTITION_PAGES");
+        }
+    }
+
     lance_testing::define_stage_event_progress!(BuildProgress, IndexBuildProgress, Result<()>);
 
     #[derive(Clone, Copy)]
@@ -2833,7 +3200,9 @@ mod tests {
             FreshPartitionBuildLimits {
                 window_bytes: 2,
                 decoded_budget_bytes: 4,
+                ..FreshPartitionBuildLimits::default()
             },
+            None,
         )
         .unwrap();
 
@@ -2844,7 +3213,10 @@ mod tests {
                 .push(result.value.partition_id, result)
                 .unwrap();
             while let Some((partition_id, result)) = ordered_results.pop_next() {
-                assert!(result.value.built.is_some());
+                assert!(matches!(
+                    result.value.payload,
+                    PartitionBuildPayload::Built(Some(_))
+                ));
                 merged_partition_ids.push(partition_id);
             }
         }
@@ -2890,7 +3262,9 @@ mod tests {
                 FreshPartitionBuildLimits {
                     window_bytes: 1,
                     decoded_budget_bytes: num_partitions,
+                    ..FreshPartitionBuildLimits::default()
                 },
+                None,
             )
             .unwrap();
 
@@ -2904,7 +3278,9 @@ mod tests {
 
             let mut built_partition_ids = Vec::with_capacity(num_partitions);
             while let Some(result) = build_stream.try_next().await.unwrap() {
-                let built = result.value.built.as_ref().unwrap();
+                let PartitionBuildPayload::Built(Some(built)) = &result.value.payload else {
+                    panic!("expected Built(Some) partition payload");
+                };
                 let rows: usize = built
                     .storage_batches
                     .as_ref()
@@ -4996,10 +5372,10 @@ mod tests {
                     while start.elapsed() < std::time::Duration::from_millis(build_ms) {
                         std::hint::spin_loop();
                     }
-                    Ok(Budgeted::untracked(PartitionBuildResult {
+                    Ok(Budgeted::untracked(PartitionBuildResult::built(
                         partition_id,
-                        built: Some(synthetic_partition(partition_id, rows, code_width)),
-                    }))
+                        Some(synthetic_partition(partition_id, rows, code_width)),
+                    )))
                 })
                 .await
             })
@@ -5121,5 +5497,345 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_effective_memory_limit_and_fresh_partition_limits() {
+        assert_eq!(
+            parse_meminfo_total_bytes("MemTotal:       65536000 kB\nMemFree: 1000 kB\n"),
+            Some(65_536_000 * 1024)
+        );
+        assert_eq!(parse_meminfo_total_bytes("MemFree: 1000 kB\n"), None);
+        assert_eq!(
+            effective_memory_limit_bytes_from(Some(512), Some(1024)),
+            Some(512)
+        );
+        assert_eq!(
+            effective_memory_limit_bytes_from(Some(2048), Some(1024)),
+            Some(1024)
+        );
+        assert_eq!(
+            effective_memory_limit_bytes_from(None, Some(1024)),
+            Some(1024)
+        );
+        assert_eq!(effective_memory_limit_bytes_from(None, None), None);
+
+        // Constrained (< 2 GiB) scales window/budget and pins concurrency to 1.
+        let lim_384 = FreshPartitionBuildLimits::for_memory_limit(Some(384 * 1024 * 1024));
+        assert_eq!(lim_384.window_bytes, 12 * 1024 * 1024);
+        assert_eq!(lim_384.decoded_budget_bytes, 24 * 1024 * 1024);
+        assert_eq!(lim_384.window_concurrency, 1);
+        assert_eq!(lim_384.partition_concurrency, 1);
+        assert_eq!(lim_384.max_entries, PARTITION_BUILD_ENTRIES_PER_WORKER);
+
+        // Exact 2 GiB and uncapped keep defaults.
+        let cpus = get_num_compute_intensive_cpus().max(1);
+        let lim_2g = FreshPartitionBuildLimits::for_memory_limit(Some(2 * 1024 * 1024 * 1024));
+        assert_eq!(lim_2g.window_bytes, DEFAULT_PARTITION_WINDOW_BYTES);
+        assert_eq!(lim_2g.decoded_budget_bytes, PARTITION_BUILD_BUDGET_BYTES);
+        assert_eq!(lim_2g.window_concurrency, cpus);
+        assert_eq!(lim_2g.partition_concurrency, cpus);
+    }
+
+    #[tokio::test]
+    async fn fresh_partition_build_concurrency_one_oversized_and_error_recovery() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        struct FaultyOversizedReader {
+            batches: Vec<RecordBatch>,
+            fail_once: Arc<AtomicBool>,
+        }
+
+        #[async_trait::async_trait]
+        impl ShuffleReader for FaultyOversizedReader {
+            async fn read_partition(
+                &self,
+                partition_id: usize,
+            ) -> Result<Option<Box<dyn RecordBatchStream + Unpin + 'static>>> {
+                let batch = self.batches[partition_id].clone();
+                Ok(Some(Box::new(RecordBatchStreamAdapter::new(
+                    batch.schema(),
+                    stream::iter([Ok(batch)]),
+                ))))
+            }
+
+            fn plan_partition_window(
+                &self,
+                start_partition_id: usize,
+                max_decoded_bytes: usize,
+            ) -> Result<lance_index::vector::v3::shuffler::ShufflePartitionWindowPlan> {
+                // Partition 0+1 fit in window 1 (2 bytes); partition 2 is an oversized
+                // singleton exceeding decoded_budget_bytes; partition 3 is window 3.
+                let (end, est) = match start_partition_id {
+                    0 => (2.min(self.batches.len()), max_decoded_bytes.min(2)),
+                    2 => (3, max_decoded_bytes * 4),
+                    p => (p + 1, 1),
+                };
+                Ok(
+                    lance_index::vector::v3::shuffler::ShufflePartitionWindowPlan {
+                        partition_range: start_partition_id..end,
+                        estimated_decoded_bytes: est,
+                    },
+                )
+            }
+
+            async fn read_partition_window(
+                &self,
+                start_partition_id: usize,
+                max_decoded_bytes: usize,
+            ) -> Result<lance_index::vector::v3::shuffler::ShufflePartitionWindow> {
+                if start_partition_id == 2 && self.fail_once.swap(false, Ordering::SeqCst) {
+                    return Err(Error::io("injected transient read failure".to_string()));
+                }
+                let plan = self.plan_partition_window(start_partition_id, max_decoded_bytes)?;
+                let mut partitions = Vec::new();
+                for pid in plan.partition_range.clone() {
+                    partitions.push(lance_index::vector::v3::shuffler::ShufflePartition {
+                        partition_id: pid,
+                        data: self.read_partition(pid).await?,
+                    });
+                }
+                Ok(lance_index::vector::v3::shuffler::ShufflePartitionWindow {
+                    partition_range: plan.partition_range,
+                    partitions,
+                    materialized_decoded_bytes: Some(plan.estimated_decoded_bytes),
+                })
+            }
+
+            fn partition_size(&self, partition_id: usize) -> Result<usize> {
+                Ok(self.batches[partition_id].num_rows())
+            }
+
+            fn total_loss(&self) -> Option<f64> {
+                Some(0.0)
+            }
+        }
+
+        let num_partitions = 4;
+        let fail_once = Arc::new(AtomicBool::new(true));
+        let reader = Arc::new(FaultyOversizedReader {
+            batches: (0..num_partitions).map(flat_partition_batch).collect(),
+            fail_once: fail_once.clone(),
+        });
+        let limits = FreshPartitionBuildLimits {
+            window_bytes: 2,
+            decoded_budget_bytes: 2,
+            window_concurrency: 1,
+            partition_concurrency: 1,
+            max_entries: PARTITION_BUILD_ENTRIES_PER_WORKER,
+        };
+        let make_builder = || {
+            pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
+                DistanceType::L2,
+                FlatQuantizer::new(2, DistanceType::L2),
+                (),
+                "vector".to_string(),
+                None,
+                None,
+            )
+        };
+
+        // First attempt hits injected read error on the oversized singleton window without hanging.
+        let mut first_stream = build_fresh_partitions_windowed(
+            reader.clone(),
+            num_partitions,
+            make_builder(),
+            limits,
+            None,
+        )
+        .unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(res) = first_stream.try_next().await? {
+                let _ = res;
+            }
+            Ok::<_, Error>(())
+        })
+        .await
+        .expect("erroring concurrency=1 stream must not deadlock")
+        .unwrap_err();
+        assert!(err.to_string().contains("injected transient read failure"));
+        drop(first_stream);
+
+        // Retry completes all windows (including the oversized singleton) and preserves every row id.
+        let mut retry_stream =
+            build_fresh_partitions_windowed(reader, num_partitions, make_builder(), limits, None)
+                .unwrap();
+        let row_ids = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut ordered = OrderedPartitionResults::new(num_partitions);
+            let mut seen_row_ids = Vec::new();
+            while let Some(result) = retry_stream.try_next().await.unwrap() {
+                ordered.push(result.value.partition_id, result).unwrap();
+                while let Some((_pid, result)) = ordered.pop_next() {
+                    let PartitionBuildPayload::Built(Some(built)) = result.value.payload else {
+                        panic!("expected Built(Some) partition payload");
+                    };
+                    for batch in built.storage_batches.unwrap() {
+                        let col = batch[ROW_ID].as_primitive::<UInt64Type>();
+                        seen_row_ids.extend(col.values().iter().copied());
+                    }
+                }
+            }
+            ordered.finish().unwrap();
+            seen_row_ids
+        })
+        .await
+        .expect("concurrency=1 windowed merge with oversized singleton must not deadlock");
+        assert_eq!(row_ids, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn test_fresh_partition_build_limits_for_limit() {
+        const MIB: usize = 1024 * 1024;
+        const GIB_U64: u64 = 1024 * 1024 * 1024;
+
+        // Constrained 384 MiB cgroup: HNSW gets tighter 1/64 window & 1/32 budget,
+        // non-HNSW gets 1/32 window & 1/16 budget; both serialize window & partition concurrency.
+        let hnsw_384m = fresh_partition_build_limits_for_limit(Some(384 * MIB as u64), true, 16);
+        assert_eq!(hnsw_384m.window_bytes, 6 * MIB);
+        assert_eq!(hnsw_384m.decoded_budget_bytes, 12 * MIB);
+        assert_eq!(hnsw_384m.window_concurrency, 1);
+        assert_eq!(hnsw_384m.partition_concurrency, 1);
+        assert_eq!(hnsw_384m.max_entries, PARTITION_BUILD_ENTRIES_PER_WORKER);
+
+        let pq_384m = fresh_partition_build_limits_for_limit(Some(384 * MIB as u64), false, 16);
+        assert_eq!(pq_384m.window_bytes, 12 * MIB);
+        assert_eq!(pq_384m.decoded_budget_bytes, 24 * MIB);
+        assert_eq!(pq_384m.window_concurrency, 1);
+        assert_eq!(pq_384m.partition_concurrency, 1);
+        assert_eq!(pq_384m.max_entries, PARTITION_BUILD_ENTRIES_PER_WORKER);
+
+        // Very small cgroup clamps to minimum floors.
+        let tiny_hnsw = fresh_partition_build_limits_for_limit(Some(32 * MIB as u64), true, 16);
+        assert_eq!(
+            tiny_hnsw.window_bytes,
+            MIN_CONSTRAINED_PARTITION_WINDOW_BYTES
+        );
+        assert_eq!(
+            tiny_hnsw.decoded_budget_bytes,
+            MIN_CONSTRAINED_PARTITION_BUILD_BUDGET_BYTES
+        );
+
+        // Unconstrained (>= 2 GiB) or no cgroup: HNSW scales budget with limit up to defaults
+        // and caps outer partition concurrency at MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY.
+        let hnsw_2g = fresh_partition_build_limits_for_limit(Some(2 * GIB_U64), true, 96);
+        assert_eq!(hnsw_2g.window_bytes, 128 * MIB);
+        assert_eq!(hnsw_2g.decoded_budget_bytes, 256 * MIB);
+        assert_eq!(
+            hnsw_2g.window_concurrency,
+            MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY
+        );
+        assert_eq!(
+            hnsw_2g.partition_concurrency,
+            MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY
+        );
+        assert_eq!(
+            hnsw_2g.max_entries,
+            MAX_UNCAPPED_HNSW_PARTITION_CONCURRENCY * PARTITION_BUILD_ENTRIES_PER_WORKER
+        );
+
+        let hnsw_uncapped_1cpu = fresh_partition_build_limits_for_limit(None, true, 1);
+        assert_eq!(
+            hnsw_uncapped_1cpu.window_bytes,
+            DEFAULT_PARTITION_WINDOW_BYTES
+        );
+        assert_eq!(
+            hnsw_uncapped_1cpu.decoded_budget_bytes,
+            PARTITION_BUILD_BUDGET_BYTES
+        );
+        assert_eq!(hnsw_uncapped_1cpu.window_concurrency, 1);
+        assert_eq!(hnsw_uncapped_1cpu.partition_concurrency, 1);
+
+        let hnsw_uncapped_0cpu = fresh_partition_build_limits_for_limit(None, true, 0);
+        assert_eq!(hnsw_uncapped_0cpu.window_concurrency, 1);
+        assert_eq!(hnsw_uncapped_0cpu.partition_concurrency, 1);
+
+        // Non-HNSW unconstrained preserves full host concurrency and default budgets.
+        let pq_uncapped = fresh_partition_build_limits_for_limit(None, false, 16);
+        assert_eq!(pq_uncapped.window_bytes, DEFAULT_PARTITION_WINDOW_BYTES);
+        assert_eq!(
+            pq_uncapped.decoded_budget_bytes,
+            PARTITION_BUILD_BUDGET_BYTES
+        );
+        assert_eq!(pq_uncapped.window_concurrency, 16);
+        assert_eq!(pq_uncapped.partition_concurrency, 16);
+        assert_eq!(
+            pq_uncapped.max_entries,
+            16 * PARTITION_BUILD_ENTRIES_PER_WORKER
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_fresh_partition_build_respects_explicit_concurrency_limits() {
+        let num_partitions = 6;
+        let windows_read = Arc::new(AtomicUsize::new(0));
+        let first_window_gate = Arc::new(Notify::new());
+        let reader = Arc::new(WindowedBatchReader {
+            batches: (0..num_partitions).map(flat_partition_batch).collect(),
+            windows_read: windows_read.clone(),
+            first_window_gate: Some(first_window_gate.clone()),
+        });
+
+        let active_builds = Arc::new(AtomicUsize::new(0));
+        let peak_builds = Arc::new(AtomicUsize::new(0));
+        let active_builds_cb = active_builds.clone();
+        let peak_builds_cb = peak_builds.clone();
+        let inner = pipeline::build_partition_fn::<FlatIndex, FlatQuantizer>(
+            DistanceType::L2,
+            FlatQuantizer::new(2, DistanceType::L2),
+            (),
+            "vector".to_string(),
+            None,
+            None,
+        );
+        let build_partition: BuildPartitionFn =
+            Arc::new(move |partition_id, batches, loss, old_graphs| {
+                let in_flight = active_builds_cb.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_builds_cb.fetch_max(in_flight, Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let result = inner(partition_id, batches, loss, old_graphs);
+                active_builds_cb.fetch_sub(1, Ordering::SeqCst);
+                result
+            });
+
+        // Even with compute concurrency > 1 and a generous byte budget, explicit
+        // `window_concurrency: 1` and `partition_concurrency: 1` must serialize
+        // window reads and partition builds.
+        with_compute_concurrency(NonZeroUsize::new(4).unwrap(), async {
+            let mut build_stream = build_fresh_partitions_windowed(
+                reader,
+                num_partitions,
+                build_partition,
+                FreshPartitionBuildLimits {
+                    window_bytes: 2,
+                    decoded_budget_bytes: num_partitions * 2,
+                    window_concurrency: 1,
+                    partition_concurrency: 1,
+                    max_entries: 2,
+                },
+                None,
+            )
+            .unwrap();
+
+            assert!(futures::poll!(build_stream.try_next()).is_pending());
+            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            assert!(futures::poll!(build_stream.try_next()).is_pending());
+            assert_eq!(windows_read.load(Ordering::Relaxed), 1);
+            first_window_gate.notify_one();
+
+            let mut ordered = OrderedPartitionResults::new(num_partitions);
+            let mut ids = Vec::with_capacity(num_partitions);
+            while let Some(result) = build_stream.try_next().await.unwrap() {
+                ordered.push(result.value.partition_id, result).unwrap();
+                while let Some((partition_id, _)) = ordered.pop_next() {
+                    ids.push(partition_id);
+                }
+            }
+            ordered.finish().unwrap();
+            assert_eq!(ids, (0..num_partitions).collect::<Vec<_>>());
+            assert_eq!(windows_read.load(Ordering::Relaxed), 3);
+            assert_eq!(peak_builds.load(Ordering::SeqCst), 1);
+        })
+        .await;
     }
 }

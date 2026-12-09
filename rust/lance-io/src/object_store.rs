@@ -1538,6 +1538,13 @@ impl ObjectStore {
         self.max_iop_size
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn with_max_iop_size_for_test(&self, max_iop_size: u64) -> Self {
+        let mut cloned = self.clone();
+        cloned.max_iop_size = max_iop_size;
+        cloned
+    }
+
     /// Return this store with a different block-size hint.
     ///
     /// The backing object store and I/O tracker are shared. Only the block size
@@ -1959,6 +1966,21 @@ impl ObjectStore {
     pub async fn create(&self, path: &Path) -> Result<Box<dyn Writer>> {
         self.create_with_diagnostics(path, &CopyDiagnostics::default())
             .await
+    }
+
+    /// Open a writer for a generated dataset data-file path.
+    ///
+    /// Native S3 uses an atomic create-only PUT for single-request uploads when
+    /// conditional PUT is enabled. Multipart uploads use the existing writer.
+    #[doc(hidden)]
+    pub async fn create_new_data_file(&self, path: &Path) -> Result<Box<dyn Writer>> {
+        if matches!(self.scheme(), "s3" | "s3+ddb")
+            && self.selected_mutation_backend() == Some(MutationBackend::ETag)
+        {
+            let writer = ObjectWriter::new(self, path).await?;
+            return Ok(Box::new(writer.with_single_put_mode(PutMode::Create)));
+        }
+        self.create(path).await
     }
 
     async fn create_with_diagnostics(

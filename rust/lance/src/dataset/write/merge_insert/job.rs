@@ -17,7 +17,6 @@ use super::{
     source_in_table_representation, target_blob_handling, uncommitted_transaction,
 };
 use super::{analysis, row_ids};
-use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
@@ -297,7 +296,7 @@ impl MergeInsertJob {
             .clone()
             .unwrap_or_else(|| source_provider.schema());
         let add_row_addr = match self.check_compatible_schema(&schema)? {
-            SchemaComparison::FullCompatible => false,
+            SchemaComparison::FullCompatible => self.dataset.manifest.uses_stable_row_ids(),
             SchemaComparison::Subschema => true,
         };
 
@@ -381,21 +380,44 @@ impl MergeInsertJob {
             .iter()
             .map(|(col, idx)| IndexLookup::new(col.clone(), idx.name.clone()))
             .collect::<Vec<_>>();
+        let storage_version = self
+            .dataset
+            .manifest()
+            .data_storage_format
+            .lance_file_format();
         let overlay_stale_rows = self.overlay_stale_rows_for_keys(&indexed_keys).await?;
-        let mut index_mapper: Arc<dyn ExecutionPlan> = Arc::new(MapIndexExec::new_multi(
-            self.dataset.clone(),
-            lookups,
-            index_mapper_input,
-        ));
-        if !overlay_stale_rows.is_empty() {
-            // The fallback scan below reads these rows using their current keys. Block
-            // old index hits so a row cannot enter the target side of the join twice.
-            let stale_row_ids = overlay_stale_rows.result_rows().await?.clone();
-            index_mapper = Arc::new(RowAddrMaskFilterExec::new(
-                index_mapper,
-                Arc::new(RowAddrMask::from_block(stale_row_ids)),
+        let index_mapper: Arc<dyn ExecutionPlan> = if matches!(
+            storage_version,
+            lance_file::version::ConcreteFileVersion::V1
+        ) {
+            let mut mapper: Arc<dyn ExecutionPlan> = Arc::new(MapIndexExec::new_multi(
+                self.dataset.clone(),
+                lookups,
+                index_mapper_input,
             ));
-        }
+            if !overlay_stale_rows.is_empty() {
+                // The fallback scan below reads these rows using their current keys. Block
+                // old index hits so a row cannot enter the target side of the join twice.
+                let stale_row_ids = overlay_stale_rows.result_rows().await?.clone();
+                mapper = Arc::new(RowAddrMaskFilterExec::new(
+                    mapper,
+                    Arc::new(RowAddrMask::from_block(stale_row_ids)),
+                ));
+            }
+            mapper
+        } else {
+            // V2+ storage reads through FilteredReadExec, which consumes physical
+            // `_rowaddr` directly without translating to `_rowid` and back.
+            let mut mapper =
+                MapIndexExec::new_multi(self.dataset.clone(), lookups, index_mapper_input)
+                    .with_row_addr_output();
+            if !overlay_stale_rows.is_empty() {
+                mapper = mapper.with_overlay_block(RowAddrMask::from_block(
+                    overlay_stale_rows.physical_selection(),
+                ));
+            }
+            Arc::new(mapper)
+        };
 
         // Finish the compact index probe before sorting wide source/target
         // rows. Otherwise its retained candidate set competes with both sorts
@@ -658,7 +680,11 @@ impl MergeInsertJob {
 
         match self.check_compatible_schema(&schema)? {
             SchemaComparison::FullCompatible => {
-                let existing = session_ctx.read_lance(self.dataset.clone(), true, false)?;
+                let existing = session_ctx.read_lance(
+                    self.dataset.clone(),
+                    true,
+                    self.dataset.manifest.uses_stable_row_ids(),
+                )?;
                 // We need to rename the columns from the target table so that they don't conflict with the source table
                 let existing = Self::prefix_columns(existing, "target_");
                 let joined =
@@ -1876,20 +1902,9 @@ impl MergeInsertJob {
             let drained: Vec<RecordBatch> = stream.try_collect().await?;
             debug_assert!(drained.is_empty(), "delete-only merge must not emit rows");
 
-            let removed_row_ids = Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap();
-            let removed_row_addr_vec =
-                if let Some(row_id_index) = get_row_id_index(&self.dataset).await? {
-                    let mut addresses = Vec::with_capacity(removed_row_ids.len());
-                    for id in &removed_row_ids {
-                        if let Some(address) = row_id_index.get(*id)? {
-                            addresses.push(address.into());
-                        }
-                    }
-                    addresses
-                } else {
-                    removed_row_ids
-                };
-            let removed_row_addrs = RoaringTreemap::from_iter(removed_row_addr_vec);
+            let removed_row_addrs = RoaringTreemap::from_iter(
+                Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap(),
+            );
 
             let (updated_fragments, removed_fragment_ids) =
                 Self::apply_deletions(&self.dataset, &removed_row_addrs).await?;
@@ -2036,23 +2051,12 @@ impl MergeInsertJob {
                     }
                 }
 
-                // Apply deletions
-                let removed_row_ids = Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap();
-
-                let removed_row_addr_vec =
-                    if let Some(row_id_index) = get_row_id_index(&self.dataset).await? {
-                        let mut addresses: Vec<u64> = Vec::with_capacity(removed_row_ids.len());
-                        for id in &removed_row_ids {
-                            if let Some(address) = row_id_index.get(*id)? {
-                                addresses.push(address.into());
-                            }
-                        }
-                        addresses
-                    } else {
-                        removed_row_ids
-                    };
-
-                Ok(RoaringTreemap::from_iter(removed_row_addr_vec))
+                // Apply deletions: `Merger` already records physical `_rowaddr`
+                // directly, avoiding a whole-dataset `RowIdIndex` build.
+                let removed_row_addrs = RoaringTreemap::from_iter(
+                    Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap(),
+                );
+                Ok(removed_row_addrs)
             }
             .await;
             let removed_row_addrs = match post_write_result {

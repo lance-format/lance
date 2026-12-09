@@ -164,13 +164,25 @@ where
         .enumerate()
         .map(|(qi, q)| {
             let qn = query_norms[qi];
-            row_vals
-                .chunks_exact(dim)
-                .map(|v| pair(q, qn, v))
-                .min_by(f32::total_cmp)
-                .unwrap_or(f32::NAN)
+            nearest_token_distance(row_vals.chunks_exact(dim).map(|v| pair(q, qn, v)))
         })
         .sum()
+}
+
+/// The smallest of one query token's distances to a document's tokens.
+///
+/// A token whose distance is undefined (NaN, e.g. a zero vector) cannot be
+/// the nearest one, so it is skipped rather than ordered: under
+/// `f32::total_cmp` the NaN that `0.0 / 0.0` yields is negative on x86 and
+/// would win the minimum there, making the row's distance NaN and dropping
+/// the document from search results. NaN only when no token has a defined
+/// distance.
+#[inline]
+fn nearest_token_distance(distances: impl Iterator<Item = f32>) -> f32 {
+    distances
+        .filter(|distance| !distance.is_nan())
+        .min_by(f32::total_cmp)
+        .unwrap_or(f32::NAN)
 }
 
 #[inline]
@@ -375,17 +387,18 @@ lance_core::dispatch! {
 }
 
 /// Scalar norm-reuse helper for `cosine_scalar` (`1.0 - xy / (x_norm * y_norm)`),
-/// bit-identical to `cosine_scalar` on finite positive norms.
+/// using pairwise reduction if the norms can yield an undefined distance.
 fn cosine_scalar_norm_reuse_row<T: Dot>(
     query: &[T],
     query_norms: &[f32],
     row_vals: &[T],
     dim: usize,
     min_keys_scratch: &mut Vec<i32>,
+    query_norm_is_usable: impl Fn(f32) -> bool,
     pair_fallback: fn(&[T], f32, &[T]) -> f32,
 ) -> f32 {
     let (nq, nd) = validate_multivec_row_shape(query, query_norms, row_vals, dim);
-    if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(is_finite_positive) {
+    if nq <= 1 || nd == 0 || !query_norms.iter().copied().all(query_norm_is_usable) {
         return cosine_row_with_pair(query, query_norms, row_vals, dim, pair_fallback);
     }
     let mut doc_norms = [0.0f32; DOC_TILE];
@@ -455,6 +468,7 @@ lance_core::target_kernel! {
             row_vals,
             dim,
             min_keys_scratch,
+            is_finite_positive,
             super::cosine::cosine_f32_portable,
         )
     }
@@ -477,6 +491,13 @@ lance_core::target_kernel! {
             row_vals,
             dim,
             min_keys_scratch,
+            |norm| {
+                // The f64 query norm is cast after sqrt, but the document norm
+                // is sqrt of a positive finite f32 squared norm. Check both
+                // extremes so the f32 norm product cannot round to zero or infinity.
+                norm * f32::from_bits(1).sqrt() > 0.0
+                    && (norm * f32::MAX.sqrt()).is_finite()
+            },
             super::cosine::cosine_f64_portable,
         )
     }
@@ -3081,6 +3102,7 @@ fn multivec_half_scalar32_rows<T: Cosine + Copy>(
                     row_vals,
                     dim,
                     &mut min_keys_scratch,
+                    is_finite_positive,
                     T::cosine_fast,
                 )
             })
@@ -3585,6 +3607,41 @@ mod tests {
         assert_eq!(got[4].to_bits(), want5.to_bits());
     }
 
+    /// A zero document token has no cosine distance (NaN). It must not be
+    /// picked as a query token's nearest token, or the row's MaxSim becomes
+    /// NaN and the document drops out of search results even though its
+    /// other tokens match the query exactly.
+    #[rstest]
+    #[case::single_query_token(1)]
+    #[case::tiled_kernel(4)]
+    fn test_zero_doc_token_does_not_make_row_nan(#[case] nq: usize) {
+        let dim = 8usize;
+        let query: Vec<f32> = (0..nq * dim).map(|i| (i % 7) as f32 + 1.0).collect();
+        for zero_at in [0, nq] {
+            let mut row = query.clone();
+            row.splice(
+                zero_at * dim..zero_at * dim,
+                std::iter::repeat_n(0.0f32, dim),
+            );
+            let list = make_list_f32(&[&row], dim);
+            let got = DistanceType::Cosine
+                .multivec(&Float32Array::from(query.clone()), &list)
+                .unwrap();
+            assert!(
+                got[0].abs() < 1e-5,
+                "nq={nq} zero token at {zero_at}: expected ~0, got {}",
+                got[0]
+            );
+        }
+        // A row with only zero tokens has no defined distance.
+        let zeros = vec![0.0f32; 2 * dim];
+        let list = make_list_f32(&[&zeros], dim);
+        let got = DistanceType::Cosine
+            .multivec(&Float32Array::from(query), &list)
+            .unwrap();
+        assert!(got[0].is_nan());
+    }
+
     /// Giant row (`nd = 4096` -> 32 `DOC_TILE` tiles, same code path as 100K-token
     /// OSS-3289 rows) verifies bounded-scratch tiling and 0-ULP parity.
     #[test]
@@ -3890,6 +3947,73 @@ mod tests {
         let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
         let want = cosine_row_with_pair(&query, &q_norms, &row, dim, f64::cosine_fast);
         assert_eq!(got[0].to_bits(), want.to_bits());
+    }
+
+    #[rstest]
+    #[case::underflow_at_tile(DOC_TILE, -140, 1, -30, 2.0)]
+    #[case::underflow_across_tile(DOC_TILE + 1, -140, 1, -30, 2.0)]
+    #[case::overflow_across_tile(DOC_TILE + 1, 100, 37, 30, f32::NEG_INFINITY)]
+    fn test_f64_multivec_ignores_undefined_pairs(
+        #[case] nd: usize,
+        #[case] query_power: i32,
+        #[case] extreme_axis: usize,
+        #[case] doc_power: i32,
+        #[case] sequential_score: f32,
+    ) {
+        let dim = 38;
+        let mut query = vec![0.0; 2 * dim];
+        query[dim - 1] = 2.0_f64.powi(query_power);
+        query[dim] = 1.0;
+        let q_norms: Vec<f32> = query.chunks_exact(dim).map(norm_l2).collect();
+        assert!(q_norms.iter().copied().all(is_finite_positive));
+
+        // Put the defined, orthogonal token last, across a tile boundary when nd > DOC_TILE.
+        let mut extreme = vec![0.0; dim];
+        extreme[extreme_axis] = 2.0_f64.powi(doc_power);
+        assert!(is_finite_positive(dot(&extreme, &extreme).sqrt()));
+        let mut mixed = extreme.repeat(nd - 1);
+        mixed.resize(nd * dim, 0.0);
+        mixed[(nd - 1) * dim + 1] = 1.0;
+
+        let mut exact_match = vec![0.0; 2 * dim];
+        exact_match[dim - 1] = 1.0;
+        exact_match[dim] = 1.0;
+        let rows = [mixed.as_slice(), extreme.as_slice(), exact_match.as_slice()];
+        let mut scratch = Vec::new();
+        for (mv_cand, pair_cand) in MULTIVEC_COSINE_F64
+            .candidates()
+            .iter()
+            .zip(COSINE_F64.candidates())
+        {
+            assert_eq!(mv_cand.features(), pair_cand.features());
+            let (Some(mv_k), Some(pair_k)) = (mv_cand.kernel(), pair_cand.kernel()) else {
+                continue;
+            };
+            let portable_x86 = cfg!(target_arch = "x86_64") && mv_cand.features().is_empty();
+            let expected_mixed: f32 = if portable_x86 { 2.0 } else { sequential_score };
+            for (i, row) in rows.into_iter().enumerate() {
+                let want = cosine_row_with_pair(&query, &q_norms, row, dim, |q, qn, v| {
+                    pair_k.call(q, qn, v)
+                });
+                match i {
+                    0 => assert_eq!(want.to_bits(), expected_mixed.to_bits()),
+                    1 if portable_x86 => assert!(want.is_nan()),
+                    2 => assert_eq!(want.to_bits(), 0.0_f32.to_bits()),
+                    _ => (),
+                }
+                // SAFETY: `kernel()` checked the host CPU features for this candidate.
+                let got = unsafe { (mv_k.as_fn())(&query, &q_norms, row, dim, &mut scratch) };
+                assert_eq!(got.to_bits(), want.to_bits(), "{} row {i}", mv_cand.name());
+            }
+        }
+
+        let list = make_list_prim::<Float64Type>(&rows, dim);
+        let q_arr = arrow_array::Float64Array::from(query.clone());
+        let got = DistanceType::Cosine.multivec(&q_arr, &list).unwrap();
+        for (distance, row) in got.into_iter().zip(rows) {
+            let want = cosine_row_with_pair(&query, &q_norms, row, dim, f64::cosine_fast);
+            assert_eq!(distance.to_bits(), want.to_bits());
+        }
     }
 
     /// Gate 2 r1 regression: direct calls to every `target_kernel!` entry point

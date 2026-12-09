@@ -73,8 +73,8 @@ use lance_core::datatypes::OnMissing;
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_select::RowSetOps;
 
-use super::TakeExec;
 use super::filtered_read::FilteredReadExec;
+use super::{TakeExec, with_field_metadata};
 
 /// Decides whether a read may be narrowed. Returning `false` leaves the top-k
 /// over that read unchanged.
@@ -307,7 +307,8 @@ impl TopKLateMaterialization {
         for node in chain.iter().rev() {
             input = rebuild(node, input)?;
         }
-        let input = with_field_metadata(input, &sort.input().schema())?;
+        let input =
+            with_field_metadata(input, &sort.input().schema()).map_err(|e| e.to_string())?;
 
         let schema = input.schema();
         let mut top: Arc<dyn ExecutionPlan> = Arc::new(
@@ -519,7 +520,7 @@ fn rebuild(
     if let Some(filter) = node.downcast_ref::<FilterExec>() {
         // Predicates such as arrow_metadata read field metadata from their input.
         let original = filter.input().schema();
-        let input = with_field_metadata(input, &original)?;
+        let input = with_field_metadata(input, &original).map_err(|e| e.to_string())?;
         let narrowed = input.schema();
         for column in collect_columns(filter.predicate()) {
             let before = original.fields().get(column.index());
@@ -561,45 +562,6 @@ fn project<'a>(
     Ok(Arc::new(
         ProjectionExec::try_new(columns, input).map_err(|e| e.to_string())?,
     ))
-}
-
-/// Copy field metadata by name from `original`, leaving unmatched input fields
-/// unchanged.
-fn with_field_metadata(
-    input: Arc<dyn ExecutionPlan>,
-    original: &ArrowSchema,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let schema = input.schema();
-    let fields = schema
-        .fields()
-        .iter()
-        .map(|field| match original.field_with_name(field.name()) {
-            Ok(original_field) => Arc::new(
-                field
-                    .as_ref()
-                    .clone()
-                    .with_metadata(original_field.metadata().clone()),
-            ),
-            Err(_) => field.clone(),
-        })
-        .collect::<Fields>();
-    if &fields == schema.fields() {
-        return Ok(input);
-    }
-    select_columns(input, &fields)
-}
-
-/// Select `fields` from `input` by name. Each column keeps its type from
-/// `input` and takes its field metadata from `fields`.
-fn select_columns(
-    input: Arc<dyn ExecutionPlan>,
-    fields: &Fields,
-) -> Result<Arc<dyn ExecutionPlan>, String> {
-    let sources = fields
-        .iter()
-        .map(|field| field.name().clone())
-        .collect::<Vec<_>>();
-    select_columns_from(input, fields, &sources)
 }
 
 fn select_columns_from(
@@ -776,6 +738,18 @@ mod tests {
             let input = Arc::new(CoalescePartitionsExec::new(input));
             Arc::new(SortExec::new(ordering, input).with_fetch(Some(3)))
         }
+    }
+
+    /// Select fields by name and use the supplied field metadata.
+    fn select_columns(
+        input: Arc<dyn ExecutionPlan>,
+        fields: &Fields,
+    ) -> Result<Arc<dyn ExecutionPlan>, String> {
+        let sources = fields
+            .iter()
+            .map(|field| field.name().clone())
+            .collect::<Vec<_>>();
+        select_columns_from(input, fields, &sources)
     }
 
     /// `SELECT names FROM input`.

@@ -3,7 +3,7 @@
 
 //! Remove a fragment entirely.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::pb_actions;
@@ -49,10 +49,10 @@ impl RemoveFragment {
         self.fragment
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if !state.remove_fragment(fragment_id, self.data_change) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "RemoveFragment targets fragment {fragment_id}, which does not exist"
             )));
         }

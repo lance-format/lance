@@ -3,7 +3,7 @@
 
 //! Add an index segment.
 
-use super::apply::{ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyError, ApplyResult, ApplyState, reject_frag_reuse_history};
 use super::footprint::IndexIdentity;
 use super::proto::{non_empty, required};
 use super::{FieldRef, Footprint, Ref};
@@ -12,6 +12,7 @@ use crate::system_index::mem_wal::MEM_WAL_INDEX_NAME;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
+use std::collections::HashSet;
 use std::num::NonZero;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -123,8 +124,9 @@ impl AddIndexSegment {
     ///
     /// # Errors
     ///
-    /// Rejects an empty `name`, and unset `covered_fragments` on any index but
-    /// the MemWAL system index.
+    /// Rejects an empty `name`, unset `covered_fragments` on any index but
+    /// the MemWAL system index, and `covering_fields` that repeat a field or
+    /// come with no `fields` to key on.
     pub fn try_new_unchecked(mut parts: AddIndexSegmentParts) -> Result<Self> {
         parts.name = non_empty(parts.name, "AddIndexSegment.name")?;
         if parts.covered_fragments.is_none() && parts.name != MEM_WAL_INDEX_NAME {
@@ -132,6 +134,25 @@ impl AddIndexSegment {
                 "AddIndexSegment for index '{}' leaves covered_fragments unset; only the system \
                  index '{MEM_WAL_INDEX_NAME}' may omit its coverage",
                 parts.name
+            )));
+        }
+        let mut seen = HashSet::with_capacity(parts.covering_fields.len());
+        if let Some(repeated) = parts
+            .covering_fields
+            .iter()
+            .find(|field| !seen.insert(**field))
+        {
+            return Err(Error::invalid_input(format!(
+                "AddIndexSegment for index '{}' declares covering field {repeated:?} more than \
+                 once in {:?}",
+                parts.name, parts.covering_fields
+            )));
+        }
+        if !parts.covering_fields.is_empty() && parts.fields.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "AddIndexSegment for index '{}' declares covering fields {:?} but no fields; \
+                 at least one field must remain indexed",
+                parts.name, parts.covering_fields
             )));
         }
         Ok(Self { parts })
@@ -148,14 +169,14 @@ impl AddIndexSegment {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         reject_frag_reuse_history("AddIndexSegment", &self.parts.name)?;
         let fields = self
             .parts
             .fields
             .iter()
             .map(|field| state.resolve_schema_field(*field, "AddIndexSegment"))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let fragment_bitmap = self
             .parts
             .covered_fragments
@@ -173,7 +194,7 @@ impl AddIndexSegment {
             .covering_fields
             .iter()
             .map(|field| state.resolve_schema_field(*field, "AddIndexSegment"))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let (fields, covering_fields) =
             Self::lower_covering(&self.parts.name, fields, covering_fields)?;
 
@@ -192,9 +213,11 @@ impl AddIndexSegment {
             clustering_id: None,
             metadata: Default::default(),
         };
-        // Belt and braces: `lower_covering` builds the legacy form by
-        // construction, so a failure here means the two have drifted apart.
-        metadata.validate_covering_fields()?;
+        // Cannot fail: the constructor refused repeated or keyless covering
+        // fields, and distinct references resolve to distinct fields.
+        metadata
+            .validate_covering_fields()
+            .map_err(ApplyError::Internal)?;
 
         state.add_index_segment(metadata)
     }
@@ -217,7 +240,7 @@ impl AddIndexSegment {
         name: &str,
         keys: Vec<i32>,
         covering: Vec<i32>,
-    ) -> Result<(Vec<i32>, Vec<i32>)> {
+    ) -> ApplyResult<(Vec<i32>, Vec<i32>)> {
         if covering.is_empty() {
             return Ok((keys, covering));
         }
@@ -228,11 +251,11 @@ impl AddIndexSegment {
             .filter(|field| keys.contains(field))
             .collect();
         if !overlapping.is_empty() {
-            return Err(Error::not_supported(format!(
+            return Err(ApplyError::Unsupported(Error::not_supported(format!(
                 "index '{name}' declares fields {overlapping:?} as both keyed and \
                  covering; that requires FLAG_INDEPENDENT_COVERING_FIELDS, which no \
                  release implements yet (keys {keys:?}, covering {covering:?})"
-            )));
+            ))));
         }
 
         let mut lowered = keys;
@@ -253,12 +276,12 @@ impl AddIndexSegment {
     /// accepted by pruning its coverage at commit time with
     /// `prune_stale_segment_coverage`, replaying the fragment reuse index. The
     /// `dataset_version` field is kept on the wire for this.
-    fn reflected_version(&self, read_version: u64) -> Result<u64> {
+    fn reflected_version(&self, read_version: u64) -> ApplyResult<u64> {
         let Some(version) = self.parts.dataset_version else {
             return Ok(read_version);
         };
         if version > read_version {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddIndexSegment for index '{}' reflects dataset version {version}, which is \
                  newer than the version {read_version} this operation reads; a segment cannot \
                  reflect data it could not have seen",
@@ -266,7 +289,7 @@ impl AddIndexSegment {
             )));
         }
         if version < read_version {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AddIndexSegment for index '{}' reflects dataset version {version}, but this \
                  operation reads version {read_version}; compose the transaction against the \
                  segment's build snapshot so that nothing rewritten since is indexed as it was",
@@ -276,13 +299,17 @@ impl AddIndexSegment {
         Ok(version)
     }
 
-    fn resolve_coverage(&self, fragments: &[Ref], state: &ApplyState) -> Result<RoaringBitmap> {
+    fn resolve_coverage(
+        &self,
+        fragments: &[Ref],
+        state: &ApplyState,
+    ) -> ApplyResult<RoaringBitmap> {
         fragments
             .iter()
             .map(|fragment| {
                 let id = state.resolve_fragment(*fragment)?;
                 u32::try_from(id).map_err(|_| {
-                    Error::invalid_input(format!(
+                    ApplyError::rejected(format!(
                         "AddIndexSegment for index '{}' covers fragment {id}, which is beyond the \
                          largest fragment id an index can record ({})",
                         self.parts.name,
@@ -781,6 +808,31 @@ mod tests {
             error
                 .to_string()
                 .contains("FLAG_INDEPENDENT_COVERING_FIELDS"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[rstest]
+    #[case::carried_twice(
+        vec![FieldRef::Committed(0)],
+        vec![FieldRef::Committed(1), FieldRef::Committed(1)],
+        "more than once"
+    )]
+    #[case::carried_without_keys(Vec::new(), vec![FieldRef::Committed(1)], "no fields")]
+    fn test_a_malformed_covering_declaration_is_refused_on_construction(
+        #[case] fields: Vec<FieldRef>,
+        #[case] covering_fields: Vec<FieldRef>,
+        #[case] message: &str,
+    ) {
+        let error = AddIndexSegment::try_new_unchecked(AddIndexSegmentParts {
+            covering_fields,
+            ..segment("idx", fields).into_parts()
+        })
+        .unwrap_err();
+
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains(message),
             "unexpected error: {error}"
         );
     }

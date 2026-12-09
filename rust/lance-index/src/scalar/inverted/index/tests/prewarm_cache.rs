@@ -600,14 +600,17 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
     builder.tokens.get_or_add("beta");
     builder.posting_lists.push(PostingListBuilder::new(false));
     builder.posting_lists.push(PostingListBuilder::new(false));
-    builder.posting_lists[0].add(0, PositionRecorder::Count(1));
-    builder.posting_lists[0].add(1, PositionRecorder::Count(2));
-    builder.posting_lists[1].add(2, PositionRecorder::Count(3));
-    builder.posting_lists[1].add(3, PositionRecorder::Count(4));
-    builder.docs.append(100, 1);
-    builder.docs.append(101, 2);
-    builder.docs.append(102, 3);
-    builder.docs.append(103, 4);
+    // `alpha` spans two blocks (> LEGACY_BLOCK_SIZE), so it retains shared
+    // group-level lazy state; `beta` fits in a single block and stays inline.
+    let alpha_docs = LEGACY_BLOCK_SIZE as u32 + 2;
+    for doc_id in 0..alpha_docs {
+        builder.posting_lists[0].add(doc_id, PositionRecorder::Count((doc_id % 5) + 1));
+        builder.docs.append(100 + doc_id as u64, (doc_id % 7) + 1);
+    }
+    builder.posting_lists[1].add(alpha_docs, PositionRecorder::Count(3));
+    builder.posting_lists[1].add(alpha_docs + 1, PositionRecorder::Count(4));
+    builder.docs.append(100 + alpha_docs as u64, 3);
+    builder.docs.append(100 + alpha_docs as u64 + 1, 4);
     builder.write(store.as_ref()).await.unwrap();
 
     let metadata = std::collections::HashMap::from_iter(vec![
@@ -630,7 +633,7 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
         .unwrap();
     writer.finish_with_metadata(metadata).await.unwrap();
 
-    let cache = Arc::new(LanceCache::with_capacity(4096));
+    let cache = Arc::new(LanceCache::with_capacity(64 * 1024));
     let index = InvertedIndex::load(store.clone(), None, cache.as_ref())
         .await
         .unwrap();
@@ -646,7 +649,7 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
 
     inverted_list.prewarm_posting_lists(false, 2).await.unwrap();
 
-    // The two tiny tokens land in a single cache group [0, 2) (issue
+    // The two tokens land in a single cache group [0, 2) (issue
     // #7040); both postings are read out of that group entry.
     let (start, end) = inverted_list.group_range_for_token(0).unwrap();
     let group = inverted_list
@@ -667,6 +670,33 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
         group.needs_external_metadata(),
         "prewarmed packed groups must not duplicate reader score/length metadata"
     );
+    // Prewarm validation must not eagerly warm multi-block lazy state, and
+    // single-block `beta` must not occupy a multi-block state slot.
+    let PostingListGroupStorage::Packed(packed) = &group.storage else {
+        panic!("expected packed group");
+    };
+    let multi = packed
+        .multi_block_states
+        .as_ref()
+        .expect("multi-block alpha must allocate multi_block_states");
+    assert_eq!(multi.slots.as_ref(), &[0]);
+    assert!(
+        multi.first_docs[0].get().is_none(),
+        "prewarm must not eagerly decode block heads"
+    );
+    assert!(
+        multi.impacts.as_ref().unwrap()[0].get().is_none(),
+        "prewarm validation must not eagerly construct ImpactSkipData"
+    );
+    assert!(
+        !packed
+            .single_block_impact_cache
+            .as_ref()
+            .expect("single-block beta must attach lazy bounded impact cache")
+            .is_initialized(),
+        "prewarm validation must not eagerly allocate single-block impact cache buckets"
+    );
+
     let (alpha_score, alpha_len) = inverted_list.bulk_metadata_for_token(0);
     let PostingList::Compressed(alpha) = group
         .posting_list(0, alpha_score, alpha_len)
@@ -690,10 +720,17 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
     else {
         panic!("expected compressed posting list for token 1");
     };
+    let PostingList::Compressed(beta_again) = group
+        .posting_list(1, beta_score, beta_len)
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected compressed posting list for repeated token 1 access");
+    };
 
     assert!(
         alpha.impacts.is_some() && beta.impacts.is_some(),
-        "packed prewarm must preserve impact skip data"
+        "packed prewarm must preserve impact skip data for multi- and single-block terms"
     );
     assert!(
         alpha
@@ -701,21 +738,94 @@ async fn test_modern_prewarm_packs_group_with_shared_posting_buffer() {
             .as_ref()
             .unwrap()
             .shares_derived_state_with(alpha_again.impacts.as_ref().unwrap()),
-        "repeated packed slot access must share decoded impact state"
+        "repeated multi-block packed slot access must share decoded impact state"
     );
     assert!(
         alpha.shares_first_docs_with(&alpha_again),
-        "repeated packed slot access must share decoded block heads"
+        "repeated multi-block packed slot access must share decoded block heads"
     );
     assert_eq!(
         alpha.block_first_docs().as_ptr(),
         alpha_again.block_first_docs().as_ptr(),
-        "packed block heads should be decoded only once per slot"
+        "multi-block packed block heads should be decoded only once per slot"
+    );
+    assert_eq!(beta.block_first_docs(), &[alpha_docs]);
+    assert_eq!(beta_again.block_first_docs(), &[alpha_docs]);
+    assert!(
+        !beta.shares_first_docs_with(&beta_again),
+        "single-block packed slots use inline block heads with zero shared group state"
     );
     assert_eq!(
         alpha.blocks.values().as_ptr(),
         beta.blocks.values().as_ptr(),
         "packed posting views should share the group's values buffer"
+    );
+}
+
+#[tokio::test]
+async fn test_packed_group_validate_modern_doc_ids_rejects_out_of_range_without_warming_impacts() {
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    builder.tokens.get_or_add("multi");
+    builder.tokens.get_or_add("single");
+    builder.posting_lists.push(PostingListBuilder::new(false));
+    builder.posting_lists.push(PostingListBuilder::new(false));
+    let doc_count = LEGACY_BLOCK_SIZE as u32 + 5;
+    for doc_id in 0..doc_count {
+        builder.posting_lists[0].add(doc_id, PositionRecorder::Count(1));
+        builder.docs.append(1000 + doc_id as u64, 1);
+    }
+    builder.posting_lists[1].add(doc_count - 1, PositionRecorder::Count(1));
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(doc_count as usize);
+    posting_reader
+        .prewarm_posting_lists(false, 1)
+        .await
+        .unwrap();
+    let (start, end) = posting_reader.group_range_for_token(0).unwrap();
+    let group = posting_reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            posting_reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    let lengths = [doc_count, 1];
+
+    group
+        .validate_modern_doc_ids(0, Some(&lengths), doc_count as usize)
+        .unwrap();
+    let err = group
+        .validate_modern_doc_ids(0, Some(&lengths), (doc_count - 1) as usize)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("contains DocId"),
+        "expected out-of-range DocId error, got: {err}"
+    );
+    let PostingListGroupStorage::Packed(packed) = &group.storage else {
+        panic!("expected packed group");
+    };
+    let multi = packed.multi_block_states.as_ref().unwrap();
+    assert!(multi.first_docs[0].get().is_none());
+    assert!(multi.impacts.as_ref().unwrap()[0].get().is_none());
+    assert!(
+        !packed
+            .single_block_impact_cache
+            .as_ref()
+            .unwrap()
+            .is_initialized()
     );
 }
 
@@ -2502,4 +2612,110 @@ async fn test_prewarm_direct_position_read_fallback_and_error(#[case] mode: Dire
             }
         }
     }
+}
+
+#[tokio::test]
+async fn test_packed_single_block_bm25_search_populates_bound_cache_lazily() {
+    use crate::FtsPrewarmOptions;
+    use crate::prefilter::NoFilter;
+    use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    for t in 0..5 {
+        builder.tokens.get_or_add(&format!("hot_{t}"));
+        builder.posting_lists.push(PostingListBuilder::new(false));
+    }
+    let mut doc_id = 0u32;
+    for t in 0..5usize {
+        for rank in 0..40u32 {
+            let tf = 1 + (rank % 16);
+            let doc_len = tf + rank * 8;
+            builder.posting_lists[t].add(doc_id, PositionRecorder::Count(tf));
+            builder.docs.append(10_000 + doc_id as u64, doc_len);
+            doc_id += 1;
+        }
+    }
+    builder.write(store.as_ref()).await.unwrap();
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&vec![0u64]).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut writer = store
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+        .await
+        .unwrap();
+    writer.finish_with_metadata(metadata).await.unwrap();
+
+    let cache = Arc::new(LanceCache::with_capacity(16 << 20));
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
+    let prewarm_res = index
+        .prewarm_with_options_result(&FtsPrewarmOptions::new().with_position(false))
+        .await
+        .unwrap();
+    assert!(prewarm_res.fully_resident);
+    assert!(index.supports_wand_exactness_certificate());
+
+    let reader = &index.partitions[0].inverted_list;
+    let (start, end) = reader.group_range_for_token(0).unwrap();
+    let group = reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    let PostingListGroupStorage::Packed(packed) = &group.storage else {
+        panic!("expected packed group");
+    };
+    let sb_cache = packed
+        .single_block_impact_cache
+        .as_ref()
+        .expect("single-block group with impacts must have bounded cache");
+    assert!(
+        !sb_cache.is_initialized(),
+        "prewarm must leave SingleBlockImpactCache uninitialized"
+    );
+
+    let tokens = Arc::new(Tokens::new(
+        (0..5).map(|t| format!("hot_{t}")).collect(),
+        DocType::Text,
+    ));
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(10)));
+    let (docs, scores) = index
+        .bm25_search(
+            tokens,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(docs.len(), 10);
+    assert_eq!(scores.len(), 10);
+    assert!(
+        sb_cache.is_initialized(),
+        "live BM25 OR search on packed single-block postings must enter keyed bounds evaluation"
+    );
 }

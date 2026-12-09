@@ -3,7 +3,7 @@
 
 //! Assert that the cells an operation read are unchanged.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::row_selection::{reject_repeated_fragments, row_selections_from_proto};
 use super::{FieldRef, Footprint, Ref, RowSelection};
 use crate::format::pb_actions;
@@ -74,11 +74,11 @@ impl AssertCellsUnchanged {
     /// compared. What it names is still checked against the version it lands
     /// on, so an assertion over something that is not there fails rather than
     /// silently guarding nothing.
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         for field in &self.fields {
             let field_id = state.resolve_schema_field(*field, "AssertCellsUnchanged")?;
             let field = state.schema().field_by_id(field_id).ok_or_else(|| {
-                Error::invalid_input(format!(
+                ApplyError::rejected(format!(
                     "AssertCellsUnchanged names field {field_id}, which is not in the schema"
                 ))
             })?;
@@ -119,12 +119,12 @@ impl AssertCellsUnchanged {
 /// a struct rewrite under its children's -- so an assertion over a field with
 /// children, or over a child, would not see it. Only a top-level leaf column,
 /// or a packed struct, whose values live under its own id, can be asserted.
-pub(super) fn check_assertable(field: &Field, action: &str) -> Result<()> {
+pub(super) fn check_assertable(field: &Field, action: &str) -> ApplyResult<()> {
     let has_own_values = field.children.is_empty() || field.is_packed_struct();
     if field.parent_id < 0 && has_own_values {
         return Ok(());
     }
-    Err(Error::invalid_input(format!(
+    Err(ApplyError::rejected(format!(
         "{action} names field {} ('{}'), which is nested or holds nested fields; only \
          top-level leaf columns and packed structs can be asserted, because conflict \
          detection matches field ids exactly and a write to a nested value is recorded \
