@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 mod budgeted;
+mod filter;
 mod opened_fragment;
 mod read_schemas;
 mod row_stream;
@@ -58,7 +59,7 @@ use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
-    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
+    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection, is_system_column,
 };
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
@@ -110,6 +111,8 @@ use super::utils::{
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
+
+const INLINE_FILTER_MAX_ROWS: usize = 4096;
 fn public_blob_v2_binary_projection_schema(projection: &Projection) -> SchemaRef {
     let schema = projection.to_schema();
     let schema = crate::dataset::blob::public_blob_v2_binary_output_schema(&schema);
@@ -1851,31 +1854,6 @@ impl FilteredReadStream {
                 .map_err(|e: lance_core::Error| DataFusionError::External(e.into()));
                 Box::pin(RecordBatchStreamAdapter::new(output_schema, batch_stream))
             }
-        }
-    }
-
-    fn wrap_with_filter(
-        batch_fut: MaterializedReadBatchFut,
-        filter: Option<Arc<dyn PhysicalExpr>>,
-        output_schema: SchemaRef,
-    ) -> Result<MaterializedReadBatchFut> {
-        if let Some(filter) = filter {
-            Ok(batch_fut
-                .map(move |batch| {
-                    let batch = batch?;
-                    let filtered =
-                        datafusion_physical_plan::filter::batch_filter(batch.batch(), &filter)
-                            .map_err(|e| {
-                                Error::execution(format!(
-                                    "Error applying filter expression to batch: {e}"
-                                ))
-                            })?;
-                    // Drop any fields loaded purely for the purpose of applying the filter
-                    Ok(batch.with_batch(filtered.project_by_schema(output_schema.as_ref())?))
-                })
-                .boxed())
-        } else {
-            Ok(batch_fut)
         }
     }
 
@@ -3999,13 +3977,18 @@ pub fn attach_read_columns(
 impl DisplayAs for FilteredReadExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if let RowSelector::RowStream(source) = &self.input {
-            let columns = source
-                .new_fields_schema
-                .fields
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut columns = projected_column_names(&source.read_options.projection);
+            // The internal projection can include the input key for row alignment.
+            // Show the system columns from the schema of newly read fields.
+            columns.extend(
+                source
+                    .new_fields_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_system_column(field.name()))
+                    .map(|field| field.name().clone()),
+            );
+            let columns = columns.join(", ");
             let order = if self.options.unordered_row_stream {
                 ", output_order=unspecified"
             } else {
@@ -9664,5 +9647,6 @@ mod tests {
     }
 
     mod deletion_scan;
+    mod filter_eval;
     mod open_cache;
 }

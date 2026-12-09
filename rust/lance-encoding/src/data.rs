@@ -149,10 +149,16 @@ impl ConstantDataBlock {
         vec![self.data]
     }
 
-    fn into_arrow(self, _data_type: DataType, _validate: bool) -> Result<ArrayData> {
-        // We don't need this yet but if we come up with some way of serializing
-        // scalars to/from bytes then we could implement it.
-        todo!()
+    fn into_arrow(self, data_type: DataType, validate: bool) -> Result<ArrayData> {
+        if data_type == DataType::Null {
+            return Ok(ArrayData::new_null(&data_type, self.num_values as usize));
+        }
+        let block = crate::encodings::physical::constant::validate_and_materialize_constant_scalar(
+            &data_type,
+            self.data.as_ref(),
+            self.num_values,
+        )?;
+        block.into_arrow(data_type, validate)
     }
 
     pub fn try_clone(&self) -> Result<Self> {

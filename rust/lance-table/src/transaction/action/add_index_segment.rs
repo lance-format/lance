@@ -450,6 +450,8 @@ impl From<&AddIndexSegment> for pb_actions::AddIndexSegment {
                 .created_at
                 .map(|created_at| created_at.timestamp_millis() as u64),
             dataset_version: value.parts.dataset_version,
+            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
+            minor_version: None,
         }
     }
 }
