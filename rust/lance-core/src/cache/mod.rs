@@ -776,19 +776,29 @@ impl LanceCache {
         true
     }
 
+    fn source_loader<'a>(
+        &'a self,
+        key: InternalCacheKey,
+        loader: impl Future<Output = Result<(CacheEntry, usize)>> + Send + 'a,
+        context: CacheOperationContext,
+    ) -> CacheLoader<'a> {
+        // Erase the typed loader before the caller awaits cache lookup. The
+        // hook and the second box are needed only if this loader runs.
+        Box::pin(async move {
+            self.state
+                .backend
+                .load_with_context(&key, Box::pin(loader), context)
+                .await
+        })
+    }
+
     async fn load_entry(
         &self,
         key: &InternalCacheKey,
-        typed_loader: impl Future<Output = Result<(CacheEntry, usize)>> + Send,
+        load: CacheLoader<'_>,
         codec: Option<CacheCodec>,
         context: CacheOperationContext,
     ) -> Result<(CacheEntry, CacheLoadOutcome)> {
-        let load = async {
-            self.state
-                .backend
-                .load_with_context(key, Box::pin(typed_loader), context)
-                .await
-        };
         if self.admission_disabled() {
             return match self.state.backend.get_resident(key).await {
                 Some(value) => Ok((value, CacheLoadOutcome::ResidentHit)),
@@ -816,7 +826,7 @@ impl LanceCache {
         } else {
             self.state
                 .backend
-                .get_or_insert_with_context_outcome(key, Box::pin(load), codec, context)
+                .get_or_insert_with_context_outcome(key, load, codec, context)
                 .await
         }
     }
@@ -1215,8 +1225,16 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_sized(cache_key, expected_size_bytes, loader)
-            .await
+        let by_type = self.state.type_activity.get(K::stable_type_id());
+        self.state.record_warm_attempt(by_type, self.origin);
+        let key = self.sized_key(&cache_key);
+        let mut context = self.operation_context(K::stable_type_id());
+        context.expected_size_bytes = expected_size_bytes;
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
+            .await;
+        self.finish_sized_lookup::<K>(result, by_type)
             .map(|(value, _)| value)
     }
 
@@ -1301,35 +1319,27 @@ impl LanceCache {
         F: FnOnce() -> Fut + Send,
         Fut: Future<Output = Result<K::ValueType>> + Send,
     {
-        self.get_or_insert_sized(cache_key, None, loader).await
-    }
-
-    async fn get_or_insert_sized<K, F, Fut>(
-        &self,
-        cache_key: K,
-        expected_size_bytes: Option<usize>,
-        loader: F,
-    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
-    where
-        K: CacheKey,
-        K::ValueType: DeepSizeOf + Send + Sync + 'static,
-        F: FnOnce() -> Fut + Send,
-        Fut: Future<Output = Result<K::ValueType>> + Send,
-    {
         let by_type = self.state.type_activity.get(K::stable_type_id());
         self.state.record_warm_attempt(by_type, self.origin);
         let key = self.sized_key(&cache_key);
-        let mut context = self.operation_context(K::stable_type_id());
-        context.expected_size_bytes = expected_size_bytes;
-        let loaded = self
-            .load_entry(
-                &key,
-                self.load_sized_value(by_type, loader),
-                cache_key.codec_for_key(),
-                context,
-            )
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, self.load_sized_value(by_type, loader), context);
+        let result = self
+            .load_entry(&key, load, cache_key.codec_for_key(), context)
             .await;
-        let (entry, outcome) = loaded.inspect_err(|_| {
+        self.finish_sized_lookup::<K>(result, by_type)
+    }
+
+    fn finish_sized_lookup<K>(
+        &self,
+        result: Result<(CacheEntry, CacheLoadOutcome)>,
+        by_type: diagnostics::TypeActivityHandle,
+    ) -> Result<(Arc<K::ValueType>, CacheLoadOutcome)>
+    where
+        K: CacheKey,
+        K::ValueType: Send + Sync + 'static,
+    {
+        let (entry, outcome) = result.inspect_err(|_| {
             self.state.record_lookup_error(by_type, "load", self.origin);
         })?;
         let entry = entry.downcast::<K::ValueType>().map_err(|_| {
@@ -1497,13 +1507,10 @@ impl LanceCache {
             Ok((Arc::new(value) as CacheEntry, size))
         };
 
+        let context = self.operation_context(K::stable_type_id());
+        let load = self.source_loader(key, typed_loader, context);
         let (entry, outcome) = self
-            .load_entry(
-                &key,
-                typed_loader,
-                None,
-                self.operation_context(K::stable_type_id()),
-            )
+            .load_entry(&key, load, None, context)
             .await
             .inspect_err(|_| {
                 self.state.record_lookup_error(by_type, "load", self.origin);
@@ -3477,6 +3484,20 @@ mod tests {
         }
         assert_eq!(loads.load(Ordering::SeqCst), 2);
         assert_eq!(cache.size().await, 0);
+    }
+
+    #[test]
+    fn cache_lookup_erases_the_source_future() {
+        const SOURCE_BUFFER_BYTES: usize = 64 * 1024;
+        let cache = LanceCache::with_capacity(4096);
+        let lookup = cache.get_or_insert_with_key_outcome(TestKey::new(1), || async {
+            let buffer = [42u8; SOURCE_BUFFER_BYTES];
+            tokio::task::yield_now().await;
+            Ok(vec![u32::from(std::hint::black_box(&buffer)[0])])
+        });
+        // The source buffer lives across suspension in the loader. The
+        // caller's future should carry a pointer to it, independent of size.
+        assert!(std::mem::size_of_val(&lookup) < SOURCE_BUFFER_BYTES);
     }
 
     #[rstest::rstest]
