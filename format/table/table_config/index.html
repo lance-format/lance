@@ -630,8 +630,8 @@ full set of metadata maps.</p>
 </tr>
 <tr>
 <td><code>lance.compaction.index_remap_mode</code></td>
-<td><code>direct</code> or <code>merged</code></td>
-<td>How the old-to-new row-address mapping used to remap indices is built. Defaults to <code>direct</code>.</td>
+<td><code>direct</code> or <code>compact</code></td>
+<td>How the old-to-new row-address mapping used to remap indices during eager compaction is built. <code>compact</code> stores per-fragment rank data and computes mappings during lookup; <code>direct</code> materializes a mapping entry for each rewritten or deleted row. Defaults to <code>compact</code> when omitted; explicit <code>direct</code> remains supported.</td>
 </tr>
 <tr>
 <td><code>lance.compaction.batch_size</code></td>
