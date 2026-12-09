@@ -437,13 +437,16 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        let (inner, hook, session) = self.into_runtime();
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version));
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
         Ok(Dataset::from_committed_table(table, session))
     }
 
-    fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
+    fn into_runtime(
+        self,
+        read_version: Option<u64>,
+    ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
         let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
@@ -451,7 +454,7 @@ impl<'a> CommitBuilder<'a> {
             .unwrap_or_default();
         let hook = Arc::new(
             LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
-                .with_read_dataset(self.dataset),
+                .with_read_dataset(self.dataset, read_version),
         );
         let inner = self
             .inner
@@ -467,7 +470,7 @@ impl<'a> CommitBuilder<'a> {
     ///   will be supported in the future.
     /// </div>
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
-        let (inner, hook, session) = self.into_runtime();
+        let (inner, hook, session) = self.into_runtime(None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);

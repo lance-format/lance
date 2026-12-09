@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
-use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::format::{IndexMetadata, Manifest, is_detached_version};
 use lance_table::transaction::Operation;
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
@@ -30,6 +30,7 @@ use crate::{Dataset, session::Session};
 pub struct LanceCommitHook {
     session: Arc<Session>,
     read_dataset: Option<Arc<Dataset>>,
+    transaction_read_version: Option<u64>,
 }
 
 impl LanceCommitHook {
@@ -37,11 +38,17 @@ impl LanceCommitHook {
         Self {
             session,
             read_dataset: None,
+            transaction_read_version: None,
         }
     }
 
-    pub(crate) fn with_read_dataset(mut self, dataset: Option<Arc<Dataset>>) -> Self {
+    pub(crate) fn with_read_dataset(
+        mut self,
+        dataset: Option<Arc<Dataset>>,
+        transaction_read_version: Option<u64>,
+    ) -> Self {
         self.read_dataset = dataset;
+        self.transaction_read_version = transaction_read_version;
         self
     }
 
@@ -109,13 +116,20 @@ impl CommitIndexHook for LanceCommitHook {
     ) -> Result<()> {
         let dataset = self.dataset(table);
         if let Operation::CreateIndex { new_indices, .. } = operation {
+            let rebased_from = self.transaction_read_version.filter(|version| {
+                !is_detached_version(candidate.version) && *version < table.version_id()
+            });
             for index in indices.iter().filter(|index| {
                 !lance_table::system_index::is_system_index(index)
                     && new_indices.iter().any(|new| new.uuid == index.uuid)
             }) {
-                let unverified =
-                    unverified_coverage_at_commit(&dataset, index, self.read_dataset.as_deref())
-                        .await?;
+                let unverified = unverified_coverage_at_commit(
+                    &dataset,
+                    index,
+                    self.read_dataset.as_deref(),
+                    rebased_from,
+                )
+                .await?;
                 if !unverified.is_empty() {
                     return Err(Error::invalid_input(format!(
                         "CreateIndex: cannot publish unverified coverage {:?} for segment {}. Rebuild it from the current dataset",

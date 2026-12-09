@@ -2974,6 +2974,83 @@ mod tests {
         publish(first).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn test_historical_btree_coverage_needs_its_build_snapshot() {
+        let dir = TempStrDir::default();
+        let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let first = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let old = CreateIndexBuilder::new(&mut dataset, &["value"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let base = dataset.clone();
+        let mut later = rewrite_values(dataset, dir.as_str(), 1, &[3], &[Some(555)]).await;
+
+        // This transaction starts after the write, so rebase never checks it.
+        let error = crate::dataset::write::CommitBuilder::new(Arc::new(later.clone()))
+            .execute(
+                TransactionBuilder::new(
+                    later.version_id(),
+                    Operation::CreateIndex {
+                        new_indices: vec![old],
+                        removed_indices: vec![],
+                    },
+                )
+                .build(),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("unverified coverage"), "{error}");
+
+        let new = CreateIndexBuilder::new(&mut later, &["value"], IndexType::BTree, &params)
+            .fragments(vec![1])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let merged = later
+            .merge_existing_index_segments(vec![first, new])
+            .await
+            .unwrap();
+        assert_eq!(merged.dataset_version, base.version_id());
+        assert_eq!(
+            merged.fragment_bitmap,
+            Some(RoaringBitmap::from_iter([0, 1]))
+        );
+        // Older writers did not record the merge's build snapshot.
+        let proof = later
+            .indice_files_dir(&merged)
+            .unwrap()
+            .join(merged.uuid.to_string())
+            .join(super::super::provenance::STAGED_COVERAGE_FILE);
+        later
+            .object_store_for_index(&merged)
+            .await
+            .unwrap()
+            .delete(&proof)
+            .await
+            .unwrap();
+
+        let mut restored = base;
+        restored.restore().await.unwrap();
+        restored
+            .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
+            .await
+            .unwrap();
+        assert_eq!(
+            coverage(&segments(&restored, SCALAR_INDEX).await),
+            RoaringBitmap::from_iter([0])
+        );
+        assert_eq!(ids_where(&restored, "value = 53").await, vec![53]);
+        assert!(ids_where(&restored, "value = 555").await.is_empty());
+    }
+
     /// A column rewrite takes the rewritten fragment out of the segment that
     /// covered it. The merge leaves that fragment's old zones and null rows
     /// out and indexes the fragment anew. A bounded optimize keeps the index

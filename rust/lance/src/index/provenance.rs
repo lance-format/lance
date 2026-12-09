@@ -31,7 +31,9 @@ use crate::index::api::IndexSegment;
 use crate::index::append;
 use crate::index::frag_reuse::{self, SegmentRemappingPlan};
 use crate::index::loading::{DatasetIndexInternalExt, load_all_indices};
-use crate::index::segment::segment_has_zonemap_details;
+use crate::index::segment::{
+    index_has_supported_field_dependencies, segment_has_btree_details, segment_has_zonemap_details,
+};
 use crate::io::deletion::read_dataset_deletion_file;
 use crate::{Error, Result, dataset::Dataset};
 
@@ -530,15 +532,20 @@ async fn indexed_data_differs<T: TableVersion>(
     after: &Snapshot<T>,
     fragment: u32,
     indexed: &HashSet<i32>,
+    allow_added_overlays: bool,
 ) -> Result<bool> {
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
     };
     let files_then = fragment_field_files(before.manifest(), then, indexed);
     let schema = &after.manifest().schema;
-    if files_then.is_none()
-        || files_then != fragment_field_files(after.manifest(), now, indexed)
-        || indexed_overlays(then, indexed, schema) != indexed_overlays(now, indexed, schema)
+    if files_then.is_none() || files_then != fragment_field_files(after.manifest(), now, indexed) {
+        return Ok(true);
+    }
+    let overlays_then = indexed_overlays(then, indexed, schema);
+    let overlays_now = indexed_overlays(now, indexed, schema);
+    if !overlays_then.is_subset(&overlays_now)
+        || (!allow_added_overlays && overlays_then.len() != overlays_now.len())
     {
         return Ok(true);
     }
@@ -552,21 +559,23 @@ pub(crate) async fn unverified_staged_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage_at_commit(dataset, segment, None).await
+    unverified_coverage_at_commit(dataset, segment, None, None).await
 }
 
 pub(crate) async fn unverified_coverage_at_commit(
     dataset: &Dataset,
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
+    rebased_from: Option<u64>,
 ) -> Result<RoaringBitmap> {
-    unverified_coverage(dataset, segment, read_dataset, false).await
+    unverified_coverage(dataset, segment, read_dataset, rebased_from, false).await
 }
 
 async fn unverified_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
+    rebased_from: Option<u64>,
     merging: bool,
 ) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
@@ -581,10 +590,13 @@ async fn unverified_coverage(
     }
     let table = dataset.table_view().to_table();
     let registered = table.load_index_metadata().await?;
-    if let Some(stored) = registered
-        .iter()
-        .find(|stored| same_physical_segment(stored, segment))
-        && let Some(physical) = &stored.fragment_bitmap
+    let preserve_opaque = !merging && !index_has_supported_field_dependencies(segment);
+    if let Some(stored) = registered.iter().find(|stored| {
+        same_physical_segment(stored, segment)
+            // An opaque legacy index can retain the coverage its files
+            // already had, even if this reader cannot resolve its fields.
+            || (preserve_opaque && same_index_storage(stored, segment))
+    }) && let Some(physical) = &stored.fragment_bitmap
     {
         coverage -= physical;
     }
@@ -608,25 +620,26 @@ async fn unverified_coverage(
             Err(error) => return Err(error),
         },
     };
-    if !merging
-        && (!segment_has_zonemap_details(segment)
-            || read_dataset.is_some_and(|read| read.manifest.version == segment.dataset_version))
+    if (rebased_from == Some(segment.dataset_version) || preserve_opaque)
         && let Some(built) = &built
     {
-        // A single-snapshot build owns the fragments it indexed at its read
-        // version. Commit/rebase and the reader's overlay watermark already
-        // govern which of those entries may answer in the current snapshot.
-        // A bitmap bit outside the build snapshot still needs proof. Older
-        // ZoneMap merges without a record can be checked against actual rows
-        // when the caller did not read the declared build snapshot.
+        // The attached transaction replayed from the build snapshot, so
+        // rebase already withdrew stale coverage among its original fragments.
+        // Unreadable legacy fields also retain direct coverage for maintenance
+        // because query planning cannot use the segment to answer queries.
+        // A bitmap bit outside that snapshot still needs independent proof.
         coverage -= built.fragment_bitmap().as_ref();
     }
     if coverage.is_empty() {
         return Ok(coverage);
     }
 
-    // When merging inputs, check freshness before materializing new files.
+    // An unstamped index published by a newer transaction needs a freshness
+    // check even if all its fragment IDs existed at the build version.
     // A restore can hide an intervening value change from endpoint checks.
+    // A standalone BTree keeps its overlay watermark, so its reader masks
+    // overlays that were only added. Merging can lose those per-input bounds.
+    let allow_added_overlays = !merging && segment_has_btree_details(segment);
     let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
         &coverage & built.fragment_bitmap().as_ref()
     });
@@ -652,7 +665,9 @@ async fn unverified_coverage(
             && before.manifest().version + 1 == version
         {
             for id in std::mem::take(&mut verified) {
-                if !indexed_data_differs(before, &snapshot, id, &indexed).await? {
+                if !indexed_data_differs(before, &snapshot, id, &indexed, allow_added_overlays)
+                    .await?
+                {
                     verified.insert(id);
                 }
             }
@@ -715,17 +730,21 @@ async fn unverified_coverage(
 }
 
 fn same_physical_segment(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {
-    stored.uuid == segment.uuid
-        && stored.base_id == segment.base_id
+    same_index_storage(stored, segment)
         && stored.fields == segment.fields
         && stored.covering_fields == segment.covering_fields
+}
+
+fn same_index_storage(stored: &IndexMetadata, segment: &IndexMetadata) -> bool {
+    stored.uuid == segment.uuid
+        && stored.base_id == segment.base_id
         && stored.index_details == segment.index_details
         && stored.index_version == segment.index_version
         && stored.dataset_version == segment.dataset_version
         && (stored.files == segment.files || stored.file_size_map() == segment.file_size_map())
 }
 
-const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
+pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
     static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
@@ -1013,7 +1032,9 @@ async fn check_staged_coverage_record(
     let current = Snapshot::new(dataset.clone());
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
-        if ambiguous.contains(id) && !indexed_data_differs(&built, &current, id, indexed).await? {
+        if ambiguous.contains(id)
+            && !indexed_data_differs(&built, &current, id, indexed, false).await?
+        {
             verified.insert(id);
         }
     }
@@ -1025,7 +1046,7 @@ pub(crate) async fn normalize_staged_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_coverage(dataset, segment, None, true).await?;
+        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1113,7 +1134,7 @@ pub(super) async fn normalize_optimize_source_coverage(
         .iter_mut()
         .filter(|segment| !listing.contains(segment))
     {
-        let unverified = unverified_coverage(dataset, segment, None, true).await?;
+        let unverified = unverified_coverage(dataset, segment, None, None, true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1299,7 +1320,8 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                         Some(recorded) => match history.at(recorded).await? {
                             None => true,
                             Some(against) => {
-                                indexed_data_differs(&against, before_commit, old, &indexed).await?
+                                indexed_data_differs(&against, before_commit, old, &indexed, false)
+                                    .await?
                             }
                         },
                     };
@@ -1335,7 +1357,7 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                 Some(recorded) => match history.at(recorded).await? {
                     None => true,
                     Some(against) => {
-                        indexed_data_differs(&against, &current, fragment, &indexed).await?
+                        indexed_data_differs(&against, &current, fragment, &indexed, false).await?
                     }
                 },
             };

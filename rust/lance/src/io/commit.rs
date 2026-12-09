@@ -80,6 +80,7 @@ pub(crate) async fn commit_transaction(
             lance_table::transaction::Operation::CreateIndex { .. }
         )
         .then(|| Arc::new(dataset.clone())),
+        Some(transaction.read_version),
     );
     Box::pin(runtime::commit_transaction(
         &dataset.table_view().to_table(),
