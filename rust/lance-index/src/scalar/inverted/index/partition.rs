@@ -1566,32 +1566,6 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
     ) -> Result<Vec<DocCandidate<u64>>> {
-        self.bm25_search_legacy_with_search_after(
-            docs,
-            params,
-            operator,
-            mask,
-            postings,
-            impact_scorer,
-            metrics,
-            shared_threshold,
-            None,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn bm25_search_legacy_with_search_after(
-        &self,
-        docs: &DocSet,
-        params: &FtsSearchParams,
-        operator: Operator,
-        mask: &RowAddrMask,
-        postings: Vec<PostingIterator>,
-        impact_scorer: Option<Arc<MemBM25Scorer>>,
-        metrics: &dyn MetricsCollector,
-        shared_threshold: Arc<AtomicU32>,
-        search_after: Option<SearchAfterConfig<'_>>,
-    ) -> Result<Vec<DocCandidate<u64>>> {
         let documents = LegacyWandDocuments::new(docs, mask);
         self.bm25_search_with_documents(
             &documents,
@@ -1602,7 +1576,7 @@ impl InvertedPartition {
             None,
             metrics,
             shared_threshold,
-            search_after,
+            None,
         )
     }
 

@@ -75,6 +75,10 @@ pub enum IndexedFtsLeaf<'a> {
 /// (standalone or as the bounded indexed arm of a mixed indexed+unindexed query)
 /// with an optional exclusive [`FtsSearchAfter`] cursor, returning up to `limit`
 /// `(row_addr, score)` pairs strictly ordered by `(score DESC, _rowaddr ASC)`.
+///
+/// Returns `Ok(None)` if any target segment uses the frozen legacy inverted
+/// index format so the caller falls back to the scanner's shared general FTS
+/// pagination path without extending legacy readers.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_indexed_fts_search_after(
     dataset: Arc<Dataset>,
@@ -87,9 +91,9 @@ pub async fn execute_indexed_fts_search_after(
     shared_scorer_override: Option<SharedScorerOverride>,
     external_mask: Option<Arc<RowAddrMask>>,
     context: Arc<TaskContext>,
-) -> Result<Vec<(u64, f32)>> {
+) -> Result<Option<Vec<(u64, f32)>>> {
     if limit == 0 || segments.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     let metrics_set = ExecutionPlanMetricsSet::new();
@@ -97,8 +101,11 @@ pub async fn execute_indexed_fts_search_after(
 
     let address_domain = fts_segments_are_address_domain(&dataset, segments)?;
     let indices = open_fts_segments(&dataset, column, segments, &metrics.index_metrics).await?;
+    if indices.iter().any(|index| index.is_legacy()) {
+        return Ok(None);
+    }
     let Some(first_index) = indices.first() else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
 
     let memory_pool = Some(Arc::clone(context.memory_pool()));
@@ -151,7 +158,7 @@ pub async fn execute_indexed_fts_search_after(
     };
 
     if tokens.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     // Build global vocabulary + BM25 scorer across ALL committed segments BEFORE
@@ -195,7 +202,7 @@ pub async fn execute_indexed_fts_search_after(
     .await;
 
     if surviving_indices.is_empty() {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     }
 
     // Legacy `_rowid`-domain segments on a `stable_row_ids` dataset store logical
@@ -236,7 +243,7 @@ pub async fn execute_indexed_fts_search_after(
             .unwrap()
             .insert(column.to_owned(), (limit, hits.len()));
     }
-    Ok(hits)
+    Ok(Some(hits))
 }
 
 #[allow(clippy::too_many_arguments)]

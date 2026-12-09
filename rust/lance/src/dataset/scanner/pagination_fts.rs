@@ -394,9 +394,10 @@ impl Scanner {
             .await?;
 
         // Fully indexed (or `fast_search` ignoring unindexed fragments): run the
-        // bounded indexed search-after directly.
+        // bounded indexed search-after directly (returns `Ok(None)` for legacy
+        // inverted indices so Path 3B handles them via the shared fallback).
         if unindexed_fragments.is_empty() || self.fast_search {
-            let hits = execute_indexed_fts_search_after(
+            return execute_indexed_fts_search_after(
                 self.dataset.clone(),
                 column,
                 leaf,
@@ -408,8 +409,7 @@ impl Scanner {
                 base_scanner.external_row_mask.clone(),
                 context,
             )
-            .await?;
-            return Ok(Some(hits));
+            .await;
         }
 
         // Mixed indexed + unindexed leaf: keep the indexed arm strictly bounded
@@ -562,7 +562,7 @@ impl Scanner {
             None => None,
         };
 
-        let indexed_hits = execute_indexed_fts_search_after(
+        let Some(indexed_hits) = execute_indexed_fts_search_after(
             self.dataset.clone(),
             column,
             leaf,
@@ -574,7 +574,10 @@ impl Scanner {
             base_scanner.external_row_mask.clone(),
             context,
         )
-        .await?;
+        .await?
+        else {
+            return Ok(None);
+        };
 
         for (row_addr, score) in indexed_hits {
             let norm = normalize_fts_score(score);
@@ -3017,7 +3020,8 @@ mod tests {
             ok_ctx,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("modern FRI segment must use indexed search-after");
         assert_eq!(hits.len(), 4);
         assert_eq!(ok_pool.reserved(), 0);
 
@@ -3250,7 +3254,8 @@ mod tests {
             ok_ctx,
         )
         .await
-        .unwrap();
+        .unwrap()
+        .expect("modern FRI segment must use indexed search-after");
         assert_eq!(hits.len(), 4);
         assert_eq!(ok_pool.reserved(), 0);
 
@@ -3272,5 +3277,167 @@ mod tests {
         )
         .await;
         assert_eq!(extract_id_addr_score(&paged_batches), oracle);
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_legacy_index_uses_general_fallback_exact_traversal() {
+        // Legacy compatibility boundary: frozen legacy inverted indices (`is_legacy()`)
+        // must NOT use a separate legacy search-after scorer; `execute_indexed_fts_search_after`
+        // returns `Ok(None)` and `bm25_search_prepared_after` rejects legacy segments, while
+        // the scanner's shared Path 3B fallback traverses pages bit-for-bit identically to
+        // the full unpaginated query.
+        use crate::index::DatasetIndexExt;
+        use crate::io::exec::PreFilterSource;
+        use crate::utils::test::copy_test_data_to_tmp;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::prefilter::NoFilter;
+        use lance_index::scalar::inverted::InvertedIndex;
+        use lance_index::scalar::inverted::query::{FtsSearchParams, try_collect_query_tokens};
+
+        init_mock_clock();
+        let test_dir = copy_test_data_to_tmp("0.27.0/legacy_fts_index").unwrap();
+        let ds = Arc::new(Dataset::open(&test_dir.path_str()).await.unwrap());
+
+        let indices = ds.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        let uuid = indices[0].uuid;
+        let scalar = ds
+            .open_scalar_index("text", &uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let inv = scalar
+            .as_any()
+            .downcast_ref::<InvertedIndex>()
+            .expect("legacy FTS fixture is InvertedIndex");
+        assert!(inv.is_legacy(), "fixture must be a legacy inverted index");
+
+        // 1. Direct `bm25_search_prepared_after` rejects legacy indices cleanly.
+        let mut tokenizer = inv.tokenizer();
+        let tokens = try_collect_query_tokens("happy", &mut tokenizer).unwrap();
+        let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+        let prepared = Arc::new(
+            lance_index::scalar::inverted::prepare_bm25_query(
+                std::slice::from_ref(&Arc::new(inv.clone())),
+                tokens,
+                &params,
+                None,
+                None,
+            )
+            .await
+            .unwrap(),
+        );
+        let err = inv
+            .bm25_search_prepared_after(
+                prepared,
+                params,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::NotSupported { .. }),
+            "expected NotSupported for legacy index, got {err:?}"
+        );
+
+        // 2. `execute_indexed_fts_search_after` declines legacy segments (`Ok(None)`).
+        let segments = ds
+            .scan()
+            .fts_segments("text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .expect("legacy FTS segment must be visible");
+        let match_query =
+            MatchQuery::new("a was puppy dog".to_owned()).with_column(Some("text".to_owned()));
+        let direct = execute_indexed_fts_search_after(
+            ds.clone(),
+            "text",
+            IndexedFtsLeaf::Match(&match_query),
+            &segments,
+            &PreFilterSource::None,
+            4,
+            None,
+            None,
+            None,
+            Arc::new(TaskContext::default()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            direct.is_none(),
+            "legacy inverted index must fall back to Path 3B general pagination"
+        );
+
+        // 3. Exact traversal over the legacy index: compare concatenated pages
+        //    against the full unpaginated query on `(_rowaddr, score_bits)`.
+        let extract_addr_score = |batches: &[RecordBatch]| -> Vec<(u64, u32)> {
+            let mut out = Vec::new();
+            for batch in batches {
+                let addrs = batch
+                    .column_by_name(ROW_ADDR)
+                    .unwrap()
+                    .as_primitive::<UInt64Type>();
+                let scores = batch
+                    .column_by_name(SCORE_COL)
+                    .unwrap()
+                    .as_primitive::<Float32Type>();
+                for i in 0..batch.num_rows() {
+                    out.push((
+                        addrs.value(i),
+                        normalize_fts_score(scores.value(i)).to_bits(),
+                    ));
+                }
+            }
+            out
+        };
+
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(match_query.clone()));
+        let mut oracle_scan = ds.scan();
+        oracle_scan
+            .full_text_search(q.clone())
+            .unwrap()
+            .with_row_address();
+        let oracle_batches: Vec<RecordBatch> = oracle_scan
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut oracle = extract_addr_score(&oracle_batches);
+        oracle.sort_unstable_by(|a, b| {
+            f32::from_bits(b.1)
+                .total_cmp(&f32::from_bits(a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        assert!(
+            oracle.len() >= 2,
+            "legacy fixture query must match multiple rows to exercise pagination, got {}",
+            oracle.len()
+        );
+
+        for page_size in [1usize, 2] {
+            let (paged_batches, _, _) = collect_fts_pages(
+                &ds,
+                page_size,
+                |s| {
+                    s.full_text_search(q.clone()).unwrap().with_row_address();
+                },
+                None,
+                None,
+                TrackTotalHits::Off,
+            )
+            .await;
+            assert_eq!(
+                extract_addr_score(&paged_batches),
+                oracle,
+                "legacy FTS pagination mismatch for page_size={page_size}"
+            );
+        }
     }
 }

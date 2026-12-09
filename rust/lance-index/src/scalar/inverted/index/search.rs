@@ -759,6 +759,12 @@ impl InvertedIndex {
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<Vec<(u64, f32)>> {
+        if self.is_legacy() {
+            return Err(Error::not_supported_source(
+                "bm25_search_prepared_after does not support legacy inverted index format; use the general FTS pagination fallback"
+                    .into(),
+            ));
+        }
         if self.params.get_document_granularity().is_list_element() {
             return Err(Error::invalid_input(
                 "bm25_search_prepared_after does not support ListElement document granularity",
@@ -802,24 +808,6 @@ impl InvertedIndex {
         );
         let mask = self.restrict_mask(prefilter.mask());
 
-        if self.is_legacy() {
-            return self
-                .bm25_search_legacy_after(
-                    tokens,
-                    params,
-                    operator,
-                    mask,
-                    metrics,
-                    scorer.as_ref(),
-                    impact_scorer,
-                    limit,
-                    after,
-                    boost,
-                    row_id_to_addr,
-                )
-                .await;
-        }
-
         if params.phrase_slop == Some(0)
             && tokens.len() == 1
             && self
@@ -850,198 +838,6 @@ impl InvertedIndex {
             memory_pool,
         )
         .await
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn bm25_search_legacy_after(
-        &self,
-        tokens: Arc<Tokens>,
-        params: Arc<FtsSearchParams>,
-        operator: Operator,
-        mask: Arc<RowAddrMask>,
-        metrics: Arc<dyn MetricsCollector>,
-        scorer: &MemBM25Scorer,
-        impact_scorer: Arc<MemBM25Scorer>,
-        limit: usize,
-        after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
-        boost: f32,
-        row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
-    ) -> Result<Vec<(u64, f32)>> {
-        use crate::scalar::inverted::query::normalize_fts_score;
-
-        let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
-        let io_parallelism = self.store.io_parallelism();
-        let parts = self
-            .partitions
-            .chunks(fts_search_chunk())
-            .map(|chunk| {
-                let chunk = chunk.to_vec();
-                let tokens = tokens.clone();
-                let params = params.clone();
-                let mask = mask.clone();
-                let metrics = metrics.clone();
-                let impact_scorer = impact_scorer.clone();
-                let impact_shared_threshold = impact_shared_threshold.clone();
-                let row_id_to_addr = row_id_to_addr.clone();
-                async move {
-                    let loads = chunk.into_iter().map(|part| {
-                        let tokens = tokens.clone();
-                        let params = params.clone();
-                        let metrics = metrics.clone();
-                        let impact_scorer = impact_scorer.clone();
-                        let impact_shared_threshold = impact_shared_threshold.clone();
-                        async move {
-                            let LoadedPostings {
-                                postings,
-                                grouped_expansions,
-                                impact_safe,
-                                exact_scoring_required,
-                                ..
-                            } = part
-                                .load_posting_lists(
-                                    tokens.as_ref(),
-                                    params.as_ref(),
-                                    operator,
-                                    impact_scorer.as_ref(),
-                                    metrics.as_ref(),
-                                )
-                                .await?;
-                            if postings.is_empty() {
-                                return Result::Ok(None);
-                            }
-                            let docs = part.docs.legacy().cloned().ok_or_else(|| {
-                                Error::internal("legacy index contains modern partition documents")
-                            })?;
-                            let use_global_scorer = impact_safe || exact_scoring_required;
-                            let threshold = if use_global_scorer {
-                                impact_shared_threshold
-                            } else {
-                                Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
-                            };
-                            let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
-                            Result::Ok(Some((
-                                part,
-                                docs,
-                                postings,
-                                wand_scorer,
-                                threshold,
-                                grouped_expansions,
-                                use_global_scorer,
-                            )))
-                        }
-                    });
-                    let loaded = stream::iter(loads)
-                        .buffer_unordered(io_parallelism)
-                        .try_collect::<Vec<_>>()
-                        .await?
-                        .into_iter()
-                        .flatten()
-                        .collect::<Vec<_>>();
-                    if loaded.is_empty() {
-                        return Result::Ok(Vec::new());
-                    }
-
-                    let results = spawn_cpu(move || {
-                        let mut results = Vec::with_capacity(loaded.len());
-                        let resolver = |stored: u64| match &row_id_to_addr {
-                            Some(map) => map(stored),
-                            None => Ok(Some(stored)),
-                        };
-                        for (
-                            part,
-                            docs,
-                            postings,
-                            wand_scorer,
-                            threshold,
-                            grouped_expansions,
-                            use_global_scorer,
-                        ) in loaded
-                        {
-                            let idf_by_position =
-                                idf_by_position(&postings, impact_scorer.as_ref());
-                            // `PostingIterator::score` evaluates `grouped_terms` directly via
-                            // `impact_scorer` in query order, so `use_global_scorer` keeps
-                            // grouped fuzzy AND strictly O(limit) inside `TopKCollector`.
-                            let exact_wand_score = use_global_scorer;
-                            let candidates = if exact_wand_score {
-                                part.bm25_search_legacy_with_search_after(
-                                    docs.as_ref(),
-                                    params.as_ref(),
-                                    operator,
-                                    mask.as_ref(),
-                                    postings,
-                                    wand_scorer,
-                                    metrics.as_ref(),
-                                    threshold,
-                                    Some(SearchAfterConfig {
-                                        after,
-                                        resolve_row_addr: &resolver,
-                                        boost,
-                                    }),
-                                )?
-                            } else {
-                                let unbounded = params.as_ref().clone().with_limit(None);
-                                part.bm25_search_legacy_with_search_after(
-                                    docs.as_ref(),
-                                    &unbounded,
-                                    operator,
-                                    mask.as_ref(),
-                                    postings,
-                                    wand_scorer,
-                                    metrics.as_ref(),
-                                    threshold,
-                                    None,
-                                )?
-                            };
-                            results.push(PartitionCandidates {
-                                idf_by_position,
-                                grouped_expansions,
-                                candidates,
-                            });
-                        }
-                        Result::Ok(results)
-                    })
-                    .await?;
-                    Result::Ok(results)
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let mut ranked = BinaryHeap::new();
-        let mut parts = stream::iter(parts)
-            .buffer_unordered(get_num_compute_intensive_cpus().min(32))
-            .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
-            .try_flatten();
-        while let Some(partition) = parts.try_next().await? {
-            for (stored_id, raw_score) in rescore_partition_candidates(partition, scorer) {
-                let Some(row_addr) = (match &row_id_to_addr {
-                    Some(map) => map(stored_id)?,
-                    None => Some(stored_id),
-                }) else {
-                    continue;
-                };
-                let boosted = if boost == 1.0 {
-                    raw_score
-                } else {
-                    raw_score * boost
-                };
-                let score = normalize_fts_score(boosted);
-                if score.is_nan() {
-                    continue;
-                }
-                if let Some(cursor) = after
-                    && !cursor.accepts(score, row_addr)
-                {
-                    continue;
-                }
-                push_scored_key(&mut ranked, limit, row_addr, score);
-            }
-        }
-        Ok(ranked
-            .into_sorted_vec()
-            .into_iter()
-            .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0))
-            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
