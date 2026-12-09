@@ -76,7 +76,7 @@ pub fn can_take_physical(dataset: &Dataset, projection: &Projection) -> bool {
 /// table runtime, optionally attributing data-file I/O to `io_stats`.
 ///
 /// Returns `Ok(None)` when `selection` resolves to no live rows (for example,
-/// when all requested row IDs were deleted under [`super::MissingRowPolicy::Skip`]).
+/// when all requested row IDs were deleted under [`super::MissingRowPolicy::Ignore`]).
 /// Project `_rowid` to align surviving rows whenever `selection` may contain
 /// deleted or missing row IDs.
 ///
