@@ -498,6 +498,8 @@
 <p>The connector depends on <code>org.lance:lance-core</code> (7.0.0), <code>lance-namespace</code> (0.7.5) and Apache Arrow
 (18.3.0). These are pulled in transitively; you only need to add the connector artifact for your
 Flink version.</p>
+<p>The Flink 1.20 sinks use <code>flink-table-runtime</code> to copy buffered records. If you assemble your own
+DataStream runtime classpath, include <code>org.apache.flink:flink-table-runtime</code> at the same version as Flink.</p>
 <p>Lance's Java bindings ship a platform-specific JNI native library
 (<code>liblance_jni.so</code> / <code>liblance_jni.dylib</code>) inside the <code>lance-core</code> jar. Ensure you run on a
 supported platform (linux-x86-64, linux-aarch64, darwin-aarch64).</p>

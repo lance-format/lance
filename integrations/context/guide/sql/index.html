@@ -1047,7 +1047,7 @@ references immediately. Existing partition streams retain their own references.<
 <tr>
 <td><code>SQL_SCALES_FAULTS</code></td>
 <td>unset</td>
-<td>Fault drills and tests only, in servers built with the <code>sql-fault-injection</code> cargo feature (never in production builds): faults staged execution injects on this node, <code>seed=&lt;n&gt;[,attempts=&lt;n&gt;][,delay_ms=&lt;n&gt;],&lt;point&gt;=&lt;rate&gt;,...</code> with the points <code>slow</code> (the attempt waits <code>delay_ms</code>), <code>before_task</code>, <code>while_writing</code>, <code>after_write</code>, <code>before_read</code>, <code>lose</code> (a committed data object is deleted), <code>lose_index</code> (a committed shuffle index is deleted) and <code>duplicate</code> (a second attempt races the first). Choices follow the seed, so members with the same setting make the same ones; only a task's first <code>attempts</code> (default 1) attempts fail.</td>
+<td>Fault drills and tests only, in servers built with the <code>sql-fault-injection</code> cargo feature (never in production builds): faults staged execution injects on this node, <code>seed=&lt;n&gt;[,attempts=&lt;n&gt;][,delay_ms=&lt;n&gt;],&lt;point&gt;=&lt;rate&gt;,...</code> with the points <code>slow</code> (the attempt waits <code>delay_ms</code>), <code>before_task</code>, <code>while_writing</code>, <code>after_write</code>, <code>before_read</code>, <code>lose</code> (a committed data object is deleted), <code>lose_index</code> (a committed shuffle index is deleted), <code>duplicate</code> (a second attempt races the first) and <code>adapt</code> (an adaptive stage decision fails after it is made, so the stage runs as planned). Choices follow the seed, so members with the same setting make the same ones; only a task's first <code>attempts</code> (default 1) attempts fail.</td>
 </tr>
 </tbody>
 </table>
@@ -1467,8 +1467,9 @@ partitions as empty.</p>
 <p>Every decision is reported: the query's <code>stats.adaptive</code> lists, for each
 stage planned as several tasks, the decision (<code>coalesced</code>,
 <code>inputs_at_target</code>, <code>splits_sources</code>, <code>task_dependent</code> or
-<code>no_shuffle_input</code>, and with skew splits enabled <code>split_skewed</code> or
-<code>not_skewed</code>), its planned and executed tasks and, for a stage that
+<code>no_shuffle_input</code>, with skew splits enabled <code>split_skewed</code> or
+<code>not_skewed</code>, and <code>decision_failed</code> for a stage whose decision
+<a href="#failed-decisions">failed</a>), its planned and executed tasks and, for a stage that
 qualified, the committed bytes its shuffle reads select in total and for its
 largest task. A coalesced stage's <code>stats.stages</code> entry carries
 <code>planned_tasks</code> next to the <code>tasks</code> it ran as, and the <code>ScalesExec</code> line of
@@ -1531,6 +1532,17 @@ input's median (<code>median_bytes</code>) and the most one part reads from it
 <code>split task &lt;task&gt;=[stage &lt;input&gt;, parts=&lt;n&gt;, ...]</code> within the stage's
 decision. Like coalescing groups, the split is decided once and kept for
 retries and recomputation of the stage.</p>
+<h4 id="failed-decisions">Failed decisions<a class="headerlink" href="#failed-decisions" title="Permanent link">&para;</a></h4>
+<p>A stage's decision applies whole or not at all. When making it fails because
+what it needs could not be read or charged to the query's memory
+(<code>intermediate_unavailable</code> or <code>resources_exhausted</code>), the stage runs as
+planned: its planned tasks, no splits and its planned joins. Its
+<code>stats.adaptive</code> entry (any stage's, like <code>empty_inputs</code>) and <code>EXPLAIN
+ANALYZE</code> report <code>decision_failed</code>, none of its joins is listed in
+<code>stats.adaptive_joins</code>, and the server logs the cause as a warning. The
+planned run is kept for retries and recomputation of the stage, like any
+decision. Other errors fail the query. Fault drills inject such failures with
+the <code>adapt</code> point of <code>SQL_SCALES_FAULTS</code>.</p>
 <h4 id="adaptive-join-selection">Adaptive join selection<a class="headerlink" href="#adaptive-join-selection" title="Permanent link">&para;</a></h4>
 <p>With <code>SQL_SCALES_ADAPTIVE_JOINS=true</code>, the same decision point also selects
 which input of each partitioned hash join builds its in-memory table. The
