@@ -1911,7 +1911,7 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
 }
 
 /// Returns schema-based data and validity bytes, or `None` for variable layouts.
-fn fixed_width_decoded_bytes(
+pub(super) fn fixed_width_decoded_bytes(
     data_type: &DataType,
     rows: u64,
     is_nullable: bool,

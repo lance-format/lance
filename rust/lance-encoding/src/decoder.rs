@@ -4849,6 +4849,9 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// including one bit for Boolean; variable-width fields pass `None`.
     /// A fixed-size-list field passes zero and bounds its materialized buffers
     /// separately using `max_items`, including child validity and null slots.
+    /// Sparse pages can delegate this zero-width request to a row-preserving
+    /// value plane after mapping parent rows to FSL slots. Its bound accounts
+    /// for stored allocations, while the sparse page retains the parent mapping.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
