@@ -38,6 +38,42 @@ use crate::vector::{LOSS_METADATA_KEY, PART_ID_COLUMN};
 /// Target decoded size for a contiguous shuffle partition window.
 pub const DEFAULT_PARTITION_WINDOW_BYTES: usize = 128 * 1024 * 1024;
 
+const DEFAULT_SHUFFLE_READ_BATCH_BYTES: usize = 8 * 1024 * 1024;
+const MIN_CONSTRAINED_SHUFFLE_READ_BATCH_BYTES: usize = 1024 * 1024;
+const DEFAULT_SHUFFLE_READ_AHEAD: u32 = 4;
+
+/// Compute byte-bounded `(batch_rows, batch_readahead)` for streaming a shuffle
+/// partition before decoder allocation.
+///
+/// Under constrained cgroups (`< 2 GiB`), targets `(limit / 64).clamp(1 MiB, 8 MiB)`
+/// with `readahead = 1`. On larger or uncapped hosts, targets `8 MiB` per
+/// decoded batch with `readahead = 4` so streaming singletons never demand a
+/// whole-partition Arrow allocation.
+#[doc(hidden)]
+pub fn shuffle_read_batch_rows_and_readahead(
+    row_bytes: usize,
+    memory_limit: Option<u64>,
+) -> (u32, u32) {
+    let (target_bytes, readahead) =
+        match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+            Some(limit) => (
+                (limit / 64).clamp(
+                    MIN_CONSTRAINED_SHUFFLE_READ_BATCH_BYTES as u64,
+                    DEFAULT_SHUFFLE_READ_BATCH_BYTES as u64,
+                ) as usize,
+                1,
+            ),
+            None => (DEFAULT_SHUFFLE_READ_BATCH_BYTES, DEFAULT_SHUFFLE_READ_AHEAD),
+        };
+    let raw_rows = (target_bytes / row_bytes.max(1)).max(1);
+    let rows = if raw_rows >= 32 {
+        (raw_rows / 32) * 32
+    } else {
+        raw_rows
+    };
+    (u32::try_from(rows).unwrap_or(u32::MAX), readahead)
+}
+
 /// One partition returned by [`ShuffleReader::read_partition_window`].
 pub struct ShufflePartition {
     /// Zero-based IVF partition identifier.
@@ -433,11 +469,18 @@ impl ShuffleReader for IvfShufflerReader {
         )
         .await?;
         let schema: Schema = reader.schema().as_ref().into();
+        let row_bytes = self
+            .estimated_row_bytes
+            .unwrap_or(estimate_decoded_row_bytes(&schema)?);
+        let (batch_rows, batch_readahead) = shuffle_read_batch_rows_and_readahead(
+            row_bytes,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
         let stream = reader
             .read_stream(
                 lance_io::ReadBatchParams::RangeFull,
-                u32::MAX,
-                16,
+                batch_rows,
+                batch_readahead,
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -598,7 +641,6 @@ static OFFSETS_SCHEMA: LazyLock<SchemaRef> = LazyLock::new(|| {
 
 const DEFAULT_SHUFFLE_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES: usize = 1024 * 1024;
-const CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// Maximum resident size of the preloaded offsets table.
 ///
@@ -607,23 +649,29 @@ const CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// a stream and then read on demand.
 const DEFAULT_MAX_PRELOADED_OFFSETS_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PRELOADED_OFFSETS_BYTES_ENV: &str = "LANCE_SHUFFLE_MAX_PRELOADED_OFFSETS_BYTES";
+const DEFAULT_SHUFFLE_READ_BATCH_READAHEAD: u32 = 16;
+
+fn default_shuffle_read_batch_readahead_for_limit(memory_limit: Option<u64>) -> u32 {
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(_) => 1,
+        None => DEFAULT_SHUFFLE_READ_BATCH_READAHEAD,
+    }
+}
 
 fn default_shuffle_batch_bytes_for_limit(memory_limit: Option<u64>) -> usize {
-    match memory_limit {
-        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => (limit / 16).clamp(
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 16).clamp(
             MIN_CONSTRAINED_SHUFFLE_BATCH_BYTES as u64,
             DEFAULT_SHUFFLE_BATCH_BYTES as u64,
         ) as usize,
-        _ => DEFAULT_SHUFFLE_BATCH_BYTES,
+        None => DEFAULT_SHUFFLE_BATCH_BYTES,
     }
 }
 
 fn default_max_preloaded_offsets_bytes_for_limit(memory_limit: Option<u64>) -> usize {
-    match memory_limit {
-        Some(limit) if limit < CONSTRAINED_SHUFFLE_CGROUP_THRESHOLD_BYTES => {
-            (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize
-        }
-        _ => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
+    match lance_core::memory::constrained_cgroup_limit_bytes(memory_limit) {
+        Some(limit) => (limit / 32).min(DEFAULT_MAX_PRELOADED_OFFSETS_BYTES as u64) as usize,
+        None => DEFAULT_MAX_PRELOADED_OFFSETS_BYTES,
     }
 }
 
@@ -2029,12 +2077,16 @@ impl ShuffleReader for TwoFileShuffleReader {
         }
 
         let schema: Schema = self.file_reader.schema().as_ref().into();
+        let (batch_rows, batch_readahead) = shuffle_read_batch_rows_and_readahead(
+            self.estimated_row_bytes,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
         let stream = self
             .file_reader
             .read_stream(
                 ReadBatchParams::Ranges(ranges.into()),
-                u32::MAX,
-                16,
+                batch_rows,
+                batch_readahead,
                 FilterExpression::no_filter(),
             )
             .await?;
@@ -2127,12 +2179,22 @@ impl ShuffleReader for TwoFileShuffleReader {
         let (partition_batches, materialized_decoded_bytes) = if ranges.is_empty() {
             (vec![Vec::new(); partition_range.len()], 0)
         } else {
+            let memory_limit = lance_core::memory::cgroup_memory_limit_bytes();
+            let (batch_rows, batch_readahead) =
+                if lance_core::memory::constrained_cgroup_limit_bytes(memory_limit).is_some() {
+                    shuffle_read_batch_rows_and_readahead(self.estimated_row_bytes, memory_limit)
+                } else {
+                    (
+                        u32::MAX,
+                        default_shuffle_read_batch_readahead_for_limit(memory_limit),
+                    )
+                };
             let stream = self
                 .file_reader
                 .read_stream(
                     ReadBatchParams::Ranges(ranges.into()),
-                    u32::MAX,
-                    16,
+                    batch_rows,
+                    batch_readahead,
                     FilterExpression::no_filter(),
                 )
                 .await?;
@@ -3386,6 +3448,92 @@ mod tests {
         assert!(
             err.to_string().contains("null partition ID"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_default_shuffle_read_batch_readahead_for_limit() {
+        const TWO_GIB: u64 = 2 * 1024 * 1024 * 1024;
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(None), 16);
+        assert_eq!(default_shuffle_read_batch_readahead_for_limit(Some(0)), 1);
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(384 * 1024 * 1024)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB - 1)),
+            1
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(TWO_GIB)),
+            16
+        );
+        assert_eq!(
+            default_shuffle_read_batch_readahead_for_limit(Some(8 * 1024 * 1024 * 1024)),
+            16
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ivf_shuffler_reader_respects_byte_bounded_batch_cap() {
+        use arrow_array::{FixedSizeListArray, UInt8Array};
+        use lance_arrow::FixedSizeListArrayExt;
+
+        // Verify byte-derived cap calculation under 384 MiB cgroup vs uncapped.
+        let (rows_384m, ra_384m) =
+            shuffle_read_batch_rows_and_readahead(520, Some(384 * 1024 * 1024));
+        assert_eq!(ra_384m, 1);
+        assert!(rows_384m <= 12_096 && rows_384m % 32 == 0);
+        let (rows_uncapped, ra_uncapped) = shuffle_read_batch_rows_and_readahead(520, None);
+        assert_eq!(ra_uncapped, 4);
+        assert!(rows_uncapped <= 16_128 && rows_uncapped % 32 == 0);
+
+        // Write a wide 512B code partition with more rows than one byte-bounded batch
+        // and verify IvfShufflerReader::read_partition never emits a full-partition batch.
+        let dir = TempStrDir::default();
+        let output_dir = Path::from(dir.as_ref());
+        let code_width = 512usize;
+        let num_rows = 20_000usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new(PART_ID_COLUMN, DataType::UInt32, false),
+            Field::new(
+                "codes",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::UInt8, true)),
+                    code_width as i32,
+                ),
+                true,
+            ),
+        ]));
+        let part_ids = UInt32Array::from(vec![0u32; num_rows]);
+        let codes = FixedSizeListArray::try_new_from_values(
+            UInt8Array::from(vec![7u8; num_rows * code_width]),
+            code_width as i32,
+        )
+        .unwrap();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(part_ids), Arc::new(codes)]).unwrap();
+
+        let shuffler = IvfShuffler::new(output_dir, 1);
+        let reader = shuffler
+            .shuffle(batches_to_stream(vec![batch]))
+            .await
+            .unwrap();
+        let mut stream = reader.read_partition(0).await.unwrap().unwrap();
+        let mut max_batch_rows = 0usize;
+        let mut total_rows = 0usize;
+        while let Some(b) = stream.try_next().await.unwrap() {
+            max_batch_rows = max_batch_rows.max(b.num_rows());
+            total_rows += b.num_rows();
+        }
+        assert_eq!(total_rows, num_rows);
+        let (expected_cap, _) = shuffle_read_batch_rows_and_readahead(
+            code_width,
+            lance_core::memory::cgroup_memory_limit_bytes(),
+        );
+        assert!(
+            max_batch_rows <= expected_cap as usize,
+            "IvfShufflerReader emitted {max_batch_rows} rows, exceeding cap {expected_cap}"
         );
     }
 }

@@ -248,7 +248,15 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
         let mut cleanup = IndexBuildCleanup::new(self.dataset);
-        let result = self.execute_uncommitted_impl(&mut cleanup).await;
+        let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
+        let result = async {
+            let (index, observed) = self.execute_uncommitted_impl(&mut cleanup).await?;
+            if can_record_build {
+                super::provenance::record_built_coverage(self.dataset, &index).await?;
+            }
+            Ok::<_, Error>((index, observed))
+        }
+        .await;
         if result.is_err() {
             cleanup.cleanup().await;
         }
@@ -383,10 +391,10 @@ impl<'a> CreateIndexBuilder<'a> {
             is_builtin_vector_index(self.index_type, self.params)
                 .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
                 .flatten();
-        let quantizer_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
+        let vector_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
             Some(params) => {
                 params.validate_quantizer_params()?;
-                super::vector::vector_quantizer_minimum_rows(&params.stages)
+                Some(super::vector::vector_training_minimum_rows(&params.stages))
             }
             None => None,
         };
@@ -394,10 +402,26 @@ impl<'a> CreateIndexBuilder<'a> {
             self.dataset,
             self.train,
             vector_fragments_for_validation.as_deref(),
-            quantizer_minimum_rows,
+            vector_minimum_rows,
             column,
         )
         .await?;
+
+        // A definition does not record supplied centroids, so deferring would
+        // silently train a different model later.
+        if !train
+            && self.train
+            && !self.dataset.table_state.fragment_bitmap.is_empty()
+            && let Some(params) = self.params.as_any().downcast_ref::<VectorIndexParams>()
+            && vector_params_have_precomputed_ivf(params)
+        {
+            return Err(Error::invalid_input(format!(
+                "column '{column}' holds too few vectors to train this index, and an \
+                 untrained index cannot keep the supplied IVF centroids; build it once \
+                 the column holds at least {} vectors",
+                super::vector::vector_training_minimum_rows(&params.stages)
+            )));
+        }
 
         if !train {
             // A partition count is not among the settings a definition records,
@@ -492,8 +516,19 @@ impl<'a> CreateIndexBuilder<'a> {
         )?;
 
         let index_id = self.index_uuid.unwrap_or_else(Uuid::new_v4);
+        let index_dir = self.dataset.indices_dir().join(index_id.to_string());
         if self.index_uuid.is_none() {
-            cleanup.directories.push(self.dataset.indices_dir().join(index_id.to_string()));
+            cleanup.directories.push(index_dir);
+        } else if self
+            .dataset
+            .table_state
+            .object_store
+            .exists(&index_dir.join(super::provenance::STAGED_COVERAGE_FILE))
+            .await?
+        {
+            return Err(Error::invalid_input(format!(
+                "Index UUID {index_id} already belongs to a staged build"
+            )));
         }
         let mut output_index_uuid = index_id;
         let observed = self.observe_build(train)?;
@@ -819,6 +854,7 @@ impl<'a> CreateIndexBuilder<'a> {
         }
 
         let caller_named_index_dir = self.index_uuid.is_some();
+        let can_record_build = !caller_named_index_dir && self.preprocessed_data.is_none();
         let (new_idx, observed) = self
             .execute_uncommitted_impl(cleanup)
             .instrument(tracing::info_span!("execute_uncommitted"))
@@ -834,6 +870,7 @@ impl<'a> CreateIndexBuilder<'a> {
         } else {
             vec![]
         };
+        let built_index = can_record_build.then(|| new_idx.clone());
         let transaction = TransactionBuilder::new(
             new_idx.dataset_version,
             Operation::CreateIndex {
@@ -847,19 +884,26 @@ impl<'a> CreateIndexBuilder<'a> {
         // A caller-named directory may hold files written outside this call.
         // Publication can succeed despite an error. The commit layer now owns cleanup.
         cleanup.directories.clear();
-        if caller_named_index_dir {
-            self.dataset
-                .apply_commit(transaction, &Default::default(), &Default::default())
-                .await?;
-        } else {
-            self.dataset
-                .apply_commit_reclaiming_minted_index_dirs(
-                    transaction,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .await?;
-        }
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_index.into_iter().collect(),
+            async {
+                if caller_named_index_dir {
+                    self.dataset
+                        .apply_commit(transaction, &Default::default(), &Default::default())
+                        .await
+                } else {
+                    self.dataset
+                        .apply_commit_reclaiming_minted_index_dirs(
+                            transaction,
+                            &Default::default(),
+                            &Default::default(),
+                        )
+                        .await
+                }
+            },
+        )
+        .await?;
 
         // Rebasing may withdraw all query coverage while keeping the committed
         // segment's definition for rebuilding. Include that stored metadata.
@@ -1103,6 +1147,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
+        let built_indices = new_indices.clone();
 
         let removed_indices = if self.replace {
             existing_named_indices
@@ -1124,13 +1169,16 @@ impl<'a> CreateIndexBuilder<'a> {
         .build();
 
         cleanup.directories.clear();
-        self.dataset
-            .apply_commit_reclaiming_minted_index_dirs(
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_indices,
+            self.dataset.apply_commit_reclaiming_minted_index_dirs(
                 transaction,
                 &Default::default(),
                 &Default::default(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         let indices = self.dataset.load_indices_by_name(&index_name).await?;
         let committed = if let Some(index) = indices.into_iter().next() {
@@ -1210,12 +1258,13 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
 /// Whether there is enough data to train, as opposed to recording the
 /// definition and training later.
 ///
-/// A quantizer needs one row per code to train at all. Below that the answer is
-/// the same as `train=false`: keep the definition, cover no rows, and leave
-/// `optimize_indices` to train it once the column fills.
+/// A quantizer needs one row per code to train at all, and IVF centroids not
+/// supplied need one vector. Below that the answer is the same as `train=false`: keep the
+/// definition, cover no rows, and leave `optimize_indices` to train it once
+/// the column fills.
 ///
-/// An index type with a quantizer is measured in non-null vectors, since a
-/// column of nulls trains nothing; every other type is satisfied by any row.
+/// A vector index is measured in non-null vectors, since a column of nulls
+/// trains nothing; every other type is satisfied by any row.
 async fn should_train_index(
     dataset: &Dataset,
     train: bool,
@@ -1239,9 +1288,9 @@ async fn should_train_index(
         return Ok(true);
     }
 
-    // Only a quantizer counts vectors; every other index type is satisfied by
-    // any row at all.
-    let Some(minimum) = minimum_rows.map(|minimum| minimum.max(1)) else {
+    // A vector index counts vectors, since rows can hold none; every other
+    // index type is satisfied by any row at all.
+    let Some(minimum) = minimum_rows else {
         return Ok(dataset.count_rows(None).await? > 0);
     };
     super::vector::has_vectors_to_train(dataset, column, minimum).await
@@ -1320,6 +1369,7 @@ impl<'a> IntoFuture for CreateIndexBuilder<'a> {
 
 #[cfg(test)]
 mod tests {
+    mod staged_publication;
     mod staged_tagged;
 
     use super::*;
@@ -2713,7 +2763,8 @@ mod tests {
         let shared_uuid = Uuid::new_v4();
         let build_progress = Arc::new(RecordingProgress::default());
 
-        for &fragment_id in &fragment_ids {
+        // A caller-chosen distributed UUID also supports retrying a shard.
+        for &fragment_id in fragment_ids.iter().chain(fragment_ids.first()) {
             let mut builder =
                 CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
                     .name("distributed_index".to_string())

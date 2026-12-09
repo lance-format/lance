@@ -1832,6 +1832,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
 
         // Should succeed (skip missing index) instead of error
@@ -1881,6 +1882,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: None,
             },
             RewrittenIndex {
                 old_id: second_id,
@@ -1888,6 +1890,7 @@ mod tests {
                 new_index_details: details.clone(),
                 new_index_version: 2,
                 new_index_files: None,
+                new_minor_version: None,
             },
         ];
         let groups = vec![RewriteGroup {
@@ -1958,6 +1961,7 @@ mod tests {
             },
             new_index_version: 1,
             new_index_files: None,
+            new_minor_version: None,
         }];
         let groups = vec![RewriteGroup {
             old_fragments: vec![Fragment::new(1)],
@@ -2004,6 +2008,7 @@ mod tests {
             },
             new_index_version: 2,
             new_index_files: Some(vec![]),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(
@@ -2042,6 +2047,7 @@ mod tests {
             new_index_details: index.index_details.as_ref().unwrap().as_ref().clone(),
             new_index_version: index.index_version as u32,
             new_index_files: index.files.clone(),
+            new_minor_version: None,
         };
         let mut indices = vec![index];
         Transaction::handle_rewrite_indices(&mut indices, &[replacement], &[]).unwrap();

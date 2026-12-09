@@ -3,12 +3,13 @@
 
 //! Adjust the fragment coverage of an index segment.
 
-use super::apply::{ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyError, ApplyResult, ApplyState, reject_frag_reuse_history};
 use super::proto::{non_empty, required};
 use super::{AddIndexSegment, Coordinate, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
 use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 /// The contents of an [`AdjustIndexCoverage`], before its caller certifies them with
@@ -57,8 +58,10 @@ pub struct AdjustIndexCoverageParts {
 /// fragment may only be added when they already describe its rows. In practice
 /// that means one case: a rewrite -- compaction, or an in-place column rewrite --
 /// moved rows the segment already covered into a new fragment, and the segment
-/// reaches them through the fragment-reuse remapping. The matching removal of the
-/// old fragment ids belongs in the same action.
+/// reaches them using the identifiers already in its files. The matching
+/// removal of the old fragment ids belongs in the same action. An address
+/// index that relies on fragment reuse keeps its source coverage until its
+/// files are remapped.
 ///
 /// Adding a fragment of genuinely new rows is a writer error, even though nothing
 /// here can detect it: the segment has no entries for those rows, so a query
@@ -84,8 +87,9 @@ impl AdjustIndexCoverage {
     /// existing index files already describe every row of each fragment in
     /// `add_fragments`, as they stand after this operation. In practice that
     /// means a rewrite moved rows the segment already covered into the
-    /// fragment, and the segment reaches them through the fragment reuse
-    /// history. Adding a fragment of new rows breaks the contract.
+    /// fragment while keeping the identifiers recorded in the index.
+    /// Coverage available only through fragment reuse cannot be added
+    /// directly. Adding a fragment of new rows breaks the contract.
     ///
     /// Breaking the contract is not undefined behavior, but queries the index
     /// serves miss rows or return the wrong ones.
@@ -109,25 +113,25 @@ impl AdjustIndexCoverage {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         reject_frag_reuse_history("AdjustIndexCoverage", &self.parts.name)?;
         let added = self
             .parts
             .add_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(*fragment)?))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let removed = self
             .parts
             .remove_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(Ref::Committed(*fragment))?))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let resolve = |fields: &[FieldRef]| {
             fields
                 .iter()
                 .map(|field| state.resolve_schema_field(*field, "AdjustIndexCoverage"))
-                .collect::<Result<Vec<_>>>()
+                .collect::<ApplyResult<Vec<_>>>()
         };
         let (fields, covering_fields) = AddIndexSegment::lower_covering(
             &self.parts.name,
@@ -137,7 +141,7 @@ impl AdjustIndexCoverage {
 
         let segment = state.index_segment_mut(self.parts.uuid, &self.parts.name)?;
         if segment.fields != fields || segment.covering_fields != covering_fields {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AdjustIndexCoverage for segment {} of index '{}' declares fields {fields:?} \
                  (carried {covering_fields:?}), which does not match the segment's fields {:?} \
                  (carried {:?}); declare the segment's keyed and carried fields as an \
@@ -146,24 +150,26 @@ impl AdjustIndexCoverage {
             )));
         }
         let Some(bitmap) = segment.fragment_bitmap.as_mut() else {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {} records no fragment coverage, so there is nothing to adjust; \
                  rewrite the segment to give it coverage",
                 self.parts.uuid
             )));
         };
-        for fragment in added {
-            bitmap.insert(fragment);
-        }
+        let added = added
+            .into_iter()
+            .filter(|&fragment| bitmap.insert(fragment))
+            .collect::<RoaringBitmap>();
         for fragment in removed {
             bitmap.remove(fragment);
         }
+        state.record_added_index_coverage(self.parts.uuid, added);
         Ok(())
     }
 
-    fn coverage_id(&self, fragment: u64) -> Result<u32> {
+    fn coverage_id(&self, fragment: u64) -> ApplyResult<u32> {
         u32::try_from(fragment).map_err(|_| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "AdjustIndexCoverage for segment {} names fragment {fragment}, which is beyond \
                  the largest fragment id an index can record ({})",
                 self.parts.uuid,

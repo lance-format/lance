@@ -6,6 +6,7 @@ use std::fs::File;
 use std::sync::Arc;
 use std::vec;
 
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::transaction::Operation;
 use crate::dataset::{ColumnAlteration, CommitBuilder, InsertBuilder, NewColumnTransform};
@@ -838,6 +839,7 @@ async fn test_v10_0_0_dictionary_merged_past_key_type() {
 #[case::scan(None)]
 #[case::narrow(Some(vec!["s.b"]))]
 #[case::reorder(Some(vec!["s.b", "s.a"]))]
+#[case::true_packed(Some(vec!["canonical.b"]))]
 #[case::project(Some(vec!["s.b", "alias.b", "nested.s.b", "canonical.b", "items", "id"]))]
 #[tokio::test]
 async fn test_v11_0_0_packed_struct_metadata(
@@ -870,7 +872,18 @@ async fn test_v11_0_0_packed_struct_metadata(
         .unwrap();
         expected = concat_batches(&expected.schema(), [&expected, &expected]).unwrap();
     }
-    let dataset = Dataset::open(&uri).await.unwrap();
+    let check_packed_fallback = !append && matches!(columns.as_deref(), Some(["canonical.b"]));
+    let dataset = if check_packed_fallback {
+        // Keep the tail inside the footer and offset tables to distinguish an
+        // eager fallback from an indexed read of the canonical packed column.
+        DatasetBuilder::from_uri(&uri)
+            .with_block_size(64)
+            .load()
+            .await
+            .unwrap()
+    } else {
+        Dataset::open(&uri).await.unwrap()
+    };
     let projection = columns
         .map(|columns| dataset.schema().project(&columns).unwrap())
         .unwrap_or_else(|| dataset.schema().clone());
@@ -881,6 +894,37 @@ async fn test_v11_0_0_packed_struct_metadata(
         .unwrap();
     let actual = scan.try_into_batch().await.unwrap();
     assert_eq!(actual, expected);
+    if check_packed_fallback {
+        let data_file = &dataset.manifest.fragments[0].files[0];
+        assert!(
+            data_file
+                .column_indices
+                .iter()
+                .filter(|&&index| index >= 0)
+                .count()
+                > 4
+        );
+        let file_bytes = std::fs::read(
+            std::path::Path::new(&uri)
+                .join("data")
+                .join(&data_file.path),
+        )
+        .unwrap();
+        let region = super::dataset_common::column_metadata_region(&file_bytes);
+        let data_file_path = dataset.data_dir().join(data_file.path.as_str());
+        let stats = dataset.table_state.object_store.io_stats_incremental();
+        assert!(
+            stats.requests.iter().any(|request| {
+                request.path == data_file_path
+                    && request
+                        .range
+                        .as_ref()
+                        .is_some_and(|range| range.start <= region.start && range.end >= region.end)
+            }),
+            "expected full column metadata for the v11 file, got {:?}",
+            stats.requests
+        );
+    }
 
     let indices = if append {
         vec![7, 3, 4, 0, 1, 5]

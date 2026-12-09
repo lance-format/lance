@@ -98,6 +98,7 @@ use crate::indices::{
     PyIndexScanStatistics, PyIndexTermStatistics, extract_index_segments, parse_index_segment_ids,
 };
 use crate::namespace::extract_namespace_arc;
+use crate::rowids::extract_take_row_ids;
 use crate::rt;
 use crate::scanner::{
     PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
@@ -1830,11 +1831,12 @@ impl Dataset {
     #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, ignore_deletions = false))]
     fn take_rows<'py>(
         self_: PyRef<'py, Self>,
-        row_indices: Vec<u64>,
+        row_indices: &Bound<'py, PyAny>,
         columns: Option<Vec<String>>,
         columns_with_transform: Option<Vec<(String, String)>>,
         ignore_deletions: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let row_ids = extract_take_row_ids(row_indices)?;
         let projection = match (columns, columns_with_transform) {
             (Some(_), Some(_)) => {
                 return Err(PyValueError::new_err(
@@ -1851,7 +1853,7 @@ impl Dataset {
 
         let builder = self_
             .ds
-            .take_builder(&row_indices, projection)
+            .take_builder(&row_ids, projection)
             .infer_error()?
             .with_ignore_deletions(ignore_deletions);
         let batch = rt()

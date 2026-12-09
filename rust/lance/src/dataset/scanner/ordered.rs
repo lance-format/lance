@@ -294,6 +294,31 @@ impl Scanner {
         ordering: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, true, None)
+            .await
+    }
+
+    /// Build a key-ordered B-tree scan WITHOUT an inner `with_fetch` cap, with an
+    /// optional orthogonal `resume_after` bound, so [`EqualKeyTieSortExec`] can
+    /// sort complete equal-key runs across pages and segments before the first
+    /// irreversible fetch.
+    pub(super) async fn try_ordered_read_unbounded(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, false, resume_after)
+            .await
+    }
+
+    async fn try_ordered_read_impl(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        apply_fetch: bool,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
         let [ordering] = ordering else {
             return Err(OrderedIndexDecline::MultipleOrderKeys {
                 columns: ordering
@@ -337,7 +362,12 @@ impl Scanner {
                 column: column.clone(),
             });
         };
-        let fetch = self.ordered_fetch(column)?;
+        let fetch = if apply_fetch {
+            Some(self.ordered_fetch(column)?)
+        } else {
+            self.check_ordered_scan_eligibility(column)?;
+            None
+        };
         let residual_filter = |filter: String| OrderedIndexDecline::ResidualFilter {
             column: column.clone(),
             filter: filter.into(),
@@ -434,21 +464,25 @@ impl Scanner {
                 };
                 continue;
             }
-            let plan = OrderedIndexScanExec::try_new_with_segments(
+            let plan = OrderedIndexScanExec::try_new_with_segments_from(
                 self.dataset.clone(),
                 segments,
                 query,
                 options,
                 None,
+                resume_after.clone(),
             )
             .await
-            .map_err(unreadable)?
-            .with_fetch(Some(fetch))
-            .ok_or_else(|| {
-                unreadable(Error::internal(
-                    "OrderedIndexScanExec does not accept a fetch",
-                ))
-            })?;
+            .map_err(unreadable)?;
+            let plan: Arc<dyn ExecutionPlan> = if let Some(fetch) = fetch {
+                plan.with_fetch(Some(fetch)).ok_or_else(|| {
+                    unreadable(Error::internal(
+                        "OrderedIndexScanExec does not accept a fetch",
+                    ))
+                })?
+            } else {
+                Arc::new(plan)
+            };
             filter_plan.disable_refine();
             return Ok(plan);
         }
@@ -500,6 +534,11 @@ impl Scanner {
                 .into(),
             });
         };
+        self.check_ordered_scan_eligibility(column)?;
+        Ok(fetch)
+    }
+
+    fn check_ordered_scan_eligibility(&self, column: &str) -> Result<(), OrderedIndexDecline> {
         let dataset_fragments = self.dataset.fragments();
         let unsupported: Option<Cow<'static, str>> = if self
             .dataset
@@ -558,7 +597,7 @@ impl Scanner {
                 filter: filter.into(),
             });
         }
-        Ok(fetch)
+        Ok(())
     }
 }
 
@@ -1486,7 +1525,7 @@ mod tests {
         }
     }
 
-    async fn claim_updated_fragment() -> Dataset {
+    async fn claim_updated_fragment(covered: bool) -> Dataset {
         let dataset = dataset(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -1504,13 +1543,29 @@ mod tests {
             .unwrap();
         assert_eq!(updated.rows_updated, 6);
         let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
-        let index = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let fragments = dataset
             .fragments()
             .iter()
             .map(|fragment| fragment.id as u32)
-            .collect::<Vec<_>>();
-        recommit_segment(&mut dataset, index, Some(&fragments)).await;
+            .collect();
+        // Reproduce a stale bitmap from disk to test the reader's fallback.
+        let mut indices = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        indices
+            .iter_mut()
+            .find(|index| index.name == INDEX)
+            .unwrap()
+            .fragment_bitmap = Some(fragments);
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
         dataset
     }
 
@@ -1656,7 +1711,9 @@ mod tests {
                 full_text_query = Some((FullTextSearchQuery::new("even".into()), ordered_results));
                 dataset
             }
-            IndexShape::StableRowIdsClaimingAnUpdatedFragment => claim_updated_fragment().await,
+            IndexShape::StableRowIdsClaimingAnUpdatedFragment => {
+                claim_updated_fragment(covered).await
+            }
             IndexShape::FilterOnAnotherIndex => {
                 let mut dataset = dataset(WriteParams::default()).await;
                 dataset
@@ -1667,7 +1724,7 @@ mod tests {
                 dataset
             }
         };
-        if covered {
+        if covered && !matches!(shape, IndexShape::StableRowIdsClaimingAnUpdatedFragment) {
             cover_v(&mut dataset).await;
         }
         let fragments = match shape {

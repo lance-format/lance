@@ -24,7 +24,7 @@ use url::Url;
 
 use crate::branch_location::BranchLocation;
 use crate::refs::Refs;
-use crate::{Table, TableBuilder, TableSession, TableState};
+use crate::{Table, TableBuilder, TableSession, TableState, WriteMode};
 
 use super::conflict_resolver::AppendIdempotencyKey;
 use super::detached::commit_detached_transaction;
@@ -108,6 +108,7 @@ pub struct CommitBuilder<'a> {
     enable_v2_manifest_paths: bool,
     manifest_config: ManifestBuildConfig,
     commit_handler: Option<Arc<dyn CommitHandler>>,
+    initial_insert_mode: Option<WriteMode>,
     store_params: Option<ObjectStoreParams>,
     object_store: Option<Arc<ObjectStore>>,
     source_store: Option<Arc<ObjectStore>>,
@@ -142,6 +143,7 @@ impl<'a> CommitBuilder<'a> {
             enable_v2_manifest_paths: true,
             manifest_config: ManifestBuildConfig::default(),
             commit_handler: None,
+            initial_insert_mode: None,
             store_params: None,
             object_store: None,
             source_store: None,
@@ -158,6 +160,11 @@ impl<'a> CommitBuilder<'a> {
             inherited_field_ids: false,
             allow_composite_operations: false,
         }
+    }
+
+    pub(crate) fn with_initial_insert_mode(mut self, mode: WriteMode) -> Self {
+        self.initial_insert_mode = Some(mode);
+        self
     }
 
     /// Whether to use stable row ids. A row then keeps the same `_rowid` for
@@ -575,6 +582,16 @@ impl<'a> CommitBuilder<'a> {
                     .into(),
             ));
         }
+        // Read version 0 makes the commit substitute the handle's version, so an
+        // action set would be judged against a version it never read.
+        if matches!(transaction.operation, Operation::CompositeOperation(_))
+            && transaction.read_version == 0
+        {
+            return Err(Error::invalid_input(
+                "an action set must name the version it read: a CompositeOperation \
+                 transaction cannot have read version 0",
+            ));
+        }
         let timeout = self.timeout;
         if let Some(t) = timeout
             && t.is_zero()
@@ -763,6 +780,21 @@ impl<'a> CommitBuilder<'a> {
                 }
             }
         };
+
+        // Insert stages an Overwrite transaction when the destination is missing.
+        // Another writer can create the table before this second lookup.
+        if let Some(dataset) = dest.table() {
+            match self.initial_insert_mode {
+                Some(WriteMode::Create) => return Err(Error::dataset_already_exists(dest.uri())),
+                Some(WriteMode::Append) => {
+                    return Err(Error::retryable_commit_conflict_source(
+                        dataset.version_id(),
+                        "The table was created while preparing an append. Retry against the new table.".into(),
+                    ));
+                }
+                Some(WriteMode::Overwrite) | None => {}
+            }
+        }
 
         // A clone creates a new dataset. The destination may have appeared
         // after the caller's preflight; never rebase a clone onto its winner.

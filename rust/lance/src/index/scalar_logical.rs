@@ -2393,15 +2393,33 @@ mod tests {
         );
     }
 
+    #[rstest::rstest]
+    #[case::plain(false)]
+    #[case::json(true)]
     #[tokio::test]
-    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction() {
+    async fn test_ngram_segment_merge_rebuilds_after_deferred_compaction(#[case] json: bool) {
         let test_dir = TempStrDir::default();
-        let schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
-            "text",
-            arrow_schema::DataType::Utf8,
-            true,
-        )]));
-        let make_batch = |values| {
+        let mut field = arrow_schema::Field::new("text", arrow_schema::DataType::Utf8, true);
+        if json {
+            field = field.with_metadata(std::collections::HashMap::from([(
+                lance_arrow::ARROW_EXT_NAME_KEY.to_string(),
+                lance_arrow::json::ARROW_JSON_EXT_NAME.to_string(),
+            )]));
+        }
+        let schema = Arc::new(arrow_schema::Schema::new(vec![field]));
+        let make_batch = |values: Vec<Option<&str>>| {
+            let values = values
+                .into_iter()
+                .map(|value| {
+                    value.map(|value| {
+                        if json {
+                            serde_json::json!({"x": value}).to_string()
+                        } else {
+                            value.to_string()
+                        }
+                    })
+                })
+                .collect::<Vec<_>>();
             arrow_array::RecordBatch::try_new(
                 schema.clone(),
                 vec![Arc::new(arrow_array::StringArray::from(values))],
@@ -2440,11 +2458,23 @@ mod tests {
         .await
         .unwrap();
 
-        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::NGram);
+        let (index_type, params) = if json {
+            (
+                IndexType::Scalar,
+                ScalarIndexParams::new("json".into()).with_params(&serde_json::json!({
+                    "path": "x", "target_index_type": "ngram",
+                })),
+            )
+        } else {
+            (
+                IndexType::NGram,
+                ScalarIndexParams::for_builtin(BuiltinIndexType::NGram),
+            )
+        };
         let mut segments = Vec::new();
         for fragment in dataset.get_fragments() {
             segments.push(
-                CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::NGram, &params)
+                CreateIndexBuilder::new(&mut dataset, &["text"], index_type, &params)
                     .name("text_ngram".to_string())
                     .fragments(vec![fragment.id() as u32])
                     .execute_uncommitted()
@@ -2456,7 +2486,7 @@ mod tests {
         dataset
             .create_index(
                 &["text"],
-                IndexType::NGram,
+                index_type,
                 Some("compaction_guard".to_string()),
                 &params,
                 false,
@@ -2478,21 +2508,44 @@ mod tests {
         assert!(metrics.fragments_removed > 0 && metrics.fragments_added > 0);
         assert!(dataset.version().version > source_version);
 
-        let direct_commit_err = dataset
-            .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
-            .await
-            .unwrap_err();
-        assert!(
-            direct_commit_err
-                .to_string()
-                .contains("must be rebuilt or merged")
-        );
+        if !json {
+            let direct_commit_err = dataset
+                .commit_existing_index_segments("text_ngram_direct", "text", segments.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                direct_commit_err
+                    .to_string()
+                    .contains("must be rebuilt or merged")
+            );
+        }
 
+        let old_postings: Vec<_> = segments
+            .iter()
+            .map(|segment| {
+                format!(
+                    "{}/{}",
+                    segment.uuid,
+                    lance_index::scalar::ngram::POSTINGS_FILENAME,
+                )
+            })
+            .collect();
+        let store = dataset.object_store(None).await.unwrap();
+        store.io_stats_incremental();
         let rebuild_version = dataset.version().version;
         let merged = dataset
             .merge_existing_index_segments(segments)
             .await
             .unwrap();
+        let reads = store.io_stats_incremental();
+        assert!(
+            reads.requests.iter().all(|request| {
+                old_postings
+                    .iter()
+                    .all(|file| !request.path.as_ref().ends_with(file))
+            }),
+            "rebuilding must not read the old postings"
+        );
         assert_eq!(merged.dataset_version, rebuild_version);
         dataset
             .commit_existing_index_segments("text_ngram", "text", vec![merged])
@@ -2511,18 +2564,45 @@ mod tests {
             open_named_scalar_index(&dataset, "text", "text_ngram", &NoOpMetricsCollector)
                 .await
                 .unwrap();
+        let query = lance_index::scalar::TextQuery::StringContains("needle".to_string());
+        let query: Arc<dyn lance_index::scalar::AnyQuery> = if json {
+            Arc::new(lance_index::scalar::json::JsonQuery::new(
+                Arc::new(query),
+                "x".into(),
+            ))
+        } else {
+            Arc::new(query)
+        };
         let result = logical
-            .search(
-                &lance_index::scalar::TextQuery::StringContains("needle".to_string()),
-                &NoOpMetricsCollector,
-            )
+            .search(query.as_ref(), &NoOpMetricsCollector)
             .await
             .unwrap();
         let row_addrs = match result {
             SearchResult::AtMost(row_addrs) => row_addrs,
             other => panic!("expected AtMost result from ngram, got {other:?}"),
         };
-        assert_eq!(row_addrs.true_rows().row_addrs().unwrap().count(), 2);
+
+        let predicate = if json {
+            "contains(json_get_string(text, 'x'), 'needle')"
+        } else {
+            "contains(text, 'needle')"
+        };
+        let expected = dataset
+            .scan()
+            .use_scalar_index(false)
+            .with_row_address()
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_addrs: RowAddrTreeMap = expected[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .collect();
+        assert_eq!(row_addrs.true_rows(), expected_addrs);
     }
 
     #[tokio::test]

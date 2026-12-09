@@ -1140,8 +1140,13 @@ async fn merge_scalar_indices<'a>(
     rebuild_frags |= live_claim.as_ref().unwrap_or(&effective_old_frags);
     let new_uuid = Uuid::new_v4();
 
+    let json_merge_target = reference_idx
+        .index_details
+        .as_deref()
+        .and_then(super::scalar::json::merge_target_type);
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-    let ngram_requires_rebuild = index_type == IndexType::NGram
+    let ngram_requires_rebuild = (index_type == IndexType::NGram
+        || json_merge_target == Some(IndexType::NGram))
         && frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
             fragment_reuse_affects_segments(frag_reuse_index, selected_old_indices.iter().copied())
         });
@@ -1253,6 +1258,7 @@ async fn merge_scalar_indices<'a>(
         && (has_segment_merge_primitive(index_type)
             || is_bloomfilter_mergeable
             || zonemap_merges_by_zones
+            || json_merge_target.is_some()
             || selected_old_indices.len() == 1);
 
     // The committed bitmap names the fragments whose addresses the file
@@ -1350,6 +1356,7 @@ async fn merge_scalar_indices<'a>(
         let created_index = if let Some(created) = maybe_created {
             created
         } else {
+            let has_new_rows = !unindexed.is_empty() || !stale_rows.is_empty();
             let new_data_stream = load_unindexed_training_data(
                 dataset.as_ref(),
                 field_path,
@@ -1357,10 +1364,10 @@ async fn merge_scalar_indices<'a>(
                 scan_selection,
             )
             .await?;
-            // The scalar merge primitives below read old rows by address. Only
-            // those types need per-segment filters, so skip the deletion-vector
-            // reads for a BloomFilter zone merge. Legacy LabelList row IDs
-            // already use address numbering on tables without stable row IDs.
+            // These merges filter by physical address. Legacy row-ID segments
+            // on stable-row-ID tables are rebuilt above. On other tables row
+            // IDs equal addresses, so deletion vectors still identify the rows
+            // to drop from partially deleted fragments.
             let merge_filters = if matches!(
                 index_type,
                 IndexType::BTree
@@ -1370,7 +1377,8 @@ async fn merge_scalar_indices<'a>(
                     | IndexType::NGram
                     | IndexType::RTree
                     | IndexType::MinHashLsh
-            ) {
+            ) || json_merge_target.is_some()
+            {
                 let (_, filters) =
                     build_per_segment_filters(dataset.as_ref(), &selected_old_indices, None, true)
                         .await?;
@@ -1385,6 +1393,18 @@ async fn merge_scalar_indices<'a>(
             };
 
             match index_type {
+                IndexType::Scalar if json_merge_target.is_some() => {
+                    super::scalar::json::open_and_merge_segments(
+                        dataset.as_ref(),
+                        field_path,
+                        &selected_old_indices,
+                        has_new_rows.then_some(new_data_stream),
+                        &new_store,
+                        merge_filters.as_deref().unwrap_or_default(),
+                        None,
+                    )
+                    .await?
+                }
                 IndexType::BloomFilter if is_bloomfilter_mergeable => {
                     let fragment_filters = crate::index::scalar::segment_merge::effective_coverage(
                         dataset.as_ref(),
@@ -1566,15 +1586,13 @@ async fn metadata_is_vector_index(dataset: &Dataset, index: &IndexMetadata) -> R
 }
 
 /// Whether a rebuild of `params` should expect the definition alone, because
-/// the column does not hold the vectors its quantizer needs.
+/// the column does not hold the vectors training needs.
 pub async fn expects_definition_only(
     dataset: &Dataset,
     field_path: &str,
     params: &VectorIndexParams,
 ) -> Result<bool> {
-    let Some(minimum) = super::vector::vector_quantizer_minimum_rows(&params.stages) else {
-        return Ok(false);
-    };
+    let minimum = super::vector::vector_training_minimum_rows(&params.stages);
     Ok(!super::vector::has_vectors_to_train(dataset, field_path, minimum).await?)
 }
 
@@ -1648,7 +1666,7 @@ async fn train_from_definition<'a>(
     old_indices: &[&'a IndexMetadata],
     field_path: &str,
     options: &OptimizeOptions,
-) -> Result<IndexMergeResults<'a>> {
+) -> Result<Option<IndexMergeResults<'a>>> {
     let params = old_indices
         .last()
         .and_then(|metadata| metadata.index_details.as_deref())
@@ -1659,6 +1677,10 @@ async fn train_from_definition<'a>(
                 old_indices[0].name
             ))
         })?;
+    // Still too few vectors: the definition stands as it is.
+    if expects_definition_only(dataset.as_ref(), field_path, &params).await? {
+        return Ok(None);
+    }
     let fragment_bitmap = dataset.table_state.fragment_bitmap.as_ref().clone();
     let segment = rebuild_vector_segment(
         dataset.as_ref(),
@@ -1669,16 +1691,7 @@ async fn train_from_definition<'a>(
         options.progress.clone(),
     )
     .await?;
-    // Only a result that looks degraded is worth confirming; a rebuild that
-    // covered rows needs no count to justify it.
-    let definition_expected = is_definition_only_segment(&segment)
-        && expects_definition_only(dataset.as_ref(), field_path, &params).await?;
-    fresh_vector_segment_result(
-        segment,
-        &fragment_bitmap,
-        old_indices.to_vec(),
-        definition_expected,
-    )
+    fresh_vector_segment_result(segment, &fragment_bitmap, old_indices.to_vec(), false).map(Some)
 }
 
 fn fresh_vector_segment_result<'a>(
@@ -1975,9 +1988,7 @@ async fn merge_indices_impl<'a>(
             }
 
             if awaits_training {
-                return train_from_definition(&dataset, old_indices, &field_path, options)
-                    .await
-                    .map(Some);
+                return train_from_definition(&dataset, old_indices, &field_path, options).await;
             }
 
             // The maintenance opener: a segment the tagged reader excludes
@@ -5474,6 +5485,7 @@ mod tests {
             &params,
         )
         .name("body_idx".into())
+        .index_uuid(Uuid::new_v4())
         .execute_uncommitted()
         .await
         .unwrap();
@@ -5785,12 +5797,6 @@ mod tests {
 
     /// A JSON-wrapped BITMAP must keep working without stable row ids, where a
     /// row id and a row address are the same value.
-    ///
-    /// Creation only: unlike BTree (see the matching test below), Bitmap does
-    /// not report a `training_data_type`, so `JsonIndex::update` -- and so
-    /// `optimize_indices` -- is not supported for a JSON-wrapped Bitmap target
-    /// at all, regardless of stable row ids. Pre-existing and unrelated to the
-    /// row-address-domain migration.
     #[tokio::test]
     async fn test_json_wrapped_bitmap_create_without_stable_row_ids() {
         let test_dir = TempStrDir::default();
@@ -7137,6 +7143,7 @@ mod tests {
                 index_type,
                 &ScalarIndexParams::for_builtin(builtin),
             )
+            .index_uuid(Uuid::new_v4())
             .execute_uncommitted()
             .await
             .unwrap();

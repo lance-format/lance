@@ -2102,6 +2102,17 @@ async fn segment_beside_a_broken_chain(
                 Arc::new(Int32Array::from_iter_values((0..ROWS).map(|_| 999))) as ArrayRef;
             dataset = replace_column(dataset, 8, "val", replaced).await;
             probes.push(999);
+            let error = dataset
+                .drop_index(lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, crate::Error::InvalidInput { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("may still need its row-address mappings"),
+                "{error}"
+            );
             dataset.load_indices_by_name("val_idx").await.unwrap()
         }
         Uncovered::Unclaimed => {

@@ -3420,6 +3420,26 @@ def test_bitmap_index(tmp_path: Path):
     assert indices[0].index_type == "Bitmap"
 
 
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP"])
+def test_scalar_index_on_dictionary_column(tmp_path: Path, index_type: str):
+    values = pa.array([["a", "b", "c", None][i % 4] for i in range(100)])
+    tbl = pa.table({"cat": values.dictionary_encode(), "x": range(100)})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    dataset.create_scalar_index("cat", index_type=index_type)
+
+    indices = dataset.describe_indices()
+    assert len(indices) == 1
+    assert indices[0].field_names == ["cat"]
+
+    for predicate, expected in [
+        ("cat = 'a'", 25),
+        ("cat IN ('b', 'c')", 50),
+        ("cat IS NULL", 25),
+    ]:
+        assert "ScalarIndexQuery" in dataset.scanner(filter=predicate).explain_plan()
+        assert dataset.count_rows(predicate) == expected
+
+
 def test_bitmap_empty_range(tmp_path: Path):
     data = pa.table({"c0": pa.array([1, 2, 3], type=pa.int64())})
     dataset = lance.write_dataset(data, tmp_path / "dataset")

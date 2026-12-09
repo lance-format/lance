@@ -3,11 +3,14 @@
 
 //! Apply config and metadata updates.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::footprint::UnenforcedKey;
 use super::proto::required;
 use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::{AUTO_CLEANUP_INTERVAL_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
+use crate::feature_flags::{
+    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, ZONE_WRITE_SEEDS_VERSION_KEY,
+    managed_blobs_enabled,
+};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -121,7 +124,7 @@ impl ConfigUpdate {
         &self.field_metadata
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if let Some(updates) = &self.config {
             if updates
                 .update_entries
@@ -145,6 +148,15 @@ impl ConfigUpdate {
         }
         if let Some(updates) = &self.schema_metadata {
             apply_update_map(&mut state.schema_mut().metadata, updates);
+            // Checked here so a later read failure is always committed state's.
+            if updates.replace
+                || updates
+                    .update_entries
+                    .iter()
+                    .any(|entry| entry.key == MANAGED_BLOBS_META_KEY)
+            {
+                managed_blobs_enabled(state.schema()).map_err(ApplyError::Rejected)?;
+            }
         }
         if self.field_metadata.is_empty() {
             return Ok(());
@@ -171,7 +183,7 @@ impl ConfigUpdate {
                 .schema_mut()
                 .field_by_id_mut(field_id)
                 .ok_or_else(|| {
-                    Error::invalid_input(format!(
+                    ApplyError::rejected(format!(
                         "ConfigUpdate names field {field_id}, which does not exist"
                     ))
                 })?;
@@ -289,17 +301,17 @@ fn reject_reserved_key_change(
     before: &[i32],
     after: &[i32],
     writes_reserved_key: bool,
-) -> Result<()> {
+) -> ApplyResult<()> {
     if !before.is_empty() {
         if writes_reserved_key || after != before {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "the unenforced {which} key is a reserved key and cannot be changed once set"
             )));
         }
     } else if writes_reserved_key && after.is_empty() {
         // A reserved key was written but installed no valid key, e.g. a
         // non-marker flag value or a non-numeric position.
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "the unenforced {which} key is a reserved key and cannot be set to an invalid value"
         )));
     }

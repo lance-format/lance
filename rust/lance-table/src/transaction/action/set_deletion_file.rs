@@ -3,7 +3,7 @@
 
 //! Set (replace) a fragment's deletion file.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{Coordinate, Footprint, Ref};
 use crate::format::{DeletionFile, pb, pb_actions};
@@ -113,7 +113,7 @@ impl SetDeletionFile {
         self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let deletion_file = DeletionFile {
             base_id: self.base.map(|base| state.resolve_base(base)).transpose()?,
             ..self.deletion_file.clone()
@@ -127,7 +127,7 @@ impl SetDeletionFile {
         if let (Some(before), Some(after)) = (deleted_before, deletion_file.num_deleted_rows)
             && after < before
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "SetDeletionFile for fragment {fragment_id} deletes {after} rows, fewer than \
                  the {before} its current deletion file deletes; deleted rows cannot be \
                  restored"

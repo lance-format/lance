@@ -50,7 +50,9 @@ pub(super) use doc_source::{
     FlatDocuments, LegacyWandDocuments, ModernWandDocuments, WandDocuments,
 };
 pub use posting::PostingIterator;
-pub(super) use posting::{GroupedTermScorer, validate_modern_posting_doc_ids};
+pub(super) use posting::{
+    GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
+};
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
 use collector::TopKCollector;

@@ -1529,11 +1529,190 @@ async fn test_packed_group_charges_retained_arrow_allocations() {
         .iter()
         .map(|array| array.get_array_memory_size())
         .sum();
+    // All 16 postings in this fixture are single-block (df=1), so the group
+    // retains zero per-token multi-block slabs and only the bounded lazy
+    // single-block impact cache capacity when impacts are present.
+    assert!(packed.multi_block_states.is_none());
+    assert_eq!(packed.first_docs_state_capacity_bytes, 0);
+    let expected_single_block_impact_capacity = if reader.has_impacts {
+        SingleBlockImpactCache::capacity_bytes(16)
+    } else {
+        0
+    };
+    assert_eq!(
+        packed.impact_state_capacity_bytes,
+        expected_single_block_impact_capacity
+    );
     let expected = std::mem::size_of::<PostingListGroup>()
         + arrow_bytes
-        + packed.first_docs_state_capacity_bytes
-        + packed.impact_state_capacity_bytes;
+        + expected_single_block_impact_capacity;
     assert_eq!(group.as_ref().deep_size_of(), expected);
+}
+
+#[tokio::test]
+async fn test_packed_group_multi_block_charges_warmed_keyed_bounds_independently() {
+    use super::super::cache::PackedMultiBlockStates;
+    use crate::scalar::inverted::impact::ImpactScoreCache;
+    use std::mem::size_of;
+    use std::sync::OnceLock;
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    builder.tokens.get_or_add("multi");
+    for i in 0..3 {
+        builder.tokens.get_or_add(&format!("rare_{i}"));
+    }
+    for _ in 0..4 {
+        builder.posting_lists.push(PostingListBuilder::new(false));
+    }
+    let multi_docs = LEGACY_BLOCK_SIZE as u32 + 10;
+    for doc_id in 0..multi_docs {
+        builder.posting_lists[0].add(doc_id, PositionRecorder::Count((doc_id % 4) + 1));
+        builder.docs.append(2000 + doc_id as u64, (doc_id % 11) + 1);
+    }
+    for i in 0..3u32 {
+        builder.posting_lists[i as usize + 1].add(i, PositionRecorder::Count(1));
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    let reader = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    let cache = LanceCache::with_capacity(1 << 20);
+    let mut posting_reader = PostingListReader::try_new(reader, &cache).await.unwrap();
+    posting_reader.modern_num_docs = Some(multi_docs as usize);
+    posting_reader
+        .prewarm_posting_lists(false, 1)
+        .await
+        .unwrap();
+
+    let (start, end) = posting_reader.group_range_for_token(0).unwrap();
+    let group = posting_reader
+        .index_cache
+        .get_with_key(&posting_list_group_cache_key(
+            start,
+            end,
+            posting_reader.has_impacts,
+        ))
+        .await
+        .unwrap();
+    let PostingListGroupStorage::Packed(packed) = &group.storage else {
+        panic!("expected packed group");
+    };
+    let multi = packed
+        .multi_block_states
+        .as_ref()
+        .expect("mixed group must allocate multi_block_states for the 2-block slot");
+    assert_eq!(multi.slots.as_ref(), &[0]);
+    assert!(multi.first_docs[0].get().is_none());
+    assert!(multi.impacts.as_ref().unwrap()[0].get().is_none());
+
+    // Warm both first_docs and keyed ImpactBounds on the multi-block slot.
+    let (max_score, length) = posting_reader.bulk_metadata_for_token(0);
+    let PostingList::Compressed(posting) =
+        group.posting_list(0, max_score, length).unwrap().unwrap()
+    else {
+        panic!("expected compressed posting");
+    };
+    assert_eq!(posting.block_first_docs().len(), 2);
+    let impacts = posting.impacts.as_ref().expect("modern group has impacts");
+    let scorer = MemBM25Scorer::new(
+        10_000,
+        multi_docs as usize,
+        HashMap::from([(String::from("multi"), multi_docs as usize)]),
+    );
+    let mut score_cache = ImpactScoreCache::default();
+    let bound = impacts.global_max_doc_weight_cached(&scorer, &mut score_cache);
+    assert!(bound.is_finite() && bound > 0.0);
+
+    // Independently derive expected capacity charges (1 multi-block slot with
+    // 2 posting blocks -> 3 impact entries; 3 single-block slots share one
+    // bounded lazy SingleBlockImpactCache of capacity 3).
+    let expected_first_docs_capacity = 2 * size_of::<usize>()
+        + size_of::<PackedMultiBlockStates>()
+        + size_of::<u32>()
+        + 2 * size_of::<usize>()
+        + size_of::<OnceLock<Box<[u32]>>>()
+        + 2 * size_of::<u32>();
+    let expected_impact_capacity = size_of::<OnceLock<ImpactSkipData>>()
+        + ImpactSkipData::derived_cache_bytes_for_entries(3)
+        + SingleBlockImpactCache::capacity_bytes(3);
+    assert!(
+        !packed
+            .single_block_impact_cache
+            .as_ref()
+            .expect("mixed group with single-block slots has bounded cache")
+            .is_initialized(),
+        "prewarm must not eagerly allocate the single-block impact cache"
+    );
+    let arrow_bytes: usize = packed
+        .batch
+        .columns()
+        .iter()
+        .map(|array| array.get_array_memory_size())
+        .sum();
+    assert_eq!(
+        packed.first_docs_state_capacity_bytes,
+        expected_first_docs_capacity
+    );
+    assert_eq!(packed.impact_state_capacity_bytes, expected_impact_capacity);
+    assert_eq!(
+        group.as_ref().deep_size_of(),
+        size_of::<PostingListGroup>()
+            + arrow_bytes
+            + expected_first_docs_capacity
+            + expected_impact_capacity
+    );
+
+    // CacheCodec roundtrip must reconstruct identical compact multi-block accounting.
+    let codec = lance_core::cache::CacheCodec::from_impl::<PostingListGroup>();
+    let mut encoded = Vec::new();
+    let any_group: Arc<dyn std::any::Any + Send + Sync> = group.clone();
+    codec.serialize(&any_group, &mut encoded).unwrap();
+    let restored = codec
+        .deserialize(&bytes::Bytes::from(encoded))
+        .hit()
+        .unwrap()
+        .downcast::<PostingListGroup>()
+        .unwrap();
+    let PostingListGroupStorage::Packed(restored_packed) = &restored.storage else {
+        panic!("expected packed restored group");
+    };
+    assert_eq!(
+        restored_packed
+            .multi_block_states
+            .as_ref()
+            .unwrap()
+            .slots
+            .as_ref(),
+        &[0]
+    );
+    assert_eq!(
+        restored_packed.first_docs_state_capacity_bytes,
+        expected_first_docs_capacity
+    );
+    assert_eq!(
+        restored_packed.impact_state_capacity_bytes,
+        expected_impact_capacity
+    );
+    let mut ctx = lance_core::deepsize::Context::new();
+    let restored_arrow_bytes: usize = restored_packed
+        .batch
+        .columns()
+        .iter()
+        .map(|array| super::super::cache::retained_cache_bytes(array.as_ref(), &mut ctx))
+        .sum();
+    assert_eq!(
+        restored.as_ref().deep_size_of(),
+        size_of::<PostingListGroup>()
+            + restored_arrow_bytes
+            + expected_first_docs_capacity
+            + expected_impact_capacity
+    );
 }
 
 #[test]
