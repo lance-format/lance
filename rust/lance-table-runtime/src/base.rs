@@ -322,10 +322,7 @@ impl TableView<'_> {
 
         let cell = {
             let mut stores = self.state.base_object_stores.lock().unwrap();
-            stores
-                .entry((base_id, base_path.path.clone()))
-                .or_default()
-                .clone()
+            stores.entry(base_path.path.clone()).or_default().clone()
         };
         let store = cell
             .get_or_try_init(|| async {

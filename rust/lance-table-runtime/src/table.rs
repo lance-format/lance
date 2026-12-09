@@ -108,10 +108,9 @@ pub struct CatchUpSnapshot {
     pub indices: Option<Arc<Vec<IndexMetadata>>>,
 }
 
-/// The cell coalesces concurrent first resolutions into one build.
-/// Keyed by `(base_id, base_path)` so cloned manifest views that rebind the same
-/// `base_id` to a different bucket or URI cannot share an object store.
-type BaseObjectStores = Arc<Mutex<HashMap<(u32, String), Arc<OnceCell<Arc<ObjectStore>>>>>>;
+/// The cell coalesces concurrent first resolutions into one build. Base IDs
+/// pointing to the same URI use the same independently configured store.
+type BaseObjectStores = Arc<Mutex<HashMap<String, Arc<OnceCell<Arc<ObjectStore>>>>>>;
 
 impl TableState {
     /// Initialize runtime bindings and derived metadata for a loaded snapshot.

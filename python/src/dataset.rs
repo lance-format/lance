@@ -105,7 +105,7 @@ use crate::scanner::{
 };
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::session::Session;
-use crate::storage_options::PyStorageOptionsAccessor;
+use crate::storage_options::{PyStorageOptionsAccessor, base_store_params_from_options};
 use crate::utils::PyLance;
 use crate::{LanceReader, Scanner};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -830,13 +830,8 @@ impl Dataset {
         }
 
         if let Some(base_store_params) = base_store_params {
-            for (base_path, opts) in base_store_params {
-                let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
-                    storage_options_accessor: Some(accessor),
-                    ..Default::default()
-                };
-                builder = builder.with_base_store_params(base_path, store_params);
+            for (prefix, params) in base_store_params_from_options(base_store_params) {
+                builder = builder.with_base_store_params(prefix, params);
             }
         }
 
@@ -960,17 +955,7 @@ impl Dataset {
         }
 
         if let Some(base_store_params) = base_store_params {
-            for (base_path, opts) in base_store_params {
-                config.base_store_params.insert(
-                    base_path,
-                    ObjectStoreParams {
-                        storage_options_accessor: Some(Arc::new(
-                            StorageOptionsAccessor::with_static_options(opts),
-                        )),
-                        ..Default::default()
-                    },
-                );
-            }
+            config.base_store_params = base_store_params_from_options(base_store_params);
         }
 
         let ds = rt()
@@ -3487,7 +3472,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3503,6 +3488,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3530,13 +3516,14 @@ impl Dataset {
             table_id,
             namespace_client_managed_versioning,
             commit_timeout,
+            base_store_params,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3550,7 +3537,9 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
+        let base_store_params = base_store_params.map(base_store_params_from_options);
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
         let operation = transaction.getattr("operation")?;
         let input_schema = match &rust_transaction.operation {
@@ -3609,17 +3598,33 @@ impl Dataset {
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
-                    PyWriteDest::Dataset(dataset) => Some(dataset.ds.clone()),
+                    PyWriteDest::Dataset(dataset) => {
+                        let dataset = if let Some(params) = &base_store_params {
+                            Arc::new(
+                                dataset
+                                    .ds
+                                    .reconfigure(DatasetRuntimeConfig {
+                                        base_store_params: params.clone(),
+                                        ..Default::default()
+                                    })
+                                    .await?,
+                            )
+                        } else {
+                            dataset.ds.clone()
+                        };
+                        Some(dataset)
+                    }
                     PyWriteDest::Uri(uri) => {
-                        match DatasetBuilder::from_uri(&**uri)
-                            .with_read_params(ReadParams {
+                        let mut builder =
+                            DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
                                 store_options: object_store_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
-                            })
-                            .load()
-                            .await
-                        {
+                            });
+                        for (prefix, params) in base_store_params.iter().flatten() {
+                            builder = builder.with_base_store_params(prefix, params.clone());
+                        }
+                        match builder.load().await {
                             Ok(dataset) => Some(Arc::new(dataset)),
                             Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
                             Err(error) => return Err(error),
@@ -3653,6 +3658,7 @@ impl Dataset {
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
         let mut builder = CommitBuilder::new(destination)
+            .with_base_store_params(base_store_params)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
@@ -3702,7 +3708,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None))]
+    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None, base_store_params = None))]
     fn commit_batch(
         dest: PyWriteDest,
         transactions: Vec<PyLance<Transaction>>,
@@ -3712,6 +3718,7 @@ impl Dataset {
         detached: Option<bool>,
         max_retries: Option<u32>,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<(Self, PyLance<Transaction>)> {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
@@ -3734,6 +3741,7 @@ impl Dataset {
             .transpose()?;
 
         let mut builder = CommitBuilder::new(dest.as_dest())
+            .with_base_store_params(base_store_params.map(base_store_params_from_options))
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))

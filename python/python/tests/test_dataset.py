@@ -8610,13 +8610,21 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
         copied = dataset.create_branch("copy", snapshot)
     else:
         copied = getattr(dataset, copy_kind)(tmp_path / "copy", snapshot)
-    _assert_mixed_version_reads(lance.dataset(copied.uri), expected)
+
+    def reopen_copy():
+        if copy_kind == "branch":
+            return lance.dataset(uri).checkout_version(("copy", None))
+        if copy_kind == "shallow_clone":
+            return lance.dataset(copied.uri, base_store_params={str(uri): {}})
+        return lance.dataset(copied.uri)
+
+    _assert_mixed_version_reads(reopen_copy(), expected)
 
     copied.update({"value": "999"}, where="id = 3", data_storage_version="2.1")
     copy_rows = expected.to_pylist()
     copy_rows[3]["value"] = 999
     copy_expected = pa.Table.from_pylist(copy_rows, schema=expected.schema)
-    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
+    _assert_mixed_version_reads(reopen_copy(), copy_expected)
     _assert_mixed_version_reads(lance.dataset(uri), expected)
 
     dataset.delete("id IN (0, 7)")
@@ -8625,7 +8633,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     changed = expected.slice(1, 6)
     _assert_mixed_version_reads(lance.dataset(uri), changed)
     _assert_mixed_version_reads(lance.dataset(uri, version=snapshot), expected)
-    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
+    _assert_mixed_version_reads(reopen_copy(), copy_expected)
 
     restored = dataset.checkout_version(snapshot)
     restored.restore()
@@ -8636,7 +8644,7 @@ def test_mixed_version_snapshot_data_isolation(tmp_path: Path, copy_kind):
     _assert_mixed_version_reads(
         lance.dataset(uri), pa.concat_tables([expected, appended])
     )
-    _assert_mixed_version_reads(lance.dataset(copied.uri), copy_expected)
+    _assert_mixed_version_reads(reopen_copy(), copy_expected)
 
 
 @pytest.mark.parametrize("operation", ["update", "merge_insert", "compaction"])
@@ -13730,7 +13738,7 @@ def test_branch_snapshot_uri(tmp_path: Path, source_branch, target_branch, selec
     if target_branch == "main":
         assert lance.dataset(main.uri, version=snapshot.version).to_table() == expected
     else:
-        with pytest.raises(ValueError, match="main table URI"):
+        with pytest.raises(ValueError, match="base_store_params"):
             lance.dataset(snapshot.uri, version=snapshot.version)
     restored = pickle.loads(pickle.dumps(snapshot))
     assert restored.uri == target.uri

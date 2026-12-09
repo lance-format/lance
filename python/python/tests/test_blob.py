@@ -112,7 +112,7 @@ def test_blob_v2_descriptor_subfield_queries(tmp_path, complete, nested, child, 
             deleted_ids
         )
         path = shutil.copytree(tmp_path / "dataset", tmp_path / f"delete_{index}")
-        deleted = lance.dataset(path)
+        deleted = lance.dataset(path, base_store_params={tmp_path.as_uri(): {}})
         deleted.delete(predicate)
         remaining_ids = [i for i in range(4) if i not in deleted_ids]
         result = deleted.to_table(columns=["id", parent])
@@ -2265,9 +2265,13 @@ def test_stats_blob_objects_across_fields_and_bases(tmp_path):
     stats = ds.stats.data_stats(include_blob_objects=True)
     assert stats.referenced_blob_object_bytes == len(b"primaryother")
     clone = ds.shallow_clone(tmp_path / "clone", ds.version)
-    assert clone.stats.data_stats(
-        include_blob_objects=True
-    ).referenced_blob_object_bytes == len(b"primaryother")
+    reopened = lance.dataset(
+        clone.uri,
+        base_store_params={dataset_uri.as_uri(): {}, other_base.as_uri(): {}},
+    )
+    for snapshot in (clone, reopened):
+        stats = snapshot.stats.data_stats(include_blob_objects=True)
+        assert stats.referenced_blob_object_bytes == len(b"primaryother")
 
 
 def test_blob_extension_write_external_ingest(tmp_path):

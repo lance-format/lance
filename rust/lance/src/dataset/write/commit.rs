@@ -191,6 +191,16 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    /// Authorize registered storage bases used by the commit and returned dataset.
+    #[doc(hidden)]
+    pub fn with_base_store_params(
+        mut self,
+        params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.inner = self.inner.with_base_store_params(params);
+        self
+    }
+
     /// Pass a session to use for the dataset.
     ///
     /// If a session is not passed, but a dataset is used as the destination,

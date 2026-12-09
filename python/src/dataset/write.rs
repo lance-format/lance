@@ -37,6 +37,7 @@ use crate::error::PythonErrorExt;
 use crate::namespace::extract_namespace_arc;
 use crate::rt;
 use crate::session::Session;
+use crate::storage_options::base_store_params_from_options;
 
 use super::Dataset;
 use super::base_path::DatasetBasePath;
@@ -363,13 +364,8 @@ pub fn get_write_params(
         if let Some(base_store_params) =
             get_dict_opt::<HashMap<String, HashMap<String, String>>>(options, "base_store_params")?
         {
-            for (base_path, opts) in base_store_params {
-                let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
-                    storage_options_accessor: Some(accessor),
-                    ..Default::default()
-                };
-                p = p.with_base_store_params(base_path, store_params);
+            for (prefix, params) in base_store_params_from_options(base_store_params) {
+                p = p.with_base_store_params(prefix, params);
             }
         }
 

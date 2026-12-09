@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use lance_io::object_store::StorageOptionsAccessor;
+use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 use pyo3::prelude::*;
 
 use crate::rt;
@@ -74,6 +74,23 @@ impl PyStorageOptionsAccessor {
             self.inner.has_provider()
         )
     }
+}
+
+pub fn base_store_params_from_options(
+    options: HashMap<String, HashMap<String, String>>,
+) -> HashMap<String, ObjectStoreParams> {
+    options
+        .into_iter()
+        .map(|(prefix, options)| {
+            let params = ObjectStoreParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                ..Default::default()
+            };
+            (prefix, params)
+        })
+        .collect()
 }
 
 /// Create a StorageOptionsAccessor from storage options
