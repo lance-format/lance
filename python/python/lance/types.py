@@ -320,9 +320,8 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
             for table in data_obj.with_format("arrow").iter(batch_size=1000):
                 yield from table.combine_chunks().to_batches()
 
-        return _WriteSource.from_reader(
-            pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())
-        )
+        reader = pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())
+        return _coerce_source(reader, schema)
     if isinstance(data_obj, hf_datasets.DatasetDict):
         raise ValueError(
             "DatasetDict is not yet supported. For now please "
