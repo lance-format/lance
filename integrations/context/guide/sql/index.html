@@ -1999,6 +1999,15 @@ inferred from other counters. <code>stats.bytes</code> is produced Arrow memory,
 traffic; staged exchange bytes are stored intermediate bytes. Cancellation
 seals the available observations immediately, so metrics arriving later are
 not included. Existing stage summaries include task row-count imbalance.
+Staged input operator profiles also include <code>committed_input_rows</code>: rows
+declared by the selected committed generation for that task and local partition.
+Like the existing <code>objects_read</code> and <code>bytes_read</code> counters, it describes the
+selection when a read starts; failure or early cancellation may consume less.
+The selected encoded data bytes exclude shared indexes and do not estimate
+decoded Arrow or join-state memory. The task-specific committed-input API uses
+the execution mapping for shuffle, broadcast and unequal coalesces, including
+empty padding. Generic DataFusion statistics remain unknown without a bound
+task identity, and known counts do not bypass required-file reads or recovery.
 AQE decisions can be added as versioned events when AQE is implemented;
 history alone does not implement adaptive execution.</p>
 <p>Default redaction omits SQL text, parameter/result values, arbitrary error
