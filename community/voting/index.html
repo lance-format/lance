@@ -289,8 +289,8 @@ taking shape; the voting period starts when you mark it ready for review.</p>
 <h3 id="how-the-vote-is-counted">How the Vote is Counted<a class="headerlink" href="#how-the-vote-is-counted" title="Permanent link">&para;</a></h3>
 <p>A PR counts as a format-specification change when it modifies the protobuf
 definitions (<code>protos/**/*.proto</code>) or the spec documentation (<code>docs/src/format/**</code>);
-such PRs are labeled <code>format-change</code> automatically. The
-<a href="https://github.com/lance-format/lance/blob/main/.github/workflows/format-vote-gate.yml">format spec vote gate</a>
+such PRs are labeled <code>format-change</code> automatically. The format spec vote gate
+(enforced by the <a href="https://github.com/apps/lance-format-bot">Lance Format Bot</a> GitHub App)
 blocks merging a <code>format-change</code> PR until all of the following hold:</p>
 <ul>
 <li><strong>Three binding +1 votes.</strong> Three PMC members have approved the PR, excluding
@@ -314,10 +314,9 @@ blocks merging a <code>format-change</code> PR until all of the following hold:<
 </ul>
 <p>The gate is the <code>format-spec-vote</code> required status check on protected branches.
 The PMC roster used to count votes is read from
-<a href="../pmc/"><code>docs/src/community/pmc.yaml</code></a>. It re-evaluates on a 15-minute
-schedule, so the tally comment and the status check trail a review by a few
-minutes; the comment links to a "Run workflow" page for anyone who would rather
-re-check immediately.</p>
+<a href="../pmc/"><code>docs/src/community/pmc.yaml</code></a>. It re-evaluates immediately on PR
+and review events, and runs a 15-minute sweep so the status check passes once
+the voting period elapses.</p>
 <p>For a trivial edit that does not change the format — a typo, wording, or
 formatting fix — a PMC member may apply the <code>format-waived</code> label to waive the
 vote.</p>
