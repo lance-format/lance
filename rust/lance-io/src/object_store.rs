@@ -890,10 +890,16 @@ pub fn normalized_storage_location(
     uri: &str,
     _options: Option<&HashMap<String, String>>,
 ) -> Result<(String, String, Path)> {
-    let url = uri_to_url(uri)?;
+    normalized_url_location(&uri_to_url(uri)?, _options)
+}
+
+fn normalized_url_location(
+    url: &Url,
+    _options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
     #[cfg(feature = "huggingface")]
     if url.scheme() == "hf" {
-        let parsed = parse_hf_url(&url)?;
+        let parsed = parse_hf_url(url)?;
         let authority = hf_storage_authority(&parsed, _options)?;
         return Ok((
             url.scheme().to_owned(),
@@ -912,6 +918,49 @@ pub fn normalized_storage_location(
         authority,
         Path::from_url_path(url.path())?,
     ))
+}
+
+/// Match an authorized prefix and a target using their storage identity. A
+/// revision conflict is meaningful only for the same repository and key prefix.
+#[doc(hidden)]
+pub fn storage_prefix_match(
+    prefix: &str,
+    target: &str,
+    options: Option<&HashMap<String, String>>,
+) -> Result<Option<usize>> {
+    let prefix_url = uri_to_url(prefix)?;
+    let target_url = uri_to_url(target)?;
+    if prefix_url.scheme() != target_url.scheme() {
+        return Ok(None);
+    }
+    #[cfg(feature = "huggingface")]
+    if prefix_url.scheme() == "hf" {
+        let prefix = parse_hf_url(&prefix_url)?;
+        let target = parse_hf_url(&target_url)?;
+        if prefix.repo_type != target.repo_type || prefix.repo_id != target.repo_id {
+            return Ok(None);
+        }
+        if let (Some(prefix), Some(target)) = (&prefix.revision, &target.revision)
+            && prefix != target
+        {
+            return Ok(None);
+        }
+        let prefix_path = Path::from_url_path(&prefix.relative_path)?;
+        let target_path = Path::from_url_path(&target.relative_path)?;
+        if !target_path.prefix_matches(&prefix_path) {
+            return Ok(None);
+        }
+        let prefix_authority = hf_storage_authority(&prefix, options)?;
+        let target_authority = hf_storage_authority(&target, options)?;
+        return Ok((prefix_authority == target_authority).then(|| prefix_path.parts_count()));
+    }
+
+    let (_, prefix_authority, prefix_path) = normalized_url_location(&prefix_url, options)?;
+    let (_, target_authority, target_path) = normalized_url_location(&target_url, options)?;
+    Ok(
+        (prefix_authority == target_authority && target_path.prefix_matches(&prefix_path))
+            .then(|| prefix_path.parts_count()),
+    )
 }
 
 #[cfg(feature = "huggingface")]
@@ -5436,6 +5485,31 @@ mod tests {
             }
         }
         assert_eq!(store.read_dir(base).await.unwrap(), ["own"]);
+    }
+
+    #[tokio::test]
+    async fn scoped_local_gets_match_native_eof_behavior() {
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().to_str().unwrap();
+        let (native, base) = ObjectStore::from_uri(uri).await.unwrap();
+        let path = base.join("sample.bin");
+        native.put(&path, b"abcdef").await.unwrap();
+        let (scoped, _) = ObjectStore::from_uri_and_params_for_table(
+            Arc::new(ObjectStoreRegistry::default()),
+            uri,
+            &ObjectStoreParams::default(),
+        )
+        .await
+        .unwrap();
+
+        for store in [&native.inner, &scoped.inner] {
+            assert_eq!(store.get_range(&path, 4..9).await.unwrap().as_ref(), b"ef");
+            assert!(store.get_range(&path, 6..9).await.is_err());
+            let bytes = store.get_ranges(&path, &[1..3, 6..6]).await.unwrap();
+            assert_eq!(bytes, [Bytes::from_static(b"bc"), Bytes::new()]);
+            assert!(store.get_ranges(&path, &[1..3, 4..9]).await.is_err());
+            assert!(store.get_ranges(&path, &[6..9]).await.is_err());
+        }
     }
 
     #[cfg(feature = "huggingface")]

@@ -168,6 +168,8 @@ impl RootedLocal {
             ranges
                 .into_iter()
                 .map(|range| {
+                    // LocalFileSystem's batched reads require complete ranges on
+                    // Unix and Windows. Scalar GETs use the clipping in get_opts.
                     let mut bytes = vec![0; crate::traits::buffer_length(&range)?];
                     #[cfg(unix)]
                     let result = file.read_exact_at(&mut bytes, range.start);

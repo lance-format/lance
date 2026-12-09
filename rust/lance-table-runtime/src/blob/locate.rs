@@ -286,6 +286,7 @@ pub struct BlobLocator<'a> {
     base_roots: HashMap<u32, Path>,
     stores: HashMap<u32, Arc<ObjectStore>>,
     external_stores: HashMap<u32, Arc<ObjectStore>>,
+    unregistered_targets: HashMap<String, (Arc<ObjectStore>, Path)>,
     sources: HashMap<BlobSourceKey, Arc<BlobSource>>,
     external_sizes: ExternalBlobSizes,
 }
@@ -299,6 +300,7 @@ impl<'a> BlobLocator<'a> {
             base_roots: HashMap::new(),
             stores: HashMap::new(),
             external_stores: HashMap::new(),
+            unregistered_targets: HashMap::new(),
             sources: HashMap::new(),
             external_sizes: HashMap::new(),
         }
@@ -382,7 +384,15 @@ impl<'a> BlobLocator<'a> {
     ) -> Result<(Arc<ObjectStore>, Path)> {
         if base_id == 0 {
             self.ensure_unregistered_external_allowed()?;
-            return self.table.view().unregistered_blob_target(uri).await;
+            if let Some(target) = self.unregistered_targets.get(uri) {
+                return Ok(target.clone());
+            }
+            let target = self.table.view().unregistered_blob_target(uri).await?;
+            // Keep wrapped stores within this locator, including across size
+            // discovery and the payload reads that follow it.
+            self.unregistered_targets
+                .insert(uri.to_owned(), target.clone());
+            return Ok(target);
         }
         let root = self.base_root(Some(base_id))?;
         let store = self.external_store(base_id).await?;

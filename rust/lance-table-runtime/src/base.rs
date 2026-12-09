@@ -10,7 +10,7 @@ use lance_core::{Error, Result};
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, StorageOptions,
     StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, normalized_storage_location,
-    parse_base_scoped_key,
+    parse_base_scoped_key, storage_prefix_match,
 };
 use lance_table::format::{BasePath, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
@@ -34,22 +34,24 @@ pub(crate) fn matching_base_params<'a>(
     };
     let mut best = None;
     let mut ambiguous = false;
+    let mut binding_error: Option<(&str, Error)> = None;
     for (prefix, params) in bindings {
-        let (scheme, authority, path) =
-            normalized_storage_location(prefix, params.storage_options())?;
-        let Ok((target_scheme, target_authority, target_path)) =
-            normalized_storage_location(uri, params.storage_options())
-        else {
-            // A binding can select a different HF revision than the target URI.
-            continue;
+        let components = match storage_prefix_match(prefix, uri, params.storage_options()) {
+            Ok(Some(components)) => components,
+            Ok(None) => continue,
+            Err(error) => {
+                // A valid grant for this target can coexist with a conflicting
+                // grant for another revision. Keep the error if none applies.
+                if binding_error
+                    .as_ref()
+                    .is_none_or(|(previous, _)| prefix.as_str() < *previous)
+                {
+                    binding_error = Some((prefix, error));
+                }
+                continue;
+            }
         };
-        if scheme != target_scheme
-            || authority != target_authority
-            || !target_path.prefix_matches(&path)
-        {
-            continue;
-        }
-        let specificity = (path.parts_count(), prefix == uri);
+        let specificity = (components, prefix == uri);
         match best {
             Some((best_specificity, _)) if best_specificity > specificity => {}
             Some((best_specificity, _)) if best_specificity == specificity => ambiguous = true,
@@ -64,7 +66,33 @@ pub(crate) fn matching_base_params<'a>(
             "Multiple equally specific base_store_params bindings match {uri}"
         )));
     }
-    Ok(best.map(|(_, params)| params))
+    match (best, binding_error) {
+        (Some((_, params)), _) => Ok(Some(params)),
+        (None, Some((_, error))) => Err(error),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Carry the static options a writer addressed to this explicitly registered
+/// base. Primary credentials and refresh providers stay with the primary store.
+pub(crate) fn read_params_for_registered_write_base(
+    store_params: Option<&ObjectStoreParams>,
+    base_id: u32,
+) -> ObjectStoreParams {
+    let options: HashMap<_, _> = store_params
+        .and_then(ObjectStoreParams::storage_options)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let (id, name) = parse_base_scoped_key(key)?;
+            (id == base_id).then(|| (name.to_owned(), value.clone()))
+        })
+        .collect();
+    ObjectStoreParams {
+        storage_options_accessor: (!options.is_empty())
+            .then(|| Arc::new(StorageOptionsAccessor::with_static_options(options))),
+        ..Default::default()
+    }
 }
 
 impl TableState {
@@ -271,12 +299,13 @@ impl TableView<'_> {
             BaseBinding::Primary(path) => Ok((self.state.object_store.for_external_blobs(), path)),
             BaseBinding::External(params) => {
                 let default_params = ObjectStoreParams::default();
-                let (store, path) = ObjectStore::from_uri_and_params(
-                    self.state.session.store_registry(),
-                    uri,
-                    params.unwrap_or(&default_params),
-                )
-                .await?;
+                let params = params.unwrap_or(&default_params);
+                let registry = self.state.session.store_registry();
+                let (store, path) = if params.object_store_wrapper.is_some() {
+                    ObjectStore::from_uri_and_params_uncached(registry, uri, params).await?
+                } else {
+                    ObjectStore::from_uri_and_params(registry, uri, params).await?
+                };
                 Ok((store.for_external_blobs(), path))
             }
         }

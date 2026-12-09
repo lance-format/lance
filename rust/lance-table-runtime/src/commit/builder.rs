@@ -783,15 +783,19 @@ impl<'a> CommitBuilder<'a> {
             Operation::UpdateBases { new_bases } => new_bases.as_slice(),
             _ => &[],
         };
-        let inherited_bindings = self
-            .dest
-            .table()
-            .and_then(|table| table.state.base_store_params.as_deref());
+        let dataset = self.dest.table();
+        let inherited_bindings = dataset.and_then(|table| table.state.base_store_params.as_deref());
+        let write_params = self
+            .store_params
+            .as_ref()
+            .or_else(|| dataset.and_then(|table| table.state.store_params.as_deref()));
         for base in registered_bases {
             if crate::base::matching_base_params(&base.path, Some(&base_store_params))?.is_none()
                 && crate::base::matching_base_params(&base.path, inherited_bindings)?.is_none()
             {
-                new_bindings.insert(base.path.clone(), ObjectStoreParams::default());
+                let params =
+                    crate::base::read_params_for_registered_write_base(write_params, base.id);
+                new_bindings.insert(base.path.clone(), params);
             }
         }
         new_bindings.extend(base_store_params);

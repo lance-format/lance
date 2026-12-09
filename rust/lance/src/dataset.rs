@@ -2172,15 +2172,20 @@ impl Dataset {
             None if config.index_cache_size_bytes.is_some()
                 || config.metadata_cache_size_bytes.is_some() =>
             {
-                Some(Arc::new(Session::new(
-                    config
-                        .index_cache_size_bytes
-                        .unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
-                    config
-                        .metadata_cache_size_bytes
-                        .unwrap_or(DEFAULT_METADATA_CACHE_SIZE),
-                    ds.session.store_registry(),
-                )))
+                Some(Arc::new(
+                    Session::new(
+                        config
+                            .index_cache_size_bytes
+                            .unwrap_or(DEFAULT_INDEX_CACHE_SIZE),
+                        config
+                            .metadata_cache_size_bytes
+                            .unwrap_or(DEFAULT_METADATA_CACHE_SIZE),
+                        ds.session.store_registry(),
+                    )
+                    .with_unregistered_external_blob_policy(
+                        ds.session.unregistered_external_blob_policy(),
+                    ),
+                ))
             }
             None => None,
         };
