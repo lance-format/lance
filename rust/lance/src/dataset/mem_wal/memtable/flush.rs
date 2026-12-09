@@ -491,13 +491,14 @@ impl MemTableFlusher {
                             .any(|file| file.path == preassigned_data_file_name);
                     if is_expected {
                         if let Some(replay_schema) = &replay_schema {
-                            recovery::check_existing_generation_schema(
+                            self.check_existing_generation_schema(
                                 &dataset,
-                                memtable.schema(),
+                                memtable,
                                 replay_schema,
                                 &pk_columns,
-                                &batches,
-                            )?;
+                                epoch,
+                            )
+                            .await?;
                         }
                         return Ok((total_rows, deleted, dataset));
                     }

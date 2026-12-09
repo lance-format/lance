@@ -20,7 +20,7 @@ use object_store::path::Path;
 use super::{Dataset, MemTable, MemTableFlusher};
 use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::DATA_DIR;
-use crate::dataset::mem_wal::reconcile::{Plan, without_field_id};
+use crate::dataset::mem_wal::reconcile::{Plan, relax_struct_children, without_field_id};
 use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::{
     MemTableDataTarget, TOMBSTONE, arrow_schema_with_field_ids, relax_non_pk_nullability,
@@ -73,62 +73,42 @@ fn prepared_schema(schema: &Schema, pk_columns: &[String]) -> Result<SchemaRef> 
 }
 
 fn conform(batch: &RecordBatch, target: &SchemaRef, pk_columns: &[String]) -> Result<RecordBatch> {
-    let source = without_local_system_ids(&batch.schema());
-    let plan = Plan::resolve(&source, target, pk_columns)?;
-    if plan.is_identity() && batch.schema().as_ref() == target.as_ref() {
+    if batch.schema().as_ref() == target.as_ref() {
         return Ok(batch.clone());
     }
-    plan.apply(batch)
+    let source = without_local_system_ids(&batch.schema());
+    Plan::resolve(&source, target, pk_columns)?.apply(batch)
 }
 
 fn check_projection(
-    current: &RecordBatch,
+    reference: &RecordBatch,
     candidate: &RecordBatch,
     visible_schema: &SchemaRef,
     pk_columns: &[String],
     target: &str,
 ) -> Result<()> {
-    // An unstamped writer matches generation fields by name. A generation
-    // can assign its own ids, including to the children of a prepared Blob.
-    // Resolve those fields through the writer's schema before comparing the
-    // columns that the latest base still exposes.
-    let current_schema = current.schema();
-    let projected = conform(candidate, &current_schema, pk_columns)?;
-    let equal = if current_schema.fields() == visible_schema.fields() {
-        projected.columns() == current.columns()
+    let reference_schema = reference.schema();
+    let same_fields = reference_schema.fields() == visible_schema.fields();
+    let bridge = if same_fields {
+        reference_schema
     } else {
-        let current = conform(current, visible_schema, pk_columns)?;
+        // A generation may assign its own ids for unstamped fields. Match
+        // through the writer's schema, allowing the temporary struct to omit
+        // a required child that the latest projection no longer needs.
+        Arc::new(relax_struct_children(&reference_schema))
+    };
+    let projected = conform(candidate, &bridge, pk_columns)?;
+    let equal = if same_fields {
+        projected.columns() == reference.columns()
+    } else {
+        let expected = conform(reference, visible_schema, pk_columns)?;
         let projected = conform(&projected, visible_schema, pk_columns)?;
-        projected.columns() == current.columns()
+        projected.columns() == expected.columns()
     };
     if !equal {
         return Err(Error::invalid_input(format!(
             "reserved generation {target} would lose replayed row values under its stored schema"
         )));
-    }
-    Ok(())
-}
-
-pub(super) fn check_existing_generation_schema(
-    dataset: &Dataset,
-    current: &SchemaRef,
-    replay_schema: &ReplaySchema<'_>,
-    pk_columns: &[String],
-    batches: &[RecordBatch],
-) -> Result<()> {
-    let candidate = prepared_schema(dataset.schema(), pk_columns)?;
-    if candidate.fields() == current.fields() {
-        return Ok(());
-    }
-    for batch in batches {
-        let staged = conform(batch, &candidate, pk_columns)?;
-        check_projection(
-            batch,
-            &staged,
-            &replay_schema.visible,
-            pk_columns,
-            dataset.uri(),
-        )?;
     }
     Ok(())
 }
@@ -186,18 +166,57 @@ impl MemTableFlusher {
         // A stale owner may already have projected away a value. Check the
         // original WAL before it can write or reuse a generation.
         if visible.fields() != staged.fields() {
-            self.replayed_batches(
-                memtable,
-                pk_columns,
-                epoch,
-                visible.clone(),
-                staged,
-                visible.clone(),
-            )
-            .try_for_each(|_| std::future::ready(Ok(())))
-            .await?;
+            self.validate_projection(memtable, pk_columns, epoch, &visible, staged, &visible)
+                .await?;
         }
         Ok(Some(ReplaySchema { base, visible }))
+    }
+
+    pub(super) async fn check_existing_generation_schema(
+        &self,
+        dataset: &Dataset,
+        memtable: &MemTable,
+        replay_schema: &ReplaySchema<'_>,
+        pk_columns: &[String],
+        epoch: u64,
+    ) -> Result<()> {
+        let staged = prepared_schema(dataset.schema(), pk_columns)?;
+        let visible = &replay_schema.visible;
+        if staged.fields() == memtable.schema().fields() || staged.fields() == visible.fields() {
+            return Ok(());
+        }
+        // The memtable may already have discarded a required child that the
+        // stored schema still has. Project the original WAL into both schemas.
+        self.validate_projection(
+            memtable,
+            pk_columns,
+            epoch,
+            memtable.schema(),
+            staged,
+            visible,
+        )
+        .await
+    }
+
+    async fn validate_projection(
+        &self,
+        memtable: &MemTable,
+        pk_columns: &[String],
+        epoch: u64,
+        reference: &SchemaRef,
+        staged: SchemaRef,
+        visible: &SchemaRef,
+    ) -> Result<()> {
+        self.replayed_batches(
+            memtable,
+            pk_columns,
+            epoch,
+            reference.clone(),
+            staged,
+            visible.clone(),
+        )
+        .try_for_each(|_| std::future::ready(Ok(())))
+        .await
     }
 
     pub(super) async fn recover_reserved_file(

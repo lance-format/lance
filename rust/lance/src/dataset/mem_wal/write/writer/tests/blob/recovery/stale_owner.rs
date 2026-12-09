@@ -5,6 +5,7 @@ use super::*;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::index::DatasetIndexExt;
+use arrow_array::{ArrayRef, Int32Array, StructArray};
 use lance_core::FenceReason;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
@@ -298,12 +299,38 @@ async fn stale_owner_cannot_publish_lossy_generation(#[case] base: Base, #[case]
 }
 
 #[rstest]
-#[case::new_file(None)]
-#[case::reserved_file(Some(false))]
-#[case::inner_manifest(Some(true))]
+#[case::new_file(None, false)]
+#[case::reserved_file(Some(false), false)]
+#[case::inner_manifest(Some(true), false)]
+#[case::inner_manifest_before_drop(Some(true), true)]
 #[tokio::test]
-async fn stale_owner_can_publish_after_a_non_key_column_drop(#[case] has_manifest: Option<bool>) {
-    let mut fixture = Fixture::new(with_note(90, b"base", "note", "base")).await;
+async fn stale_owner_can_publish_after_a_non_key_column_drop(
+    #[case] has_manifest: Option<bool>,
+    #[case] is_staged_before_drop: bool,
+    #[values(false, true)] is_nested: bool,
+) {
+    let row = |id, blob, note| {
+        if is_nested {
+            let children = vec![
+                (
+                    Arc::new(Field::new("retained", DataType::Int32, false)),
+                    Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("note", DataType::Utf8, false)),
+                    Arc::new(StringArray::from(vec![note])) as ArrayRef,
+                ),
+            ];
+            with_column(
+                blob_row(id, blob),
+                "info",
+                Arc::new(StructArray::from(children)),
+            )
+        } else {
+            with_note(id, blob, "note", note)
+        }
+    };
+    let mut fixture = Fixture::new(row(90, b"base".as_slice(), "base")).await;
     fixture
         .dataset
         .initialize_mem_wal()
@@ -319,20 +346,27 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(#[case] has_manifes
         .unwrap();
     fixture.config.dir_id = first.config().dir_id.clone();
     first
-        .put(vec![with_note(1, b"packed", "note", "keep")])
+        .put(vec![row(1, b"packed".as_slice(), "keep")])
         .await
         .unwrap();
     let target = fixture.target(1).await;
     drop(first);
-    fixture.dataset.drop_columns(&["note"]).await.unwrap();
+    if is_staged_before_drop {
+        let owner = fixture.open(&fixture.dataset).await;
+        fixture.fail_close(owner, true).await;
+    }
+    let dropped = if is_nested { "info.note" } else { "note" };
+    fixture.dataset.drop_columns(&[dropped]).await.unwrap();
 
     let generation_uri = fixture.generation_uri(&target.generation_dir);
     let data_file = fixture
         .data_dir(&target)
         .join(target.data_file_name.as_str());
     let staged = if let Some(has_manifest) = has_manifest {
-        let latest = fixture.open(&fixture.dataset).await;
-        fixture.fail_close(latest, has_manifest).await;
+        if !is_staged_before_drop {
+            let latest = fixture.open(&fixture.dataset).await;
+            fixture.fail_close(latest, has_manifest).await;
+        }
         assert_eq!(Dataset::open(&generation_uri).await.is_ok(), has_manifest);
         Some(fixture.store.read_one_all(&data_file).await.unwrap())
     } else {
@@ -341,11 +375,18 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(#[case] has_manifes
     let before = fixture.manifest().await;
     assert!(before.sstables.is_empty());
     assert_eq!(before.replay_after_wal_entry_position, 0);
-    let old = stale
+    let snapshot = if is_staged_before_drop {
+        &fixture.dataset
+    } else {
+        &stale
+    };
+    snapshot
         .mem_wal_writer(shard, fixture.config.clone())
         .await
+        .unwrap()
+        .close()
+        .await
         .unwrap();
-    old.close().await.unwrap();
 
     let manifest = fixture.manifest().await;
     assert_eq!(manifest.sstables.len(), 1);
@@ -353,10 +394,27 @@ async fn stale_owner_can_publish_after_a_non_key_column_drop(#[case] has_manifes
     assert!(manifest.replay_after_wal_entry_position > before.replay_after_wal_entry_position);
     let generation = Arc::new(Dataset::open(&generation_uri).await.unwrap());
     if let Some(staged) = staged {
-        assert!(generation.schema().field("note").is_none());
+        assert_eq!(
+            generation.schema().field(dropped).is_some(),
+            is_staged_before_drop
+        );
         assert_eq!(
             fixture.store.read_one_all(&data_file).await.unwrap(),
             staged
+        );
+    }
+    if is_nested {
+        let mut scan = generation.scan();
+        scan.project(&["info"]).unwrap();
+        let batch = scan.try_into_batch().await.unwrap();
+        assert_eq!(
+            batch["info"]
+                .as_struct()
+                .column_by_name("retained")
+                .unwrap()
+                .as_primitive::<Int32Type>()
+                .value(0),
+            1
         );
     }
     let blobs = generation
