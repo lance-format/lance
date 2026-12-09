@@ -6,6 +6,7 @@
 //! and concurrently, and release everything they reserve, including when they
 //! are cancelled or fail.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,12 +29,18 @@ use lance_core::ROW_ID;
 use lance_core::datatypes::{BlobHandling, OnMissing};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_datagen::{ArrayGenerator, ArrayGeneratorExt, ByteCount, array, gen_batch};
+use lance_encoding::constants::{
+    COMPRESSION_META_KEY, STRUCTURAL_ENCODING_FULLZIP, STRUCTURAL_ENCODING_META_KEY,
+};
+use lance_encoding::decoder::DecoderConfig;
+use lance_file::reader::{FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_file::writer::FileWriterOptions;
 use lance_index::IndexType;
 use lance_index::scalar::ScalarIndexParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
 use rand::{RngCore, SeedableRng};
 use rstest::rstest;
@@ -1249,6 +1256,107 @@ async fn test_read_budget_blob_v2_payloads(#[case] limit: u64) {
         assert!(concurrent.iter().all(|rows| *rows == expected));
     }
     assert_released(&budgeted);
+}
+
+#[rstest]
+#[case::no_read_budget(None)]
+#[case::session_read_budget(Some(32 * 1024))]
+#[tokio::test]
+async fn test_take_respects_session_read_budget_for_fullzip_prefetch(#[case] limit: Option<u64>) {
+    const PAGES: usize = 24;
+    const PAGE_ROWS: usize = 128;
+    const SELECTED_PAGE: usize = 9;
+    let field = Field::new("text", DataType::Utf8, false).with_metadata(HashMap::from([
+        (
+            STRUCTURAL_ENCODING_META_KEY.into(),
+            STRUCTURAL_ENCODING_FULLZIP.into(),
+        ),
+        (COMPRESSION_META_KEY.into(), "none".into()),
+    ]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let strings = StringArray::from_iter_values(
+        (0..PAGES * PAGE_ROWS).map(|row| format!("{row:04}-{}", "x".repeat(25 + row % 13))),
+    );
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(strings)]).unwrap();
+    let batches = (0..PAGES)
+        .map(|page| Ok(batch.slice(page * PAGE_ROWS, PAGE_ROWS)))
+        .collect::<Vec<_>>();
+    let session = limit.map_or_else(Session::default, |limit| {
+        Session::default().with_read_memory_limit(limit)
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(batches, schema),
+        "memory://",
+        Some(WriteParams {
+            session: Some(Arc::new(session)),
+            data_storage_version: Some(LanceFileVersion::V2_3),
+            file_writer_options: Some(FileWriterOptions {
+                data_cache_bytes: Some(1),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap()
+    .with_file_reader_options(Some(FileReaderOptions {
+        decoder_config: DecoderConfig {
+            cache_repetition_index: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    }));
+    assert_eq!(dataset.session.read_budget().is_some(), limit.is_some());
+    let fragments = dataset.get_fragments();
+    assert_eq!(fragments.len(), 1);
+    let fragment = &fragments[0];
+    let data_file = &fragment.metadata().files[0];
+    let path = dataset.data_dir().join(data_file.path.as_str());
+    let store = &dataset.table_state.object_store;
+    let scan_scheduler = ScanScheduler::new(store.clone(), SchedulerConfig::max_bandwidth(store));
+    let file = scan_scheduler
+        .open_file(&path, &data_file.file_size_bytes)
+        .await
+        .unwrap();
+    let metadata = FileReader::read_all_metadata(&file).await.unwrap();
+    let pages = &metadata.column_infos[0].page_infos;
+    assert_eq!(pages.len(), PAGES);
+    let first_index = pages[0].buffer_offsets_and_sizes[1].0;
+    let (last_index, last_index_size) = pages[PAGES - 1].buffer_offsets_and_sizes[1];
+    let (index_start, index_size) = pages[SELECTED_PAGE].buffer_offsets_and_sizes[1];
+    let index_range = if limit.is_some() {
+        index_start..index_start + index_size
+    } else {
+        first_index..last_index + last_index_size
+    };
+    let row = SELECTED_PAGE * PAGE_ROWS + 1;
+    let strings = batch["text"].as_string::<i32>();
+    let payload_start = pages[SELECTED_PAGE].buffer_offsets_and_sizes[0].0
+        + 4
+        + strings.value(row - 1).len() as u64;
+    let payload_range = payload_start..payload_start + 4 + strings.value(row).len() as u64;
+
+    // Warm the fragment's metadata cache before counting the take's reads.
+    fragment
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    store.io_stats_incremental();
+    let projection = ProjectionRequest::from_columns(["text"], dataset.schema());
+    let actual = dataset.take(&[row as u64], projection).await.unwrap();
+    assert_eq!(actual["text"], batch.slice(row, 1)["text"]);
+    let reads = store
+        .io_stats_incremental()
+        .requests
+        .into_iter()
+        .filter(|request| request.path == path)
+        .filter_map(|request| request.range)
+        .collect::<Vec<_>>();
+    assert_eq!(reads, [index_range, payload_range]);
+    if let Some(budget) = dataset.session.read_budget() {
+        assert!(budget.stats().peak_reserved_bytes > 0);
+        assert_released(&dataset);
+    }
 }
 
 /// A take's blob payloads wait for room before they are read, and a take
