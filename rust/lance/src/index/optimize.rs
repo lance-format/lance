@@ -2974,8 +2974,16 @@ mod tests {
         publish(first).await.unwrap();
     }
 
+    #[rstest::rstest]
+    #[case::public_commit(false)]
+    #[case::raw_rebase_after_cleanup(true)]
     #[tokio::test]
-    async fn test_historical_btree_coverage_needs_its_build_snapshot() {
+    async fn test_historical_btree_coverage_needs_its_build_snapshot(
+        #[case] raw_rebase_after_cleanup: bool,
+    ) {
+        use crate::dataset::cleanup::CleanupPolicyBuilder;
+        use crate::dataset::write::CommitBuilder;
+
         let dir = TempStrDir::default();
         let mut dataset = write_dataset(dir.as_str(), 100, 50).await;
         let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
@@ -3039,6 +3047,65 @@ mod tests {
 
         let mut restored = base;
         restored.restore().await.unwrap();
+        if raw_rebase_after_cleanup {
+            let build_version = merged.dataset_version;
+            restored
+                .tags()
+                .create("build", build_version)
+                .await
+                .unwrap();
+            let restore_version = restored.version_id();
+            let latest = CommitBuilder::new(dir.as_str())
+                .execute(
+                    TransactionBuilder::new(
+                        restore_version,
+                        Operation::ReserveFragments { num_fragments: 1 },
+                    )
+                    .build(),
+                )
+                .await
+                .unwrap();
+            let rewrite_version = later.version_id();
+            let removed = latest
+                .cleanup(
+                    CleanupPolicyBuilder::default()
+                        .versions(vec![rewrite_version, restore_version])
+                        .unwrap()
+                        .build(),
+                )
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(removed.old_versions, 2);
+            let fresh = Dataset::open(dir.as_str()).await.unwrap();
+            assert!(fresh.checkout_version(build_version).await.is_ok());
+            assert!(fresh.checkout_version(rewrite_version).await.is_err());
+            assert!(fresh.checkout_version(restore_version).await.is_err());
+            assert_eq!(ids_where(&fresh, "value = 53").await, vec![53]);
+            let result = CommitBuilder::new(Arc::new(fresh))
+                .execute(
+                    TransactionBuilder::new(
+                        build_version,
+                        Operation::CreateIndex {
+                            new_indices: vec![merged],
+                            removed_indices: vec![],
+                        },
+                    )
+                    .build(),
+                )
+                .await;
+            match result {
+                Err(error) => {
+                    assert!(matches!(error, Error::InvalidInput { .. }));
+                    assert!(error.to_string().contains("unverified coverage"), "{error}");
+                }
+                Ok(indexed) => {
+                    assert_eq!(ids_where(&indexed, "value = 53").await, vec![53]);
+                    assert!(ids_where(&indexed, "value = 555").await.is_empty());
+                }
+            }
+            return;
+        }
         restored
             .commit_existing_index_segments(SCALAR_INDEX, "value", vec![merged])
             .await

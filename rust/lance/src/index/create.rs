@@ -248,7 +248,15 @@ impl<'a> CreateIndexBuilder<'a> {
     #[instrument(skip_all)]
     pub async fn execute_uncommitted(&mut self) -> Result<IndexMetadata> {
         let mut cleanup = IndexBuildCleanup::new(self.dataset);
-        let result = self.execute_uncommitted_impl(&mut cleanup).await;
+        let can_record_build = self.index_uuid.is_none() && self.preprocessed_data.is_none();
+        let result = async {
+            let (index, observed) = self.execute_uncommitted_impl(&mut cleanup).await?;
+            if can_record_build {
+                super::provenance::record_built_coverage(self.dataset, &index).await?;
+            }
+            Ok::<_, Error>((index, observed))
+        }
+        .await;
         if result.is_err() {
             cleanup.cleanup().await;
         }
@@ -830,6 +838,7 @@ impl<'a> CreateIndexBuilder<'a> {
         }
 
         let caller_named_index_dir = self.index_uuid.is_some();
+        let can_record_build = !caller_named_index_dir && self.preprocessed_data.is_none();
         let (new_idx, observed) = self
             .execute_uncommitted_impl(cleanup)
             .instrument(tracing::info_span!("execute_uncommitted"))
@@ -845,6 +854,7 @@ impl<'a> CreateIndexBuilder<'a> {
         } else {
             vec![]
         };
+        let built_index = can_record_build.then(|| new_idx.clone());
         let transaction = TransactionBuilder::new(
             new_idx.dataset_version,
             Operation::CreateIndex {
@@ -858,19 +868,26 @@ impl<'a> CreateIndexBuilder<'a> {
         // A caller-named directory may hold files written outside this call.
         // Publication can succeed despite an error. The commit layer now owns cleanup.
         cleanup.directories.clear();
-        if caller_named_index_dir {
-            self.dataset
-                .apply_commit(transaction, &Default::default(), &Default::default())
-                .await?;
-        } else {
-            self.dataset
-                .apply_commit_reclaiming_minted_index_dirs(
-                    transaction,
-                    &Default::default(),
-                    &Default::default(),
-                )
-                .await?;
-        }
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_index.into_iter().collect(),
+            async {
+                if caller_named_index_dir {
+                    self.dataset
+                        .apply_commit(transaction, &Default::default(), &Default::default())
+                        .await
+                } else {
+                    self.dataset
+                        .apply_commit_reclaiming_minted_index_dirs(
+                            transaction,
+                            &Default::default(),
+                            &Default::default(),
+                        )
+                        .await
+                }
+            },
+        )
+        .await?;
 
         // Rebasing may withdraw all query coverage while keeping the committed
         // segment's definition for rebuilding. Include that stored metadata.
@@ -1114,6 +1131,7 @@ impl<'a> CreateIndexBuilder<'a> {
         let new_indices =
             build_index_metadata_from_segments(self.dataset, &index_name, field.id, segments)
                 .await?;
+        let built_indices = new_indices.clone();
 
         let removed_indices = if self.replace {
             existing_named_indices
@@ -1135,13 +1153,16 @@ impl<'a> CreateIndexBuilder<'a> {
         .build();
 
         cleanup.directories.clear();
-        self.dataset
-            .apply_commit_reclaiming_minted_index_dirs(
+        super::provenance::with_local_built_indices(
+            self.dataset.uri().to_owned(),
+            built_indices,
+            self.dataset.apply_commit_reclaiming_minted_index_dirs(
                 transaction,
                 &Default::default(),
                 &Default::default(),
-            )
-            .await?;
+            ),
+        )
+        .await?;
 
         let indices = self.dataset.load_indices_by_name(&index_name).await?;
         let committed = if let Some(index) = indices.into_iter().next() {

@@ -606,12 +606,46 @@ async fn unverified_coverage(
         return Ok(coverage);
     }
 
-    if let Some(record) = read_staged_coverage_record(dataset, segment).await? {
+    let rebased_build = rebased_from == Some(segment.dataset_version);
+    if rebased_build
+        && let Some(built) = LOCAL_BUILT_INDICES
+            .try_with(|(uri, indices)| {
+                if uri != dataset.uri() {
+                    return None;
+                }
+                indices
+                    .iter()
+                    .find(|built| same_physical_segment(built, segment))
+                    .and_then(|built| built.fragment_bitmap.clone())
+            })
+            .ok()
+            .flatten()
+    {
+        coverage -= built;
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    if let Some(record) = read_staged_coverage_record(dataset, segment).await?
+        && (record.0.snapshot_version != segment.dataset_version || rebased_build)
+    {
+        let direct_rebase = rebased_build && record.0.snapshot_version == segment.dataset_version;
         let indexed =
             indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
-        coverage -=
-            check_staged_coverage_record(dataset, segment, &coverage, &indexed, record).await?;
-        return Ok(coverage);
+        coverage -= check_staged_coverage_record(
+            dataset,
+            segment,
+            &coverage,
+            &indexed,
+            record,
+            read_dataset,
+            direct_rebase,
+        )
+        .await?;
+        if !direct_rebase || coverage.is_empty() {
+            return Ok(coverage);
+        }
     }
 
     let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
@@ -622,12 +656,8 @@ async fn unverified_coverage(
             Err(error) => return Err(error),
         },
     };
-    if (rebased_from == Some(segment.dataset_version) || preserve_opaque)
-        && let Some(built) = &built
-    {
-        // The attached transaction replayed from the build snapshot, so
-        // rebase already withdrew stale coverage among its original fragments.
-        // Unreadable legacy fields also retain direct coverage for maintenance
+    if preserve_opaque && let Some(built) = &built {
+        // Unreadable legacy fields retain direct coverage for maintenance
         // because query planning cannot use the segment to answer queries.
         // A bitmap bit outside that snapshot still needs independent proof.
         coverage -= built.fragment_bitmap().as_ref();
@@ -750,6 +780,17 @@ pub(super) const STAGED_COVERAGE_FILE: &str = "_staged_coverage_v1.json";
 
 tokio::task_local! {
     static LOCAL_OPTIMIZE_COVERAGE: RefCell<HashMap<Uuid, LocalCoverageRecord>>;
+    static LOCAL_BUILT_INDICES: (String, Vec<IndexMetadata>);
+}
+
+/// Carry proof for files freshly built by this call and committed in the same
+/// task. A rebase can validate changes since that known build snapshot.
+pub(super) fn with_local_built_indices<T>(
+    dataset_uri: String,
+    indices: Vec<IndexMetadata>,
+    commit: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    LOCAL_BUILT_INDICES.scope((dataset_uri, indices), commit)
 }
 
 /// Keep writer evidence through validation and retries in a single optimize call.
@@ -893,9 +934,21 @@ pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
+    if segment.dataset_version >= dataset.manifest.version {
+        return Ok(());
+    }
+    record_built_coverage(dataset, segment).await
+}
+
+/// Also record directly built staged segments, whose publication may be
+/// delayed until cleanup has made their history incomplete.
+pub(super) async fn record_built_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<()> {
     let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
-    if segment.base_id.is_some() || segment.dataset_version >= dataset.manifest.version {
+    if segment.base_id.is_some() {
         return Ok(());
     }
     let Some(bitmap) = &segment.fragment_bitmap else {
@@ -986,6 +1039,8 @@ async fn check_staged_coverage_record(
     ambiguous: &RoaringBitmap,
     indexed: &HashSet<i32>,
     (record, snapshot): (StagedCoverageRecord, Option<Arc<Dataset>>),
+    read_dataset: Option<&Dataset>,
+    direct_rebase: bool,
 ) -> Result<RoaringBitmap> {
     let empty = RoaringBitmap::new();
     if segment.uuid != record.uuid
@@ -1006,10 +1061,17 @@ async fn check_staged_coverage_record(
         Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
         Some(_) => return Ok(empty),
         None => {
-            let built = match dataset.checkout_version(record.snapshot_version).await {
-                Ok(built) => built,
-                Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => return Ok(empty),
-                Err(error) => return Err(error),
+            let built = match read_dataset.filter(|read| {
+                read.version_id() == record.snapshot_version && read.uri() == dataset.uri()
+            }) {
+                Some(read) => read.clone(),
+                None => match dataset.checkout_version(record.snapshot_version).await {
+                    Ok(built) => built,
+                    Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => {
+                        return Ok(empty);
+                    }
+                    Err(error) => return Err(error),
+                },
             };
             let same_snapshot = match (&built.manifest_location().e_tag, &record.snapshot_etag) {
                 (Some(actual), Some(expected)) => actual == expected,
@@ -1029,6 +1091,15 @@ async fn check_staged_coverage_record(
         || record.files != staged_index_file_identities(&store, &directory, segment).await?
     {
         return Ok(empty);
+    }
+    if direct_rebase {
+        // The recorded snapshot really supplied these files. Rebase already
+        // dealt with changes after it and cannot enlarge that proven bitmap.
+        return Ok(record
+            .fragments
+            .into_iter()
+            .filter(|id| ambiguous.contains(*id))
+            .collect());
     }
     let built = Snapshot::new(built);
     let current = Snapshot::new(dataset.clone());
