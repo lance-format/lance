@@ -9624,6 +9624,32 @@ def test_default_scan_options_full_text_query_none(tmp_path: Path):
     assert dataset.to_table() == data
 
 
+def test_default_scan_options_overridden_by_other_form(tmp_path: Path):
+    lance.write_dataset(pa.table({"a": range(10), "b": range(10)}), tmp_path)
+
+    # An explicit filter replaces a default filter given in the other form.
+    dataset = lance.dataset(tmp_path, default_scan_options={"filter": "a > 5"})
+    expr = pc.field("a") > 7
+    assert dataset.to_table()["a"].to_pylist() == [6, 7, 8, 9]
+    assert dataset.to_table(filter=expr)["a"].to_pylist() == [8, 9]
+    assert dataset.scanner(filter=expr).count_rows() == 2
+    assert dataset.count_rows(expr) == 2
+
+    dataset = lance.dataset(tmp_path, default_scan_options={"filter": expr})
+    assert dataset.to_table()["a"].to_pylist() == [8, 9]
+    assert dataset.to_table(filter="a > 5")["a"].to_pylist() == [6, 7, 8, 9]
+
+    # Likewise for SQL-expression columns over a default column list.
+    dataset = lance.dataset(tmp_path, default_scan_options={"columns": ["a"]})
+    table = dataset.to_table(columns={"x": "b * 2"}, limit=2)
+    assert table.to_pydict() == {"x": [0, 2]}
+
+    # A default projection can itself be given as SQL expressions.
+    dataset = lance.dataset(tmp_path, default_scan_options={"columns": {"x": "b * 2"}})
+    assert dataset.to_table(limit=2).to_pydict() == {"x": [0, 2]}
+    assert dataset.to_table(columns=["a"], limit=2).to_pydict() == {"a": [0, 1]}
+
+
 def test_default_scan_options_unknown(tmp_path: Path):
     lance.write_dataset(pa.table({"id": [0]}), tmp_path)
     dataset = lance.dataset(tmp_path, default_scan_options={"unknown_option": True})

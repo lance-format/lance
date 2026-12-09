@@ -880,6 +880,10 @@ class ScannerBuilder:
             if key == "nearest" and isinstance(value, MinHashQuery):
                 self.minhash_search(value)
                 continue
+            if key == "columns":
+                # A dict maps output names to SQL expressions, not keywords.
+                self.columns(value)
+                continue
             setter = getattr(self, key, None)
             if setter is None:
                 raise ValueError(f"Unknown option {key}")
@@ -991,12 +995,17 @@ class ScannerBuilder:
     def columns(
         self, cols: Optional[Union[List[str], Dict[str, str]]] = None
     ) -> ScannerBuilder:
+        # A projection replaces any earlier one, in either form, so an
+        # explicit argument overrides a default of the other form.
         if cols is None:
             self._columns = None
+            self._columns_with_transform = None
         elif isinstance(cols, dict):
+            self._columns = None
             self._columns_with_transform = list(cols.items())
         elif isinstance(cols, list):
             self._columns = cols
+            self._columns_with_transform = None
         else:
             raise TypeError(
                 f"columns must be a list or dict[name, expression], got {type(cols)}"
@@ -1034,9 +1043,13 @@ class ScannerBuilder:
                 filter.inner()
             )
         elif isinstance(filter, str):
+            # An expression filter replaces any earlier one, in either form,
+            # so an explicit filter overrides a default of the other form.
             self._filter = filter
+            self._substrait_filter = None
         elif isinstance(filter, pa.compute.Expression):
             self._substrait_filter = _serialize_expression(filter, self.ds._ds.schema)
+            self._filter = None
         else:
             if index_name is not None and filter.get("index_name") is not None:
                 raise ValueError("index_name must be supplied only once")
