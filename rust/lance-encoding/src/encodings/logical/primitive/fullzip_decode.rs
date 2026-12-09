@@ -1021,15 +1021,18 @@ pub(super) struct FullZipCacheableState {
 
 impl FullZipCacheableState {
     pub(super) fn unvalidated(bytes: Bytes) -> Self {
-        // Both speculative reads and demand batches can return slices of a
-        // coalesced read. A surviving small index must not retain that block.
-        let rep_index_buffer = if bytes.len() as u64 <= MAX_CLUSTERED_REP_INDEX_BYTES {
-            LanceBuffer::from(bytes.to_vec())
-        } else {
-            LanceBuffer::from_bytes(bytes, 1)
+        // A cached repetition index owns its bytes independently of coalesced
+        // I/O. Reuse a dedicated read buffer when possible. Even a unique
+        // slice can keep the excess capacity of the read.
+        let bytes = match bytes.try_into_mut() {
+            Ok(bytes) => {
+                let bytes = Vec::from(bytes);
+                bytes.into_boxed_slice().into_vec()
+            }
+            Err(bytes) => bytes.to_vec(),
         };
         Self {
-            rep_index_buffer,
+            rep_index_buffer: LanceBuffer::from(bytes),
             validated: AtomicBool::new(false),
         }
     }
@@ -3152,8 +3155,26 @@ pub(super) mod tests {
         assert_eq!(data.pop_front().unwrap().as_ref(), &[4, 5, 6, 7]);
     }
 
+    #[rstest]
+    #[case::whole_read(1)]
+    #[case::slice_of_unique_read(4)]
+    fn fullzip_cached_index_owns_only_its_bytes(#[case] allocation_factor: usize) {
+        let len = 2 * super::MAX_CLUSTERED_REP_INDEX_BYTES as usize;
+        let bytes = bytes::Bytes::from(vec![7u8; allocation_factor * len]).slice(..len);
+        let allocation_ptr = bytes.as_ptr();
+        let state = FullZipCacheableState::unvalidated(bytes);
+        let buffer = state.rep_index_buffer.into_buffer();
+        assert_eq!(buffer.capacity(), len);
+        if allocation_factor == 1 {
+            assert_eq!(buffer.as_ptr(), allocation_ptr);
+        }
+    }
+
+    #[rstest]
+    #[case::small_index(100)]
+    #[case::large_index(8_192)]
     #[tokio::test]
-    async fn test_fullzip_initialize_caches_rep_index_when_enabled() {
+    async fn test_fullzip_initialize_caches_rep_index_when_enabled(#[case] rows_in_page: u64) {
         use futures::{FutureExt, future::BoxFuture};
         use std::ops::Range;
         use std::sync::Mutex;
@@ -3209,19 +3230,22 @@ pub(super) mod tests {
             }
         }
 
-        let rows_in_page = 100_u64;
         let bytes_per_value = 4_u64;
-        let rep_start = 1000_u64;
-        let mut data = vec![0_u8; 16 * 1024];
+        let data_buf_size = rows_in_page * bytes_per_value;
+        let rep_start = data_buf_size + 1024;
+        let rep_size = (rows_in_page + 1) * bytes_per_value;
+        let mut data = vec![0_u8; (rep_start + 4 * rep_size) as usize];
         for i in 0..=rows_in_page {
             let off = rep_start as usize + (i * bytes_per_value) as usize;
             data[off..off + 4].copy_from_slice(&((i as u32) * 4).to_le_bytes());
         }
-        let io = Arc::new(RecordingScheduler::new(bytes::Bytes::from(data)));
+        let read: Arc<[u8]> = data.into();
+        let backing = Arc::downgrade(&read);
+        let io = Arc::new(RecordingScheduler::new(bytes::Bytes::from_owner(read)));
 
         let mut scheduler = FullZipScheduler {
             data_buf_position: 0,
-            data_buf_size: 4096,
+            data_buf_size,
             rep_index: Some(FullZipRepIndexDetails {
                 buf_position: rep_start,
                 bytes_per_value,
@@ -3271,12 +3295,17 @@ pub(super) mod tests {
         assert!(scheduler.cached_state.is_none());
         scheduler.try_load(&cached_data).unwrap();
         assert!(scheduler.cached_state.is_some());
-        assert_eq!(
-            io.requests(),
-            vec![vec![
-                rep_start..(rep_start + (rows_in_page + 1) * bytes_per_value)
-            ]]
+        assert_eq!(io.requests(), vec![vec![rep_start..rep_start + rep_size]]);
+        drop(io_dyn);
+        drop(io);
+        drop(cached_data);
+        assert!(
+            backing.upgrade().is_none(),
+            "the reader still has a usable index but must release the coalesced allocation"
         );
+        let cached = scheduler.cached_state.as_ref().unwrap();
+        let terminal_offset = &cached.rep_index_buffer[rep_size as usize - 4..];
+        assert_eq!(terminal_offset, (data_buf_size as u32).to_le_bytes());
     }
 
     #[derive(Debug, Clone)]
