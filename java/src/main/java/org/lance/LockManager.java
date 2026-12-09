@@ -104,6 +104,17 @@ public class LockManager {
     return new WriteLock();
   }
 
+  /**
+   * Returns whether the current thread holds a read lock. Such a thread can never acquire the write
+   * lock, so lifecycle methods use this to fail fast instead of deadlocking when they are called
+   * from a callback of an operation that is still in flight.
+   *
+   * @return true if the current thread holds a read lock
+   */
+  public boolean isReadLockedByCurrentThread() {
+    return lock.getReadHoldCount() > 0;
+  }
+
   private boolean isCallbackFromAnotherDataset() {
     return dataset != null
         && ContextIndexBuildProgress.isCallbackActive()

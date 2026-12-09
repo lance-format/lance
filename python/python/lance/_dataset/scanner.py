@@ -28,7 +28,7 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
 from ..fragment import LanceFragment
@@ -500,16 +500,16 @@ def _coerce_query_vector(
         return query.cast(query_type), dim
 
     # Convert nested Python inputs to a ListArray.
-    if (
-        hasattr(query, "__getitem__")
-        and hasattr(query, "__len__")
-        and len(query)
-        and (
-            isinstance(query[0], (list, tuple, pa.Array))
-            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
-        )
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
         multivector_query = []
         for q in query:
             if len(q) != dim:

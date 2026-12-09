@@ -916,6 +916,7 @@ mod tests {
     use arrow_data::ArrayData;
     use arrow_ord::ord::make_comparator;
     use arrow_schema::{DataType, Field, Fields, Schema as ArrowSchema, SortOptions};
+    use lance_arrow::FieldExt;
     use lance_core::{cache::LanceCache, datatypes::Schema};
 
     use super::StructuralStructDecoder;
@@ -1674,7 +1675,21 @@ mod tests {
                 fields.clone(),
                 fields
                     .iter()
-                    .map(|field| list_estimate_array(field, rows, has_long_row))
+                    .map(|child| {
+                        // Packed fixtures vary structural nulls, not child codecs.
+                        let child = if field.is_packed_struct() {
+                            child.as_ref().clone().with_nullable(false)
+                        } else {
+                            child.as_ref().clone()
+                        };
+                        let array = list_estimate_array(&child, rows, has_long_row);
+                        if field.is_packed_struct() {
+                            assert_eq!(array.null_count(), 0);
+                            make_array(array.to_data().into_builder().nulls(None).build().unwrap())
+                        } else {
+                            array
+                        }
+                    })
                     .collect(),
                 nulls,
             )),
@@ -1759,6 +1774,10 @@ mod tests {
         StructuralFixedSizeList {
             has_continuations: bool,
         },
+        PackedStruct {
+            repeated: bool,
+            adaptive: bool,
+        },
         RetainedDictionary {
             has_continuations: bool,
             drain_together: bool,
@@ -1773,6 +1792,10 @@ mod tests {
         case: NestedEstimateCase,
     ) {
         let is_retained_dictionary = matches!(case, NestedEstimateCase::RetainedDictionary { .. });
+        let is_adaptive_packed = matches!(
+            case,
+            NestedEstimateCase::PackedStruct { adaptive: true, .. }
+        );
         let drain_together = matches!(
             case,
             NestedEstimateCase::RetainedDictionary {
@@ -1784,6 +1807,7 @@ mod tests {
             case,
             NestedEstimateCase::List { .. }
                 | NestedEstimateCase::StructuralFixedSizeList { .. }
+                | NestedEstimateCase::PackedStruct { repeated: true, .. }
                 | NestedEstimateCase::RetainedDictionary { .. }
         );
         let has_continuations = matches!(
@@ -1808,7 +1832,11 @@ mod tests {
         let has_page_estimates = match case {
             NestedEstimateCase::List { .. }
             | NestedEstimateCase::StructuralFixedSizeList { .. }
+            | NestedEstimateCase::PackedStruct { repeated: true, .. }
             | NestedEstimateCase::RetainedDictionary { .. } => true,
+            NestedEstimateCase::PackedStruct {
+                repeated: false, ..
+            } => false,
             NestedEstimateCase::FixedSizeList { has_page_estimates } => has_page_estimates,
         };
         let layout = field
@@ -1858,11 +1886,31 @@ mod tests {
                                 assert_eq!(page.dictionary.is_some(), has_dictionary);
                                 page.compression.as_ref().unwrap()
                             }
+                            pb23::value_plane::Codec::Zipped(page)
+                                if matches!(case, NestedEstimateCase::PackedStruct { .. }) =>
+                            {
+                                assert!(layout == STRUCTURAL_ENCODING_SPARSE || is_adaptive_packed);
+                                if is_list || layout == STRUCTURAL_ENCODING_SPARSE {
+                                    assert!(page.levels.is_none());
+                                }
+                                assert!(matches!(
+                                    page.addressing,
+                                    Some(pb23::zipped_values::Addressing::BitsPerValue(bits)) if bits > 0
+                                ));
+                                page.compression.as_ref().unwrap()
+                            }
                             other => panic!("expected chunked values: {other:?}"),
                         }
                     }
                     other => panic!("unexpected page encoding: {other:?}"),
                 };
+                if let NestedEstimateCase::PackedStruct { adaptive, .. } = case {
+                    assert!(matches!(
+                        (adaptive, &compression.compression),
+                        (false, Some(metadata::compressive_encoding::Compression::PackedStruct(_)))
+                            | (true, Some(metadata::compressive_encoding::Compression::VariablePackedStruct(_)))
+                    ), "unexpected packed encoding: {compression:?}");
+                }
                 assert!(!matches!(
                     compression.compression,
                     Some(metadata::compressive_encoding::Compression::General(_))
@@ -1905,7 +1953,11 @@ mod tests {
         }
         let expected = arrow_select::concat::concat_batches(&batch.schema(), &expected).unwrap();
         if has_dictionary && !is_retained_dictionary
-            || matches!(case, NestedEstimateCase::StructuralFixedSizeList { .. })
+            || matches!(
+                case,
+                NestedEstimateCase::StructuralFixedSizeList { .. }
+                    | NestedEstimateCase::PackedStruct { .. }
+            )
         {
             // Establish that this reader composition works without byte planning.
             let mut ordinary =
@@ -1977,7 +2029,9 @@ mod tests {
             // List bounds include complete chunks. Fixed-width FSL children
             // retain the existing schema-based logical-size contract instead.
             if is_list {
-                if layout == STRUCTURAL_ENCODING_SPARSE {
+                if layout == STRUCTURAL_ENCODING_SPARSE
+                    || matches!(case, NestedEstimateCase::PackedStruct { .. })
+                {
                     let retained = decoded.array.get_buffer_memory_size() as u64;
                     assert!(direct >= retained, "planned {direct}, retained {retained}");
                     assert!(planned[candidate] >= retained);
@@ -3497,90 +3551,465 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::miniblock(TestEncoding::StructuralU32, STRUCTURAL_ENCODING_MINIBLOCK)]
+    #[case::dense(TestEncoding::StructuralSparse, STRUCTURAL_ENCODING_MINIBLOCK)]
+    #[case::sparse(TestEncoding::StructuralSparse, STRUCTURAL_ENCODING_SPARSE)]
     #[tokio::test]
-    async fn test_decoded_bytes_fsl_packed_struct_unsupported(
+    async fn test_decoded_bytes_fsl_packed_struct(
+        #[case] encoding: TestEncoding,
+        #[case] layout: &str,
         #[values(0, 1, 2)] nesting_depth: usize,
-        #[values(TestEncoding::StructuralU32, TestEncoding::StructuralSparse)]
-        encoding: TestEncoding,
+        #[values(1, 3)] dimension: i32,
+        #[values(false, true)] inherited_nulls: bool,
     ) {
         let fields: Fields = (0..64)
-            .map(|i| Field::new(format!("value{i}"), DataType::Int32, false))
+            .map(|i| {
+                Field::new(
+                    format!("value{i}"),
+                    DataType::Int32,
+                    layout == STRUCTURAL_ENCODING_SPARSE,
+                )
+            })
             .collect();
-        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..128));
-        let packed: ArrayRef = Arc::new(StructArray::new(
-            fields.clone(),
-            vec![values; 64],
-            Some(NullBuffer::from_iter((0..128).map(|i| i != 7))),
-        ));
-        let packed_field =
-            Field::new("packed", DataType::Struct(fields), true).with_metadata(HashMap::from([
-                (PACKED_STRUCT_META_KEY.to_string(), "true".to_string()),
-                (COMPRESSION_META_KEY.to_string(), "none".to_string()),
-                (
-                    STRUCTURAL_ENCODING_META_KEY.to_string(),
-                    STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
-                ),
-            ]));
-        let mut child_field = packed_field;
-        let mut child = packed;
+        let mut field = list_estimate_field("packed", DataType::Struct(fields), !inherited_nulls);
+        field
+            .metadata_mut()
+            .insert(PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned());
         for depth in 0..nesting_depth {
             if depth > 0 {
-                child = Arc::new(FixedSizeListArray::new(
-                    Arc::new(child_field),
-                    1,
-                    child,
-                    None,
-                ));
-                child_field = Field::new("nested", child.data_type().clone(), false);
+                field = Field::new("nested", DataType::FixedSizeList(Arc::new(field), 5), true);
             }
-            let fields = Fields::from(vec![child_field]);
-            child_field = Field::new("item", DataType::Struct(fields.clone()), false);
-            child = Arc::new(StructArray::new(fields, vec![child], None));
+            field = Field::new(
+                "item",
+                DataType::Struct(vec![field].into()),
+                inherited_nulls,
+            );
         }
-        let array: ArrayRef = Arc::new(FixedSizeListArray::new(
-            Arc::new(child_field),
-            1,
-            child,
+        field = Field::new(
+            "lists",
+            DataType::FixedSizeList(Arc::new(field), dimension),
+            inherited_nulls,
+        );
+        field
+            .metadata_mut()
+            .insert(STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned());
+        let array = list_estimate_array(&field, 33, false).slice(1, 32);
+        check_nested_estimates(
+            field,
+            array,
+            encoding,
+            &[0..7, 11..19, 23..32],
+            NestedEstimateCase::PackedStruct {
+                repeated: false,
+                adaptive: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::plain(None, false)]
+    #[case::fsl(Some(3), false)]
+    #[case::nested_fsl(Some(3), true)]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_list_packed_struct(
+        #[case] dimension: Option<i32>,
+        #[case] is_nested: bool,
+        #[values(false, true)] large: bool,
+        #[values(false, true)] is_nullable: bool,
+        #[values(false, true)] has_nullable_parent: bool,
+        #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE)] layout: &str,
+        #[values(false, true)] unequal_widths: bool,
+    ) {
+        // Sparse FSL restoration materializes null children before attaching
+        // packed validity, so the current reader requires nullable child fields.
+        let child_nullable = layout == STRUCTURAL_ENCODING_SPARSE && dimension.is_some();
+        let fields: Fields = if unequal_widths {
+            (0..8)
+                .map(|i| Field::new(format!("small{i}"), DataType::Int8, child_nullable))
+                .chain([Field::new(
+                    "large",
+                    DataType::FixedSizeBinary(1024),
+                    child_nullable,
+                )])
+                .collect()
+        } else {
+            (0..64)
+                .map(|i| Field::new(format!("value{i}"), DataType::Int32, child_nullable))
+                .collect()
+        };
+        let mut field = list_estimate_field("packed", DataType::Struct(fields), is_nullable);
+        field
+            .metadata_mut()
+            .insert(PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned());
+        if let Some(dimension) = dimension {
+            field = Field::new(
+                "fsl",
+                DataType::FixedSizeList(Arc::new(field), dimension),
+                is_nullable,
+            );
+        }
+        for _ in 0..1 + usize::from(is_nested) {
+            let data_type = if large {
+                DataType::LargeList(Arc::new(field))
+            } else {
+                DataType::List(Arc::new(field))
+            };
+            field = Field::new("lists", data_type, is_nullable);
+        }
+        if has_nullable_parent {
+            field = Field::new("parent", DataType::Struct(vec![field].into()), true);
+        }
+        field
+            .metadata_mut()
+            .insert(STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned());
+        let array = list_estimate_array(&field, 65, false).slice(1, 64);
+        check_nested_estimates(
+            field,
+            array,
+            TestEncoding::StructuralSparse,
+            &[0..7, 11..32, 47..64],
+            NestedEstimateCase::PackedStruct {
+                repeated: true,
+                adaptive: false,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::inner_struct(DataType::Struct(vec![Field::new("value", DataType::Int32, false)].into()))]
+    #[case::inner_fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Int32, false)),
+        3
+    ))]
+    #[case::nested_struct_fsl(DataType::Struct(vec![Field::new("vector", DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, false)), 3), false)].into()))]
+    #[case::wide_fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::FixedSizeBinary(1024), false)),
+        3
+    ))]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_adaptive_packed_struct(
+        #[case] child_type: DataType,
+        #[values(false, true)] outer_fsl: bool,
+        #[values(false, true)] large: bool,
+    ) {
+        let mut field = list_estimate_field(
+            "packed",
+            DataType::Struct(
+                vec![
+                    Field::new("inner", child_type, false),
+                    Field::new("tag", DataType::Int32, false),
+                ]
+                .into(),
+            ),
+            false,
+        );
+        field
+            .metadata_mut()
+            .insert(PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned());
+        if outer_fsl {
+            field = Field::new("fsl", DataType::FixedSizeList(Arc::new(field), 3), false);
+        }
+        field = Field::new(
+            "lists",
+            if large {
+                DataType::LargeList(Arc::new(field))
+            } else {
+                DataType::List(Arc::new(field))
+            },
+            false,
+        );
+        field.metadata_mut().insert(
+            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+            STRUCTURAL_ENCODING_SPARSE.to_owned(),
+        );
+        let array = list_estimate_array(&field, 33, false).slice(1, 32);
+        check_nested_estimates(
+            field,
+            array,
+            TestEncoding::StructuralSparse,
+            &[0..7, 11..19, 23..32],
+            NestedEstimateCase::PackedStruct {
+                repeated: true,
+                adaptive: true,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::inner_struct(DataType::Struct(vec![Field::new("value", DataType::Int32, false)].into()))]
+    #[case::inner_fsl(DataType::FixedSizeList(
+        Arc::new(Field::new("item", DataType::Int32, false)),
+        3
+    ))]
+    #[tokio::test]
+    async fn test_decoded_bytes_adaptive_packed_struct(
+        #[case] child_type: DataType,
+        #[values(false, true)] nullable_parent: bool,
+    ) {
+        let mut field = list_estimate_field(
+            "packed",
+            DataType::Struct(vec![Field::new("inner", child_type, false)].into()),
+            false,
+        );
+        field
+            .metadata_mut()
+            .insert(PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned());
+        field = Field::new("fsl", DataType::FixedSizeList(Arc::new(field), 3), false);
+        if nullable_parent {
+            field = Field::new("parent", DataType::Struct(vec![field].into()), true);
+        }
+        field.metadata_mut().insert(
+            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+            STRUCTURAL_ENCODING_FULLZIP.to_owned(),
+        );
+        let array = list_estimate_array(&field, 33, false).slice(1, 32);
+        check_nested_estimates(
+            field,
+            array,
+            TestEncoding::StructuralSparse,
+            &[0..7, 11..19, 23..32],
+            NestedEstimateCase::PackedStruct {
+                repeated: false,
+                adaptive: true,
+            },
+        )
+        .await;
+    }
+
+    #[rstest::rstest]
+    #[case::values(false, false)]
+    #[case::nullable(true, false)]
+    #[case::all_null(true, true)]
+    #[tokio::test]
+    async fn test_repeated_adaptive_packed_struct_reservations(
+        #[case] nullable: bool,
+        #[case] all_null: bool,
+    ) {
+        let rows = 101;
+        let values: ArrayRef = if nullable {
+            Arc::new(Int32Array::from_iter(
+                (0..rows * 3).map(|i| (!all_null && i % 7 != 0).then_some(i as i32)),
+            ))
+        } else {
+            Arc::new(Int32Array::from_iter_values(0..rows as i32 * 3))
+        };
+        let vector: ArrayRef = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, nullable)),
+            3,
+            values,
             None,
         ));
-        let field =
-            Field::new("lists", array.data_type().clone(), false).with_metadata(HashMap::from([(
-                STRUCTURAL_ENCODING_META_KEY.to_string(),
-                STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
-            )]));
+        let wide: ArrayRef = Arc::new(FixedSizeBinaryArray::new(
+            1024,
+            arrow_buffer::Buffer::from(vec![7_u8; rows * 1024]),
+            None,
+        ));
+        let inner_fields: Fields = vec![
+            Field::new("wide", wide.data_type().clone(), false),
+            Field::new("vector", vector.data_type().clone(), false),
+        ]
+        .into();
+        let inner: ArrayRef = Arc::new(StructArray::new(inner_fields, vec![wide, vector], None));
+        let mut fields = vec![Field::new("inner", inner.data_type().clone(), false)];
+        let mut columns = vec![inner];
+        for i in 0..8 {
+            fields.push(Field::new(format!("tag{i}"), DataType::Int8, false));
+            columns.push(Arc::new(Int8Array::from(vec![7; rows])));
+        }
+        let array: ArrayRef = Arc::new(StructArray::new(fields.into(), columns, None));
+        let mut field = list_estimate_field("packed", array.data_type().clone(), false);
+        field.metadata_mut().extend([
+            (PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned()),
+            (
+                STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                STRUCTURAL_ENCODING_FULLZIP.to_owned(),
+            ),
+        ]);
         let batch =
             RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
         let encoded = encode_batch(
             &batch,
             Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
-            test_encoding_strategy(encoding).as_ref(),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
             &EncodingOptions::default(),
         )
         .await
         .unwrap();
-        let mut decoder =
-            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         for column in &encoded.page_table {
             for page in column.page_infos.iter() {
-                match &page.encoding {
-                    PageEncoding::Structural(page) => assert!(matches!(
-                        page.layout.as_ref(),
-                        Some(metadata::page_layout::Layout::MiniBlockLayout(_))
-                    )),
-                    PageEncoding::Planar(page) => assert!(matches!(
-                        page.values.as_ref().unwrap().codec.as_ref(),
-                        Some(pb23::value_plane::Codec::Chunked(_))
-                    )),
-                    other => panic!("unexpected page encoding: {other:?}"),
-                }
+                let PageEncoding::Planar(page) = &page.encoding else {
+                    panic!("expected Planar");
+                };
+                let Some(pb23::value_plane::Codec::Zipped(values)) =
+                    page.values.as_ref().unwrap().codec.as_ref()
+                else {
+                    panic!("expected fixed-address packed values");
+                };
+                let levels = values.levels.as_ref().unwrap();
+                assert_eq!((levels.bits_repetition, levels.bits_definition), (0, 0));
+                assert_eq!(
+                    values.addressing,
+                    Some(pb23::zipped_values::Addressing::BitsPerValue(if all_null {
+                        8
+                    } else if nullable {
+                        104
+                    } else {
+                        96
+                    }))
+                );
+                assert!(matches!(
+                    values.compression.as_ref().unwrap().compression,
+                    Some(metadata::compressive_encoding::Compression::VariablePackedStruct(_))
+                ));
             }
         }
-        load_struct_pages(&mut decoder, &encoded, &[0..128]).await;
-        let err = decoder.decoded_bytes(128).unwrap_err();
-        assert!(matches!(err, lance_core::Error::NotSupported { .. }));
-        assert!(err.to_string().contains("packed Struct or blob"));
-        let decoded = decoder.drain(128).unwrap().decode().unwrap();
-        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
+        let schema = Arc::new(ArrowSchema::from(encoded.schema.as_ref()));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![arrow_cast::cast(batch.column(0), schema.field(0).data_type()).unwrap()],
+        )
+        .unwrap();
+        let expected = arrow_select::concat::concat_batches(
+            &schema,
+            &[batch.slice(0, 99), batch.slice(100, 1)],
+        )
+        .unwrap();
+        let mut decoder =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..99, 100..101]).await;
+        let ordinary = decoder.drain(100).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(ordinary.array.as_struct()), expected);
+        load_struct_pages(&mut decoder, &encoded, &[0..99, 100..101]).await;
+        let estimate = decoder.decoded_repeated_bytes(100).unwrap();
+        assert_eq!(estimate.max_items, 100);
+        assert_eq!(decoder.decoded_repeated_bytes(100).unwrap(), estimate);
+        let decoded = decoder.drain(100).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
+        let retained = decoded.array.get_buffer_memory_size() as u64;
+        assert!(
+            estimate.bytes >= retained,
+            "planned {}, retained {retained}",
+            estimate.bytes
+        );
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_list_packed_struct_null_pages(
+        #[values(false, true)] large: bool,
+        #[values(false, true)] is_fsl: bool,
+        #[values(false, true)] adaptive: bool,
+    ) {
+        let fields: Fields = if adaptive {
+            vec![Field::new(
+                "vector",
+                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Int32, true)), 3),
+                true,
+            )]
+            .into()
+        } else {
+            (0..8)
+                .map(|i| Field::new(format!("value{i}"), DataType::Int32, true))
+                .collect()
+        };
+        let mut item = list_estimate_field("packed", DataType::Struct(fields), true);
+        item.metadata_mut()
+            .insert(PACKED_STRUCT_META_KEY.to_owned(), "true".to_owned());
+        if is_fsl {
+            item = Field::new("fsl", DataType::FixedSizeList(Arc::new(item), 3), true);
+        }
+        let item = Arc::new(item);
+        let data_type = if large {
+            DataType::LargeList(item.clone())
+        } else {
+            DataType::List(item.clone())
+        };
+        let field = Field::new("lists", data_type, true).with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_owned(),
+            STRUCTURAL_ENCODING_SPARSE.to_owned(),
+        )]));
+        let schema = Arc::new(ArrowSchema::new(vec![field.clone()]));
+        let populated = list_estimate_array(&field, 8, false);
+        let mut planned =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        let mut ordinary =
+            StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
+        let mut batches = Vec::new();
+        for lengths in [Some([3, 0, 1, 2, 0, 3, 1, 2]), None, Some([0; 8])] {
+            let array: ArrayRef = if let Some(lengths) = lengths {
+                let values = arrow_array::new_null_array(item.data_type(), lengths.iter().sum());
+                if large {
+                    Arc::new(LargeListArray::new(
+                        item.clone(),
+                        OffsetBuffer::from_lengths(lengths),
+                        values,
+                        None,
+                    ))
+                } else {
+                    Arc::new(ListArray::new(
+                        item.clone(),
+                        OffsetBuffer::from_lengths(lengths),
+                        values,
+                        None,
+                    ))
+                }
+            } else {
+                populated.clone()
+            };
+            let batch = RecordBatch::try_new(schema.clone(), vec![array]).unwrap();
+            let encoded = encode_batch(
+                &batch,
+                Arc::new(Schema::try_from(schema.as_ref()).unwrap()),
+                test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+                &EncodingOptions::default(),
+            )
+            .await
+            .unwrap();
+            for column in &encoded.page_table {
+                for page in column.page_infos.iter() {
+                    let PageEncoding::Planar(page) = &page.encoding else {
+                        panic!("expected Planar");
+                    };
+                    assert!(matches!(
+                        page.structure.as_ref().unwrap().codec,
+                        Some(pb23::structural_plane::Codec::Sparse(_))
+                    ));
+                    if lengths.is_some() {
+                        assert!(matches!(
+                            page.values.as_ref().unwrap().codec,
+                            Some(pb23::value_plane::Codec::None(_))
+                        ));
+                    }
+                }
+            }
+            for decoder in [&mut planned, &mut ordinary] {
+                load_struct_pages(decoder, &encoded, &[0..8]).await;
+            }
+            batches.push(batch);
+        }
+        let expected = arrow_select::concat::concat_batches(&schema, &batches).unwrap();
+        let decoded = ordinary.drain(24).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), expected);
+        let mut start = 0;
+        for count in [1, 3, 6, 7, 7] {
+            assert_eq!(planned.plan_decoded_bytes(0).unwrap(), [0; 8]);
+            let bytes = planned.decoded_bytes(count).unwrap();
+            assert_eq!(planned.decoded_bytes(count).unwrap(), bytes);
+            let candidates = planned.plan_decoded_bytes(count).unwrap();
+            let decoded = planned.drain(count).unwrap().decode().unwrap();
+            assert_eq!(
+                RecordBatch::from(decoded.array.as_struct()),
+                expected.slice(start, count as usize)
+            );
+            let retained = decoded.array.get_buffer_memory_size() as u64;
+            assert!(bytes >= retained, "planned {bytes}, retained {retained}");
+            assert!(candidates[7] >= retained);
+            start += count as usize;
+        }
+        assert_eq!(start, 24);
     }
 
     #[rstest::rstest]
