@@ -834,7 +834,7 @@ impl TableState {
                     ),
                 )),
                 // Cleanup can remove a manifest after listing yields its location.
-                Err(error) if matches!(error.find_root(), Error::NotFound { .. }) => Ok(None),
+                Err(error) if error.is_not_found() => Ok(None),
                 Err(error) => Err(error),
             }
         };

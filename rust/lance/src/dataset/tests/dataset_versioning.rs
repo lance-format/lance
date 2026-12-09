@@ -6484,6 +6484,7 @@ struct ManifestGetGate {
     resume_after_get: Option<Path>,
     wait_for_start: Option<Path>,
     deny_get: bool,
+    wrap_not_found: bool,
 }
 
 struct InFlightManifestRead<'a>(&'a AtomicUsize);
@@ -6614,6 +6615,21 @@ impl OSObjectStore for ManifestReadProbeStore {
             .inner
             .get_opts(path, options)
             .await
+            .map_err(|error| {
+                if matches!(error, object_store::Error::NotFound { .. })
+                    && self
+                        .get_gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.wrap_not_found && &gate.path == path)
+                {
+                    object_store::Error::Generic {
+                        store: "ManifestReadProbe",
+                        source: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })
             .and_then(|mut result| {
                 if omit_etag {
                     result.meta.e_tag = None;
@@ -7293,6 +7309,14 @@ async fn test_version_as_of_uses_current_branch_history() {
         older_branch_snapshot.version_as_of(cutoff).await.unwrap(),
         Some(2)
     );
+
+    root.delete_branch("dev").await.unwrap();
+    let replacement = root.create_branch("dev", 1, None).await.unwrap();
+    assert_eq!(replacement.version_as_of(cutoff).await.unwrap(), Some(1));
+
+    let error = older_branch_snapshot.version_as_of(cutoff).await.unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(error.to_string().contains("branch dev"), "{error}");
 }
 
 #[tokio::test]
@@ -7323,7 +7347,7 @@ async fn test_version_as_of_drops_prefetched_reads() {
 #[derive(Clone, Copy)]
 enum ManifestReadRace {
     CleanupRecent,
-    DeleteCandidate,
+    DeleteCandidate { wrap_not_found: bool },
     DenyCandidate,
     CorruptCandidate,
     ReplaceWithWrongVersion,
@@ -7331,7 +7355,8 @@ enum ManifestReadRace {
 
 #[rstest]
 #[case::cleanup_recent(ManifestReadRace::CleanupRecent)]
-#[case::delete_candidate(ManifestReadRace::DeleteCandidate)]
+#[case::delete_candidate(ManifestReadRace::DeleteCandidate { wrap_not_found: false })]
+#[case::wrapped_not_found(ManifestReadRace::DeleteCandidate { wrap_not_found: true })]
 #[case::deny_candidate(ManifestReadRace::DenyCandidate)]
 #[case::corrupt_candidate(ManifestReadRace::CorruptCandidate)]
 #[case::wrong_version(ManifestReadRace::ReplaceWithWrongVersion)]
@@ -7351,6 +7376,12 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
     let gate = Arc::new(ManifestGetGate {
         path: history_manifest_path(&dataset, gated_version),
         deny_get: matches!(race, ManifestReadRace::DenyCandidate),
+        wrap_not_found: matches!(
+            race,
+            ManifestReadRace::DeleteCandidate {
+                wrap_not_found: true
+            }
+        ),
         ..Default::default()
     });
     let probe = Arc::new(ManifestReadProbe {
@@ -7374,7 +7405,7 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
                             .unwrap();
                     }
                 }
-                ManifestReadRace::DeleteCandidate => store.delete(&gate.path).await.unwrap(),
+                ManifestReadRace::DeleteCandidate { .. } => store.delete(&gate.path).await.unwrap(),
                 ManifestReadRace::CorruptCandidate => {
                     let size = store.head(&gate.path).await.unwrap().size;
                     store
@@ -7397,7 +7428,7 @@ async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
     .expect("lookup must reach the gated read before resolving");
     match race {
         ManifestReadRace::CleanupRecent => assert_eq!(result.unwrap(), Some(20)),
-        ManifestReadRace::DeleteCandidate => assert_eq!(result.unwrap(), Some(18)),
+        ManifestReadRace::DeleteCandidate { .. } => assert_eq!(result.unwrap(), Some(18)),
         ManifestReadRace::DenyCandidate => {
             let error = result.unwrap_err();
             assert!(matches!(error, Error::IO { .. }), "{error}");

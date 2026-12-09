@@ -2711,6 +2711,8 @@ impl Dataset {
     /// Detached versions and manifests removed during the lookup are skipped.
     /// Returns `None` if no retained version qualifies. Concurrent cleanup can
     /// also remove the returned version before it is checked out.
+    /// Returns [`Error::RefNotFound`] if the handle's branch has been deleted or
+    /// recreated.
     ///
     /// ```
     /// # use chrono::{DateTime, Utc};
@@ -2734,9 +2736,15 @@ impl Dataset {
         &self,
         matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
     ) -> Result<std::result::Result<Option<u64>, E>> {
-        self.table_state
+        let table = self.table_view();
+        table.ensure_branch_exists().await?;
+        let version = self
+            .table_state
             .version_as_of_matching(matches_timestamp)
-            .await
+            .await?;
+        // A named branch can be deleted and recreated while its manifests are read.
+        table.ensure_branch_exists().await?;
+        Ok(version)
     }
 
     /// Get one page of versions in the current version history.
