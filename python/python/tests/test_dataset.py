@@ -1261,11 +1261,11 @@ def test_get_row_addresses(tmp_path: Path):
 
 
 def _list_manifests(versions_dir):
-    # Ignore the version hint file, which is not a manifest.
+    # Ignore the version hint and the persistent local publication lock.
     return [
         name
         for name in os.listdir(versions_dir)
-        if not name.startswith("latest_version_hint")
+        if not name.startswith("latest_version_hint") and name != ".lancedb_v1.lock"
     ]
 
 
@@ -13698,15 +13698,30 @@ def test_tracked_files(tmp_path):
 
 def test_all_files(tmp_path):
     table = pa.table({"x": [1, 2, 3]})
-    ds = lance.write_dataset(table, tmp_path / "ds")
+    root = tmp_path / "ds"
+    ds = lance.write_dataset(table, root)
+    (root / "empty").touch()
 
     reader = ds.all_files()
     assert isinstance(reader, pa.RecordBatchReader)
 
     result = reader.read_all()
     assert result.schema.field("size_bytes").type == pa.int64()
-    assert result.num_rows >= 2  # at least manifest + data file
-    assert all(s > 0 for s in result.column("size_bytes").to_pylist())
+    files = dict(
+        zip(
+            result.column("path").to_pylist(),
+            result.column("size_bytes").to_pylist(),
+            strict=True,
+        )
+    )
+    assert result.num_rows == len(files)
+    assert files == {
+        path.relative_to(root).as_posix(): path.stat().st_size
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+    assert any(path.startswith("data/") and size > 0 for path, size in files.items())
+    assert any(path.endswith(".manifest") and size > 0 for path, size in files.items())
 
 
 class TestLanceScannerTake:

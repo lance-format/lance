@@ -8,6 +8,7 @@ use lance_core::{Error, Result};
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_io::object_store::ObjectStore;
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::io::commit::InitialHistoryLock;
 use lance_table::transaction::Operation;
 use lance_table_runtime::Table;
 use lance_table_runtime::commit::{CommitHooks, CommitIndexHook, CommitLifecycleHook};
@@ -28,11 +29,20 @@ use crate::{Dataset, session::Session};
 
 pub struct LanceCommitHook {
     session: Arc<Session>,
+    initial_history_lock: Option<InitialHistoryLock>,
 }
 
 impl LanceCommitHook {
     pub(crate) fn new(session: Arc<Session>) -> Self {
-        Self { session }
+        Self {
+            session,
+            initial_history_lock: None,
+        }
+    }
+
+    pub(crate) fn with_initial_history_lock(mut self, lock: Option<InitialHistoryLock>) -> Self {
+        self.initial_history_lock = lock;
+        self
     }
 
     pub(crate) fn hooks(&self) -> CommitHooks<'_> {
@@ -124,6 +134,10 @@ impl CommitIndexHook for LanceCommitHook {
 
 #[async_trait]
 impl CommitLifecycleHook for LanceCommitHook {
+    fn initial_history_lock(&self) -> Option<&InitialHistoryLock> {
+        self.initial_history_lock.as_ref()
+    }
+
     async fn copy_managed_blobs(
         &self,
         source: Table,
@@ -139,6 +153,7 @@ impl CommitLifecycleHook for LanceCommitHook {
             destination_base.clone(),
             destination_uri,
             manifest,
+            self.initial_history_lock.as_ref(),
         )
         .await
     }

@@ -1120,6 +1120,7 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 
+mod initial_history;
 mod publication;
 
 fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
