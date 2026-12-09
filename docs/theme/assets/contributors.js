@@ -829,7 +829,7 @@
 
   // ------------------------------------------------------------- directory
   var filter = { q: "", tier: "", all: false };
-  var PAGE = 96;
+  var PAGE = 48;
   function haystack(c) {
     return [c.name, c.login || "", c.title, c.affiliation, c.tier, c.roles || "", c.places.map(function (p) { return p[0]; }).join(" ")]
       .join(" ").toLowerCase();
