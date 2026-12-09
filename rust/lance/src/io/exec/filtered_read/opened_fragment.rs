@@ -140,10 +140,9 @@ impl OpenedFragmentRead {
     }
 
     /// The rows and estimates of all of the planned ranges.
-    pub(super) async fn estimate_all(&self) -> Result<(u64, ReadEstimates)> {
-        let estimate = self
-            .reader
-            .estimate_read_for_budget(self.ranges.clone().into())
+    pub(super) async fn estimate_all(&self, scan: &ScanBudget) -> Result<(u64, ReadEstimates)> {
+        let estimate = scan
+            .estimate_read(&self.reader, self.ranges.clone().into())
             .await?;
         Ok((read_budget::range_rows(&self.ranges), estimate))
     }

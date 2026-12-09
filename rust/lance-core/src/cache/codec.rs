@@ -482,6 +482,16 @@ impl CacheCodec {
     /// Reading from an in-memory [`Bytes`] cannot do I/O, so there is no fault
     /// channel — a miss is the only non-`Hit` outcome.
     pub fn deserialize(&self, data: &Bytes) -> CacheDecode<ArcAny> {
+        self.deserialize_with_backing_size(data, data.len())
+    }
+
+    /// Decode an entry whose payload keeps a larger allocation alive.
+    /// The size includes padding and unused capacity retained by the input.
+    pub fn deserialize_with_backing_size(
+        &self,
+        data: &Bytes,
+        backing_size: usize,
+    ) -> CacheDecode<ArcAny> {
         let Some(envelope) = parse_envelope(data) else {
             log::debug!("cache entry rejected: missing or invalid envelope");
             return CacheDecode::Miss(CacheMissReason::InvalidEnvelope);
@@ -509,7 +519,8 @@ impl CacheCodec {
             return CacheDecode::Miss(CacheMissReason::VersionTooNew);
         }
 
-        let mut reader = CacheEntryReader::new(data, envelope.body_offset, envelope.type_version);
+        let mut reader = CacheEntryReader::new(data, envelope.body_offset, envelope.type_version)
+            .with_backing_size(backing_size.max(data.len()));
         match (self.deserialize_body)(&mut reader) {
             Ok(value) => CacheDecode::Hit(value),
             Err(e) => {

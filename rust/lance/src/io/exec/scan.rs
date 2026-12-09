@@ -54,7 +54,7 @@ use crate::datatypes::Schema;
 
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
-use super::read_budget::{ReadUnit, ScanBudget, UnitSplitter, plan_units};
+use super::read_budget::{DecodedColumnWidths, ReadUnit, ScanBudget, UnitSplitter, plan_units};
 use super::utils::{
     IoMetrics, buffered_fragment_opens, estimated_bytes_per_row, estimated_total_byte_size,
 };
@@ -326,7 +326,7 @@ impl LanceStream {
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
-        read_budget: Option<BudgetReader>,
+        scan_budget: Option<ScanBudget>,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
         fragment_id_column: Option<FragmentIdColumn>,
@@ -339,7 +339,7 @@ impl LanceStream {
             offsets,
             projection,
             config,
-            read_budget,
+            scan_budget,
             metrics,
             partition,
             fragment_id_column,
@@ -353,7 +353,7 @@ impl LanceStream {
         offsets: Option<Range<u64>>,
         projection: Arc<Schema>,
         config: LanceScanConfig,
-        read_budget: Option<BudgetReader>,
+        scan_budget: Option<ScanBudget>,
         metrics: &ExecutionPlanMetricsSet,
         partition: usize,
     ) -> Result<Self> {
@@ -474,8 +474,8 @@ impl LanceStream {
             config.materialization_readahead_bytes,
         );
         let config_for_stream = config.clone();
-        let payload_reader = read_budget.as_ref().map(BudgetReader::sibling);
-        let batches = if let Some(budget_reader) = read_budget {
+        let payload_reader = scan_budget.as_ref().map(ScanBudget::payload_reader);
+        let batches = if let Some(scan_budget) = scan_budget {
             budgeted_fragment_batches(
                 file_fragments,
                 project_schema,
@@ -484,12 +484,7 @@ impl LanceStream {
                 config.clone(),
                 frag_parallelism,
                 materialize_blob_v2_binary,
-                ScanBudget::new(
-                    budget_reader,
-                    super::budget_wait_time(
-                        metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
-                    ),
-                ),
+                scan_budget,
             )
         } else {
             stream::iter(file_fragments.into_iter().enumerate())
@@ -815,6 +810,7 @@ pub struct LanceScanExec {
     range: Option<Range<u64>>,
     projection: Arc<Schema>,
     output_schema: Arc<ArrowSchema>,
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     /// Cached from the output schema and dataset blob metadata at construction.
     bytes_per_row: Option<f64>,
     properties: Arc<PlanProperties>,
@@ -862,6 +858,11 @@ impl DisplayAs for LanceScanExec {
 }
 
 impl LanceScanExec {
+    pub(crate) fn with_decoded_column_widths(mut self, widths: Arc<DecodedColumnWidths>) -> Self {
+        self.decoded_column_widths = Some(widths);
+        self
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Returns this node with widths measured by earlier scans folded in.
     ///
@@ -873,6 +874,7 @@ impl LanceScanExec {
             fragments: self.fragments.clone(),
             range: self.range.clone(),
             projection: self.projection.clone(),
+            decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.output_schema.as_ref(),
                 self.dataset.schema(),
@@ -950,6 +952,7 @@ impl LanceScanExec {
             range,
             projection,
             output_schema,
+            decoded_column_widths: None,
             bytes_per_row,
             properties,
             config,
@@ -1032,11 +1035,14 @@ impl ExecutionPlan for LanceScanExec {
             parallelism_cap: Some(target_partitions),
             ..self.config.clone()
         };
-        let read_budget = dataset
-            .session
-            .read_budget()
-            .map(|budget| budget.reader(QueryId::of(&context)));
         let metrics = self.metrics.clone();
+        let scan_budget = dataset.session.read_budget().map(|budget| {
+            ScanBudget::new(
+                budget.reader(QueryId::of(&context)),
+                super::budget_wait_time(metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition)),
+            )
+            .with_decoded_column_widths(self.decoded_column_widths.clone())
+        });
         let fragment_id_column = self.fragment_id_column.clone();
 
         let lance_fut_stream = stream::once(async move {
@@ -1046,7 +1052,7 @@ impl ExecutionPlan for LanceScanExec {
                 range,
                 projection,
                 config,
-                read_budget,
+                scan_budget,
                 &metrics,
                 partition,
                 fragment_id_column,

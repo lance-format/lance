@@ -13,7 +13,8 @@ use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::index::dequantize_doc_length;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
 use super::bounds::{exclusive_partial_score_limit, score_sum_upper_bound_factor};
 use super::collector::TopKCollector;
@@ -522,6 +523,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             limit,
             std::cmp::min(limit, BLOCK_SIZE * 10),
             self.search_after,
+            self.memory,
+            self.candidate_memory,
         );
         let mut num_comparisons: usize = 0;
         let mut wins: Vec<WindowList> = Vec::with_capacity(num_lists);
@@ -548,6 +551,20 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // starts where the previous one ended instead of at a binary search.
         let mut slice_prev: SmallVec<[(usize, usize); 8]> =
             std::iter::repeat_n((usize::MAX, 0), num_lists).collect();
+        let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
+        reserve_bytes(
+            workspace_memory.as_ref(),
+            wins.capacity() * size_of::<WindowList>()
+                + (batch_docs.capacity() + batch_lens.capacity()) * size_of::<u32>()
+                + batch_offs.capacity()
+                + batch_norms.capacity()
+                + (score_order.capacity() + cursor_scratch.capacity()) * size_of::<usize>()
+                + if slice_prev.spilled() {
+                    slice_prev.capacity() * size_of::<(usize, usize)>()
+                } else {
+                    0
+                },
+        )?;
         // Norm cache: one byte-norm load plus a cached addend replaces the
         // per-clause BM25 denominator recompute in pass B.
         let mut norm_k = None;
@@ -788,6 +805,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         {
                             self.and_window_stats.pairwise_intersections += 1;
                         }
+                        let additional =
+                            MAX_POSTING_BLOCK_SIZE.saturating_sub(intersection_scratch.len());
+                        reserve_vec(
+                            &mut intersection_scratch,
+                            additional,
+                            workspace_memory.as_ref(),
+                        )?;
                         merge_window_docs_pairwise(
                             &wins,
                             &mut intersection_scratch,

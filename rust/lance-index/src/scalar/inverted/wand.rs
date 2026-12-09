@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use itertools::Itertools;
 use lance_core::Result;
 use lance_core::utils::cpu::{Dispatch, Kernel};
@@ -22,6 +23,7 @@ use super::encoding::MAX_POSTING_BLOCK_SIZE;
 use super::index::dequantize_doc_length;
 use super::query::{FtsSearchParams, Operator};
 use super::scorer::Scorer;
+use super::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 
 mod bounds;
 mod bulk_conjunction;
@@ -359,6 +361,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     shared_threshold: Option<Arc<AtomicU32>>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
+    memory: Option<&'a FtsSearchMemory>,
+    candidate_memory: Option<&'a MemoryReservation>,
+    scratch: Option<MemoryReservation>,
 }
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
@@ -477,7 +482,51 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             shared_threshold: None,
             shared_norm_addends: None,
             search_after: None,
+            memory: None,
+            candidate_memory: None,
+            scratch: None,
         }
+    }
+
+    pub(super) fn with_memory(
+        mut self,
+        memory: Option<&'a FtsSearchMemory>,
+        candidates: Option<&'a MemoryReservation>,
+    ) -> Result<Self> {
+        if let Some(memory) = memory {
+            let scratch = memory.reservation();
+            reserve_bytes(
+                Some(&scratch),
+                self.head.capacity() * size_of::<HeadPosting>()
+                    + self.lead.capacity() * size_of::<Box<PostingIterator>>()
+                    + self.num_terms * size_of::<PostingIterator>(),
+            )?;
+            self.scratch = Some(scratch);
+        }
+        self.memory = memory;
+        self.candidate_memory = candidates;
+        Ok(self)
+    }
+
+    // Classic disjunction moves each boxed posting among these three buffers.
+    // Reserve their full term capacity only when this path is selected.
+    fn prepare_disjunction(&mut self) -> Result<()> {
+        if self.operator == Operator::Or
+            && let Some(scratch) = self.scratch.as_ref()
+        {
+            let lead_growth = self.num_terms.saturating_sub(self.lead.capacity());
+            let tail_growth = self.num_terms.saturating_sub(self.tail.capacity());
+            reserve_bytes(
+                Some(scratch),
+                lead_growth * size_of::<Box<PostingIterator>>()
+                    + tail_growth * size_of::<TailPosting>(),
+            )?;
+            self.lead
+                .reserve_exact(self.num_terms.saturating_sub(self.lead.len()));
+            self.tail
+                .reserve_exact(self.num_terms.saturating_sub(self.tail.len()));
+        }
+        Ok(())
     }
 
     /// Test hook: force one conjunction mode so parity tests can compare bulk
@@ -693,10 +742,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.and_bulk_search(params, metrics);
         }
 
+        self.prepare_disjunction()?;
         let mut candidates = TopKCollector::new_with_search_after(
             limit,
             std::cmp::min(limit, BLOCK_SIZE * 10),
             self.search_after,
+            self.memory,
+            self.candidate_memory,
         );
         let mut num_comparisons = 0;
         loop {
@@ -806,7 +858,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         // Posting iterators are forward-only, so selected DocIds are sorted
         // before driving the sparse executor.
-        let documents = documents.sorted_unstable().collect::<Vec<_>>();
+        self.prepare_disjunction()?;
+        let selected_memory = self.memory.map(FtsSearchMemory::reservation);
+        let documents = if selected_memory.is_some() {
+            let mut selected = Vec::new();
+            for document in documents {
+                reserve_vec(&mut selected, 1, selected_memory.as_ref())?;
+                selected.push(document);
+            }
+            selected.sort_unstable();
+            selected
+        } else {
+            documents.sorted_unstable().collect::<Vec<_>>()
+        };
         let is_compressed = self
             .head
             .peek()
@@ -819,7 +883,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new_with_search_after(limit, 0, self.search_after);
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            0,
+            self.search_after,
+            self.memory,
+            self.candidate_memory,
+        );
         for (doc_id, document_key) in documents {
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);

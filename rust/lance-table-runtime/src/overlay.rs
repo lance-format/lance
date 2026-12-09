@@ -60,6 +60,7 @@ use lance_table::format::DataFile;
 use lance_table::utils::stream::ReadBatchFut;
 
 use crate::fragment::{FileFragment, FragReadConfig, GenericFileReader};
+use crate::read_budget::DecodedColumnWidths;
 
 /// The plan for merging one field's overlays into one batch: which source (base or
 /// a particular overlay) supplies each output row, and which overlay values must be
@@ -942,6 +943,7 @@ pub(crate) async fn estimate_overlay_reads(
     fragment: &FileFragment,
     read_config: &FragReadConfig,
     io_stats: Option<&Arc<dyn IoStatsRecorder>>,
+    widths: Option<&DecodedColumnWidths>,
 ) -> Result<ReadEstimates> {
     let estimates = futures::future::try_join_all(planner.atomic_fields.iter().flat_map(|plan| {
         plan.overlays_newest_first
@@ -979,7 +981,11 @@ pub(crate) async fn estimate_overlay_reads(
                     return Ok(ReadEstimates::default());
                 };
                 PlannedOverlayFile::reader_with_stats(reader, io_stats.cloned())
-                    .estimate_read_for_budget(overlay_ranges.into(), plan.fetch_projection.clone())
+                    .estimate_read_with_decoded_widths(
+                        overlay_ranges.into(),
+                        plan.fetch_projection.clone(),
+                        widths,
+                    )
                     .await
             })
     }))

@@ -326,6 +326,12 @@ impl ImpactSkipData {
         Self::derived_cache_bytes_for_entries(self.0.entries.len())
     }
 
+    // A view keeps the markers and the shared keyed slot alive even if the
+    // posting group is evicted. The slot can warm while the view is live.
+    pub(super) fn retained_allocation(&self) -> (usize, usize) {
+        (Arc::as_ptr(&self.0) as usize, self.derived_cache_bytes())
+    }
+
     pub(crate) fn derived_cache_bytes_for_entries(entry_count: usize) -> usize {
         // Three Arc allocations can live on the heap once keyed bounds are warmed:
         // 1. Arc<ImpactSkipDataInner> (+ entry_doc_up_tos: Box<[u32]>)

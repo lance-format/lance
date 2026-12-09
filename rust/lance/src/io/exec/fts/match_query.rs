@@ -29,13 +29,14 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, MemBM25Scorer,
+    PreparedBm25Query, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::corpus::SharedFtsScorer;
-use super::matches::{PreparedMatch, scored_documents_batch};
+use super::matches::{PreparedMatch, native_scored_documents_batch, native_search_error};
 use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
@@ -841,6 +842,11 @@ impl ExecutionPlan for MatchQueryExec {
                 }
                 _ => prepared,
             };
+            let memory = indices
+                .iter()
+                .any(|index| !index.is_legacy())
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
             let mut documents = search_prepared_segments(
                 &indices,
                 prepared.clone(),
@@ -848,8 +854,10 @@ impl ExecutionPlan for MatchQueryExec {
                 metrics.clone(),
                 None,
                 unordered_results,
+                memory.clone(),
             )
-            .await?;
+            .await
+            .map_err(native_search_error)?;
             // A tie larger than the widened cap cannot be ordered from what came
             // back, so complete it exactly rather than cutting it at an
             // arbitrary address.
@@ -864,12 +872,20 @@ impl ExecutionPlan for MatchQueryExec {
             // (`scored_documents_batch` sorts the surviving documents itself
             // whenever it re-ranks, which is exactly when this runs.)
             if cutoff_may_be_tied(documents.len(), requested_limit, prepared.params.limit) {
-                let mut scores = documents
-                    .iter()
-                    .map(|document| document.score.0 * query.boost)
-                    .collect::<Vec<_>>();
-                scores.sort_unstable_by(|left, right| right.total_cmp(left));
-                if cutoff_tie_unresolved(&scores, requested_limit, prepared.params.limit) {
+                let mut scores = FtsSearchResults::collect(
+                    documents
+                        .iter()
+                        .map(|document| document.score.0 * query.boost),
+                    memory.as_deref(),
+                )
+                .map_err(native_search_error)?;
+                scores
+                    .rows
+                    .sort_unstable_by(|left, right| right.total_cmp(left));
+                let unresolved =
+                    cutoff_tie_unresolved(&scores, requested_limit, prepared.params.limit);
+                drop(scores);
+                if unresolved {
                     let mut exact_params = prepared.params.as_ref().clone();
                     exact_params.limit = None;
                     let exact = Arc::new(PreparedMatch {
@@ -884,20 +900,28 @@ impl ExecutionPlan for MatchQueryExec {
                         metrics.clone(),
                         None,
                         unordered_results,
+                        memory.clone(),
                     )
-                    .await?;
+                    .await
+                    .map_err(native_search_error)?;
                 }
             }
-            documents.iter_mut().for_each(|document| {
+            documents.rows.iter_mut().for_each(|document| {
                 document.score.0 *= query.boost;
             });
             if !address_domain {
-                translate_legacy_row_ids(&ds_for_scope, &mut documents).await?;
+                translate_legacy_row_ids(&ds_for_scope, &mut documents.rows).await?;
             }
             metrics.baseline_metrics.record_output(documents.len());
 
-            let batch =
-                scored_documents_batch(schema, documents, completing_ties, requested_limit)?;
+            let batch = native_scored_documents_batch(
+                schema,
+                documents,
+                completing_ties,
+                requested_limit,
+                memory.as_deref(),
+            )
+            .map_err(native_search_error)?;
             Ok::<_, DataFusionError>(batch)
         });
 

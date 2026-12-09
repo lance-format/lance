@@ -1412,7 +1412,8 @@ pub(crate) mod tests {
         use std::sync::Arc;
 
         use arrow_array::{
-            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StructArray, UInt64Array,
+            Array, ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+            StructArray, UInt64Array,
         };
         use arrow_buffer::NullBuffer;
         use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
@@ -1422,6 +1423,7 @@ pub(crate) mod tests {
         use lance_file::version::LanceFileVersion;
         use lance_file::writer::FileWriterOptions;
         use lance_io::object_store::ObjectStoreParams;
+        use lance_io::read_budget::QueryId;
         use lance_io::scheduler::IoStats;
         use lance_io::utils::CachedFileSize;
         use lance_table::format::DataFile;
@@ -1434,6 +1436,8 @@ pub(crate) mod tests {
         use crate::dataset::fragment::FragReadConfig;
         use crate::dataset::transaction::{DataOverlayGroup, Operation};
         use crate::dataset::{Dataset, WriteDestination, WriteParams};
+        use crate::io::exec::read_budget::{DecodedColumnWidths, ScanBudget};
+        use crate::session::Session;
 
         fn bitmap(offsets: impl IntoIterator<Item = u32>) -> RoaringBitmap {
             RoaringBitmap::from_iter(offsets)
@@ -1489,6 +1493,7 @@ pub(crate) mod tests {
             version: LanceFileVersion,
         ) -> Dataset {
             let read_version = dataset.version().version;
+            let session = dataset.session();
             let overlay_schema = dataset.schema().project_by_ids(fields, true);
 
             let filename = format!("{name}.lance");
@@ -1545,7 +1550,7 @@ pub(crate) mod tests {
                 Some(read_version),
                 None,
                 None,
-                Arc::new(Default::default()),
+                session,
                 false,
             )
             .await
@@ -2028,6 +2033,76 @@ pub(crate) mod tests {
             assert_eq!(
                 patched.estimate_read(misses.clone().into()).await.unwrap(),
                 base.estimate_read(misses.into()).await.unwrap(),
+            );
+        }
+
+        #[tokio::test]
+        async fn caller_decoded_width_composes_observed_base_and_overlay() {
+            const HINT_BYTES_PER_ROW: u64 = 4096;
+            let version = LanceFileVersion::V2_2;
+            let batch =
+                arrow_array::record_batch!(("value", Utf8, ["a", "bb", "ccc", "dddd"])).unwrap();
+            let session = Arc::new(Session::default().with_read_memory_limit(16 * 1024 * 1024));
+            let params = WriteParams {
+                data_storage_version: Some(version),
+                session: Some(session.clone()),
+                ..Default::default()
+            };
+            let dataset = Dataset::write(
+                RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+                "memory://",
+                Some(params),
+            )
+            .await
+            .unwrap();
+            dataset.scan().try_into_batch().await.unwrap();
+            let reader = dataset
+                .get_fragment(0)
+                .unwrap()
+                .open(dataset.schema(), FragReadConfig::default())
+                .await
+                .unwrap();
+            let ranges: Arc<[std::ops::Range<u64>]> = Arc::from([0..2]);
+            let base = reader
+                .estimate_read_for_budget(ranges.clone())
+                .await
+                .unwrap();
+            assert!(base.with_widths.is_some());
+            assert!(base.initial().decoded_bytes < HINT_BYTES_PER_ROW);
+
+            let field = dataset.schema().field("value").unwrap();
+            let field_id = field.id;
+            let mut widths = DecodedColumnWidths::default();
+            widths.insert(field, HINT_BYTES_PER_ROW as f64).unwrap();
+            let scan = ScanBudget::new(
+                session.read_budget().unwrap().reader(QueryId::unique()),
+                Default::default(),
+            )
+            .with_decoded_column_widths(Some(Arc::new(widths)));
+            let patched = commit_overlay(
+                dataset,
+                "hinted",
+                0,
+                &[field_id],
+                OverlayCoverage::dense(bitmap([1, 2])),
+                vec![Arc::new(StringArray::from(vec!["overlay1", "overlay2"]))],
+                version,
+            )
+            .await;
+            let reader = patched
+                .get_fragment(0)
+                .unwrap()
+                .open(patched.schema(), FragReadConfig::default())
+                .await
+                .unwrap();
+            let estimate = scan.estimate_read(&reader, ranges).await.unwrap();
+            assert!(estimate.baseline.unknown_bytes > base.baseline.unknown_bytes);
+            assert!(estimate.baseline.bytes > base.baseline.bytes);
+            let initial = estimate.with_widths.unwrap();
+            assert_eq!(initial.bytes, estimate.baseline.bytes);
+            assert_eq!(
+                initial.decoded_bytes,
+                base.initial().decoded_bytes + HINT_BYTES_PER_ROW,
             );
         }
 
