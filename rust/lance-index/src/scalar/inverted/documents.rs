@@ -2420,19 +2420,22 @@ impl PartitionDocuments {
             })
             .await
             .cloned()?;
-        let bound_reservation = match &projection.addresses {
-            AddressValues::Shared { .. } => chosen_reservation.clone(),
+        // An owned projection stays in the partition's OnceCell. Its cold
+        // reservation covers construction, including remapping scratch that
+        // has already been freed. A shared raw column stays pinned by readers.
+        let shared_reservation = match &projection.addresses {
+            AddressValues::Shared { .. } => chosen_reservation,
             AddressValues::Owned(_) => None,
         };
         let resident = projection
-            .resident_with_reservation(Some(row_ids), bound_reservation)
+            .resident_with_reservation(Some(row_ids), shared_reservation.clone())
             .ok_or_else(|| {
                 Error::internal(format!(
                     "address projection for {} could not bind its cache-managed ROW_ID column",
                     self.path
                 ))
             })?;
-        Ok((resident, chosen_reservation))
+        Ok((resident, shared_reservation))
     }
 
     pub(crate) async fn visibility(

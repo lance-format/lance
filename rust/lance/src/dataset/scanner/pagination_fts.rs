@@ -669,6 +669,7 @@ mod tests {
         types::{Float32Type, Int32Type, UInt64Type},
     };
     use arrow_schema::{DataType, Field, Schema};
+    use datafusion::error::DataFusionError;
     use futures::TryStreamExt;
     use lance_core::datatypes::BlobHandling;
     use lance_core::{ROW_ADDR, ROW_ID};
@@ -2917,11 +2918,12 @@ mod tests {
 
         // Independent budgets for N = 128:
         // - Old 126N + 64 budget (missing full RowMapChunk held-label bound) MUST reject.
-        // - Independent sufficient budget: raw 8N + remapped 8N + bitmap (2N+64)
-        //   + production remap per-row scratch 105N + full RowMapChunk (32 * 65,536 * 2 + 32 * 65,536 / 8).
+        // - Cold projection peak: raw 8N + remapped 8N + bitmap (2N + 64)
+        //   + remap scratch 105N + one full RowMapChunk.
+        // Search must fit in the same budget once the cold reservation is released.
         let row_map_chunk_bytes = 32usize * 65_536 * 2 + (32usize * 65_536).div_ceil(8);
         let old_126n_budget = N * (8 + 8 + 2 + 108) + 64;
-        let independent_sufficient_budget = N * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
+        let cold_projection_budget = N * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
 
         let tight_pool = Arc::new(GreedyMemoryPool::new(old_126n_budget));
         let tight_runtime = Arc::new(
@@ -2945,14 +2947,21 @@ mod tests {
         )
         .await
         .unwrap_err();
-        let msg = err.to_string().to_lowercase();
         assert!(
-            msg.contains("resources exhausted") || msg.contains("memory"),
-            "107N+64 pool must reject cold production FRI remapping, got: {err}"
+            matches!(
+                &err,
+                Error::External { source }
+                    if matches!(
+                        source.downcast_ref::<DataFusionError>(),
+                        Some(DataFusionError::ResourcesExhausted(message))
+                            if message.contains("FtsSearchAfterAddressProjection")
+                    )
+            ),
+            "126N+64 pool must reject the cold FRI address projection, got: {err}"
         );
         assert_eq!(tight_pool.reserved(), 0);
 
-        let ok_pool = Arc::new(GreedyMemoryPool::new(independent_sufficient_budget));
+        let ok_pool = Arc::new(GreedyMemoryPool::new(cold_projection_budget));
         let ok_runtime = Arc::new(
             RuntimeEnvBuilder::new()
                 .with_memory_pool(ok_pool.clone())
@@ -3151,8 +3160,7 @@ mod tests {
         let old_126n_budget = NON_NULL_DOCS * (8 + 8 + 2 + 108) + 64; // 16,192 B
         let single_block_u16_budget = TOTAL_ROWS * std::mem::size_of::<u16>(); // 131,072 B
         let row_map_chunk_bytes = 32usize * 65_536 * 2 + (32usize * 65_536).div_ceil(8);
-        let independent_sufficient_budget =
-            NON_NULL_DOCS * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
+        let cold_projection_budget = NON_NULL_DOCS * (8 + 8 + 2 + 105) + 64 + row_map_chunk_bytes;
 
         for tight_budget in [old_126n_budget, single_block_u16_budget] {
             let tight_pool = Arc::new(GreedyMemoryPool::new(tight_budget));
@@ -3178,15 +3186,22 @@ mod tests {
             )
             .await
             .unwrap_err();
-            let msg = err.to_string().to_lowercase();
             assert!(
-                msg.contains("resources exhausted") || msg.contains("memory"),
-                "budget {tight_budget} B must reject sparse default-block StablePartition FRI remapping before decoding, got: {err}"
+                matches!(
+                    &err,
+                    Error::External { source }
+                        if matches!(
+                            source.downcast_ref::<DataFusionError>(),
+                            Some(DataFusionError::ResourcesExhausted(message))
+                                if message.contains("FtsSearchAfterAddressProjection")
+                        )
+                ),
+                "budget {tight_budget} B must reject the cold StablePartition FRI address projection, got: {err}"
             );
             assert_eq!(tight_pool.reserved(), 0);
         }
 
-        let ok_pool = Arc::new(GreedyMemoryPool::new(independent_sufficient_budget));
+        let ok_pool = Arc::new(GreedyMemoryPool::new(cold_projection_budget));
         let ok_ctx = Arc::new(
             TaskContext::default().with_runtime(Arc::new(
                 RuntimeEnvBuilder::new()
@@ -3243,7 +3258,6 @@ mod tests {
     ) {
         use crate::io::exec::PreFilterSource;
         use crate::io::exec::fts::{MatchQueryExec, PhraseQueryExec};
-        use datafusion::error::DataFusionError;
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
         use datafusion::execution::runtime_env::RuntimeEnvBuilder;
         use datafusion::physical_plan::ExecutionPlan;
