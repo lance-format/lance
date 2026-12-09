@@ -461,7 +461,8 @@ impl Scanner {
     /// Empty slices are allowed, but their offsets must still be within the fragment.
     /// Any explicit fragment scope is intersected with these slices, regardless of
     /// setter order. Output follows scan order, not slice order. Replaces an existing
-    /// physical selection. V1 storage, ANN and FTS are rejected when planning the scan.
+    /// physical selection. V1 storage, ANN, FTS and MinHash search are rejected when
+    /// planning the scan.
     ///
     /// ```
     /// # use lance::{Dataset, Result};

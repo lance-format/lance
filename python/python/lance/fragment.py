@@ -364,6 +364,27 @@ class DataFile:
         return _Fragment.create_data_file(dataset._ds, path, base_id=base_id)
 
 
+@dataclass(frozen=True)
+class FragmentSlice:
+    """
+    A range of physical row offsets in a fragment, for
+    :meth:`LanceDataset.scanner`'s ``fragment_slices``.
+
+    Attributes
+    ----------
+    fragment_id : int
+        The ID of the fragment in the scanned dataset version.
+    row_offset : int
+        The first physical row offset. Deleted rows keep their offsets.
+    row_count : int
+        The number of physical row offsets. Zero selects no rows.
+    """
+
+    fragment_id: int
+    row_offset: int
+    row_count: int
+
+
 class LanceFragment(pa.dataset.Fragment):
     def __init__(
         self,
