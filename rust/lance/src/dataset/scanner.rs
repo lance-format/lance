@@ -22,6 +22,7 @@ mod minhash;
 mod ordered;
 pub mod pagination;
 mod pagination_exec;
+mod pagination_fts;
 mod plan;
 mod source;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod vector;
 pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
+pub use lance_index::scalar::inverted::FtsSearchAfter;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,

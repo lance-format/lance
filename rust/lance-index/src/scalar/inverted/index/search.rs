@@ -737,6 +737,469 @@ impl InvertedIndex {
         .await
     }
 
+    /// Execute an exact `(score DESC, _rowaddr ASC)` search-after query against this
+    /// segment using a canonical prepared vocabulary and global BM25 scorer.
+    ///
+    /// Passed orthogonally to [`FtsSearchParams`] so existing struct-literal callers remain
+    /// unchanged. Uses `CompetitiveFloorMode::Inclusive` across WAND, MaxScore, and
+    /// BulkConjunction kernels so equal-score ties are never dropped across block or
+    /// partition boundaries. When `row_id_to_addr` is `Some`, stored identifiers (for legacy
+    /// `_rowid`-domain segments under `stable_row_ids`) are resolved to snapshot `_rowaddr`
+    /// before local heap admission/eviction.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn bm25_search_prepared_after(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        mut params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
+        row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+    ) -> Result<Vec<(u64, f32)>> {
+        if self.is_legacy() {
+            return Err(Error::not_supported_source(
+                "bm25_search_prepared_after does not support legacy inverted index format; use the general FTS pagination fallback"
+                    .into(),
+            ));
+        }
+        if self.params.get_document_granularity().is_list_element() {
+            return Err(Error::invalid_input(
+                "bm25_search_prepared_after does not support ListElement document granularity",
+            ));
+        }
+        if !boost.is_finite() || boost <= 0.0 {
+            return Err(Error::invalid_input(format!(
+                "bm25_search_prepared_after requires finite positive boost, got {boost}"
+            )));
+        }
+        if params.wand_factor != 1.0 {
+            return Err(Error::invalid_input(format!(
+                "bm25_search_prepared_after requires exact wand_factor == 1.0, got {}",
+                params.wand_factor
+            )));
+        }
+        if let Some(cursor) = after
+            && (!cursor.score().is_finite() || cursor.score_bits == (-0.0_f32).to_bits())
+        {
+            return Err(Error::invalid_input(format!(
+                "bm25_search_prepared_after received invalid FtsSearchAfter score_bits (0x{:08x})",
+                cursor.score_bits
+            )));
+        }
+        if (operator == Operator::And || params.phrase_slop.is_some())
+            && !prepared.has_all_query_positions()
+        {
+            return Ok(Vec::new());
+        }
+        let limit = params.limit.unwrap_or(usize::MAX);
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let tokens = prepared.tokens().clone();
+        let scorer = prepared.scorer();
+        let impact_scorer = select_impact_scorer(
+            scorer.as_ref(),
+            prepared.reusable_scorer(),
+            || self.is_legacy(),
+            || *LANCE_FTS_REUSE_PREPARED_SCORER_ENABLED,
+        );
+        let mask = self.restrict_mask(prefilter.mask());
+
+        if params.phrase_slop == Some(0)
+            && tokens.len() == 1
+            && self
+                .partitions
+                .iter()
+                .all(|partition| partition.inverted_list.has_positions())
+        {
+            params = Arc::new(params.as_ref().clone().with_phrase_slop(None));
+        }
+        if !self.has_resident_document_projections() && self.corpus_stats.get().is_none() {
+            self.aggregate_corpus_stats().await?;
+        }
+        let term_ids = prepared
+            .term_ids()
+            .and_then(|term_ids| term_ids.for_segment(self, tokens.len()));
+        self.bm25_search_modern_after(
+            tokens,
+            params,
+            operator,
+            mask,
+            metrics,
+            impact_scorer,
+            limit,
+            term_ids,
+            after,
+            boost,
+            row_id_to_addr,
+            memory_pool,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bm25_search_modern_after(
+        &self,
+        tokens: Arc<Tokens>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        mask: Arc<RowAddrMask>,
+        metrics: Arc<dyn MetricsCollector>,
+        impact_scorer: Arc<MemBM25Scorer>,
+        limit: usize,
+        term_ids: Option<SegmentTermIds<'_>>,
+        after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
+        row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
+        memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
+    ) -> Result<Vec<(u64, f32)>> {
+        use crate::scalar::inverted::query::normalize_fts_score;
+
+        let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+        let shared_norm_addends = SharedNormAddends::default();
+        let is_phrase_query = params.phrase_slop.is_some();
+        let searched_partitions = self
+            .partitions
+            .iter()
+            .enumerate()
+            .filter(|(partition_ordinal, part)| {
+                term_ids.map_or_else(
+                    || part.may_match_tokens(tokens.as_ref(), operator, is_phrase_query),
+                    |term_ids| {
+                        token_ids_may_match(
+                            tokens.as_ref(),
+                            term_ids.partition(*partition_ordinal),
+                            operator,
+                            is_phrase_query,
+                        )
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        if searched_partitions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let search_guard = super::scheduling::MODERN_SEARCHES.enter();
+        let workers = get_num_compute_intensive_cpus().min(32);
+        let io_parallelism = self.store.io_parallelism();
+        let chunk_size = search_guard.chunk_size(searched_partitions.len(), workers);
+        let buffered_chunks = super::scheduling::buffered_search_chunks(
+            searched_partitions.len(),
+            chunk_size,
+            workers,
+            io_parallelism,
+        );
+        let parts = searched_partitions
+            .chunks(chunk_size)
+            .map(|chunk| {
+                let chunk = chunk
+                    .iter()
+                    .map(|&(partition_ordinal, part)| (partition_ordinal, Arc::clone(part)))
+                    .collect::<Vec<_>>();
+                let tokens = tokens.clone();
+                let params = params.clone();
+                let mask = mask.clone();
+                let metrics = metrics.clone();
+                let impact_scorer = impact_scorer.clone();
+                let impact_shared_threshold = impact_shared_threshold.clone();
+                let shared_norm_addends = shared_norm_addends.clone();
+                let row_id_to_addr = row_id_to_addr.clone();
+                let memory_pool = memory_pool.clone();
+                async move {
+                    let load_tokens = tokens.clone();
+                    let load_params = params.clone();
+                    let load_mask = mask.clone();
+                    let load_metrics = metrics.clone();
+                    let load_memory_pool = memory_pool.clone();
+                    let loads = chunk.into_iter().map(move |(partition_ordinal, part)| {
+                        let tokens = load_tokens.clone();
+                        let params = load_params.clone();
+                        let mask = load_mask.clone();
+                        let metrics = load_metrics.clone();
+                        let memory_pool = load_memory_pool.clone();
+                        let partition_term_ids =
+                            term_ids.map(|term_ids| term_ids.partition(partition_ordinal));
+                        async move {
+                            let documents = part.docs.modern().ok_or_else(|| {
+                                Error::internal("modern index contains legacy partition documents")
+                            })?;
+                            if mask.max_len() == Some(0) {
+                                return Result::Ok(None);
+                            }
+                            let materialize_selected = operator == Operator::Or
+                                && mask.max_len().is_some_and(|selected| {
+                                    u128::from(selected).saturating_mul(100)
+                                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                                            .saturating_mul(documents.len() as u128)
+                                });
+                            // Atomically pin any resident address projection and
+                            // acquire/reuse a pool-scoped `8N` reservation for
+                            // evictable `Shared` buffers (never double-charging
+                            // concurrent readers on the same pool, and never
+                            // sharing reservations across distinct pools). Also
+                            // admit the worst-case `4N` reverse-lookup buffer
+                            // BEFORE decoding `ROW_ID` when selective visibility
+                            // may materialize `AddressDocIdLookup`.
+                            let resident = documents
+                                .acquire_resident_address_projection(memory_pool.as_ref())?;
+                            let cold_reverse_lookup_bytes =
+                                if materialize_selected && !mask.is_select_all() {
+                                    documents.reverse_lookup_build_bytes()
+                                } else {
+                                    0
+                                };
+                            let addr_bytes = documents
+                                .address_projection_decode_bytes()
+                                .saturating_add(cold_reverse_lookup_bytes);
+                            let (resident_proj, addr_reservation) = match resident {
+                                Some((proj, res)) => (Some(proj), res),
+                                None => {
+                                    let cold_addr_bytes =
+                                        documents.address_projection_decode_bytes();
+                                    let res = if cold_addr_bytes > 0
+                                        && let Some(pool) = &memory_pool
+                                    {
+                                        let reservation =
+                                            datafusion_execution::memory_pool::MemoryConsumer::new(
+                                                "FtsSearchAfterAddressProjection",
+                                            )
+                                            .register(pool);
+                                        reservation.try_grow(cold_addr_bytes)?;
+                                        Some(Arc::new(reservation))
+                                    } else {
+                                        None
+                                    };
+                                    (None, res)
+                                }
+                            };
+                            let lookup_reservation = if cold_reverse_lookup_bytes > 0
+                                && let Some(pool) = &memory_pool
+                            {
+                                let reservation =
+                                    datafusion_execution::memory_pool::MemoryConsumer::new(
+                                        "FtsSearchAfterReverseLookup",
+                                    )
+                                    .register(pool);
+                                reservation.try_grow(cold_reverse_lookup_bytes)?;
+                                Some(Arc::new(reservation))
+                            } else {
+                                None
+                            };
+                            let (address_projection, addr_reservation) = match resident_proj {
+                                Some(proj) => (proj, addr_reservation),
+                                None => {
+                                    #[cfg(test)]
+                                    if let Some(pause) = documents.take_cold_reserve_pause_hook() {
+                                        pause.await;
+                                    }
+                                    let pool_res = memory_pool.as_ref().zip(addr_reservation);
+                                    documents
+                                        .address_projection_with_pool_reservation(pool_res)
+                                        .await?
+                                }
+                            };
+                            let visibility = documents
+                                .visibility_with_projection(
+                                    address_projection.clone(),
+                                    mask.clone(),
+                                    materialize_selected,
+                                    lookup_reservation.clone(),
+                                )
+                                .await?;
+                            if !visibility
+                                .may_match_with_guard(
+                                    addr_reservation.clone(),
+                                    #[cfg(test)]
+                                    documents.live_hull_pause_hook(),
+                                )
+                                .await?
+                            {
+                                return Result::Ok(None);
+                            }
+                            let (postings, lengths) = tokio::try_join!(
+                                part.fetch_posting_lists(
+                                    tokens.as_ref(),
+                                    params.as_ref(),
+                                    operator,
+                                    metrics.as_ref(),
+                                    PostingLoadOptions::cache_aware_exact(),
+                                    partition_term_ids,
+                                ),
+                                async {
+                                    match documents.cached_lengths() {
+                                        Some(lengths) => Ok(lengths),
+                                        None => documents.lengths().await,
+                                    }
+                                },
+                            )?;
+                            let Some(postings) = postings else {
+                                return Result::Ok(None);
+                            };
+                            Result::Ok(Some((
+                                part,
+                                lengths,
+                                visibility,
+                                postings,
+                                address_projection,
+                                addr_bytes,
+                                (addr_reservation, lookup_reservation),
+                            )))
+                        }
+                    });
+                    let loads = stream::iter(loads)
+                        .buffer_unordered(io_parallelism)
+                        .try_filter_map(|loaded| async move { Ok(loaded) });
+
+                    let results = super::scheduling::score_ready_partitions(
+                        loads,
+                        chunk_size,
+                        |(_, _, _, postings, _, addr_bytes, _)| {
+                            postings.approx_retained_bytes().saturating_add(*addr_bytes)
+                        },
+                        move |loaded| {
+                            let mut results = Vec::with_capacity(loaded.len());
+                            for (
+                                part,
+                                lengths,
+                                visibility,
+                                postings,
+                                address_projection,
+                                _addr_bytes,
+                                _addr_reservation,
+                            ) in loaded
+                            {
+                                let LoadedPostings {
+                                    postings,
+                                    grouped_expansions,
+                                    impact_safe,
+                                    exact_scoring_required,
+                                    ..
+                                } = postings
+                                    .into_loaded(tokens.as_ref(), impact_scorer.as_ref())?;
+                                if postings.is_empty() {
+                                    continue;
+                                }
+                                let use_global_scorer = impact_safe || exact_scoring_required;
+                                // `PostingIterator::score` evaluates `grouped_terms` directly via
+                                // `impact_scorer` in query order, so `use_global_scorer` keeps
+                                // grouped fuzzy AND strictly O(limit) inside `TopKCollector`.
+                                let exact_wand_score = use_global_scorer;
+                                let threshold = if exact_wand_score {
+                                    impact_shared_threshold.clone()
+                                } else {
+                                    Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()))
+                                };
+                                let wand_scorer = use_global_scorer.then(|| impact_scorer.clone());
+                                let idf_by_position =
+                                    idf_by_position(&postings, impact_scorer.as_ref());
+                                let resolver = |doc_id: u64| -> Result<Option<u64>> {
+                                    let Ok(doc_id) = u32::try_from(doc_id) else {
+                                        return Ok(None);
+                                    };
+                                    let Some(stored) =
+                                        address_projection.address(DocId::new(doc_id))
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    match &row_id_to_addr {
+                                        Some(map) => map(stored),
+                                        None => Ok(Some(stored)),
+                                    }
+                                };
+                                let candidates = if exact_wand_score {
+                                    part.bm25_search_modern_with_search_after(
+                                        lengths.as_ref(),
+                                        &visibility,
+                                        params.as_ref(),
+                                        operator,
+                                        postings,
+                                        wand_scorer,
+                                        shared_norm_addends.clone(),
+                                        metrics.as_ref(),
+                                        threshold,
+                                        Some(SearchAfterConfig {
+                                            after,
+                                            resolve_row_addr: &resolver,
+                                            boost,
+                                        }),
+                                    )?
+                                } else {
+                                    let unbounded = params.as_ref().clone().with_limit(None);
+                                    part.bm25_search_modern_with_search_after(
+                                        lengths.as_ref(),
+                                        &visibility,
+                                        &unbounded,
+                                        operator,
+                                        postings,
+                                        wand_scorer,
+                                        shared_norm_addends.clone(),
+                                        metrics.as_ref(),
+                                        threshold,
+                                        None,
+                                    )?
+                                };
+                                let scored = rescore_partition_candidates(
+                                    PartitionCandidates {
+                                        idf_by_position,
+                                        grouped_expansions,
+                                        candidates,
+                                    },
+                                    impact_scorer.as_ref(),
+                                );
+                                let mut resolved = Vec::with_capacity(scored.len());
+                                for (doc_id, raw_score) in scored {
+                                    let Some(row_addr) = resolver(u64::from(doc_id.get()))? else {
+                                        continue;
+                                    };
+                                    let boosted = if boost == 1.0 {
+                                        raw_score
+                                    } else {
+                                        raw_score * boost
+                                    };
+                                    let score = normalize_fts_score(boosted);
+                                    if score.is_nan() {
+                                        continue;
+                                    }
+                                    if let Some(cursor) = after
+                                        && !cursor.accepts(score, row_addr)
+                                    {
+                                        continue;
+                                    }
+                                    resolved.push((row_addr, score));
+                                }
+                                if !resolved.is_empty() {
+                                    results.push(resolved);
+                                }
+                            }
+                            Result::Ok(results)
+                        },
+                    )
+                    .await?;
+                    Result::Ok(results)
+                }
+            })
+            .collect::<Vec<_>>();
+
+        let mut ranked = BinaryHeap::new();
+        let mut parts = stream::iter(parts)
+            .buffer_unordered(buffered_chunks)
+            .map_ok(|results| stream::iter(results.into_iter().map(Result::Ok)))
+            .try_flatten();
+        while let Some(scored) = parts.try_next().await? {
+            for (row_addr, score) in scored {
+                push_scored_key(&mut ranked, limit, row_addr, score);
+            }
+        }
+        Ok(ranked
+            .into_sorted_vec()
+            .into_iter()
+            .map(|Reverse(RankedScoredDoc(doc))| (doc.row_id, doc.score.0))
+            .collect())
+    }
+
     // This is the boundary between query preparation and final document search;
     // each argument is an independent prepared input consumed by both legacy and
     // modern implementations.
