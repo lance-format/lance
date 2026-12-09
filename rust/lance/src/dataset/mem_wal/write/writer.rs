@@ -43,10 +43,12 @@ use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
 };
 use super::tasks::TaskExecutor;
+use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
+use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::MemTable;
@@ -1036,7 +1038,6 @@ impl ShardWriter {
     /// A writer with a memtable is refused with an invalid-input error while
     /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
     /// its flushes could run.
-    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     pub async fn open(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -1052,11 +1053,33 @@ impl ShardWriter {
             config,
             schema,
             index_specs,
+            None,
         ))
         .await
     }
 
-    /// Body of [`Self::open`].
+    pub(in crate::dataset::mem_wal) async fn open_with_dataset(
+        dataset: &Dataset,
+        mut config: ShardWriterConfig,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
+        // Derived generations use the same storage identity and store registry.
+        config.store_params = dataset.store_params().cloned();
+        config.session = Some(dataset.session());
+        let store = dataset.object_store(None).await?;
+        Box::pin(Self::open_inner(
+            store,
+            dataset.branch_location().path,
+            dataset.uri().to_string(),
+            config,
+            Arc::new(arrow_schema_with_field_ids(dataset.schema())),
+            index_specs,
+            Some(dataset.clone()),
+        ))
+        .await
+    }
+
+    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -1064,6 +1087,7 @@ impl ShardWriter {
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
+        base_dataset: Option<Dataset>,
     ) -> Result<Self> {
         // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
         // handler gives up on an invalid value for good; refuse the writer
@@ -1242,6 +1266,7 @@ impl ShardWriter {
                 object_store.clone(),
                 base_path,
                 base_uri,
+                base_dataset,
                 shard_id,
                 epoch,
                 manifest_store.clone(),
@@ -1285,6 +1310,7 @@ impl ShardWriter {
         object_store: Arc<ObjectStore>,
         base_path: Path,
         base_uri: String,
+        base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
         manifest_store: Arc<ShardManifestStore>,
@@ -1318,13 +1344,14 @@ impl ShardWriter {
             MemTableFlusher::new(
                 object_store.clone(),
                 base_path.clone(),
-                base_uri.clone(),
+                base_uri,
                 config.dir_id.clone(),
                 shard_id,
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
+            .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_base_dataset(base_dataset),
         );
 
         // Replay any WAL entries written after the last successfully-flushed
@@ -1432,19 +1459,6 @@ impl ShardWriter {
         let state = Arc::new(RwLock::new(state));
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
-
-        let flusher = Arc::new(
-            MemTableFlusher::new(
-                object_store.clone(),
-                base_path.clone(),
-                base_uri,
-                config.dir_id.clone(),
-                shard_id,
-                manifest_store,
-            )
-            .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
-        );
 
         // Background WAL flush handler — parallel WAL I/O + index updates.
         let wal_handler = WalFlushHandler::new(

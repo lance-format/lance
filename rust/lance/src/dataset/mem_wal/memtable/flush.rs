@@ -76,6 +76,9 @@ pub struct MemTableFlusher {
     object_store: Arc<ObjectStore>,
     base_path: Path,
     base_uri: String,
+    /// The original base dataset, when opened through `Dataset::mem_wal_writer`.
+    /// Detached writers resolve their supplied URI instead.
+    base_dataset: Option<Dataset>,
     /// The MemWAL's `dir_id`; generations are written under its directory.
     dir_id: String,
     shard_id: Uuid,
@@ -157,6 +160,7 @@ impl MemTableFlusher {
             object_store,
             base_path,
             base_uri: base_uri.into(),
+            base_dataset: None,
             dir_id: dir_id.into(),
             shard_id,
             manifest_store,
@@ -184,12 +188,30 @@ impl MemTableFlusher {
         self
     }
 
-    /// Open the base table, reusing the injected store params verbatim — they
-    /// were resolved for exactly this URI, so a path-bound `object_store`
-    /// binding still points where it should.
-    async fn open_base(&self) -> Result<Dataset> {
-        self.open_uri(&self.base_uri, self.store_params.clone())
+    pub(in crate::dataset::mem_wal) fn with_base_dataset(
+        mut self,
+        dataset: Option<Dataset>,
+    ) -> Self {
+        self.base_dataset = dataset;
+        self
+    }
+
+    /// Resolve the base through its original branch and commit handler. Only
+    /// detached writers may flush without a committed base.
+    async fn latest_base(&self) -> Result<Option<Dataset>> {
+        if let Some(base) = &self.base_dataset {
+            let mut base = base.clone();
+            base.checkout_latest().await?;
+            return Ok(Some(base));
+        }
+        match self
+            .open_uri(&self.base_uri, self.store_params.clone())
             .await
+        {
+            Ok(base) => Ok(Some(base)),
+            Err(Error::DatasetNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Open an SSTable under `_mem_wal/`. The params must be adapted
@@ -286,22 +308,6 @@ impl MemTableFlusher {
         ))
     }
 
-    /// Storage file version of the shard's base dataset. SSTables
-    /// (data fragments and index files) are written at this same version so the
-    /// whole shard stays on one format (e.g. a 2.2 base => 2.2 SSTables).
-    ///
-    /// Falls back to the default selector's exact version when no base dataset exists at
-    /// `base_uri` (e.g. flusher unit tests that run without a committed base).
-    /// In production MemWAL is always initialized on a real dataset, so the base
-    /// version is inherited; other open errors are propagated.
-    async fn base_storage_version(&self) -> Result<ConcreteFileVersion> {
-        match self.open_base().await {
-            Ok(dataset) => Ok(dataset.manifest().data_storage_format.lance_file_format()),
-            Err(Error::DatasetNotFound { .. }) => Ok(lance_file::version::stable_file_version()),
-            Err(e) => Err(e),
-        }
-    }
-
     /// Flush the MemTable to storage (data files, indexes, bloom filter).
     ///
     /// `covered_wal_entry_position` is stamped into the manifest's
@@ -351,14 +357,12 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let storage_version = self.base_storage_version().await?;
         let write_stage = stages.start("write_fragments");
         let (rows_flushed, deleted, dataset) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
-                storage_version,
                 epoch,
             )
             .await?;
@@ -423,10 +427,27 @@ impl MemTableFlusher {
         path: &Path,
         memtable: &MemTable,
         preassigned_data_file_name: Option<&str>,
-        storage_version: ConcreteFileVersion,
         epoch: u64,
     ) -> Result<(usize, RoaringBitmap, Dataset)> {
         use arrow_array::RecordBatchIterator;
+
+        let base = self.latest_base().await?;
+        // Keep SSTable data and indices on the base's format when one exists.
+        let storage_version = base
+            .as_ref()
+            .map_or_else(lance_file::version::stable_file_version, |base| {
+                base.manifest().data_storage_format.lance_file_format()
+            });
+        let pk_columns: Vec<String> = memtable
+            .lance_schema()
+            .unenforced_primary_key()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        if let Some(base) = &base {
+            self.check_replay_against_latest_base(base, memtable, &pk_columns, epoch)
+                .await?;
+        }
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
@@ -435,12 +456,6 @@ impl MemTableFlusher {
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
         // Build the deletion vector before `batches` is moved into the writer.
-        let pk_columns: Vec<String> = memtable
-            .lance_schema()
-            .unenforced_primary_key()
-            .iter()
-            .map(|f| f.name.clone())
-            .collect();
         let deleted = if pk_columns.is_empty() {
             RoaringBitmap::new()
         } else {
@@ -512,8 +527,15 @@ impl MemTableFlusher {
         {
             Ok(dataset) => dataset,
             Err(error) if memtable.replayed_target().is_some() => {
-                self.recover_reserved_file(memtable, &pk_columns, epoch, storage_version, error)
-                    .await?
+                self.recover_reserved_file(
+                    memtable,
+                    &pk_columns,
+                    epoch,
+                    storage_version,
+                    base.as_ref(),
+                    error,
+                )
+                .await?
             }
             Err(error) => return Err(error),
         };
@@ -707,14 +729,12 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
-        let storage_version = self.base_storage_version().await?;
         let write_stage = stages.start("write_fragments");
         let (total_rows, deleted, dataset) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
-                storage_version,
                 epoch,
             )
             .await?;

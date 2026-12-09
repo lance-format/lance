@@ -8,7 +8,7 @@ use std::sync::Arc;
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
-use futures::{TryStreamExt, stream};
+use futures::{Stream, TryStreamExt, stream};
 use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, Schema};
 use lance_core::{Error, Result, is_system_column};
 use lance_file::reader::{CachedFileMetadata, FileReader};
@@ -20,7 +20,6 @@ use object_store::path::Path;
 use super::{Dataset, MemTable, MemTableFlusher};
 use crate::blob::logical_to_prepared_blob_schema;
 use crate::dataset::DATA_DIR;
-use crate::dataset::mem_wal::memtable::ReplayedDataTarget;
 use crate::dataset::mem_wal::reconcile::{Plan, without_field_id};
 use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::{
@@ -142,12 +141,36 @@ pub(super) fn index_build_view(dataset: &Dataset) -> Dataset {
 }
 
 impl MemTableFlusher {
+    pub(super) async fn check_replay_against_latest_base(
+        &self,
+        base: &Dataset,
+        memtable: &MemTable,
+        pk_columns: &[String],
+        epoch: u64,
+    ) -> Result<()> {
+        if memtable.replayed_target().is_none() {
+            return Ok(());
+        }
+        let visible = prepared_schema(base.schema(), pk_columns)?;
+        let staged = without_local_system_ids(memtable.schema());
+        if visible.fields() == staged.fields() {
+            return Ok(());
+        }
+
+        // A stale owner may already have projected away a value. Check the
+        // original WAL before it can write or reuse a generation.
+        self.replayed_batches(memtable, pk_columns, epoch, visible, staged)
+            .try_for_each(|_| std::future::ready(Ok(())))
+            .await
+    }
+
     pub(super) async fn recover_reserved_file(
         &self,
         memtable: &MemTable,
         pk_columns: &[String],
         epoch: u64,
         attempted_version: ConcreteFileVersion,
+        base: Option<&Dataset>,
         conflict: Error,
     ) -> Result<Dataset> {
         let target = memtable.target().expect("replayed target was recorded");
@@ -200,9 +223,6 @@ impl MemTableFlusher {
             winner,
             memtable,
             target,
-            replay: memtable
-                .replayed_target()
-                .expect("replayed target was recorded"),
             pk_columns,
             epoch,
         };
@@ -210,110 +230,74 @@ impl MemTableFlusher {
         if restage.winner.version == attempted_version {
             checked.push(memtable.schema().clone());
         }
-        for schema in std::iter::once(memtable.schema()).chain(&restage.replay.schemas) {
+        let replay = memtable
+            .replayed_target()
+            .expect("replayed target was recorded");
+        for schema in std::iter::once(memtable.schema()).chain(&replay.schemas) {
             if let Some(dataset) = restage.try_schema(schema.clone(), &mut checked).await? {
                 return Ok(dataset);
             }
         }
-        match self.open_base().await {
-            Ok(base) => {
-                const PAGE_SIZE: usize = 32;
-                let mut offset = 0;
-                loop {
-                    let versions = base
-                        .versions_with_options(offset, Some(PAGE_SIZE), true)
-                        .await?;
-                    for version in &versions {
-                        let historical = match base.checkout_version(version.version).await {
-                            Ok(dataset) => dataset,
-                            Err(Error::NotFound { .. } | Error::VersionNotFound { .. }) => continue,
-                            Err(error) => return Err(error),
-                        };
-                        let schema = prepared_schema(historical.schema(), pk_columns)?;
-                        if let Some(dataset) = restage.try_schema(schema, &mut checked).await? {
-                            return Ok(dataset);
-                        }
+        if let Some(base) = base {
+            const PAGE_SIZE: usize = 32;
+            let mut offset = 0;
+            loop {
+                let versions = base
+                    .versions_with_options(offset, Some(PAGE_SIZE), true)
+                    .await?;
+                for version in &versions {
+                    let historical = match base.checkout_version(version.version).await {
+                        Ok(dataset) => dataset,
+                        Err(Error::NotFound { .. } | Error::VersionNotFound { .. }) => continue,
+                        Err(error) => return Err(error),
+                    };
+                    let schema = prepared_schema(historical.schema(), pk_columns)?;
+                    if let Some(dataset) = restage.try_schema(schema, &mut checked).await? {
+                        return Ok(dataset);
                     }
-                    if versions.len() < PAGE_SIZE {
-                        break;
-                    }
-                    offset += versions.len();
                 }
+                if versions.len() < PAGE_SIZE {
+                    break;
+                }
+                offset += versions.len();
             }
-            Err(Error::DatasetNotFound { .. }) => {}
-            Err(error) => return Err(error),
         }
         Err(Error::invalid_input(format!(
             "{conflict}; no recorded WAL or committed base schema could verify the reserved file"
         )))
     }
-}
 
-struct Restage<'a> {
-    flusher: &'a MemTableFlusher,
-    uri: String,
-    destination: Path,
-    winner: CachedFileMetadata,
-    memtable: &'a MemTable,
-    target: &'a MemTableDataTarget,
-    replay: &'a ReplayedDataTarget,
-    pk_columns: &'a [String],
-    epoch: u64,
-}
-
-impl Restage<'_> {
-    async fn try_schema(
+    fn replayed_batches(
         &self,
-        schema: SchemaRef,
-        checked: &mut Vec<SchemaRef>,
-    ) -> Result<Option<Dataset>> {
-        let schema = without_local_system_ids(&schema);
-        if checked.contains(&schema) {
-            return Ok(None);
-        }
-        let candidate = Schema::try_from(schema.as_ref())?;
-        if !same_field_layout(&candidate.fields, &self.winner.file_schema.fields) {
-            return Ok(None);
-        }
-        checked.push(schema.clone());
-        self.flusher.manifest_store.check_fenced(self.epoch).await?;
-        match self
-            .flusher
-            .write_generation(
-                &self.uri,
-                Some(&self.target.data_file_name),
-                self.winner.version,
-                self.replayed_batches(schema),
-            )
-            .await
-        {
-            Ok(dataset) => Ok(Some(dataset)),
-            Err(error) if reserved_file_conflict(&error, &self.destination) => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    fn replayed_batches(&self, schema: SchemaRef) -> SendableRecordBatchStream {
+        memtable: &MemTable,
+        pk_columns: &[String],
+        epoch: u64,
+        visible_schema: SchemaRef,
+        staged_schema: SchemaRef,
+    ) -> impl Stream<Item = Result<RecordBatch>> + use<> {
         let tailer = Arc::new(WalTailer::new(
-            self.flusher.object_store.clone(),
-            self.flusher.base_path.clone(),
-            &self.flusher.dir_id,
-            self.flusher.shard_id,
+            self.object_store.clone(),
+            self.base_path.clone(),
+            &self.dir_id,
+            self.shard_id,
         ));
-        let target = self.target.clone();
-        let pk_columns = self.pk_columns.to_vec();
-        let candidate = schema.clone();
-        let current = self.memtable.schema().clone();
-        let expected = self.memtable.row_count();
-        let epoch = self.epoch;
+        let target = memtable
+            .target()
+            .expect("replayed target was recorded")
+            .clone();
+        let replay = memtable
+            .replayed_target()
+            .expect("replayed target was recorded");
+        let pk_columns = pk_columns.to_vec();
+        let expected = memtable.row_count();
         let entries = stream::try_unfold(
-            (self.replay.positions.clone(), 0_usize),
+            (replay.positions.clone(), 0_usize),
             move |(mut positions, mut rows)| {
                 let tailer = tailer.clone();
                 let target = target.clone();
                 let pk_columns = pk_columns.clone();
-                let candidate = candidate.clone();
-                let current = current.clone();
+                let staged_schema = staged_schema.clone();
+                let visible_schema = visible_schema.clone();
                 async move {
                     let Some(position) = positions.next() else {
                         if rows != expected {
@@ -352,8 +336,8 @@ impl Restage<'_> {
                     }
                     let mut batches = Vec::with_capacity(entry.batches.len());
                     for source in entry.batches {
-                        let staged = conform(&source, &candidate, &pk_columns)?;
-                        let visible = conform(&source, &current, &pk_columns)?;
+                        let staged = conform(&source, &staged_schema, &pk_columns)?;
+                        let visible = conform(&source, &visible_schema, &pk_columns)?;
                         check_projection(&visible, &staged, &pk_columns, &target.generation_dir)?;
                         rows += staged.num_rows();
                         batches.push(staged);
@@ -368,13 +352,64 @@ impl Restage<'_> {
                 }
             },
         );
-        let batches = entries
+        entries
             .map_ok(|entry| stream::iter(entry.into_iter().map(Ok::<_, Error>)))
-            .try_flatten();
-        Box::pin(RecordBatchStreamAdapter::new(
+            .try_flatten()
+    }
+}
+
+struct Restage<'a> {
+    flusher: &'a MemTableFlusher,
+    uri: String,
+    destination: Path,
+    winner: CachedFileMetadata,
+    memtable: &'a MemTable,
+    target: &'a MemTableDataTarget,
+    pk_columns: &'a [String],
+    epoch: u64,
+}
+
+impl Restage<'_> {
+    async fn try_schema(
+        &self,
+        schema: SchemaRef,
+        checked: &mut Vec<SchemaRef>,
+    ) -> Result<Option<Dataset>> {
+        let schema = without_local_system_ids(&schema);
+        if checked.contains(&schema) {
+            return Ok(None);
+        }
+        let candidate = Schema::try_from(schema.as_ref())?;
+        if !same_field_layout(&candidate.fields, &self.winner.file_schema.fields) {
+            return Ok(None);
+        }
+        checked.push(schema.clone());
+        self.flusher.manifest_store.check_fenced(self.epoch).await?;
+        let batches = self.flusher.replayed_batches(
+            self.memtable,
+            self.pk_columns,
+            self.epoch,
+            self.memtable.schema().clone(),
+            schema.clone(),
+        );
+        let batches: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
             schema,
             batches.map_err(Into::into),
-        ))
+        ));
+        match self
+            .flusher
+            .write_generation(
+                &self.uri,
+                Some(&self.target.data_file_name),
+                self.winner.version,
+                batches,
+            )
+            .await
+        {
+            Ok(dataset) => Ok(Some(dataset)),
+            Err(error) if reserved_file_conflict(&error, &self.destination) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 }
 

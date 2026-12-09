@@ -4,14 +4,17 @@
 use super::*;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{FailControls, observable_store_params};
+use crate::dataset::mem_wal::util::sstable_uri;
 use crate::dataset::mem_wal::{TOMBSTONE, arrow_schema_with_field_ids};
-use crate::dataset::{ColumnAlteration, NewColumnTransform};
+use crate::dataset::{ColumnAlteration, InsertBuilder, NewColumnTransform, WriteParams};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{BooleanArray, RecordBatchIterator, StringArray};
 use arrow_schema::{DataType, Field};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStoreRegistry;
+
+mod stale_owner;
 
 struct Fixture {
     _temp: tempfile::TempDir,
@@ -94,7 +97,7 @@ impl Fixture {
         WalTailer::new(
             self.store.clone(),
             self.base.clone(),
-            "",
+            &self.config.dir_id,
             self.config.shard_id,
         )
         .read_entry(position)
@@ -107,20 +110,66 @@ impl Fixture {
 
     fn data_dir(&self, target: &MemTableDataTarget) -> Path {
         target
-            .generation_path(&self.base, "", &self.config.shard_id)
+            .generation_path(&self.base, &self.config.dir_id, &self.config.shard_id)
             .join(DATA_DIR)
     }
 
     fn generation_uri(&self, name: &str) -> String {
-        format!("{}/_mem_wal/{}/{name}", self.uri, self.config.shard_id)
+        sstable_uri(&self.uri, &self.config.dir_id, &self.config.shard_id, name)
     }
 
     async fn manifest(&self) -> ShardManifest {
-        ShardManifestStore::new(self.store.clone(), &self.base, "", self.config.shard_id, 1)
-            .refresh_latest()
-            .await
-            .unwrap()
-            .unwrap()
+        ShardManifestStore::new(
+            self.store.clone(),
+            &self.base,
+            &self.config.dir_id,
+            self.config.shard_id,
+            1,
+        )
+        .refresh_latest()
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    // Model the file a legacy owner can materialize after projecting WAL to a
+    // stale snapshot. Leave the shard publication for the normal writer path.
+    async fn stage_legacy_generation(
+        &self,
+        writer: &ShardWriter,
+        target: &MemTableDataTarget,
+        has_manifest: bool,
+    ) {
+        let WriterMode::MemTable { state, .. } = &writer.mode else {
+            panic!("test requires a memtable writer");
+        };
+        let state = state.read().await;
+        let batches = state.memtable.scan_batches().await.unwrap();
+        let schema = state.memtable.schema().clone();
+        let reader = RecordBatchIterator::new(batches.into_iter().map(Ok), schema);
+        let params = WriteParams {
+            data_storage_version: Some(
+                self.dataset
+                    .manifest()
+                    .data_storage_format
+                    .lance_file_format()
+                    .to_selector(),
+            ),
+            store_params: self.config.store_params.clone(),
+            ..Default::default()
+        };
+        if !has_manifest {
+            self.controls.fail_writes_under("_gen_1/_versions/");
+        }
+        let result = InsertBuilder::new(self.generation_uri(&target.generation_dir).as_str())
+            .with_params(&params)
+            .with_inherited_field_ids()
+            .with_dictionary_split_disabled()
+            .with_preassigned_data_file_name(&target.data_file_name)
+            .execute_stream(reader)
+            .await;
+        self.controls.clear_write_failures();
+        assert_eq!(result.is_ok(), has_manifest, "{result:?}");
     }
 }
 
@@ -357,9 +406,11 @@ async fn test_replay_refuses_reserved_file_missing_durable_field(
     let wal_before = fixture.store.read_one_all(&wal_path).await.unwrap();
     let target = fixture.target(1).await;
     drop(first);
+    let stale_owner = fixture.open(&stale).await;
     fixture
-        .fail_close(fixture.open(&stale).await, has_manifest)
+        .stage_legacy_generation(&stale_owner, &target, has_manifest)
         .await;
+    drop(stale_owner);
     if collision {
         let generation = Dataset::open(&fixture.generation_uri(&target.generation_dir))
             .await
