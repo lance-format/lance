@@ -54,6 +54,7 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_file::reader::ReadEstimate;
 use roaring::RoaringBitmap;
+use tokio::sync::OnceCell;
 
 use lance_table::format::DataFile;
 use lance_table::utils::stream::ReadBatchFut;
@@ -338,6 +339,21 @@ struct PlannedOverlayFile {
     /// The covered relevant atomic fields to project when the file is opened, so a
     /// single reader serves every value or validity contribution from the file.
     open_projection: Arc<Schema>,
+    /// Reuse successful opens when the budget sizes successive units of the
+    /// same fragment. This reader has no per-unit recorder or buffered body.
+    estimate_reader: OnceCell<Option<Arc<dyn GenericFileReader>>>,
+}
+
+impl PlannedOverlayFile {
+    fn reader_with_stats(
+        reader: &Arc<dyn GenericFileReader>,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Arc<dyn GenericFileReader> {
+        match io_stats {
+            Some(stats) => Arc::from(reader.with_io_stats(stats)),
+            None => reader.clone(),
+        }
+    }
 }
 
 /// One overlay's contribution to one relevant atomic field, before the file is opened.
@@ -493,6 +509,7 @@ pub fn plan_overlays(fragment: &FileFragment, projection: &Schema) -> Result<Ove
         files.push(PlannedOverlayFile {
             data_file: overlay.data_file.clone(),
             open_projection: Arc::new(full_schema.project_by_ids(&covered_ids, true)),
+            estimate_reader: OnceCell::new(),
         });
         for (atomic_field_idx, field_pos) in covered {
             atomic_field_overlays[atomic_field_idx].push(PlannedAtomicFieldOverlay {
@@ -870,6 +887,11 @@ pub async fn resolve_overlays(
                 if !needed {
                     return Ok::<_, Error>(None);
                 }
+                if let Some(opened) = file.estimate_reader.get() {
+                    return Ok(opened
+                        .as_ref()
+                        .map(|reader| PlannedOverlayFile::reader_with_stats(reader, io_stats)));
+                }
                 Ok(fragment
                     .open_reader(
                         &file.data_file,
@@ -915,29 +937,51 @@ pub async fn resolve_overlays(
 /// without enumerating the selected rows. Include possibly shadowed values so
 /// budgeting need not build per-row routing before the read is admitted.
 pub(crate) async fn estimate_overlay_reads(
-    plans: &[LoadedAtomicField],
+    planner: &OverlayReadPlanner,
     ranges: &[Range<u64>],
+    fragment: &FileFragment,
+    read_config: &FragReadConfig,
+    io_stats: Option<&Arc<dyn IoStatsRecorder>>,
 ) -> Result<ReadEstimate> {
-    let estimates = futures::future::try_join_all(plans.iter().flat_map(|plan| {
-        plan.overlays_newest_first.iter().map(|overlay| async move {
-            let rank_before = |offset: u64| {
-                offset
-                    .checked_sub(1)
-                    .map_or(0, |previous| overlay.coverage.rank(previous as u32))
-            };
-            let overlay_ranges = ranges
-                .iter()
-                .map(|range| rank_before(range.start)..rank_before(range.end))
-                .filter(|range| !range.is_empty())
-                .collect::<Vec<_>>();
-            if overlay_ranges.is_empty() {
-                return Ok(ReadEstimate::default());
-            }
-            overlay
-                .reader
-                .estimate_read(overlay_ranges.into(), plan.fetch_projection.clone())
-                .await
-        })
+    let estimates = futures::future::try_join_all(planner.atomic_fields.iter().flat_map(|plan| {
+        plan.overlays_newest_first
+            .iter()
+            .map(move |overlay| async move {
+                let rank_before = |offset: u64| {
+                    offset
+                        .checked_sub(1)
+                        .map_or(0, |previous| overlay.coverage.rank(previous as u32))
+                };
+                let overlay_ranges = ranges
+                    .iter()
+                    .map(|range| rank_before(range.start)..rank_before(range.end))
+                    .filter(|range| !range.is_empty())
+                    .collect::<Vec<_>>();
+                if overlay_ranges.is_empty() {
+                    return Ok(ReadEstimate::default());
+                }
+                let file = &planner.files[overlay.file];
+                let reader = file
+                    .estimate_reader
+                    .get_or_try_init(|| async {
+                        fragment
+                            .open_overlay_reader_for_estimate(
+                                &file.data_file,
+                                &file.open_projection,
+                                read_config,
+                                io_stats.cloned(),
+                            )
+                            .await
+                            .map(|reader| reader.map(Arc::from))
+                    })
+                    .await?;
+                let Some(reader) = reader else {
+                    return Ok(ReadEstimate::default());
+                };
+                PlannedOverlayFile::reader_with_stats(reader, io_stats.cloned())
+                    .estimate_read(overlay_ranges.into(), plan.fetch_projection.clone())
+                    .await
+            })
     }))
     .await?;
     Ok(estimates.into_iter().sum())

@@ -331,19 +331,23 @@ impl FragmentReader {
             let Some(overlay) = &self.overlay else {
                 return Ok(ReadEstimate::default());
             };
-            let selection = OverlayReadSelection::new(
-                &ReadBatchParams::Ranges(ranges.clone()),
-                self.num_physical_rows as u32,
-            )?;
-            let plans = resolve_overlays(
+            let physical_rows = self.num_physical_rows as u32;
+            if let Some(range) = ranges
+                .iter()
+                .find(|range| range.start > range.end || range.end > u64::from(physical_rows))
+            {
+                return Err(Error::invalid_input(format!(
+                    "Overlay range {range:?} exceeds {physical_rows} physical rows"
+                )));
+            }
+            estimate_overlay_reads(
                 &overlay.planner,
-                &selection,
+                &ranges,
                 &self.fragment,
                 &overlay.read_config,
-                overlay.io_stats.clone(),
+                overlay.io_stats.as_ref(),
             )
-            .await?;
-            estimate_overlay_reads(&plans, &ranges).await
+            .await
         };
         let (base, overlays) = futures::try_join!(base, overlays)?;
         Ok(base.into_iter().sum::<ReadEstimate>() + overlays)
