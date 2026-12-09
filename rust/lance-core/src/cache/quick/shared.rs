@@ -124,11 +124,15 @@ impl Stores {
         // synthetic declared size can exceed what its u64 accumulator can
         // represent even though the returned payload is small.
         if resident.checked_add(weight).is_none() {
+            if weight > shares.iter().sum::<u64>() {
+                // Quick rejects this before adding its weight. The guard can
+                // still deliver the value to readers waiting on this load.
+                return publish(item, guard);
+            }
             return Ok(RemovalSummary {
                 count: 1,
                 bytes: u128::from(weight),
-                first: None,
-                retained: Vec::new(),
+                ..Default::default()
             });
         }
         if weight > available {
@@ -279,6 +283,12 @@ impl Stores {
     #[cfg(test)]
     pub(super) fn shard_index(&self, key: &InternalCacheKey) -> usize {
         self.index(key) * self.stores[0].num_shards() + self.store(key).shard_index(key)
+    }
+
+    /// Upper bound on the weight that can fit. Quick rounds each fixed
+    /// shard's share up, and a shared store can borrow the whole capacity.
+    pub(super) fn hard_entry_weight_limit(&self, capacity: usize) -> u64 {
+        capacity.div_ceil(self.stores[0].num_shards()) as u64
     }
 
     /// For explicit static sharding, each internal shard is a hard bound.
