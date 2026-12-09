@@ -5430,6 +5430,8 @@ mod tests {
                 .await
                 .unwrap();
         assert!(Arc::ptr_eq(&scoped, &reopened));
+        let stats = registry.stats();
+        assert_eq!((stats.hits, stats.misses, stats.active_stores), (2, 1, 1));
         let (store, _) = ObjectStore::from_uri_and_params(registry, "memory://", &params)
             .await
             .unwrap();
@@ -5488,13 +5490,14 @@ mod tests {
             "{scheme}://{}",
             Url::from_directory_path(&table).unwrap().path()
         );
-        let (store, base) = ObjectStore::from_uri_and_params_for_table(
-            Arc::new(ObjectStoreRegistry::default()),
-            &uri,
-            &Default::default(),
-        )
-        .await
-        .unwrap();
+        let registry = Arc::new(ObjectStoreRegistry::default());
+        let (store, base) =
+            ObjectStore::from_uri_and_params_for_table(registry.clone(), &uri, &Default::default())
+                .await
+                .unwrap();
+        let backing_stores = registry.active_stores();
+        assert!(matches!(backing_stores.as_slice(), [backing] if Arc::ptr_eq(backing, &store)));
+        assert_eq!(registry.stats().active_stores, 1);
         assert!(!store.has_direct_local_paths());
         assert_eq!(
             store.range_readers_may_pin_local_files(),

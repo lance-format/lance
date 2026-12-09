@@ -195,8 +195,8 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
 
-    // Assert there is one active store.
     assert_eq!(registry.active_stores().len(), 1);
+    assert_eq!(registry.stats().active_stores, 1);
 
     // If we create another dataset also in memory, it should re-use the
     // existing store.
@@ -207,13 +207,15 @@ async fn test_session_store_registry() {
         .unwrap();
     let stores = registry.active_stores();
     assert_eq!(stores.len(), 1);
-    assert!(
-        stores[0]
-            .io_stats_snapshot()
-            .requests
-            .iter()
-            .any(|request| request.path.prefix_matches(&dataset2.table_state.base))
-    );
+    assert!(stores[0].table_root().is_none());
+    let requests = stores[0].io_stats_snapshot().requests;
+    for table in [&dataset, &dataset2] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.prefix_matches(&table.table_state.base))
+        );
+    }
     drop(stores);
     assert_ne!(
         dataset.table_state.object_store.table_root(),
@@ -234,15 +236,45 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 2);
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 2);
+    assert_eq!(registry.stats().active_stores, 2);
     assert_eq!(dataset3.table_state.object_store.block_size(), 10_000);
+    let separate = stores
+        .iter()
+        .find(|store| store.block_size() == 10_000)
+        .unwrap();
+    let shared = stores
+        .iter()
+        .find(|store| store.block_size() != 10_000)
+        .unwrap();
+    let path = &dataset3.table_state.base;
+    assert!(
+        separate
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
+    );
+    assert!(
+        !shared
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
+    );
+    let separate = Arc::downgrade(separate);
+    let shared = Arc::downgrade(shared);
+    drop(stores);
 
-    // Remove both datasets
     drop(dataset3);
+    assert!(separate.upgrade().is_none());
     assert_eq!(registry.active_stores().len(), 1);
     drop(dataset2);
     drop(dataset);
-    assert_eq!(registry.active_stores().len(), 0);
+    assert!(shared.upgrade().is_none());
+    assert!(registry.active_stores().is_empty());
+    assert_eq!(registry.stats().active_stores, 0);
 }
 
 /// A transaction as a future Lance might write it: the `operation` oneof holds

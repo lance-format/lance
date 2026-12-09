@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{
         Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -146,11 +147,11 @@ pub const DEFAULT_MIN_PRUNE_THRESHOLD: usize = 64;
 /// Statistics for the object store registry cache.
 #[derive(Debug, Clone, Default)]
 pub struct ObjectStoreRegistryStats {
-    /// Number of cache hits (store was already cached and reused).
+    /// Number of lookups that reused a cached backing store.
     pub hits: u64,
-    /// Number of cache misses (new store had to be created).
+    /// Number of lookups that required building a backing store.
     pub misses: u64,
-    /// Number of currently active object stores in the cache.
+    /// Number of currently active backing stores in the cache.
     pub active_stores: usize,
 }
 
@@ -177,6 +178,13 @@ impl std::hash::Hash for ProviderIdentity {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum StoreCacheScope {
+    // Rooted local stores open their own backing with the read guard installed.
+    Backing(Option<Path>),
+    View(Path),
+}
+
 /// Identity of one cached object store.
 ///
 /// The storage options accessor is represented by its scoped `accessor_id()`
@@ -191,7 +199,7 @@ impl std::hash::Hash for ProviderIdentity {
 struct ObjectStoreCacheKey {
     provider: ProviderIdentity,
     cache_path: String,
-    table_root: Option<Path>,
+    scope: StoreCacheScope,
     params: ObjectStoreParams,
     accessor_id: Option<String>,
     scheduler_error_mode: SchedulerErrorMode,
@@ -201,7 +209,7 @@ impl ObjectStoreCacheKey {
     fn new(
         provider: &Arc<dyn ObjectStoreProvider>,
         cache_path: String,
-        table_root: Option<&Path>,
+        local_root: Option<&Path>,
         params: &ObjectStoreParams,
         scheduler_error_mode: SchedulerErrorMode,
     ) -> Self {
@@ -213,11 +221,15 @@ impl ObjectStoreCacheKey {
         Self {
             provider: ProviderIdentity(Arc::downgrade(provider)),
             cache_path,
-            table_root: table_root.cloned(),
+            scope: StoreCacheScope::Backing(local_root.cloned()),
             params,
             accessor_id,
             scheduler_error_mode,
         }
+    }
+
+    fn is_backing(&self) -> bool {
+        matches!(self.scope, StoreCacheScope::Backing(_))
     }
 }
 
@@ -338,19 +350,20 @@ impl ObjectStoreRegistry {
             .cloned()
     }
 
-    /// Get a list of all active object stores.
+    /// List the active backing stores in this registry.
     ///
-    /// Calling this will also clean up any weak references to object stores that
-    /// are no longer valid.
+    /// Table views that share a backing store contribute to its I/O statistics.
+    /// This method also removes dead cache entries, including table views.
     pub fn active_stores(&self) -> Vec<Arc<ObjectStore>> {
         let mut found_inactive = false;
         let output = self
             .active_stores
             .read()
             .expect("ObjectStoreRegistry lock poisoned")
-            .values()
-            .filter_map(|weak| match weak.upgrade() {
-                Some(store) => Some(store),
+            .iter()
+            .filter_map(|(key, weak)| match weak.upgrade() {
+                Some(store) if key.is_backing() => Some(store),
+                Some(_) => None,
                 None => {
                     found_inactive = true;
                     None
@@ -371,14 +384,17 @@ impl ObjectStoreRegistry {
 
     /// Get cache statistics for monitoring and debugging.
     ///
-    /// Returns the number of cache hits, misses, and currently active stores.
-    /// This is useful for detecting configuration issues that cause excessive
-    /// cache misses (e.g., storage options that vary per-request).
+    /// Returns backing store reuse, build attempts, and the active backing store count.
     pub fn stats(&self) -> ObjectStoreRegistryStats {
         let active_stores = self
             .active_stores
             .read()
-            .map(|s| s.values().filter(|w| w.strong_count() > 0).count())
+            .map(|stores| {
+                stores
+                    .iter()
+                    .filter(|(key, store)| key.is_backing() && store.strong_count() > 0)
+                    .count()
+            })
             .unwrap_or(0);
         ObjectStoreRegistryStats {
             hits: self.hits.load(Ordering::Relaxed),
@@ -578,14 +594,44 @@ impl ObjectStoreRegistry {
         };
         #[cfg(not(feature = "huggingface"))]
         let cache_identity = cache_path.clone();
-        let cache_key = ObjectStoreCacheKey::new(
+        let local_root = root.filter(|_| super::is_local_storage_scheme(scheme));
+        let backing_key = ObjectStoreCacheKey::new(
             &provider,
             cache_identity,
-            root,
+            local_root,
             params,
             scheduler_error_mode,
         );
+        let view = root.filter(|_| local_root.is_none()).map(|root| {
+            let mut key = backing_key.clone();
+            key.scope = StoreCacheScope::View(root.clone());
+            (root, key)
+        });
+        let backing = self.get_or_build_store(
+            backing_key,
+            self.build_store(
+                provider,
+                base_path,
+                params,
+                &cache_path,
+                scheduler_error_mode,
+                local_root,
+            ),
+        );
+        match view {
+            Some((root, key)) => {
+                self.get_or_build_store(key, async { backing.await?.scoped_to(root) })
+                    .await
+            }
+            None => backing.await,
+        }
+    }
 
+    async fn get_or_build_store(
+        &self,
+        cache_key: ObjectStoreCacheKey,
+        build: impl Future<Output = Result<Arc<ObjectStore>>>,
+    ) -> Result<Arc<ObjectStore>> {
         // Check if we have a cached store for this base path and params
         {
             let maybe_store = self
@@ -645,27 +691,12 @@ impl ObjectStoreRegistry {
             return Ok(store);
         }
 
-        self.misses.fetch_add(1, Ordering::Relaxed);
-
-        let store = if let Some(root) = root
-            && !super::is_local_storage_scheme(scheme)
-        {
-            // Cache the scoped binding by table root while sharing the physical
-            // provider and its connection pool with other roots on that store.
-            Box::pin(self.get_store_with_scope(base_path, params, None))
-                .await?
-                .scoped_to(root)?
-        } else {
-            self.build_store(
-                provider,
-                base_path,
-                params,
-                &cache_path,
-                scheduler_error_mode,
-                root,
-            )
-            .await?
-        };
+        // Building a table view resolves its backing store through this same
+        // cache. That lookup accounts for the hit or miss once.
+        if cache_key.is_backing() {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        let store = build.await?;
 
         {
             // Insert the store into the cache
