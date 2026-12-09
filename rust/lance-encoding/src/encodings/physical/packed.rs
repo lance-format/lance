@@ -633,6 +633,7 @@ impl FixedFieldAccumulator {
 }
 
 enum FieldAccumulator {
+    ZeroWidth,
     Fixed(FixedFieldAccumulator),
     Variable32 {
         builder: DataBlockBuilder,
@@ -650,6 +651,7 @@ impl FieldAccumulator {
     // one placeholder per child so child row counts remain aligned.
     fn append_empty(&mut self) -> Result<()> {
         match self {
+            Self::ZeroWidth => Ok(()),
             Self::Fixed(fixed_field_accumulator) => fixed_field_accumulator.append_empty(),
             Self::Variable32 {
                 builder,
@@ -702,8 +704,12 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
         for field in &self.fields {
             match &field.kind {
                 VariablePackedStructFieldKind::Fixed { bits_per_value, .. } => {
-                    let accumulator = FixedFieldAccumulator::new(*bits_per_value, num_values)?;
-                    accumulators.push(FieldAccumulator::Fixed(accumulator));
+                    if *bits_per_value == 0 {
+                        accumulators.push(FieldAccumulator::ZeroWidth);
+                    } else {
+                        let accumulator = FixedFieldAccumulator::new(*bits_per_value, num_values)?;
+                        accumulators.push(FieldAccumulator::Fixed(accumulator));
+                    }
                 }
                 VariablePackedStructFieldKind::Variable {
                     bits_per_length, ..
@@ -754,6 +760,12 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
             let mut cursor = row_start;
             for (field, accumulator) in self.fields.iter().zip(accumulators.iter_mut()) {
                 match (&field.kind, accumulator) {
+                    (
+                        VariablePackedStructFieldKind::Fixed {
+                            bits_per_value: 0, ..
+                        },
+                        FieldAccumulator::ZeroWidth,
+                    ) => {}
                     (
                         VariablePackedStructFieldKind::Fixed { bits_per_value, .. },
                         FieldAccumulator::Fixed(fixed_accumulator),
@@ -872,6 +884,24 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
             match (field, accumulator) {
                 (
                     VariablePackedStructFieldDecoder {
+                        kind:
+                            VariablePackedStructFieldKind::Fixed {
+                                bits_per_value: 0,
+                                decompressor,
+                            },
+                    },
+                    FieldAccumulator::ZeroWidth,
+                ) => {
+                    let empty_input = FixedWidthDataBlock {
+                        data: LanceBuffer::empty(),
+                        bits_per_value: 0,
+                        num_values,
+                        block_info: BlockInfo::new(),
+                    };
+                    children.push(decompressor.decompress(empty_input, num_values)?);
+                }
+                (
+                    VariablePackedStructFieldDecoder {
                         kind: VariablePackedStructFieldKind::Fixed { decompressor, .. },
                     },
                     FieldAccumulator::Fixed(fixed_accumulator),
@@ -950,6 +980,171 @@ impl VariablePerValueDecompressor for PackedStructVariablePerValueDecompressor {
                         }
                     })
                     .fold(0usize, usize::saturating_add),
+            )
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct FixedVariablePackedFieldDecoder {
+    pub(crate) bits_per_value: u64,
+    pub(crate) decompressor: Box<dyn FixedPerValueDecompressor>,
+}
+
+/// Lance 2.3 fixed-width per-value decompressor for `VariablePackedStruct` when every child uses
+/// fixed `BitsPerValue` layout (including `0`-bit `Constant` children and fixed-length `Variable(Range)`).
+#[derive(Debug)]
+pub(crate) struct PackedStructVariableFixedPerValueDecompressor {
+    fields: Vec<FixedVariablePackedFieldDecoder>,
+    total_bits_per_value: u64,
+}
+
+impl PackedStructVariableFixedPerValueDecompressor {
+    pub(crate) fn try_new(fields: Vec<FixedVariablePackedFieldDecoder>) -> Result<Self> {
+        if fields.is_empty() {
+            return Err(Error::invalid_input(
+                "Fixed-width VariablePackedStruct must contain at least one field",
+            ));
+        }
+        let mut total_bits: u32 = 0;
+        for field in &fields {
+            if !field.bits_per_value.is_multiple_of(8) {
+                return Err(Error::invalid_input(format!(
+                    "Fixed-width VariablePackedStruct child width {} must be byte-aligned",
+                    field.bits_per_value
+                )));
+            }
+            let expected = field.decompressor.bits_per_value();
+            if expected != field.bits_per_value {
+                return Err(Error::invalid_input(format!(
+                    "Fixed-width VariablePackedStruct child declares {} bits, but its codec requires {expected} bits",
+                    field.bits_per_value
+                )));
+            }
+            let child_bits = u32::try_from(field.bits_per_value).map_err(|_| {
+                Error::invalid_input(
+                    "Fixed-width VariablePackedStruct child bit width overflows u32",
+                )
+            })?;
+            total_bits = total_bits.checked_add(child_bits).ok_or_else(|| {
+                Error::invalid_input("Fixed-width VariablePackedStruct row bit width overflows u32")
+            })?;
+        }
+        Ok(Self {
+            fields,
+            total_bits_per_value: u64::from(total_bits),
+        })
+    }
+}
+
+impl FixedPerValueDecompressor for PackedStructVariableFixedPerValueDecompressor {
+    fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock> {
+        if data.bits_per_value != self.total_bits_per_value || data.num_values != num_values {
+            return Err(Error::corrupt_file_named(
+                "variable_packed_struct",
+                format!(
+                    "Fixed-width VariablePackedStruct block mismatch: got {} bits x {} values, expected {} bits x {} values",
+                    data.bits_per_value, data.num_values, self.total_bits_per_value, num_values
+                ),
+            ));
+        }
+        let bytes_per_row = (self.total_bits_per_value / 8) as usize;
+        let expected_bytes = num_values
+            .checked_mul(bytes_per_row as u64)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(|| {
+                Error::corrupt_file_named(
+                    "variable_packed_struct",
+                    "Fixed-width VariablePackedStruct byte count overflows usize",
+                )
+            })?;
+        if data.data.len() != expected_bytes {
+            return Err(Error::corrupt_file_named(
+                "variable_packed_struct",
+                format!(
+                    "Fixed-width VariablePackedStruct buffer holds {} bytes, expected {expected_bytes}",
+                    data.data.len()
+                ),
+            ));
+        }
+
+        let bytes = data.data.as_ref();
+        let count = usize::try_from(num_values).map_err(|_| {
+            Error::corrupt_file_named(
+                "variable_packed_struct",
+                "Fixed-width VariablePackedStruct row count overflows usize",
+            )
+        })?;
+        let mut children = Vec::with_capacity(self.fields.len());
+        let mut field_offset = 0usize;
+        for field in &self.fields {
+            let field_bytes = (field.bits_per_value / 8) as usize;
+            let child_block = if field_bytes == 0 {
+                FixedWidthDataBlock {
+                    data: LanceBuffer::empty(),
+                    bits_per_value: 0,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }
+            } else if field_bytes == bytes_per_row {
+                FixedWidthDataBlock {
+                    data: data.data.clone(),
+                    bits_per_value: field.bits_per_value,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }
+            } else {
+                let child_len = count.checked_mul(field_bytes).ok_or_else(|| {
+                    Error::corrupt_file_named(
+                        "variable_packed_struct",
+                        "Fixed-width VariablePackedStruct child byte count overflows usize",
+                    )
+                })?;
+                let mut child_buf = Vec::with_capacity(child_len);
+                for row_idx in 0..count {
+                    let start = row_idx * bytes_per_row + field_offset;
+                    child_buf.extend_from_slice(&bytes[start..start + field_bytes]);
+                }
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(child_buf),
+                    bits_per_value: field.bits_per_value,
+                    num_values,
+                    block_info: BlockInfo::new(),
+                }
+            };
+            children.push(field.decompressor.decompress(child_block, num_values)?);
+            field_offset += field_bytes;
+        }
+        debug_assert_eq!(field_offset, bytes_per_row);
+
+        Ok(DataBlock::Struct(StructDataBlock {
+            children,
+            block_info: BlockInfo::new(),
+            validity: None,
+        }))
+    }
+
+    fn bits_per_value(&self) -> u64 {
+        self.total_bits_per_value
+    }
+
+    fn decoded_size_bytes(&self, num_values: u64) -> Option<u64> {
+        self.fields.iter().try_fold(0_u64, |sum, field| {
+            sum.checked_add(field.decompressor.decoded_size_bytes(num_values)?)
+        })
+    }
+
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            .saturating_add(
+                self.fields
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<FixedVariablePackedFieldDecoder>()),
+            )
+            .saturating_add(
+                self.fields
+                    .iter()
+                    .map(|f| f.decompressor.estimated_size_bytes())
+                    .sum::<usize>(),
             )
     }
 }
@@ -1890,6 +2085,431 @@ mod tests {
             est >= min_expected,
             "packed struct estimated_size_bytes ({est}) must include field vec and FSST child ({min_expected})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn planar_variable_packed_struct_fixed_promotion_constant_and_range() -> Result<()> {
+        use crate::compression::{DecompressionStrategy, PlanarDecompressionStrategy};
+        use arrow_array::{
+            Array, BooleanArray, LargeBinaryArray, LargeStringArray, StringArray, StructArray,
+            UInt8Array, UInt32Array, UInt64Array, make_array,
+        };
+        use arrow_schema::{DataType, Field as ArrowField, Fields};
+
+        let base = DefaultDecompressionStrategy::default();
+
+        // 1. All-constant (B == 0) VariablePackedStruct across scalar, Boolean, empty Utf8,
+        // non-empty Utf8, Binary, and LargeBinary.
+        let const_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("flag", DataType::Boolean, false),
+            ArrowField::new("empty_uri", DataType::Utf8, false),
+            ArrowField::new("pack_uri", DataType::Utf8, false),
+            ArrowField::new("tag", DataType::Binary, false),
+            ArrowField::new("large_tag", DataType::LargeBinary, false),
+        ]
+        .into();
+        let const_struct_field = Field::try_from(&ArrowField::new(
+            "s",
+            DataType::Struct(const_fields.clone()),
+            false,
+        ))?;
+        let const_encoding = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![4_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![1_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(b"".to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(b"pack_001.blob".to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(b"\x01\x02".to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(b"xyz".to_vec().into())),
+                0,
+            ),
+        ]);
+        let planar = PlanarDecompressionStrategy::with_field(&base, &const_struct_field);
+        planar.validate_fixed_zip_width(&const_encoding, 0)?;
+        let decoder = planar.create_fixed_per_value_decompressor(&const_encoding)?;
+        assert_eq!(decoder.bits_per_value(), 0);
+
+        for num_rows in [0_u64, 5_u64] {
+            let block = decoder.decompress(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::empty(),
+                    bits_per_value: 0,
+                    num_values: num_rows,
+                    block_info: BlockInfo::new(),
+                },
+                num_rows,
+            )?;
+            let arr = make_array(block.into_arrow(DataType::Struct(const_fields.clone()), true)?);
+            let sa = arr.as_any().downcast_ref::<StructArray>().unwrap();
+            assert_eq!(sa.len(), num_rows as usize);
+            assert_eq!(
+                sa.column(0).as_any().downcast_ref::<UInt8Array>().unwrap(),
+                &UInt8Array::from(vec![4_u8; num_rows as usize])
+            );
+            assert_eq!(
+                sa.column(1)
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .unwrap(),
+                &BooleanArray::from(vec![true; num_rows as usize])
+            );
+            assert_eq!(
+                sa.column(2).as_any().downcast_ref::<StringArray>().unwrap(),
+                &StringArray::from(vec![""; num_rows as usize])
+            );
+            assert_eq!(
+                sa.column(3).as_any().downcast_ref::<StringArray>().unwrap(),
+                &StringArray::from(vec!["pack_001.blob"; num_rows as usize])
+            );
+            assert_eq!(
+                sa.column(5)
+                    .as_any()
+                    .downcast_ref::<LargeBinaryArray>()
+                    .unwrap(),
+                &LargeBinaryArray::from(vec![b"xyz".as_slice(); num_rows as usize])
+            );
+        }
+
+        // 2. Fixed-width promoted VariablePackedStruct (56 B/row = 448 bits:
+        //    Constant(u8) + Constant(u64) + Flat(u64) + Constant(u32) + Variable(Range(0, 48))).
+        let blob_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("position", DataType::UInt64, false),
+            ArrowField::new("size", DataType::UInt64, false),
+            ArrowField::new("blob_id", DataType::UInt32, false),
+            ArrowField::new("blob_uri", DataType::Utf8, false),
+        ]
+        .into();
+        let blob_struct_field = Field::try_from(&ArrowField::new(
+            "blob",
+            DataType::Struct(blob_fields.clone()),
+            false,
+        ))?;
+        let blob_encoding = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![4_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(0_u64.to_le_bytes().to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(0_u32.to_le_bytes().to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 48), None),
+                384,
+            ),
+        ]);
+        let planar_blob = PlanarDecompressionStrategy::with_field(&base, &blob_struct_field);
+        planar_blob.validate_fixed_zip_width(&blob_encoding, 448)?;
+        let blob_decoder = planar_blob.create_fixed_per_value_decompressor(&blob_encoding)?;
+        let uri0 = "_blobs/00000000-0000-0000-0000-000000000001.blob";
+        let uri1 = "_blobs/00000000-0000-0000-0000-000000000002.blob";
+        assert_eq!(uri0.len(), 48);
+        let mut golden = Vec::with_capacity(112);
+        golden.extend_from_slice(&1024_u64.to_le_bytes());
+        golden.extend_from_slice(uri0.as_bytes());
+        golden.extend_from_slice(&0_u64.to_le_bytes()); // External-style size=0 round-trip
+        golden.extend_from_slice(uri1.as_bytes());
+
+        let decoded = blob_decoder.decompress(
+            FixedWidthDataBlock {
+                data: LanceBuffer::from(golden),
+                bits_per_value: 448,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            },
+            2,
+        )?;
+        let arr = make_array(decoded.into_arrow(DataType::Struct(blob_fields), true)?);
+        let sa = arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            sa.column(0).as_any().downcast_ref::<UInt8Array>().unwrap(),
+            &UInt8Array::from(vec![4_u8, 4_u8])
+        );
+        assert_eq!(
+            sa.column(2).as_any().downcast_ref::<UInt64Array>().unwrap(),
+            &UInt64Array::from(vec![1024_u64, 0_u64])
+        );
+        assert_eq!(
+            sa.column(3).as_any().downcast_ref::<UInt32Array>().unwrap(),
+            &UInt32Array::from(vec![0_u32, 0_u32])
+        );
+        assert_eq!(
+            sa.column(4).as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec![uri0, uri1])
+        );
+
+        // 3. Single non-zero child (LargeUtf8 Range(64, 0, 4)) + Constant child (zero-copy fast path).
+        let large_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("text", DataType::LargeUtf8, false),
+        ]
+        .into();
+        let large_field = Field::try_from(&ArrowField::new(
+            "l",
+            DataType::Struct(large_fields.clone()),
+            false,
+        ))?;
+        let large_enc = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![3_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::variable(EncodingUtils::range(64, 0, 4), None),
+                32,
+            ),
+        ]);
+        let large_dec = PlanarDecompressionStrategy::with_field(&base, &large_field)
+            .create_fixed_per_value_decompressor(&large_enc)?;
+        let large_block = large_dec.decompress(
+            FixedWidthDataBlock {
+                data: LanceBuffer::from(b"abcdwxyz".to_vec()),
+                bits_per_value: 32,
+                num_values: 2,
+                block_info: BlockInfo::new(),
+            },
+            2,
+        )?;
+        let large_arr = make_array(large_block.into_arrow(DataType::Struct(large_fields), true)?);
+        let large_sa = large_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            large_sa
+                .column(1)
+                .as_any()
+                .downcast_ref::<LargeStringArray>()
+                .unwrap(),
+            &LargeStringArray::from(vec!["abcd", "wxyz"])
+        );
+
+        // 4. Variable-width outer VariablePackedStruct with 0-bit Constant child (must not divide by zero,
+        //    including empty placeholder row).
+        let var_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("uri", DataType::Utf8, false),
+        ]
+        .into();
+        let var_field = Field::try_from(&ArrowField::new(
+            "v",
+            DataType::Struct(var_fields.clone()),
+            false,
+        ))?;
+        let var_enc = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![3_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_variable(
+                EncodingUtils::variable(EncodingUtils::flat(32, None), None),
+                32,
+            ),
+        ]);
+        let var_dec = PlanarDecompressionStrategy::with_field(&base, &var_field)
+            .create_variable_per_value_decompressor(&var_enc)?;
+        let mut row0 = Vec::new();
+        row0.extend_from_slice(&3_u32.to_le_bytes());
+        row0.extend_from_slice(b"foo");
+        let mut row2 = Vec::new();
+        row2.extend_from_slice(&5_u32.to_le_bytes());
+        row2.extend_from_slice(b"hello");
+        let mut packed_rows = Vec::new();
+        packed_rows.extend_from_slice(&row0);
+        // row 1 is an empty visible placeholder (row_start == row_end)
+        packed_rows.extend_from_slice(&row2);
+        let var_decoded = var_dec.decompress(VariableWidthBlock {
+            data: LanceBuffer::from(packed_rows),
+            bits_per_offset: 32,
+            offsets: LanceBuffer::reinterpret_vec(vec![0_u32, 7, 7, 16]),
+            num_values: 3,
+            block_info: BlockInfo::new(),
+        })?;
+        let var_arr = make_array(var_decoded.into_arrow(DataType::Struct(var_fields), true)?);
+        let var_sa = var_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            var_sa
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .unwrap(),
+            &UInt8Array::from(vec![3_u8, 3_u8, 3_u8])
+        );
+        assert_eq!(
+            var_sa
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap(),
+            &StringArray::from(vec!["foo", "", "hello"])
+        );
+
+        // 5. Legacy 2.2 DefaultDecompressionStrategy Constant(None) still yields AllNullDataBlock.
+        let legacy_const =
+            base.create_fixed_per_value_decompressor(&EncodingUtils::constant(None))?;
+        let legacy_block = legacy_const.decompress(
+            FixedWidthDataBlock {
+                data: LanceBuffer::empty(),
+                bits_per_value: 0,
+                num_values: 3,
+                block_info: BlockInfo::new(),
+            },
+            3,
+        )?;
+        assert!(matches!(
+            legacy_block,
+            DataBlock::AllNull(AllNullDataBlock { num_values: 3 })
+        ));
+
+        // 6. ConstantDataBlock::into_arrow no longer panics with todo!().
+        let cblock = DataBlock::Constant(crate::data::ConstantDataBlock {
+            data: LanceBuffer::from(b"ok".to_vec()),
+            num_values: 2,
+        });
+        let carr = make_array(cblock.into_arrow(DataType::Utf8, true)?);
+        assert_eq!(
+            carr.as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec!["ok", "ok"])
+        );
+
+        Ok(())
+    }
+
+    #[test]
+    fn planar_per_value_rejects_malformed_constant_and_range_inputs() -> Result<()> {
+        use crate::compression::{DecompressionStrategy, PlanarDecompressionStrategy};
+        use crate::encodings::physical::{
+            binary::FixedLengthVariablePerValueDecompressor,
+            constant::TypedConstantPerValueDecompressor,
+        };
+        use arrow_schema::{DataType, Field as ArrowField};
+
+        let base = DefaultDecompressionStrategy::default();
+
+        // Constant(None) rejected in 2.3 Planar.
+        let u32_field = Field::try_from(&ArrowField::new("x", DataType::UInt32, false))?;
+        let planar_u32 = PlanarDecompressionStrategy::with_field(&base, &u32_field);
+        assert!(
+            planar_u32
+                .create_fixed_per_value_decompressor(&EncodingUtils::constant(None))
+                .is_err()
+        );
+        // Wrong fixed byte width rejected.
+        assert!(
+            planar_u32
+                .create_fixed_per_value_decompressor(&EncodingUtils::constant(Some(
+                    vec![1_u8, 2, 3].into()
+                )))
+                .is_err()
+        );
+
+        // Invalid UTF-8 in Constant rejected.
+        let utf8_field = Field::try_from(&ArrowField::new("s", DataType::Utf8, false))?;
+        let planar_utf8 = PlanarDecompressionStrategy::with_field(&base, &utf8_field);
+        assert!(
+            planar_utf8
+                .create_fixed_per_value_decompressor(&EncodingUtils::constant(Some(
+                    vec![0xFF_u8, 0xFE].into()
+                )))
+                .is_err()
+        );
+
+        // Signed i32::MAX overflow rejected BEFORE allocation for Constant.
+        let const_dec = TypedConstantPerValueDecompressor::try_new(
+            Some(&DataType::Utf8),
+            LanceBuffer::from(vec![b'a'; 16]),
+        )?;
+        let overflow_rows = (i32::MAX as u64 / 16) + 1;
+        let err = const_dec.materialize(overflow_rows).unwrap_err();
+        assert!(
+            err.to_string().contains("signed Arrow offset limit"),
+            "{err}"
+        );
+
+        // Variable(Range) offset width mismatch with Arrow type rejected.
+        assert!(
+            planar_utf8
+                .create_fixed_per_value_decompressor(&EncodingUtils::variable(
+                    EncodingUtils::range(64, 0, 4),
+                    None
+                ))
+                .is_err()
+        );
+        assert!(
+            planar_u32
+                .create_fixed_per_value_decompressor(&EncodingUtils::variable(
+                    EncodingUtils::range(32, 0, 4),
+                    None
+                ))
+                .is_err()
+        );
+
+        // Variable(Range) signed i32::MAX overflow rejected BEFORE allocation.
+        let var_meta = crate::format::metadata::Variable {
+            offsets: Some(Box::new(EncodingUtils::range(32, 0, 16))),
+            values: None,
+        };
+        let range_dec =
+            FixedLengthVariablePerValueDecompressor::try_new(&var_meta, Some(&DataType::Utf8))?;
+        let err = range_dec
+            .decompress(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::empty(),
+                    bits_per_value: 128,
+                    num_values: overflow_rows,
+                    block_info: BlockInfo::new(),
+                },
+                overflow_rows,
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("signed Arrow offset limit"),
+            "{err}"
+        );
+
+        // Multi-byte UTF-8 valid as a whole buffer ("aéa" = [0x61, 0xC3, 0xA9, 0x61]) but split across
+        // 2-byte slice boundary must be rejected!
+        let split_utf8_bytes = b"a\xC3\xA9a".to_vec();
+        assert!(std::str::from_utf8(&split_utf8_bytes).is_ok());
+        let var2 = crate::format::metadata::Variable {
+            offsets: Some(Box::new(EncodingUtils::range(32, 0, 2))),
+            values: None,
+        };
+        let range2_dec =
+            FixedLengthVariablePerValueDecompressor::try_new(&var2, Some(&DataType::Utf8))?;
+        let err = range2_dec
+            .decompress(
+                FixedWidthDataBlock {
+                    data: LanceBuffer::from(split_utf8_bytes),
+                    bits_per_value: 16,
+                    num_values: 2,
+                    block_info: BlockInfo::new(),
+                },
+                2,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("Invalid UTF-8"), "{err}");
+
         Ok(())
     }
 }
