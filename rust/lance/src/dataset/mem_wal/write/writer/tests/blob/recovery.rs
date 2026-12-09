@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::mem_wal::DatasetMemWalExt;
 use crate::dataset::mem_wal::scanner::{LsmScanner, ShardSnapshot};
 use crate::dataset::mem_wal::test_util::{FailControls, observable_store_params};
 use crate::dataset::mem_wal::util::sstable_uri;
@@ -9,12 +11,145 @@ use crate::dataset::mem_wal::{TOMBSTONE, arrow_schema_with_field_ids};
 use crate::dataset::{ColumnAlteration, InsertBuilder, NewColumnTransform, WriteParams};
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
-use arrow_array::{BooleanArray, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, BooleanArray, RecordBatchIterator, StringArray, StructArray, UInt64Array,
+};
 use arrow_schema::{DataType, Field};
+use lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS;
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStoreRegistry;
 
 mod stale_owner;
+
+#[rstest]
+#[case::data_file_only(false)]
+#[case::inner_manifest(true)]
+#[tokio::test]
+async fn test_complete_blob_layout_recovers_reserved_generation(#[case] has_manifest: bool) {
+    let complete_blob = |start_id, values: &[BlobTestValue]| {
+        let batch = create_blob_v2_batch(start_id, values);
+        let schema = batch.schema();
+        let index = schema.index_of("blob").unwrap();
+        let blob = batch.column(index).as_struct();
+        let mut children = blob.columns().to_vec();
+        children
+            .extend((0..2).map(|_| Arc::new(UInt64Array::new_null(batch.num_rows())) as ArrayRef));
+        let data_type = DataType::Struct(BLOB_V2_LOGICAL_FIELDS.clone());
+        let mut fields = schema.fields().to_vec();
+        fields[index] = Arc::new(fields[index].as_ref().clone().with_data_type(data_type));
+        let mut columns = batch.columns().to_vec();
+        columns[index] = Arc::new(
+            StructArray::try_new(
+                BLOB_V2_LOGICAL_FIELDS.clone(),
+                children,
+                blob.nulls().cloned(),
+            )
+            .unwrap(),
+        );
+        RecordBatch::try_new(
+            Arc::new(ArrowSchema::new_with_metadata(
+                fields,
+                schema.metadata().clone(),
+            )),
+            columns,
+        )
+        .unwrap()
+    };
+
+    let mut fixture =
+        Fixture::new(complete_blob(90, &[BlobTestValue::Bytes(b"base".to_vec())])).await;
+    fixture
+        .dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
+    fixture.dataset = DatasetBuilder::from_uri(&fixture.uri)
+        .with_store_params(fixture.config.store_params.clone().unwrap())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .dataset
+            .schema()
+            .field("blob")
+            .unwrap()
+            .children
+            .len(),
+        4
+    );
+
+    let shard = fixture.config.shard_id;
+    let writer = fixture
+        .dataset
+        .mem_wal_writer(shard, fixture.config.clone())
+        .await
+        .unwrap();
+    fixture.config.dir_id = writer.config().dir_id.clone();
+    writer
+        .put(vec![complete_blob(
+            1,
+            &[
+                BlobTestValue::Bytes(b"packed".to_vec()),
+                BlobTestValue::Bytes(b"second".to_vec()),
+            ],
+        )])
+        .await
+        .unwrap();
+    let target = fixture.target(1).await;
+    fixture.fail_close(writer, has_manifest).await;
+
+    let uri = fixture.generation_uri(&target.generation_dir);
+    let file = fixture
+        .data_dir(&target)
+        .join(target.data_file_name.as_str());
+    let bytes = fixture.store.read_one_all(&file).await.unwrap();
+    let inner = Dataset::open(&uri).await;
+    if has_manifest {
+        assert_eq!(
+            inner
+                .unwrap()
+                .schema()
+                .field("blob")
+                .unwrap()
+                .children
+                .len(),
+            2
+        );
+    } else {
+        assert!(matches!(inner, Err(Error::DatasetNotFound { .. })));
+    }
+    let before = fixture.manifest().await;
+    assert!(before.sstables.is_empty());
+    assert_eq!(before.replay_after_wal_entry_position, 0);
+
+    fixture
+        .dataset
+        .mem_wal_writer(shard, fixture.config.clone())
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+    let after = fixture.manifest().await;
+    assert_eq!(after.sstables.len(), 1);
+    assert_eq!(after.sstables[0].path, target.generation_dir);
+    assert!(after.replay_after_wal_entry_position >= 1);
+    assert_eq!(fixture.store.read_one_all(&file).await.unwrap(), bytes);
+    let generation = Arc::new(Dataset::open(&uri).await.unwrap());
+    let blobs = generation
+        .take_blobs_by_indices(&[0, 1], "blob")
+        .await
+        .unwrap();
+    for (blob, expected) in blobs.iter().zip([b"packed", b"second"]) {
+        assert_eq!(
+            blob.as_ref().unwrap().read().await.unwrap().as_ref(),
+            expected
+        );
+    }
+}
 
 struct Fixture {
     _temp: tempfile::TempDir,

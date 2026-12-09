@@ -433,6 +433,15 @@ fn resolve_children(source: &ArrowField, field: &ArrowField) -> Result<Vec<Sourc
             field.data_type()
         )));
     };
+    // Prepared Blob children have fixed roles and order. The complete
+    // input layout has a position field id that the generation's logical
+    // layout does not retain. Align the prepared values by role while
+    // rebuilding the array with the target's field metadata.
+    if blob_v2_layout(source) == Some(BlobV2Layout::Prepared)
+        && blob_v2_layout(field) == Some(BlobV2Layout::Prepared)
+    {
+        return Ok((0..target_children.len()).map(Source::Take).collect());
+    }
     let claimed = claimed_by_id(&source_children, &target_children);
     target_children
         .iter()
