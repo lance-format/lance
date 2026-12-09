@@ -29,7 +29,7 @@ use lance_index::scalar::inverted::query::{
     FtsSearchParams, MatchQuery, try_collect_query_tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, MemBM25Scorer, PreparedBm25Query, fts_schema,
+    DocumentGranularity, FtsIdentityDomain, MemBM25Scorer, PreparedBm25Query, fts_schema,
 };
 use tracing::instrument;
 use uuid::Uuid;
@@ -40,10 +40,9 @@ use super::query_tokens::{
     TokenizedQuery, fmt_tokenized_query, record_tokenized_query, tokenizer_for_match_query,
 };
 use super::segments::{
-    cutoff_may_be_tied, cutoff_tie_unresolved, fts_needs_row_addr_translation,
-    fts_row_addr_to_row_id_for_addrs, fts_segments_are_address_domain,
-    open_fts_segments_with_partitions, search_prepared_segments, segments_the_prefilter_may_match,
-    widen_limit_for_tie_rerank,
+    cutoff_may_be_tied, cutoff_tie_unresolved, fts_completes_cutoff_ties,
+    fts_segments_are_address_domain, open_fts_segments_with_partitions, search_prepared_segments,
+    segments_the_prefilter_may_match, translate_legacy_row_ids, widen_limit_for_tie_rerank,
 };
 use super::selection::{FtsIndexMetrics, FtsSegmentSelection};
 
@@ -233,7 +232,7 @@ impl MatchQueryExec {
         prefilter_source: PreFilterSource,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -299,7 +298,7 @@ impl MatchQueryExec {
         segments: Vec<IndexMetadata>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -370,7 +369,7 @@ impl MatchQueryExec {
         segment_uuids: Vec<Uuid>,
         document_granularity: DocumentGranularity,
     ) -> Self {
-        let schema = fts_schema(document_granularity);
+        let schema = fts_schema(document_granularity, FtsIdentityDomain::RowAddr);
         let properties = Arc::new(PlanProperties::new(
             EquivalenceProperties::new(schema.clone()),
             Partitioning::RoundRobinBatch(1),
@@ -738,6 +737,9 @@ impl ExecutionPlan for MatchQueryExec {
                     external_mask,
                 },
                 &metrics_set,
+                // The whole FTS path is address domain
+                // (`fts_segments_are_address_domain`), so the masks pushed into the
+                // index's own search are read in that domain.
                 address_domain,
             )
             .await?;
@@ -821,12 +823,13 @@ impl ExecutionPlan for MatchQueryExec {
                 &metrics,
             )
             .await;
-            let translating = fts_needs_row_addr_translation(&ds_for_scope, address_domain);
-            // Selection ranks ties by stored row address, so any tie at the
-            // cutoff has to survive translation intact before `_rowid` order is
-            // restored; see `finalize_row_ids_and_scores`.
+            let completing_ties = fts_completes_cutoff_ties(&ds_for_scope);
+            // Selection cuts a tie on the posting doc id, which is not the
+            // `_rowaddr` the plan sorts on, so a tie at the cutoff has to
+            // survive the search intact to be re-ranked; see
+            // `fts_completes_cutoff_ties`.
             let requested_limit = prepared.params.limit;
-            let prepared = match widen_limit_for_tie_rerank(requested_limit, translating) {
+            let prepared = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
                 widened if widened != requested_limit => {
                     let mut widened_params = prepared.params.as_ref().clone();
                     widened_params.limit = widened;
@@ -859,7 +862,7 @@ impl ExecutionPlan for MatchQueryExec {
             // final sort when nothing downstream needs the order, and
             // `cutoff_tie_unresolved` reads them positionally.
             // (`scored_documents_batch` sorts the surviving documents itself
-            // whenever it translates, which is exactly when this runs.)
+            // whenever it re-ranks, which is exactly when this runs.)
             if cutoff_may_be_tied(documents.len(), requested_limit, prepared.params.limit) {
                 let mut scores = documents
                     .iter()
@@ -888,20 +891,13 @@ impl ExecutionPlan for MatchQueryExec {
             documents.iter_mut().for_each(|document| {
                 document.score.0 *= query.boost;
             });
+            if !address_domain {
+                translate_legacy_row_ids(&ds_for_scope, &mut documents).await?;
+            }
             metrics.baseline_metrics.record_output(documents.len());
 
-            let row_addr_to_row_id = fts_row_addr_to_row_id_for_addrs(
-                &ds_for_scope,
-                address_domain,
-                documents.iter().map(|document| document.row_id),
-            )
-            .await?;
-            let batch = scored_documents_batch(
-                schema,
-                documents,
-                row_addr_to_row_id.as_deref(),
-                requested_limit,
-            )?;
+            let batch =
+                scored_documents_batch(schema, documents, completing_ties, requested_limit)?;
             Ok::<_, DataFusionError>(batch)
         });
 
