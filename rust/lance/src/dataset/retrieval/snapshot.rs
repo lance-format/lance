@@ -7,7 +7,6 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use futures::{FutureExt, StreamExt, TryStreamExt, future::BoxFuture, stream};
 use lance_index::{
-    IndexType,
     metrics::NoOpMetricsCollector,
     pb::{VectorIndexDetails, vector_index_details::Compression},
     prefilter::PreFilter,
@@ -25,7 +24,9 @@ use crate::index::DatasetIndexExt;
 use crate::index::append::is_definition_only_segment;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::prefilter::DatasetPreFilter;
-use crate::index::vector::details::{derive_vector_index_type, metric_type_from_index_metadata};
+use crate::index::vector::details::{
+    derive_vector_index_type, metric_type_from_index_metadata, vector_index_distance_scales,
+};
 use crate::index::vector::utils::{
     default_distance_type_for, get_vector_dim, get_vector_type, validate_distance_type_for,
 };
@@ -636,8 +637,11 @@ impl Dataset {
             }
         }
 
-        let (distance_scale, output_distance_scale) =
-            resolve_distance_scales(index_metric, &segments);
+        let (distance_scale, output_distance_scale) = vector_index_distance_scales(
+            index_metric,
+            segments.iter().map(|segment| segment.index.index_type()),
+            segments.iter().map(|segment| &segment.metadata),
+        );
 
         Ok(ResolvedVectorTarget {
             row_id_mode: RowIdMode::of_dataset(self),
@@ -709,47 +713,6 @@ pub(super) fn has_unselected_fri_contributor(
                 .as_ref()
                 .is_some_and(|bitmap| !bitmap.is_disjoint(covered))
     })
-}
-
-/// Resolve the native index distance scale and unrefined output distance scale
-/// for opened segments, matching Scanner's cosine scaling contract.
-pub(super) fn resolve_distance_scales(
-    metric: DistanceType,
-    segments: &[ResolvedVectorSegment],
-) -> (f32, f32) {
-    if metric != DistanceType::Cosine || segments.is_empty() {
-        return (1.0, 1.0);
-    }
-    if segments
-        .iter()
-        .any(|segment| segment.index.index_type() == IndexType::IvfRq)
-    {
-        // RaBitQ cosine scores use squared L2 on unit vectors (2 * cosine distance).
-        return (2.0, 0.5);
-    }
-    if segments
-        .iter()
-        .any(|segment| segment.index.index_type() == IndexType::IvfFlat)
-    {
-        return (1.0, 1.0);
-    }
-    let quantized_as_l2 = segments.iter().any(|segment| {
-        segment
-            .metadata
-            .index_details
-            .as_ref()
-            .is_some_and(|details| {
-                let index_type = derive_vector_index_type(details);
-                index_type.ends_with("PQ")
-                    || index_type.ends_with("SQ")
-                    || index_type.ends_with("RQ")
-            })
-    });
-    if quantized_as_l2 {
-        (2.0, 1.0)
-    } else {
-        (1.0, 1.0)
-    }
 }
 
 /// Validate that a quantized refinement factor is supported by `segments`.

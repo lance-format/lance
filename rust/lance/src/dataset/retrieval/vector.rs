@@ -23,11 +23,12 @@ use lance_table::format::Fragment;
 use lance_table_runtime::{BaseSchedulers, FragReadConfig, TakeOptions, TakeSelection};
 
 use crate::index::prefilter::DatasetPreFilter;
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type, validate_distance_type_for};
 use crate::{Dataset, Error, Result};
 
 use super::materialize::row_id_array;
-use super::snapshot::{resolve_distance_scales, validate_quantized_refinement};
+use super::snapshot::validate_quantized_refinement;
 use super::{
     IoStatsRecorder, ResolvedVectorSegment, ResolvedVectorTarget, ScoreDomain, VectorPreFilter,
     apply_auto_probe_policy, find_partitions_on_cpu, intersect_segment_ownership,
@@ -426,7 +427,8 @@ pub async fn search_vector_segment(
         .ok_or_else(|| Error::invalid_input("invalid vector refinement candidate count"))?;
     let index = &segment.index;
     let metric = index.metric_type();
-    let (scale, _) = resolve_distance_scales(metric, std::slice::from_ref(segment));
+    let (scale, _) =
+        vector_index_distance_scales(metric, [segment.index.index_type()], [&segment.metadata]);
     let score_domain = ScoreDomain::IndexScaledDistance { metric, scale };
 
     if let Some(selections) = preselected_partitions {
