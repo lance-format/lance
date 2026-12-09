@@ -4105,8 +4105,10 @@ class LanceDataset(pa.dataset.Dataset):
             ``split_identifiers=False``, ``split_on_numerics=True``,
             ``preserve_original=True``, ``stem=False``, and
             ``remove_stop_words=False``. If unset, the profile is inferred from
-            ``base_tokenizer="code"``. Explicit arguments override the profile
-            defaults. Code analysis requires FTS format v3.
+            ``base_tokenizer="code"``. Explicit values override the profile defaults.
+            Tokenizer options set to ``None`` use these defaults, except
+            ``max_token_length=None``, which disables the length limit.
+            Code analysis requires FTS format v3.
         split_identifiers: bool, default False
             This is for the ``INVERTED`` index with the code analyzer. If True,
             identifiers such as ``getUserName`` are split into subwords
