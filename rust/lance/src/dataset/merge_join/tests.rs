@@ -2796,4 +2796,249 @@ async fn test_shared_buffer_keys_sliced_ree_keys_and_stage2_dict_key_chunking() 
             .contains("exceeding the merge memory budget"),
         "expected Legacy V1 Utf8 take_bytes workspace guard to reject 1M deletions under 16 MiB, got: {v1_err}"
     );
+
+    // 11. `encoder_repdef_workspace_bytes` bounds primitive-child `List<Int8>` chunks (where
+    // Arrow `interleave` allocates 0 child indices, but `RepDefBuilder::serialize` still
+    // allocates u16 repetition/definition buffers per child item).
+    let list_i8 = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", DataType::Int8, true)),
+        arrow_buffer::OffsetBuffer::new(vec![0i32, 32_768].into()),
+        Arc::new(arrow_array::Int8Array::from(vec![7i8; 32_768])),
+        None,
+    );
+    let list_i8_peak = array_range_peak_bytes(&list_i8, 0, 1);
+    assert!(
+        list_i8_peak >= 32_768 * 14,
+        "List<Int8> row peak ({list_i8_peak}) must include encoder rep/def workspace (>= {})",
+        32_768 * 14
+    );
+
+    // 12. Empty-list markers above a structural `FixedSizeList<Struct, 1024>` are multiplied by
+    // the FSL dimension in `RepDefBuilder::to_serializer` (`specials *= fsl.dimension`), so
+    // 128 empty inner lists per row must price >= 128 * 1024 * 14 B even with 0 leaf values.
+    let struct_fields = arrow_schema::Fields::from(vec![Field::new("a", DataType::Int32, true)]);
+    let empty_struct_arr: ArrayRef = Arc::new(arrow_array::StructArray::new(
+        struct_fields.clone(),
+        vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+        None,
+    ));
+    let fsl_field = Arc::new(Field::new(
+        "item",
+        DataType::FixedSizeList(
+            Arc::new(Field::new("item", DataType::Struct(struct_fields), true)),
+            1024,
+        ),
+        true,
+    ));
+    let empty_fsl: ArrayRef = Arc::new(
+        arrow_array::FixedSizeListArray::try_new(
+            Arc::new(Field::new(
+                "item",
+                empty_struct_arr.data_type().clone(),
+                true,
+            )),
+            1024,
+            empty_struct_arr,
+            None,
+        )
+        .unwrap(),
+    );
+    let inner_empty_lists = Arc::new(arrow_array::ListArray::new(
+        fsl_field,
+        arrow_buffer::OffsetBuffer::new(vec![0i32; 129].into()),
+        empty_fsl,
+        None,
+    ));
+    let outer_list = arrow_array::ListArray::new(
+        Arc::new(Field::new(
+            "item",
+            inner_empty_lists.data_type().clone(),
+            true,
+        )),
+        arrow_buffer::OffsetBuffer::new(vec![0i32, 128].into()),
+        inner_empty_lists,
+        None,
+    );
+    let empty_above_fsl_peak = array_range_peak_bytes(&outer_list, 0, 1);
+    assert!(
+        empty_above_fsl_peak >= 128 * 1024 * 14,
+        "128 empty lists above dimension-1024 FSL<Struct> must price >= {}, got {empty_above_fsl_peak}",
+        128 * 1024 * 14
+    );
+
+    // 13. Unmatched NULL rows for `List<FixedSizeList<Struct, 8192>>` must also price the
+    // expanded `u16` rep/def markers (`8192 * 14 B` per null row).
+    let list_of_fsl_dt = DataType::List(Arc::new(Field::new(
+        "item",
+        DataType::FixedSizeList(
+            Arc::new(Field::new(
+                "item",
+                DataType::Struct(arrow_schema::Fields::from(vec![Field::new(
+                    "a",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            )),
+            8_192,
+        ),
+        true,
+    )));
+    let null_list_fsl_cost = null_output_row_bytes(&list_of_fsl_dt);
+    assert!(
+        null_list_fsl_cost >= 8_192 * 14,
+        "unmatched NULL List<FSL<Struct, 8192>> row must price >= {}, got {null_list_fsl_cost}",
+        8_192 * 14
+    );
+
+    // 14. Nested `List<List<Int8>>` with 32,768 empty inner lists must include the 8 B
+    // normalized `i64` offsets per inner list in `array_range_peak_bytes` (>= 26 B/inner list),
+    // preventing 25 repeated matches from exceeding a 16 MiB chunk budget.
+    let inner_empty_i8 = Arc::new(arrow_array::ListArray::new(
+        Arc::new(Field::new("item", DataType::Int8, true)),
+        arrow_buffer::OffsetBuffer::new(vec![0i32; 32_769].into()),
+        Arc::new(arrow_array::Int8Array::from(Vec::<i8>::new())),
+        None,
+    ));
+    let nested_empty_lists = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", inner_empty_i8.data_type().clone(), true)),
+        arrow_buffer::OffsetBuffer::new(vec![0i32, 32_768].into()),
+        inner_empty_i8,
+        None,
+    );
+    let nested_empty_peak = array_range_peak_bytes(&nested_empty_lists, 0, 1);
+    assert!(
+        nested_empty_peak >= 32_768 * 26,
+        "List<List<Int8>> with 32,768 empty inner lists must include normalized i64 offsets (>= {}), got {nested_empty_peak}",
+        32_768 * 26
+    );
+    assert!(
+        nested_empty_peak * 25 > 16 * 1024 * 1024,
+        "25 repeated matches of 32,768 empty inner lists must exceed a 16 MiB chunk budget"
+    );
+
+    // 15. Nullable `FixedSizeBinary(1)` live rows and unmatched NULL rows must include the 2 B
+    // `u16` definition level so 65,536 rows x 64 columns exceed an 8 MiB chunk budget.
+    let fsb1 = arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+        [Some([7u8]), None].into_iter(),
+        1,
+    )
+    .unwrap();
+    let fsb1_live_row = array_range_peak_bytes(&fsb1, 0, 1);
+    assert!(
+        fsb1_live_row >= 3,
+        "nullable FixedSizeBinary(1) live row must price >= 3 B (1 B value + 2 B def), got {fsb1_live_row}"
+    );
+    assert!(
+        fsb1_live_row * 64 * 65_536 > 8 * 1024 * 1024,
+        "64 nullable FixedSizeBinary(1) columns x 65,536 rows must exceed an 8 MiB budget"
+    );
+    let fsb1_null_row = null_output_row_bytes(&DataType::FixedSizeBinary(1));
+    assert!(
+        fsb1_null_row >= 3,
+        "unmatched NULL FixedSizeBinary(1) row must price >= 3 B, got {fsb1_null_row}"
+    );
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_merge_list_boolean_reproducer_flushes_bounded_encoder_pages(
+    #[values(MergeJoinStrategy::Hash, MergeJoinStrategy::SortMerge)] strategy: MergeJoinStrategy,
+) {
+    // Reproduces the `lance-gatekeeper` writer-page accumulation scenario: 1 RHS row of
+    // 32,768 `List<Boolean>` values (4,108 B) matched to 2,048 LHS rows (= 67,108,864 booleans,
+    // only 8 MiB of packed bits, which previously buffered into a single page and allocated >512 MiB
+    // of `u16` rep/def levels during serialization).
+    let dir = TempStrDir::default();
+
+    let num_lhs_rows = 2_048usize;
+    let list_len = 32_768usize;
+    let lhs_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let lhs_batch = RecordBatch::try_new(
+        lhs_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0i32; num_lhs_rows]))],
+    )
+    .unwrap();
+    let mut ds = Dataset::write(
+        make_reader(lhs_schema, vec![lhs_batch]),
+        dir.as_ref(),
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mask_field = Arc::new(Field::new(
+        "mask",
+        DataType::List(Arc::new(Field::new("item", DataType::Boolean, true))),
+        true,
+    ));
+    let rhs_schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("id", DataType::Int32, false),
+        mask_field.as_ref().clone(),
+    ]));
+    let list_arr = arrow_array::ListArray::new(
+        Arc::new(Field::new("item", DataType::Boolean, true)),
+        arrow_buffer::OffsetBuffer::new(vec![0i32, list_len as i32].into()),
+        Arc::new(arrow_array::BooleanArray::from(vec![true; list_len])),
+        None,
+    );
+    let rhs_batch = RecordBatch::try_new(
+        rhs_schema.clone(),
+        vec![Arc::new(Int32Array::from(vec![0i32])), Arc::new(list_arr)],
+    )
+    .unwrap();
+
+    let mut opts = MergeJoinOptions::resolve_default();
+    opts.strategy = strategy;
+    opts.execution_options.mem_pool_size = Some(128 * 1024 * 1024);
+    merge_dataset_with_options(
+        &mut ds,
+        make_reader(rhs_schema, vec![rhs_batch]),
+        "id",
+        "id",
+        opts,
+    )
+    .await
+    .unwrap();
+
+    ds.validate().await.unwrap();
+    assert_eq!(ds.count_rows(None).await.unwrap(), num_lhs_rows);
+    let frag = &ds.get_fragments()[0];
+    let new_data_file = frag
+        .metadata()
+        .files
+        .iter()
+        .last()
+        .expect("merged column data file");
+    let data_path = ds.data_dir().join(new_data_file.path.as_str());
+    let store = ds.object_store(None).await.unwrap();
+    let scheduler = lance_io::scheduler::ScanScheduler::new(
+        store.clone(),
+        lance_io::scheduler::SchedulerConfig::max_bandwidth(store.as_ref()),
+    );
+    let file_scheduler = scheduler
+        .open_file(&data_path, &lance_io::utils::CachedFileSize::unknown())
+        .await
+        .unwrap();
+    let reader = lance_file::reader::FileReader::try_open(
+        file_scheduler,
+        None,
+        Arc::default(),
+        &lance_core::cache::LanceCache::no_cache(),
+        lance_file::reader::FileReaderOptions::default(),
+    )
+    .await
+    .unwrap();
+    let page_count = reader.metadata().column_metadatas[0].pages.len();
+    assert!(
+        page_count >= 16,
+        "expected List<Boolean> writer to flush multiple bounded pages (<= 8 MiB rep/def each), got {page_count}"
+    );
 }

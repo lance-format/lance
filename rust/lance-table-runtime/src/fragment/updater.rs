@@ -25,6 +25,130 @@ use blanks::{
     blank_plans, compact_blank_source, plan_inter_live_subchunks,
 };
 
+/// Matches each file version's exact cache-owner divisor (`v2_0::cache_owner_count` vs
+/// `structural::physical_column_count`) so bounded updates never enlarge the per-column default
+/// cache when the aggregate default already fits within the merge budget.
+fn writer_cache_owner_count(
+    version: ConcreteFileVersion,
+    field: &lance_core::datatypes::Field,
+) -> usize {
+    if version == ConcreteFileVersion::V2_0 {
+        if field.is_blob() || field.is_packed_struct() || field.children.is_empty() {
+            1
+        } else if field.logical_type.is_struct() {
+            field
+                .children
+                .iter()
+                .map(|child| writer_cache_owner_count(version, child))
+                .sum()
+        } else {
+            1 + field
+                .children
+                .iter()
+                .map(|child| writer_cache_owner_count(version, child))
+                .sum::<usize>()
+        }
+    } else {
+        lance_file::versions::physical_column_count(version, field)
+    }
+}
+
+/// Sum of per-cache-owner `(data_bytes + pure_validity_def_bytes) / data_bytes` expansion
+/// weights across all physical cache owners in `field` for V2.1+ writers (e.g. a nullable flat
+/// `Boolean` contributes `17`, nullable `Int8`/`UInt8`/`FixedSizeBinary(1)` contributes `3`,
+/// while wider flat columns and structural `List`/`Map`/`FSL<Struct>` columns — which are
+/// bounded directly by `RepDefSummary` — contribute `1` per physical cache owner).
+fn weighted_flat_def_cache_owners(
+    version: ConcreteFileVersion,
+    field: &lance_core::datatypes::Field,
+    enclosing_nullable: bool,
+) -> u64 {
+    let nullable = enclosing_nullable || field.nullable;
+    if field.is_blob() || field.is_packed_struct() {
+        return 1;
+    }
+    match field.data_type() {
+        arrow_schema::DataType::Struct(_) => field
+            .children
+            .iter()
+            .map(|child| weighted_flat_def_cache_owners(version, child, nullable))
+            .sum::<u64>()
+            .max(1),
+        arrow_schema::DataType::List(_)
+        | arrow_schema::DataType::LargeList(_)
+        | arrow_schema::DataType::ListView(_)
+        | arrow_schema::DataType::LargeListView(_)
+        | arrow_schema::DataType::Map(_, _) => {
+            writer_cache_owner_count(version, field).max(1) as u64
+        }
+        arrow_schema::DataType::FixedSizeList(inner, size) => {
+            if matches!(inner.data_type(), arrow_schema::DataType::Struct(_)) {
+                return writer_cache_owner_count(version, field).max(1) as u64;
+            }
+            if !nullable {
+                return 1;
+            }
+            let stride = size.max(0) as usize;
+            if matches!(inner.data_type(), arrow_schema::DataType::Boolean) {
+                if stride == 0 {
+                    1
+                } else if stride < 16 {
+                    // 1..15 booleans pack into 1..2 bytes vs 2 B u16 def levels.
+                    1 + 16usize.div_ceil(stride) as u64
+                } else {
+                    1
+                }
+            } else if let Some(w) = inner.data_type().primitive_width() {
+                let bytes = stride.saturating_mul(w);
+                if bytes == 1 { 3 } else { 1 }
+            } else {
+                1
+            }
+        }
+        arrow_schema::DataType::Boolean if nullable => 17,
+        arrow_schema::DataType::Int8 | arrow_schema::DataType::UInt8 if nullable => 3,
+        arrow_schema::DataType::FixedSizeBinary(width) if nullable && width == 1 => 3,
+        arrow_schema::DataType::Dictionary(key_type, _)
+            if nullable
+                && matches!(
+                    key_type.as_ref(),
+                    arrow_schema::DataType::Int8 | arrow_schema::DataType::UInt8
+                ) =>
+        {
+            3
+        }
+        _ => 1,
+    }
+}
+
+fn bounded_writer_data_cache_bytes(
+    version: ConcreteFileVersion,
+    write_schema: &Schema,
+    budget: u64,
+) -> Option<u64> {
+    let cache_owners = write_schema
+        .fields
+        .iter()
+        .map(|field| writer_cache_owner_count(version, field))
+        .sum::<usize>()
+        .max(1) as u64;
+    let default_aggregate_cache = (8 * 1024 * 1024u64).saturating_mul(cache_owners);
+    let weighted_owners = if version == ConcreteFileVersion::V2_0 {
+        cache_owners
+    } else {
+        write_schema
+            .fields
+            .iter()
+            .map(|field| weighted_flat_def_cache_owners(version, field, false))
+            .sum::<u64>()
+            .max(cache_owners)
+    };
+    let effective_cache_budget = ((u128::from(budget) * u128::from(cache_owners))
+        / u128::from(weighted_owners))
+    .clamp(1, u128::from(u64::MAX)) as u64;
+    (effective_cache_budget < default_aggregate_cache).then_some(effective_cache_budget)
+}
+
 /// Update or insert a new column.
 ///
 /// To use, call [`Updater::next`] to get the next [`RecordBatch`] as input,
@@ -456,6 +580,22 @@ impl Updater {
 
         let write_schema = self.ensure_write_schema(chunk.schema().as_ref())?;
         let max_restored_bytes = max_restored_bytes.max(1);
+        if self.writer.is_none() {
+            let budget = max_restored_bytes as u64;
+            if self.file_writer_options.data_cache_bytes.is_none() {
+                self.file_writer_options.data_cache_bytes =
+                    bounded_writer_data_cache_bytes(self.write_version, &write_schema, budget);
+            }
+            if self.file_writer_options.max_page_bytes.is_none() {
+                let default_max_page = std::env::var("LANCE_FILE_WRITER_MAX_PAGE_BYTES")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(32 * 1024 * 1024);
+                if budget < default_max_page {
+                    self.file_writer_options.max_page_bytes = Some(budget);
+                }
+            }
+        }
 
         if chunk.num_rows() == 0 {
             if expected_rows != 0 {
@@ -3020,5 +3160,57 @@ mod tests {
             r#"{"name":"Alice"}"#
         );
         assert_eq!(try_decode_json(json.value(1)).unwrap(), "null");
+    }
+
+    #[test]
+    fn test_bounded_writer_data_cache_bytes_sums_weights_across_columns() {
+        // 1 nullable Boolean (weight 17) + 7 Int64 (weight 1 each) = 8 cache owners, weight 24.
+        // Default 8 MiB per column needs 8 MiB * 24 = 192 MiB peak, so a 256 MiB budget preserves
+        // the default (`None`) instead of shrinking unrelated Int64 columns.
+        let mut fields = vec![Field::new("flag", DataType::Boolean, true)];
+        for i in 0..7 {
+            fields.push(Field::new(format!("c{i}"), DataType::Int64, false));
+        }
+        let arrow_schema = arrow_schema::Schema::new(fields);
+        let schema = lance_core::datatypes::Schema::try_from(&arrow_schema).unwrap();
+
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_1,
+                &schema,
+                256 * 1024 * 1024,
+            ),
+            None
+        );
+        // Under a 16 MiB budget, aggregate cache is scaled by `8 / 24 = 1/3` (~5.33 MiB,
+        // giving ~682 KiB/col -> 682 KiB * 24 = 16 MiB total peak).
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_1,
+                &schema,
+                16 * 1024 * 1024,
+            ),
+            Some((16 * 1024 * 1024u64 * 8) / 24)
+        );
+        // On V2.0, `Struct<Struct<Int32>>` has 1 cache owner (not 3 physical columns), so a
+        // 16 MiB budget preserves the 8 MiB default (`None`) instead of doubling it to 16 MiB.
+        let nested_arrow = arrow_schema::Schema::new(vec![Field::new(
+            "outer",
+            DataType::Struct(Fields::from(vec![Field::new(
+                "inner",
+                DataType::Struct(Fields::from(vec![Field::new("x", DataType::Int32, true)])),
+                true,
+            )])),
+            true,
+        )]);
+        let nested_schema = lance_core::datatypes::Schema::try_from(&nested_arrow).unwrap();
+        assert_eq!(
+            super::bounded_writer_data_cache_bytes(
+                ConcreteFileVersion::V2_0,
+                &nested_schema,
+                16 * 1024 * 1024,
+            ),
+            None
+        );
     }
 }

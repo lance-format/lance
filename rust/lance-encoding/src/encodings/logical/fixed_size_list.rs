@@ -90,6 +90,10 @@ impl FieldEncoder for FixedSizeListStructuralEncoder {
         )
     }
 
+    fn prepare_for_flush(&mut self) {
+        self.child.prepare_for_flush();
+    }
+
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         self.child.flush(external_buffers)
     }

@@ -186,12 +186,90 @@ pub(super) fn schema_null_output_row_bytes(schema: &ArrowSchema) -> usize {
         })
 }
 
-/// Physical byte allocation and peak temporary Arrow selection workspace incurred by `interleave`
-/// or `take` for a single NULL output row of `data_type`.
+/// Physical byte allocation and peak temporary Arrow selection workspace (or sequential
+/// file-encoder rep/def serialization workspace) incurred for a single NULL output row of
+/// `data_type`.
 pub(super) fn null_output_row_bytes(data_type: &DataType) -> usize {
     null_physical_row_bytes(data_type).saturating_add(
-        null_interleave_workspace_bytes(data_type).max(null_take_workspace_bytes(data_type)),
+        null_interleave_workspace_bytes(data_type)
+            .max(null_take_workspace_bytes(data_type))
+            .max(null_encoder_repdef_workspace_bytes(data_type)),
     )
+}
+
+fn is_narrow_nullable_leaf(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => true,
+        DataType::FixedSizeBinary(width) => *width <= 1,
+        DataType::Dictionary(key_type, _) => {
+            matches!(key_type.as_ref(), DataType::Int8 | DataType::UInt8)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let stride = (*size).max(0) as usize;
+            match field.data_type() {
+                DataType::Boolean => stride < 16,
+                dt => dt
+                    .primitive_width()
+                    .is_some_and(|w| stride.saturating_mul(w) < std::mem::size_of::<u16>()),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn null_encoder_repdef_workspace_bytes(data_type: &DataType) -> usize {
+    null_encoder_repdef_workspace_bytes_inner(data_type, 0, false)
+}
+
+fn null_encoder_repdef_workspace_bytes_inner(
+    data_type: &DataType,
+    specials: usize,
+    has_enclosing_rep: bool,
+) -> usize {
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => {
+            let child_specials = if specials == 0 { 1 } else { specials };
+            std::mem::size_of::<i64>().saturating_add(null_encoder_repdef_workspace_bytes_inner(
+                field.data_type(),
+                child_specials,
+                true,
+            ))
+        }
+        DataType::Struct(fields) => fields.iter().fold(0usize, |acc, field| {
+            acc.saturating_add(null_encoder_repdef_workspace_bytes_inner(
+                field.data_type(),
+                specials,
+                has_enclosing_rep,
+            ))
+        }),
+        DataType::FixedSizeList(field, size)
+            if matches!(field.data_type(), DataType::Struct(_)) =>
+        {
+            let stride = (*size).max(0) as usize;
+            let child_specials = specials.max(1).saturating_mul(stride);
+            null_encoder_repdef_workspace_bytes_inner(
+                field.data_type(),
+                child_specials,
+                has_enclosing_rep,
+            )
+            .max(child_specials.saturating_mul(6))
+        }
+        _ => {
+            if has_enclosing_rep {
+                specials.max(1).saturating_mul(14)
+            } else if specials > 0 {
+                specials.saturating_mul(6)
+            } else if is_narrow_nullable_leaf(data_type) {
+                std::mem::size_of::<u16>()
+            } else {
+                0
+            }
+        }
+    }
 }
 
 /// Physical byte allocation incurred for a single NULL output row of `data_type` (excluding
@@ -301,11 +379,217 @@ pub(super) fn batch_row_bytes(batch: &RecordBatch, indices: &[usize], row: usize
         })
 }
 
-/// Peak materialized bytes plus temporary Arrow `interleave`/`take` child-index workspace for
-/// selecting `len` rows starting at `start` from `array`.
+/// Peak materialized bytes plus temporary Arrow `interleave`/`take` child-index workspace (or
+/// sequential file-encoder rep/def serialization workspace) for selecting `len` rows starting
+/// at `start` from `array`.
 pub(super) fn array_range_peak_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
-    array_range_bytes(array, start, len)
-        .saturating_add(selection_workspace_bytes(array, start, len))
+    array_range_bytes(array, start, len).saturating_add(
+        selection_workspace_bytes(array, start, len)
+            .max(encoder_repdef_workspace_bytes(array, start, len)),
+    )
+}
+
+/// Estimated peak temporary workspace allocated by `lance-encoding`'s `RepDefBuilder`
+/// serialization when encoding `len` rows starting at `start` from `array` into a single page.
+///
+/// Nested `List`/`LargeList`/`ListView`/`LargeListView`/`Map` columns expand `u16` repetition and
+/// definition buffers per child leaf item (`rep_levels` + `spare_rep` + `Arc<[u16]>` + encoded
+/// buffer + optional `def_levels` + `spare_def` + `Arc<[u16]>`, up to ~14 B per leaf item), which
+/// can dominate compact primitive/boolean payloads (such as `List<Boolean>` or `List<Int8>`).
+pub(super) fn encoder_repdef_workspace_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    encoder_repdef_workspace_bytes_inner(array, start, len, 0, false)
+}
+
+fn encoder_repdef_workspace_bytes_inner(
+    array: &dyn Array,
+    start: usize,
+    len: usize,
+    specials: usize,
+    has_enclosing_rep: bool,
+) -> usize {
+    let len = if start >= array.len() {
+        0
+    } else {
+        len.min(array.len() - start)
+    };
+    if len == 0 && specials == 0 {
+        return 0;
+    }
+    let end = start + len;
+    match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| list.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(encoder_repdef_workspace_bytes_inner(
+                    list.values().as_ref(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                ))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| list.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(encoder_repdef_workspace_bytes_inner(
+                    list.values().as_ref(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                ))
+        }
+        DataType::ListView(_) => {
+            let list = array.as_list_view::<i32>();
+            let offsets = list.offsets();
+            let sizes = list.sizes();
+            let values = list.values().as_ref();
+            let mut total = len.saturating_mul(std::mem::size_of::<i64>());
+            let mut own_specials = 0usize;
+            for idx in start..end {
+                if list.is_null(idx) || sizes[idx] <= 0 {
+                    own_specials += 1;
+                } else {
+                    let child_start = offsets[idx].max(0) as usize;
+                    let child_len = sizes[idx] as usize;
+                    total = total.saturating_add(encoder_repdef_workspace_bytes_inner(
+                        values,
+                        child_start,
+                        child_len,
+                        0,
+                        true,
+                    ));
+                }
+            }
+            let carried = specials.saturating_add(own_specials);
+            if carried > 0 {
+                total = total.saturating_add(encoder_repdef_workspace_bytes_inner(
+                    values, 0, 0, carried, true,
+                ));
+            }
+            total
+        }
+        DataType::LargeListView(_) => {
+            let list = array.as_list_view::<i64>();
+            let offsets = list.offsets();
+            let sizes = list.sizes();
+            let values = list.values().as_ref();
+            let mut total = len.saturating_mul(std::mem::size_of::<i64>());
+            let mut own_specials = 0usize;
+            for idx in start..end {
+                if list.is_null(idx) || sizes[idx] <= 0 {
+                    own_specials += 1;
+                } else {
+                    let child_start = offsets[idx].max(0) as usize;
+                    let child_len = sizes[idx] as usize;
+                    total = total.saturating_add(encoder_repdef_workspace_bytes_inner(
+                        values,
+                        child_start,
+                        child_len,
+                        0,
+                        true,
+                    ));
+                }
+            }
+            let carried = specials.saturating_add(own_specials);
+            if carried > 0 {
+                total = total.saturating_add(encoder_repdef_workspace_bytes_inner(
+                    values, 0, 0, carried, true,
+                ));
+            }
+            total
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| map.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(encoder_repdef_workspace_bytes_inner(
+                    map.entries(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                ))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().fold(0usize, |acc, child| {
+                acc.saturating_add(encoder_repdef_workspace_bytes_inner(
+                    child.as_ref(),
+                    start,
+                    len,
+                    specials,
+                    has_enclosing_rep,
+                ))
+            })
+        }
+        DataType::FixedSizeList(field, size)
+            if matches!(field.data_type(), DataType::Struct(_)) =>
+        {
+            // `FixedSizeListStructuralEncoder` expands structural `Fsl` rep/def layers over
+            // struct children and multiplies enclosing null/empty-list markers by `dimension`.
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            let child_len = len.saturating_mul(stride);
+            let child_specials = specials.saturating_mul(stride);
+            encoder_repdef_workspace_bytes_inner(
+                fsl.values().as_ref(),
+                start.saturating_mul(stride),
+                child_len,
+                child_specials,
+                has_enclosing_rep,
+            )
+            .max(child_len.saturating_add(child_specials).saturating_mul(6))
+        }
+        _ => {
+            let total_len = len.saturating_add(specials);
+            if has_enclosing_rep {
+                // `RepDefBuilder` serializes up to 14 B/item (8 B rep + 6 B def) per leaf item.
+                total_len.saturating_mul(14)
+            } else if specials > 0 {
+                total_len.saturating_mul(6)
+            } else if is_narrow_nullable_leaf(array.data_type()) {
+                // Pure-validity `try_serialize_pure_validity` allocates 2 B/item for `Arc<[u16]>`
+                // whenever any row in the output chunk (including another source batch or an
+                // unmatched LHS key) is null.
+                total_len.saturating_mul(std::mem::size_of::<u16>())
+            } else {
+                0
+            }
+        }
+    }
 }
 
 /// Peak temporary child-index selection workspace allocated by Arrow's `interleave` or `take`
