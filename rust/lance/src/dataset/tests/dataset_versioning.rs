@@ -7314,7 +7314,10 @@ async fn test_version_as_of_uses_current_branch_history() {
     let replacement = root.create_branch("dev", 1, None).await.unwrap();
     assert_eq!(replacement.version_as_of(cutoff).await.unwrap(), Some(1));
 
-    let error = older_branch_snapshot.version_as_of(cutoff).await.unwrap_err();
+    let error = older_branch_snapshot
+        .version_as_of(cutoff)
+        .await
+        .unwrap_err();
     assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
     assert!(error.to_string().contains("branch dev"), "{error}");
 }
