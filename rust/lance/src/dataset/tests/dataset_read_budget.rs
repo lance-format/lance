@@ -166,6 +166,86 @@ pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
     Arc::new(dataset)
 }
 
+#[tokio::test]
+async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+            COMPRESSION_META_KEY.into(),
+            "zstd".into(),
+        )])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec![
+            "small".to_owned(),
+            "a".repeat(4096),
+            "b".repeat(4096),
+        ]))],
+    )
+    .unwrap();
+    let input = || RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(input(), &dir, Some(params)).await.unwrap();
+    let mut dataset = open(&dir, Some(16 * 1024 * 1024)).await.as_ref().clone();
+    dataset.append(input(), None).await.unwrap();
+
+    let estimate = async |dataset: &Dataset, frag_id| {
+        dataset
+            .get_fragment(frag_id)
+            .unwrap()
+            .open(dataset.schema(), FragReadConfig::default())
+            .await
+            .unwrap()
+            .estimate_read(Arc::from([0..3]))
+            .await
+            .unwrap()
+    };
+    let cold = estimate(&dataset, 0).await;
+    assert!(cold.unknown_bytes > 0);
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let partial = reader
+        .read_ranges(Arc::from([0..1]), 1)
+        .await
+        .unwrap()
+        .buffered(1)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(partial[0].num_rows(), 1);
+    assert_eq!(estimate(&dataset, 0).await, cold);
+
+    // A complete fragment can be learned even when the scan covers only a
+    // subset of the dataset and produces more than one batch.
+    let full = dataset
+        .scan()
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        full["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let warm = estimate(&dataset, 0).await;
+    assert_eq!(warm.unknown_bytes, 0);
+    assert!(warm.known_decoded_bytes() >= 2 * 4096);
+    assert!(estimate(&dataset, 1).await.unknown_bytes > 0);
+
+    dataset.append(input(), None).await.unwrap();
+    assert_eq!(estimate(&dataset, 0).await, warm);
+    assert!(estimate(&dataset, 2).await.unknown_bytes > 0);
+}
+
 /// The rows of `batches` in `id` order, so reads that return rows in any
 /// order or batching compare equal.
 fn by_id(batches: Vec<RecordBatch>) -> Option<RecordBatch> {

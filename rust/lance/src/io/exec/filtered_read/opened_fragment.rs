@@ -49,6 +49,9 @@ impl FragmentOpener {
         // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
         // the row ids are not contiguous
         fragment_read_task.ranges.sort_by_key(|r| r.start);
+        if selected_offsets.is_none() {
+            reader.observe_widths_for_full_read(&fragment_read_task.ranges);
+        }
 
         Ok(Arc::new(OpenedFragmentRead {
             dataset: self.dataset.clone(),

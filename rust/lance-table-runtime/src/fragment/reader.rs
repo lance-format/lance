@@ -319,6 +319,23 @@ impl FragmentReader {
         reader
     }
 
+    /// Enable width observation across units when the scan plans to read
+    /// every physical row of this fragment. Store the measurement only after
+    /// the file reader has actually decoded them all.
+    #[doc(hidden)]
+    pub fn observe_widths_for_full_read(&mut self, ranges: &[Range<u64>]) {
+        let covers_file = ranges.first().is_some_and(|range| range.start == 0)
+            && ranges
+                .last()
+                .is_some_and(|range| range.end == self.num_physical_rows as u64)
+            && ranges.windows(2).all(|pair| pair[0].end == pair[1].start);
+        if covers_file {
+            for reader in &mut self.readers {
+                reader.observe_widths_across_units();
+            }
+        }
+    }
+
     /// Estimates what [`Self::read_ranges`] loads for `ranges` (sorted and
     /// disjoint).
     pub async fn estimate_read(&self, ranges: Arc<[Range<u64>]>) -> Result<ReadEstimate> {

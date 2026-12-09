@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod decoded_width;
 mod v1;
 mod v2;
 
@@ -81,6 +82,10 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
         futures::future::ready(Ok(ReadEstimate::default())).boxed()
     }
+
+    /// Track contiguous decode units belonging to a planned whole-file read.
+    #[doc(hidden)]
+    fn observe_widths_across_units(&mut self) {}
 
     /// Return the number of rows in the file
     fn len(&self) -> u32;
@@ -573,7 +578,7 @@ impl FileFragment {
         } else {
             (reader, file_scheduler)
         };
-        Ok(Some(Box::new(v2::Reader::new(
+        let mut reader = v2::Reader::new(
             Arc::new(reader),
             schema_per_file,
             field_id_to_column_idx,
@@ -581,7 +586,16 @@ impl FileFragment {
             physical.legacy_blobs,
             reader_priority,
             file_scheduler,
-        ))))
+        );
+        // The session read budget consumes physical widths. Overlay value
+        // reads select indices and cannot produce a full-column observation.
+        if standard_metadata_layout
+            && !is_overlay
+            && self.table.state.session.read_budget().is_some()
+        {
+            reader.enable_decoded_widths(metadata_cache);
+        }
+        Ok(Some(Box::new(reader)))
     }
 
     pub(super) async fn open_readers(

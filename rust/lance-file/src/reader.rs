@@ -2296,6 +2296,7 @@ impl DecodeEngine {
         &self,
         ranges: &[Range<u64>],
         projection: &ReaderProjection,
+        decoded_widths: &BTreeMap<i32, f64>,
     ) -> Result<ReadEstimate> {
         let (prepared, read_len) = self
             .read_projection
@@ -2308,13 +2309,21 @@ impl DecodeEngine {
             .await?;
         let projection = &prepared.decoder_projection;
         let mut leaves = Vec::new();
-        leaf_columns(
-            &projection.schema.fields,
-            &self.options.decoder_config.list_structure,
-            false,
-            Some(1.0),
-            &mut leaves,
-        );
+        let list_structure = &self.options.decoder_config.list_structure;
+        let mut field_columns = Vec::new();
+        for field in &projection.schema.fields {
+            let start = leaves.len();
+            leaf_columns(
+                std::slice::from_ref(field),
+                list_structure,
+                false,
+                Some(1.0),
+                &mut leaves,
+            );
+            if !decoded_widths.is_empty() {
+                field_columns.push((field.id, start..leaves.len()));
+            }
+        }
         // 2.0 files with nested fields do not have one column per leaf, so
         // their columns get no per-leaf facts.
         if leaves.len() != projection.column_indices.len() {
@@ -2322,25 +2331,52 @@ impl DecodeEngine {
         }
         // With full metadata the prepared columns are every column of the file;
         // the projection's column indices are the ones read.
-        let columns =
-            projection
-                .column_indices
-                .iter()
-                .enumerate()
-                .filter_map(|(position, index)| {
-                    let leaf = leaves.get(position);
-                    if leaf.is_some_and(|leaf| leaf.structure_only) {
-                        return None;
-                    }
-                    let row_width = leaf.and_then(|leaf| leaf.row_width);
-                    Some((prepared.column_infos.get(*index as usize)?, row_width))
-                });
-        Ok(estimate_read_in_ranges(
-            columns,
-            ranges,
-            read_len,
-            self.scheduler.coalesce_gap(),
-        ))
+        let estimate_columns = |positions: Range<usize>| {
+            let columns = positions.filter_map(|position| {
+                let leaf = leaves.get(position);
+                if leaf.is_some_and(|leaf| leaf.structure_only) {
+                    return None;
+                }
+                let row_width = leaf.and_then(|leaf| leaf.row_width);
+                let index = projection.column_indices[position] as usize;
+                Some((prepared.column_infos.get(index)?, row_width))
+            });
+            estimate_read_in_ranges(columns, ranges, read_len, self.scheduler.coalesce_gap())
+        };
+        if leaves.is_empty() || field_columns.is_empty() || !list_structure.is_empty() {
+            return Ok(estimate_columns(0..projection.column_indices.len()));
+        }
+
+        let selected_rows: u64 = ranges
+            .iter()
+            .map(|range| range.end.min(read_len).saturating_sub(range.start))
+            .sum();
+        let mut total = ReadEstimate::default();
+        for (field_id, positions) in field_columns {
+            let mut estimate = estimate_columns(positions);
+            if estimate.unknown_bytes > 0
+                && let Some(width) = decoded_widths.get(&field_id)
+            {
+                // The width describes the entire projected field (including
+                // any fixed-width children), so use it in place of the unknown
+                // bytes' disk-size placeholder while keeping the metadata floor.
+                let decoded = (selected_rows as f64 * width).ceil();
+                if !decoded.is_finite() || decoded >= u64::MAX as f64 || decoded < 0.0 {
+                    return Err(Error::invalid_input(format!(
+                        "Decoded width {width} for field {field_id} cannot size {selected_rows} rows"
+                    )));
+                }
+                estimate.decoded_bytes = estimate.known_decoded_bytes().max(decoded as u64);
+                estimate.unknown_bytes = 0;
+            }
+            total.decoded_bytes = total
+                .decoded_bytes
+                .checked_add(estimate.decoded_bytes)
+                .ok_or_else(|| Error::invalid_input("Decoded read estimate exceeds u64 bytes"))?;
+            total.bytes += estimate.bytes;
+            total.unknown_bytes += estimate.unknown_bytes;
+        }
+        Ok(total)
     }
 
     pub(crate) fn try_new(
@@ -3049,7 +3085,9 @@ impl FileReader {
         projection: Option<ReaderProjection>,
     ) -> Result<ReadEstimate> {
         let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
-        self.core.estimate_read(ranges, &projection).await
+        self.core
+            .estimate_read(ranges, &projection, &BTreeMap::new())
+            .await
     }
 
     pub async fn read_tasks(
@@ -3284,7 +3322,24 @@ impl ProjectedFileReader {
         projection: Option<ReaderProjection>,
     ) -> Result<ReadEstimate> {
         let projection = projection.unwrap_or_else(|| self.core.base_projection.clone());
-        self.core.estimate_read(ranges, &projection).await
+        self.core
+            .estimate_read(ranges, &projection, &BTreeMap::new())
+            .await
+    }
+
+    /// Like [`Self::estimate_read`], with decoded bytes per row for projected
+    /// top-level fields whose page metadata cannot fully size their output.
+    /// Widths are keyed by field ID and must match the supplied projection.
+    #[doc(hidden)]
+    pub async fn estimate_read_with_decoded_widths(
+        &self,
+        ranges: &[Range<u64>],
+        projection: ReaderProjection,
+        decoded_widths: &BTreeMap<i32, f64>,
+    ) -> Result<ReadEstimate> {
+        self.core
+            .estimate_read(ranges, &projection, decoded_widths)
+            .await
     }
 
     pub async fn read_tasks(
