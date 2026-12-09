@@ -540,10 +540,11 @@ async fn test_registered_bases_require_a_matching_prefix_on_open_and_checkout() 
         allowed.object_store(Some(2)).await.unwrap().block_size(),
         8192
     );
-    let observed = provider.params.lock().unwrap();
-    assert_eq!(observed.len(), 1);
-    assert!(observed[0].storage_options().is_none());
-    drop(observed);
+    {
+        let observed = provider.params.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert!(observed[0].storage_options().is_none());
+    }
 
     let error = builder.load().await.unwrap_err();
     assert!(error.to_string().contains("base_store_params"), "{error}");
@@ -610,10 +611,11 @@ async fn test_write_returns_independent_base_binding(#[case] explicit: bool) {
 
     provider.params.lock().unwrap().clear();
     dataset.append(reader(), None).await.unwrap();
-    let observed = provider.params.lock().unwrap();
-    assert_eq!(observed.len(), 1);
-    assert_eq!(observed[0].storage_options(), Some(&expected));
-    drop(observed);
+    {
+        let observed = provider.params.lock().unwrap();
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].storage_options(), Some(&expected));
+    }
     let dataset = Arc::new(dataset);
     for blob in dataset
         .take_blobs_by_indices(&[0, 1], "blob")
