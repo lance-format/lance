@@ -361,7 +361,9 @@ impl IndexInformationProvider for ScalarIndexInfo {
     }
 }
 
-pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
+/// Read the protobuf metadata of a legacy v0.1 index file, and the file
+/// offset at which it starts, which is where the stored index data ends.
+pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<(pb::Index, usize)> {
     let file_size = usize::try_from(reader.size_u64().await?)
         .map_err(|_| Error::index("index metadata size exceeds usize::MAX"))?;
     let tail_bytes = read_last_block(reader).await?;
@@ -373,7 +375,7 @@ pub(crate) async fn open_index_proto(reader: &dyn Reader) -> Result<pb::Index> {
         let offset = tail_bytes.len() - (file_size - metadata_pos);
         read_message_from_buf(&tail_bytes.slice(offset..))?
     };
-    Ok(proto)
+    Ok((proto, metadata_pos))
 }
 
 /// Name the indices this build has no reader for, once per manifest read.
@@ -1743,7 +1745,8 @@ impl Dataset {
                             )
                             .await?
                             .into();
-                            let proto = open_index_proto(reader.as_ref()).await?;
+                            let (proto, metadata_offset) =
+                                open_index_proto(reader.as_ref()).await?;
                             match &proto.implementation {
                                 Some(Implementation::VectorIndex(vector_index)) => {
                                     let dataset = Arc::new(self.clone());
@@ -1752,6 +1755,7 @@ impl Dataset {
                                         uuid,
                                         vector_index,
                                         lazy_reader,
+                                        metadata_offset,
                                         frag_reuse_index,
                                     )
                                     .await?;
