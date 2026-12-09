@@ -6,19 +6,18 @@ use std::{collections::VecDeque, sync::Arc};
 use arrow_array::{ArrayRef, RecordBatch};
 use bytes::{BufMut, Bytes};
 use futures::stream::FuturesOrdered;
-use lance_core::{Result, datatypes::Schema};
+use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::{
     compression_config::CompressionParams,
     encoder::{BatchEncoder, EncodeTask, EncodedBatch},
 };
 use lance_io::{object_store::ObjectStore, traits::Writer as ObjectWriter};
 use object_store::path::Path;
-use tokio::io::AsyncWriteExt;
 
 use crate::{
     format::{MAGIC, pbfile},
     writer::{
-        FileWriteSummary, FileWriterOptions,
+        FileWriteResult, FileWriteSummary, FileWriterOptions,
         structural::{
             EncodedBatchBody, EncodingPipeline, StructuralFileSink, drain_pending_encodes,
             encode_batch_body, unusable_writer_error,
@@ -215,7 +214,7 @@ impl Writer {
         if self.failed || self.encoding.is_unusable() {
             return Err(unusable_writer_error());
         }
-        Ok(())
+        self.sink.check_not_poisoned()
     }
 
     pub fn prepare_for_flush(&mut self) {
@@ -261,6 +260,10 @@ impl Writer {
 
     /// Finish the v2.3 file and close its object writer.
     pub async fn finish(&mut self) -> Result<FileWriteSummary> {
+        Ok(self.finish_with_metadata_size().await?.summary())
+    }
+
+    pub(crate) async fn finish_with_metadata_size(&mut self) -> Result<FileWriteResult> {
         self.flush_pending().await?;
         // The order below is the v2.3 wire contract.
         self.encoding.flush(&mut self.sink).await?;
@@ -269,6 +272,10 @@ impl Writer {
         let descriptor = self.encoding.make_file_descriptor()?;
         self.sink.flush_page_buffer_tail().await?;
         let global_buffer_offsets = self.sink.write_global_buffers(descriptor).await?;
+        let metadata_start = global_buffer_offsets
+            .first()
+            .map(|(position, _)| *position)
+            .ok_or_else(|| Error::internal("schema descriptor was not written"))?;
         let num_global_buffers = global_buffer_offsets.len() as u32;
 
         let column_metadata_start = self.sink.tell().await?;
@@ -279,22 +286,22 @@ impl Writer {
             .await?;
         let global_buffer_offsets_start =
             self.sink.write_offset_table(&global_buffer_offsets).await?;
-        let num_columns = self.sink.num_columns();
+        self.sink
+            .write_footer(
+                column_metadata_start,
+                column_metadata_offsets_start,
+                global_buffer_offsets_start,
+                num_global_buffers,
+                2,
+                3,
+            )
+            .await?;
 
-        let output = self.sink.output_mut();
-        output.write_u64_le(column_metadata_start).await?;
-        output.write_u64_le(column_metadata_offsets_start).await?;
-        output.write_u64_le(global_buffer_offsets_start).await?;
-        output.write_u32_le(num_global_buffers).await?;
-        output.write_u32_le(num_columns).await?;
-        output.write_u16_le(2).await?;
-        output.write_u16_le(3).await?;
-        output.write_all(MAGIC).await?;
-
-        Ok(FileWriteSummary {
+        let summary = FileWriteSummary {
             num_rows: self.encoding.rows_written(),
             size_bytes: self.sink.shutdown().await?,
-        })
+        };
+        FileWriteResult::try_new(summary, metadata_start)
     }
 
     /// Abandon this write.
@@ -342,6 +349,8 @@ pub fn concat_lance_footer(batch: &EncodedBatch, write_schema: bool) -> Result<B
 
 #[cfg(test)]
 mod tests {
+    mod zipped_takes;
+
     use std::collections::HashMap;
 
     use arrow_array::{Array, Int32Array, ListArray, StringArray, types::Int32Type};
@@ -380,7 +389,7 @@ mod tests {
     #[case::spilled_deferred(true, None)]
     #[case::budget_exhausted(true, Some(128))]
     #[tokio::test]
-    async fn clusters_chunked_page_initialization_buffers(
+    async fn clusters_page_initialization_buffers(
         #[case] spill: bool,
         #[case] tail_budget_override: Option<usize>,
     ) {
@@ -398,6 +407,12 @@ mod tests {
             (COMPRESSION_META_KEY.into(), "none".into()),
             (MINICHUNK_SIZE_META_KEY.into(), "64".into()),
         ]));
+        let zipped_lists = ListArray::new(
+            Arc::new(item.clone()),
+            offsets.clone(),
+            values.clone(),
+            nulls.clone(),
+        );
         let arrays: Vec<ArrayRef> = vec![
             Arc::new(ListArray::new(Arc::new(item), offsets, values, nulls)),
             Arc::new(Int32Array::from_iter(
@@ -406,15 +421,21 @@ mod tests {
             Arc::new(StringArray::from_iter_values((0..rows).map(|row| {
                 ["one dictionary entry", "another dictionary entry"][row % 2]
             }))),
-            Arc::new(Int32Array::from_iter_values(
-                (0..rows).map(|row| row as i32),
+            Arc::new(Int32Array::from_iter(
+                (0..rows).map(|row| (row % 3 != 0).then_some(row as i32)),
             )),
+            Arc::new(zipped_lists),
+            Arc::new(StringArray::from_iter((0..rows).map(|row| {
+                (row % 3 != 0).then(|| format!("{row:04}{}", "x".repeat(512)))
+            }))),
         ];
         let fields = [
             ("list", STRUCTURAL_ENCODING_MINIBLOCK),
             ("sparse", STRUCTURAL_ENCODING_SPARSE),
             ("dictionary", STRUCTURAL_ENCODING_MINIBLOCK),
-            ("zipped", STRUCTURAL_ENCODING_FULLZIP),
+            ("zipped_nullable", STRUCTURAL_ENCODING_FULLZIP),
+            ("zipped_list", STRUCTURAL_ENCODING_FULLZIP),
+            ("sparse_zipped", STRUCTURAL_ENCODING_SPARSE),
         ]
         .into_iter()
         .zip(&arrays)
@@ -433,7 +454,7 @@ mod tests {
         let mut writer = Writer::new_lazy(
             store.create(&path).await.unwrap(),
             FileWriterOptions {
-                data_cache_bytes: Some(4),
+                data_cache_bytes: Some(batch.num_columns() as u64),
                 ..Default::default()
             },
         );
@@ -517,7 +538,7 @@ mod tests {
                 let PageEncoding::Planar(layout) = &page.encoding else {
                     panic!("expected a planar page");
                 };
-                assert_eq!(layout.sparse().is_some(), column_index == 1);
+                assert_eq!(layout.sparse().is_some(), matches!(column_index, 1 | 5));
                 match (
                     column_index,
                     layout.values.as_ref().unwrap().codec.as_ref().unwrap(),
@@ -552,7 +573,8 @@ mod tests {
                         assert_eq!(page.buffer_offsets_and_sizes.len(), 3);
                         assert!(page.buffer_offsets_and_sizes[2].1 > 0);
                     }
-                    (3, Codec::Zipped(_)) => (),
+                    (3, Codec::Zipped(_)) => assert_eq!(page.buffer_offsets_and_sizes.len(), 1),
+                    (4 | 5, Codec::Zipped(_)) => assert!(page.buffer_offsets_and_sizes[1].1 > 0),
                     _ => panic!("unexpected codec for column {column_index}"),
                 }
                 for (buffer_index, &(position, size)) in
@@ -561,6 +583,7 @@ mod tests {
                     let clustered = if tail_budget_override.is_none() {
                         (column_index < 3 && buffer_index == 0)
                             || (column_index == 0 && page_index == 0 && buffer_index == 2)
+                            || (matches!(column_index, 4 | 5) && buffer_index == 1)
                     } else {
                         (column_index, page_index, buffer_index) == (0, 0, 0)
                     };
@@ -636,8 +659,8 @@ mod tests {
             )
             .await
             .unwrap();
-            // Read across the file boundary from a metadata-only index into
-            // a page whose packed index has a payload.
+            // Read across the source-file boundary, including both relocated
+            // zipped offsets and the chunked metadata-only and packed indices.
             let batches = reader
                 .read_stream(
                     ReadBatchParams::Range(rows - 1..rows + 1),

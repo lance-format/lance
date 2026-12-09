@@ -6,7 +6,7 @@ use std::sync::Arc;
 use arrow_schema::DataType;
 use lance_core::{Error, Result, datatypes::Field};
 use lance_encoding::compression::PerValueGeneralCompression;
-use lance_encoding::compression::try_packed_struct_per_value;
+use lance_encoding::compression::try_planar_packed_struct_per_value;
 use lance_encoding::constants::{AXIS_DELTA_META_KEY, PCODEC_COMPRESSION};
 use lance_encoding::{
     compression::{
@@ -168,7 +168,8 @@ impl CompressionStrategy for Strategy {
         if let Some(compressor) = try_raw_per_value(data) {
             return Ok(compressor);
         }
-        if let Some(compressor) = try_packed_struct_per_value(Arc::new(self.clone()), field, data)?
+        if let Some(compressor) =
+            try_planar_packed_struct_per_value(Arc::new(self.clone()), field, data)?
         {
             return Ok(compressor);
         }
@@ -300,5 +301,41 @@ mod tests {
             is_bitpacked,
             "{debug_str}"
         );
+    }
+
+    #[test]
+    fn variable_packed_struct_enables_adaptive_encoding_in_v2_3() {
+        use arrow_array::{ArrayRef, StringArray, UInt8Array};
+        use arrow_schema::Fields;
+        use lance_encoding::data::StructDataBlock;
+        use lance_encoding::encodings::logical::primitive::fullzip::PerValueDataBlock;
+
+        let fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("uri", DataType::Utf8, false),
+        ]
+        .into();
+        let arrow_struct = ArrowField::new("blob", DataType::Struct(fields), false);
+        let field = Field::try_from(&arrow_struct).unwrap();
+        let block = DataBlock::Struct(StructDataBlock {
+            children: vec![
+                DataBlock::from_arrays(&[Arc::new(UInt8Array::from(vec![4_u8; 4])) as ArrayRef], 4),
+                DataBlock::from_arrays(
+                    &[Arc::new(StringArray::from(vec!["pack.blob"; 4])) as ArrayRef],
+                    4,
+                ),
+            ],
+            block_info: Default::default(),
+            validity: None,
+        });
+
+        let v23 = Strategy::new(CompressionParams::default());
+        let compressor = v23.create_per_value(&field, &block).unwrap();
+        assert!(compressor.needs_row_validity());
+        let (compressed, _) = compressor.compress(block).unwrap();
+        assert!(matches!(
+            compressed,
+            PerValueDataBlock::Fixed(ref fixed) if fixed.bits_per_value == 0
+        ));
     }
 }

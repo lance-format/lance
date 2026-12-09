@@ -4,7 +4,7 @@
 //! Per-term cross-column cursors for `combined_fields` and the posting sources
 //! they are built from.
 
-use std::collections::HashMap;
+use hashbrown::HashMap as FastHashMap;
 use std::sync::Arc;
 
 use lance_select::RowAddrMask;
@@ -24,6 +24,7 @@ pub(super) struct CombinedTermPostings {
     pub(super) postings: Vec<(u64, f32)>,
 }
 
+#[cfg(test)]
 impl CombinedTermPostings {
     /// `tf'` for `row_id`, or 0 when the term does not occur in the document.
     #[inline]
@@ -90,9 +91,54 @@ impl MaterializedTerm {
     }
 
     /// `tf'` at `target`, or 0 when absent.
+    ///
+    /// Monotonic callers (`combined_maxscore`) probe targets in strictly
+    /// ascending order, so advancing `self.cursor` forward shrinks each
+    /// subsequent binary search to the remaining suffix instead of scanning
+    /// from index 0 every time.
     #[inline]
     pub(super) fn probe(&mut self, target: u64) -> f32 {
-        self.postings.tf_prime(target)
+        let slice = &self.postings.postings[self.cursor..];
+        if slice.is_empty() || target < slice[0].0 {
+            return 0.0;
+        }
+        // Exponential gallop from `self.cursor` before binary searching the
+        // small bracket, which is much faster than a full-slice binary search
+        // when consecutive probes are nearby.
+        let mut bound = 1usize;
+        while bound < slice.len() && slice[bound].0 < target {
+            bound <<= 1;
+        }
+        let lo = bound >> 1;
+        let hi = (bound + 1).min(slice.len());
+        match slice[lo..hi].binary_search_by_key(&target, |(id, _)| *id) {
+            Ok(off) => {
+                let idx = self.cursor + lo + off;
+                self.cursor = idx + 1;
+                self.postings.postings[idx].1
+            }
+            Err(off) => {
+                self.cursor += lo + off;
+                0.0
+            }
+        }
+    }
+
+    /// Advance `self.cursor` to the first entry `>= target`.
+    #[inline]
+    pub(super) fn advance(&mut self, target: u64) {
+        let slice = &self.postings.postings[self.cursor..];
+        if slice.is_empty() || slice[0].0 >= target {
+            return;
+        }
+        let mut bound = 1usize;
+        while bound < slice.len() && slice[bound].0 < target {
+            bound <<= 1;
+        }
+        let lo = bound >> 1;
+        let hi = (bound + 1).min(slice.len());
+        let off = slice[lo..hi].partition_point(|(id, _)| *id < target);
+        self.cursor += lo + off;
     }
 }
 
@@ -113,7 +159,8 @@ pub(super) fn build_materialized_term(
     sources: Vec<LoadedSource>,
     scorer: &CombinedFieldsBM25Scorer,
 ) -> MaterializedTerm {
-    let mut acc: HashMap<u64, f32> = HashMap::new();
+    // Postings can overlap across sources or be excluded by the query mask.
+    let mut acc: FastHashMap<u64, f32> = FastHashMap::new();
     for source in &sources {
         for (row_id, freq) in live_posting_rows(&source.posting, &source.docs, source.is_legacy) {
             if !source.mask.selected(row_id) {
@@ -137,6 +184,7 @@ mod tests {
     use lance_core::utils::address::RowAddress;
     use lance_select::RowAddrTreeMap;
     use std::cmp::Reverse;
+    use std::collections::HashMap;
 
     #[tokio::test]
     async fn test_build_materialized_term_merges_legacy_and_compressed() {

@@ -973,6 +973,10 @@ impl CacheBackend for QuickCacheBackend {
         drop((resized, dropped));
     }
 
+    fn clear_epoch(&self) -> Option<u64> {
+        Some(self.generation.load(Ordering::Acquire))
+    }
+
     async fn num_entries(&self) -> usize {
         self.cache.len()
             + self

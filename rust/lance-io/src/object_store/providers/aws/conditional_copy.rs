@@ -34,7 +34,8 @@ pub(super) struct ConditionalS3Store {
     inner: Arc<AmazonS3>,
     builder: AmazonS3Builder,
     client_options: ClientOptions,
-    copy_completion: Option<AmazonS3>,
+    multipart_copy: bool,
+    copy_completion: tokio::sync::OnceCell<AmazonS3>,
     single_update: tokio::sync::OnceCell<AmazonS3>,
 }
 
@@ -60,21 +61,23 @@ impl ConditionalS3Store {
         client_options: ClientOptions,
         multipart_copy: bool,
     ) -> Result<Self> {
-        let mut store = Self {
+        Ok(Self {
             inner,
             builder,
             client_options,
-            copy_completion: None,
+            multipart_copy,
+            copy_completion: Default::default(),
             single_update: Default::default(),
-        };
-        if multipart_copy {
-            store.copy_completion = Some(
-                store
-                    .completion_builder(IF_NONE_MATCH, HeaderValue::from_static("*"))
-                    .build()?,
-            );
-        }
-        Ok(store)
+        })
+    }
+
+    async fn copy_completion_client(&self) -> Result<&AmazonS3> {
+        self.copy_completion
+            .get_or_try_init(|| async {
+                self.completion_builder(IF_NONE_MATCH, HeaderValue::from_static("*"))
+                    .build()
+            })
+            .await
     }
 
     // Only completion uses this client. Upload creation, individual parts and
@@ -292,9 +295,7 @@ impl ObjectStore for ConditionalS3Store {
     }
 
     async fn copy_opts(&self, from: &Path, to: &Path, options: CopyOptions) -> Result<()> {
-        if options.mode == CopyMode::Create
-            && let Some(completion) = &self.copy_completion
-        {
+        if options.mode == CopyMode::Create && self.multipart_copy {
             let size = self.inner.head(from).await?.size;
             if size == 0 {
                 self.inner
@@ -310,6 +311,7 @@ impl ObjectStore for ConditionalS3Store {
                 return Ok(());
             }
             if size > MAX_COPY_SIZE {
+                let completion = self.copy_completion_client().await?;
                 let part_size = MIN_PART_SIZE.max(size.div_ceil(10_000));
                 return self.copy_large(completion, from, to, size, part_size).await;
             }
@@ -894,9 +896,15 @@ mod tests {
             true,
         )
         .unwrap();
+        assert!(
+            !store.copy_completion.initialized(),
+            "copy_completion client should be built lazily"
+        );
+        let completion = store.copy_completion_client().await.unwrap();
+        assert!(store.copy_completion.initialized());
         let result = store
             .copy_large(
-                store.copy_completion.as_ref().unwrap(),
+                completion,
                 &Path::from("source"),
                 &Path::from("destination"),
                 8,

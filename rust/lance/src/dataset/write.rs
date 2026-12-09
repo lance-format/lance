@@ -48,8 +48,7 @@ pub use lance_table_runtime::write::{
     AutoCleanupParams, ExternalBlobMode, GenericWriter, PRIMARY_BASE_ID, TargetBaseInfo, WriteMode,
 };
 pub(crate) use lance_table_runtime::write::{
-    cleanup_data_fragments, dictionary_budget, promote_legacy_blob_schema,
-    validate_and_resolve_target_bases_with_primary,
+    cleanup_data_fragments, dictionary_budget, validate_and_resolve_target_bases_with_primary,
 };
 pub use seeds::{
     ZONE_WRITE_SEEDS_ENABLED_KEY, ZONE_WRITE_SEEDS_ROWS_PER_ZONE_KEY,
@@ -496,6 +495,8 @@ mod tests {
     use lance_file::versions::v1::reader::FileReader as V1FileReader;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    #[cfg(feature = "aws")]
+    use lance_io::object_store::ObjectStoreRegistry;
     use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
     use lance_io::stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter;
     use lance_io::traits::Reader;
@@ -504,6 +505,113 @@ mod tests {
         VariantArray, json_to_variant, shred_variant, unshred_variant, variant_to_json,
     };
     use rstest::rstest;
+    #[cfg(feature = "aws")]
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::default_mode(false, 200, Some("*"))]
+    #[case::existing_object(false, 412, Some("*"))]
+    #[case::disabled(true, 200, None)]
+    #[tokio::test]
+    async fn test_s3_single_put_for_new_data_file(
+        #[case] disable_conditional_put: bool,
+        #[case] status: u16,
+        #[case] expected_header: Option<&str>,
+    ) {
+        let server = MockServer::start().await;
+        let response = match status {
+            200 => ResponseTemplate::new(200).insert_header("etag", "\"data-file\""),
+            _ => ResponseTemplate::new(412).set_body_string(
+                "<Error><Code>PreconditionFailed</Code><Message>Object exists</Message></Error>",
+            ),
+        };
+        Mock::given(method("PUT"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut storage_options = HashMap::from([
+            ("endpoint".into(), server.uri()),
+            ("region".into(), "us-east-1".into()),
+            ("access_key_id".into(), "test".into()),
+            ("secret_access_key".into(), "test".into()),
+            ("allow_http".into(), "true".into()),
+            ("use_opendal".into(), "false".into()),
+        ]);
+        if disable_conditional_put {
+            storage_options.insert("aws_conditional_put".into(), "disabled".into());
+        }
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                storage_options,
+            ))),
+            ..Default::default()
+        };
+        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://bucket/table",
+            &store_params,
+        )
+        .await
+        .unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+
+        let result = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            object_store,
+            &base_dir,
+            schema,
+            stream,
+            WriteParams::default(),
+            None,
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method.as_str(), "PUT");
+        assert!(request.url.path().starts_with("/bucket/table/data/"));
+        assert!(request.url.query().is_none());
+        assert_eq!(
+            request
+                .headers
+                .get("if-none-match")
+                .map(|value| value.to_str().unwrap()),
+            expected_header
+        );
+        if status == 412 {
+            let error = result.unwrap_err();
+            let cause: &(dyn std::error::Error + 'static) = &error;
+            assert!(
+                std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
+                    error.downcast_ref::<object_store::Error>(),
+                    Some(object_store::Error::AlreadyExists { .. })
+                )),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("single PUT"));
+        } else {
+            let (fragments, _) = result.unwrap();
+            assert_eq!(fragments.len(), 1);
+            assert_eq!(fragments[0].physical_rows, Some(3));
+            assert_eq!(
+                request.url.path(),
+                format!("/bucket/table/data/{}", fragments[0].files[0].path),
+            );
+            assert_eq!(
+                fragments[0].files[0].file_size_bytes.get().unwrap().get(),
+                request.body.len() as u64,
+            );
+        }
+    }
 
     async fn scan_sorted_ids(dataset: &Dataset) -> Vec<i32> {
         let batches = dataset

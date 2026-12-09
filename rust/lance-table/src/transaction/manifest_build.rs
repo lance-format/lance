@@ -47,10 +47,12 @@ use crate::system_index::frag_reuse::metadata::{is_tagged, validate_flags};
 use crate::system_index::frag_reuse::{FRAG_REUSE_INDEX_NAME, is_frag_reuse_index_entry};
 use crate::system_index::is_system_index;
 use crate::system_index::mem_wal::{
-    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, check_mem_wal_dir_id,
-    load_mem_wal_index_details, new_mem_wal_index_meta, update_mem_wal_index_compacted_sstables,
+    CompactedSsTable, IndexCatchupProgress, MEM_WAL_INDEX_NAME, MemWalIndexDetails,
+    check_mem_wal_dir_id, load_mem_wal_index_details, new_mem_wal_index_meta,
+    update_mem_wal_index_compacted_sstables,
 };
 use crate::transaction::UpdateMode::{RewriteColumns, RewriteRows};
+use crate::transaction::action::ApplyError;
 use crate::transaction::prepare::{FragReuseUpdate, PreparedIndices};
 use crate::transaction::row_version::resolve_update_version_metadata;
 use crate::transaction::update_map::apply_update_map;
@@ -464,22 +466,10 @@ impl Transaction {
             return Ok(());
         };
 
-        let mut details = load_mem_wal_index_details(final_indices[pos].clone())?;
-
-        // Nothing has ever been compacted, so no index can be behind and there
-        // is no coverage to invalidate.
-        if details.compacted_sstables.is_empty() && details.index_catchup.is_empty() {
+        let details = load_mem_wal_index_details(final_indices[pos].clone())?;
+        if !details.tracks_coverage() {
             return Ok(());
         }
-
-        let segments_after = Self::logical_index_segments(final_indices);
-        let catchup_before = std::mem::take(&mut details.index_catchup);
-
-        // Per shard: what this commit records as compacted, and the most the
-        // read version may credit. Generations compacted after that read landed
-        // in fragments no index under consideration has seen; the committed
-        // value caps it in turn, so a read version since rolled back cannot
-        // retire SSTables no live commit copied in.
         let read_details = read_version_state
             .map(|state| {
                 state
@@ -491,9 +481,39 @@ impl Transaction {
                     .transpose()
             })
             .transpose()?
-            .flatten()
-            // A re-initialized MemWAL can reuse shard ids and generations.
-            .filter(|read| read.dir_id == details.dir_id);
+            .flatten();
+        Self::rederive_mem_wal_coverage(
+            final_indices,
+            pos,
+            details,
+            segments_before,
+            read_version_state.map(|state| state.manifest),
+            read_details,
+            new_version,
+        )
+    }
+
+    /// The rest of [`Self::apply_mem_wal_index_coverage`], given decoded MemWAL
+    /// details that [track coverage](MemWalIndexDetails::tracks_coverage).
+    /// Fails only encoding the rewritten details.
+    pub(super) fn rederive_mem_wal_coverage(
+        final_indices: &mut [IndexMetadata],
+        pos: usize,
+        mut details: MemWalIndexDetails,
+        segments_before: &LogicalIndexSegments,
+        read_manifest: Option<&Manifest>,
+        read_details: Option<MemWalIndexDetails>,
+        new_version: u64,
+    ) -> Result<()> {
+        let segments_after = Self::logical_index_segments(final_indices);
+        let catchup_before = std::mem::take(&mut details.index_catchup);
+
+        // Per shard: the committed generation, and the most the read version may
+        // credit. Later generations landed in fragments no index here has seen;
+        // capping at the committed value keeps a rolled-back read version from
+        // retiring SSTables no live commit copied in.
+        // A re-initialized MemWAL can reuse shard ids and generations.
+        let read_details = read_details.filter(|read| read.dir_id == details.dir_id);
         let shards: Vec<(Uuid, u64, u64)> = details
             .compacted_sstables
             .iter()
@@ -517,9 +537,8 @@ impl Transaction {
         // Every fragment live when the transaction read the table. An index
         // spanning all of them holds every row compacted by then. An empty
         // table is trivially covered: every compacted row has been deleted.
-        let read_fragments: Option<RoaringBitmap> = read_version_state.map(|state| {
-            state
-                .manifest
+        let read_fragments: Option<RoaringBitmap> = read_manifest.map(|manifest| {
+            manifest
                 .fragments
                 .iter()
                 .map(|fragment| fragment.id as u32)
@@ -841,6 +860,29 @@ impl Transaction {
         config: &ManifestBuildConfig,
         read_version_state: Option<ReadVersionState<'_>>,
     ) -> Result<(Manifest, Vec<IndexMetadata>)> {
+        self.build_manifest_prepared_or_apply_error(
+            current_manifest,
+            prepared,
+            transaction_file_path,
+            config,
+            read_version_state,
+        )?
+        .map_err(Error::from)
+    }
+
+    /// [`Self::build_manifest_prepared`], keeping an action set's apply failure
+    /// typed so the commit path can tell a rejection from other failures.
+    ///
+    /// The inner `Err` is an [`ApplyError`] from applying a
+    /// [`Operation::CompositeOperation`]; any other failure is the outer `Err`.
+    pub fn build_manifest_prepared_or_apply_error(
+        &self,
+        current_manifest: Option<&Manifest>,
+        prepared: PreparedIndices,
+        transaction_file_path: &str,
+        config: &ManifestBuildConfig,
+        read_version_state: Option<ReadVersionState<'_>>,
+    ) -> Result<std::result::Result<(Manifest, Vec<IndexMetadata>), ApplyError>> {
         // The production commit loop calls this path directly, so the only
         // operation that applies a definitions list has to be enforced here
         // rather than in the convenience wrapper: anything else would ignore
@@ -878,7 +920,7 @@ impl Transaction {
                      it cannot create one",
                 )
             })?;
-            return self.build_manifest_from_actions(
+            return Ok(self.build_manifest_from_actions(
                 composite_operation,
                 current_manifest,
                 original_indices,
@@ -886,7 +928,7 @@ impl Transaction {
                 config,
                 read_version_state,
                 &frag_reuse,
-            );
+            ));
         }
 
         if config.use_stable_row_ids()
@@ -953,7 +995,7 @@ impl Transaction {
         }
 
         // Get the schema and the final fragment list
-        let schema = match self.operation {
+        let mut schema = match self.operation {
             Operation::Overwrite { ref schema, .. } => schema.clone(),
             Operation::Merge { ref schema, .. } => schema.clone(),
             Operation::Project { ref schema, .. } => schema.clone(),
@@ -1902,6 +1944,7 @@ impl Transaction {
         drop(original_indices);
 
         let cleaned_fragment_ids = Self::normalize_fragments(&mut final_fragments)?;
+        Self::check_row_lineage_carriers(&final_fragments).map_err(|(_, error)| error)?;
         let changed_fragment_ids = self.changed_fragment_ids().map(|mut ids| {
             ids.extend(cleaned_fragment_ids);
             ids
@@ -1924,6 +1967,8 @@ impl Transaction {
             )?;
         }
 
+        let blob_v2_fields = Self::legacy_blobs_written_as_v2(&schema, &final_fragments)?;
+        Self::promote_blobs_to_v2(&mut schema, blob_v2_fields, current_manifest)?;
         let mut manifest = self.assemble_manifest(
             current_manifest,
             schema,
@@ -2153,11 +2198,10 @@ impl Transaction {
             // Validate and add new base paths to the manifest
             for new_base in new_bases {
                 // Check for conflicts with existing base paths
-                if let Some(existing_base) = manifest
-                    .base_paths
-                    .values()
-                    .find(|bp| bp.name == new_base.name || bp.path == new_base.path)
-                {
+                if let Some(existing_base) = manifest.base_paths.values().find(|bp| {
+                    (new_base.name.is_some() && bp.name == new_base.name)
+                        || bp.path == new_base.path
+                }) {
                     return Err(Error::invalid_input(format!(
                         "Conflict detected: Base path with name '{:?}' or path '{}' already exists. Existing: name='{:?}', path='{}'",
                         new_base.name, new_base.path, existing_base.name, existing_base.path
@@ -2219,7 +2263,7 @@ impl Transaction {
         validate_clustering_of(&manifest, &changed_clustering_references)?;
 
         validate_non_reusable_field_id_flags(&manifest)?;
-        Ok((manifest, final_indices))
+        Ok(Ok((manifest, final_indices)))
     }
 
     /// Definitions key on field ids, so allocating one commits the table to
@@ -2264,9 +2308,11 @@ impl Transaction {
 
     /// Put an assembled fragment list into the shape the manifest requires:
     /// ordered by id, with no data file left holding only tombstoned fields,
-    /// with each fragment's overlays in oldest-to-newest order, and with every
-    /// spilled row lineage sequence still in its carrier file. Returns the ids
-    /// of the fragments that lost a data file.
+    /// and with each fragment's overlays in oldest-to-newest order. Returns the
+    /// ids of the fragments that lost a data file.
+    ///
+    /// Follow with [`Self::check_row_lineage_carriers`], which needs the data
+    /// files this leaves.
     pub(super) fn normalize_fragments(fragments: &mut [Fragment]) -> Result<Vec<u64>> {
         // If a fragment was reserved then it may not belong at the end of the list.
         fragments.sort_by_key(|frag| frag.id);
@@ -2281,7 +2327,14 @@ impl Transaction {
                 crate::format::overlay::verify_overlays_newest_last(&fragment.overlays)?;
             }
         }
+        Ok(cleaned_fragment_ids)
+    }
 
+    /// Check that every spilled row lineage sequence is still in its carrier
+    /// file, returning the id of the first fragment that lost one.
+    pub(super) fn check_row_lineage_carriers(
+        fragments: &[Fragment],
+    ) -> std::result::Result<(), (u64, Error)> {
         // A spilled row lineage sequence lives only in its carrier file. An
         // operation that dropped or duplicated that file would otherwise go
         // unnoticed until the next read, by which time cleanup may have
@@ -2289,10 +2342,76 @@ impl Transaction {
         // this operation touched: the check reads metadata only, skips
         // fragments that spill nothing, and also refuses to build on a
         // manifest that already lost a carrier.
-        for fragment in fragments.iter() {
-            fragment.validate_row_lineage_carriers()?;
+        for fragment in fragments {
+            fragment
+                .validate_row_lineage_carriers()
+                .map_err(|error| (fragment.id, error))?;
         }
-        Ok(cleaned_fragment_ids)
+        Ok(())
+    }
+    /// The legacy blob fields that a 2.2+ data file stores, which the commit
+    /// publishes as blob v2. Blob is one logical column across file versions,
+    /// so the first 2.2+ file publishes the v2 view without rewriting older
+    /// files.
+    ///
+    /// Fails only on a data file whose version this Lance does not know.
+    pub(super) fn legacy_blobs_written_as_v2(
+        schema: &lance_core::datatypes::Schema,
+        fragments: &[Fragment],
+    ) -> Result<std::collections::BTreeSet<i32>> {
+        let legacy_blob_ids = schema
+            .fields_pre_order()
+            .filter(|field| field.is_blob() && !field.is_blob_v2())
+            .map(|field| field.id)
+            .collect::<HashSet<_>>();
+        let mut blob_v2_fields = std::collections::BTreeSet::new();
+        if legacy_blob_ids.is_empty() {
+            return Ok(blob_v2_fields);
+        }
+        for file in fragments
+            .iter()
+            .flat_map(|fragment| fragment.referenced_lance_files())
+        {
+            if matches!(
+                file.file_version()?,
+                ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
+            ) {
+                blob_v2_fields.extend(
+                    file.fields
+                        .iter()
+                        .copied()
+                        .filter(|id| legacy_blob_ids.contains(id)),
+                );
+            }
+        }
+        Ok(blob_v2_fields)
+    }
+
+    /// Promotes each field to blob v2. Blob children are not independent
+    /// physical columns, so the root keeps its id and the logical children get
+    /// fresh ids above every id the current manifest has used.
+    ///
+    /// Fails only on converting the static blob v2 field definitions.
+    pub(super) fn promote_blobs_to_v2(
+        schema: &mut lance_core::datatypes::Schema,
+        field_ids: std::collections::BTreeSet<i32>,
+        current_manifest: Option<&Manifest>,
+    ) -> Result<()> {
+        if field_ids.is_empty() {
+            return Ok(());
+        }
+        let mut next_field_id = current_manifest
+            .map(|manifest| manifest.max_field_id())
+            .unwrap_or(-1)
+            .max(schema.max_field_id().unwrap_or(-1))
+            + 1;
+        for id in field_ids {
+            if let Some(field) = schema.mut_field_by_id(id) {
+                field.promote_blob_v2()?;
+                field.set_id(field.parent_id, &mut next_field_id);
+            }
+        }
+        Ok(())
     }
 
     /// Build the manifest itself from an already-decided schema and fragment
@@ -2317,7 +2436,7 @@ impl Transaction {
     pub(super) fn assemble_manifest(
         &self,
         current_manifest: Option<&Manifest>,
-        mut schema: lance_core::datatypes::Schema,
+        schema: lance_core::datatypes::Schema,
         fragments: Vec<Fragment>,
         indices: &[IndexMetadata],
         reference_paths: HashMap<u32, crate::format::BasePath>,
@@ -2328,46 +2447,6 @@ impl Transaction {
         let user_requested_version = config
             .storage_format()
             .map(DataStorageFormat::lance_file_format);
-
-        // Blob is one logical column across file versions. Publishing its first
-        // 2.2+ file also publishes the logical v2 view, without replacing older files.
-        // Blob children are not independent physical columns; retain the root ID
-        // and allocate logical child IDs against the current manifest on commit.
-        let legacy_blob_ids = schema
-            .fields_pre_order()
-            .filter(|field| field.is_blob() && !field.is_blob_v2())
-            .map(|field| field.id)
-            .collect::<HashSet<_>>();
-        if !legacy_blob_ids.is_empty() {
-            let mut blob_v2_fields = std::collections::BTreeSet::new();
-            for file in fragments
-                .iter()
-                .flat_map(|fragment| fragment.referenced_lance_files())
-            {
-                if matches!(
-                    file.file_version()?,
-                    ConcreteFileVersion::V2_2 | ConcreteFileVersion::V2_3
-                ) {
-                    blob_v2_fields.extend(
-                        file.fields
-                            .iter()
-                            .copied()
-                            .filter(|id| legacy_blob_ids.contains(id)),
-                    );
-                }
-            }
-            let mut next_field_id = current_manifest
-                .map(|manifest| manifest.max_field_id())
-                .unwrap_or(-1)
-                .max(schema.max_field_id().unwrap_or(-1))
-                + 1;
-            for id in blob_v2_fields {
-                if let Some(field) = schema.mut_field_by_id(id) {
-                    field.promote_blob_v2()?;
-                    field.set_id(field.parent_id, &mut next_field_id);
-                }
-            }
-        }
 
         let mut manifest = if let Some(current_manifest) = current_manifest {
             // OVERWRITE with initial_bases on existing dataset is not allowed (caught by validation)

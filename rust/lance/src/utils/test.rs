@@ -975,6 +975,10 @@ impl AmbiguousCommitHandler {
 
 #[async_trait::async_trait]
 impl CommitHandler for AmbiguousCommitHandler {
+    fn is_manifest_write_once(&self) -> bool {
+        ConditionalPutCommitHandler.is_manifest_write_once()
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         self.not_found_is_definitive.load(Ordering::SeqCst)
     }

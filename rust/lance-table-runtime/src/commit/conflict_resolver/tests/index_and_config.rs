@@ -410,7 +410,7 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
         dataset_version: 1,
         fragment_bitmap: Some(RoaringBitmap::from_iter([fragment_id])),
         index_details: Some(Arc::new(prost_types::Any {
-            type_url: "lance.index.NGramIndexDetails".to_string(),
+            type_url: "type.googleapis.com/lance.table.NGramIndexDetails".to_string(),
             value: Vec::new(),
         })),
         index_version: 0,
@@ -485,6 +485,102 @@ fn test_create_ngram_index_conflicts_with_overlapping_deferred_rewrite() {
                 "disjoint staged NGram index should remain compatible, got {result:?}"
             );
         }
+    }
+}
+
+#[rstest::rstest]
+#[case::rewrites_btree(1, false)]
+#[case::rewrites_ngram(3, true)]
+fn test_create_json_indices_checks_tagged_rewrite_per_segment(
+    #[case] source: u32,
+    #[case] expect_conflict: bool,
+) {
+    let history = IndexMetadata {
+        uuid: Uuid::new_v4(),
+        name: FRAG_REUSE_INDEX_NAME.to_string(),
+        fields: vec![],
+        covering_fields: vec![],
+        dataset_version: 2,
+        fragment_bitmap: Some(RoaringBitmap::from_iter([source, 2])),
+        index_details: None,
+        index_version: 1,
+        created_at: None,
+        base_id: None,
+        files: None,
+        clustering_id: None,
+        metadata: Default::default(),
+    };
+    let json_segment = |fragment, target_url: &str| {
+        let target_details = prost_types::Any {
+            type_url: target_url.to_string(),
+            value: Vec::new(),
+        };
+        let mut value = Vec::new();
+        // JsonIndexDetails.target_details is protobuf field 2.
+        prost::encoding::message::encode(2, &target_details, &mut value);
+        IndexMetadata {
+            uuid: Uuid::new_v4(),
+            name: "mixed".to_string(),
+            fields: vec![0],
+            dataset_version: 1,
+            fragment_bitmap: Some(RoaringBitmap::from_iter([fragment])),
+            index_details: Some(Arc::new(prost_types::Any {
+                type_url: "type.googleapis.com/lance.index.pb.JsonIndexDetails".to_string(),
+                value,
+            })),
+            index_version: 0,
+            ..history.clone()
+        }
+    };
+    let rewrite = Transaction::new(
+        1,
+        Operation::Rewrite {
+            groups: vec![RewriteGroup {
+                old_fragments: vec![Fragment::new(u64::from(source))],
+                new_fragments: vec![Fragment::new(2)],
+            }],
+            rewritten_indices: vec![],
+            // The persisted transaction leaves the rewrite evidence in the lineage.
+            frag_reuse_index: None,
+        },
+        None,
+    );
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        transaction: Transaction::new(
+            1,
+            Operation::CreateIndex {
+                new_indices: vec![
+                    json_segment(1, "type.googleapis.com/lance.table.BTreeIndexDetails"),
+                    json_segment(3, "type.googleapis.com/lance.table.NGramIndexDetails"),
+                ],
+                removed_indices: vec![],
+            },
+            None,
+        ),
+        initial_fragments: HashMap::new(),
+        modified_fragment_ids: HashSet::new(),
+        affected_rows: None,
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: Some(TaggedLineage::new(&history, None)),
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+
+    let result = rebase.check_txn(&rewrite, 2);
+    if expect_conflict {
+        assert!(
+            matches!(result, Err(Error::RetryableCommitConflict { .. })),
+            "the rewritten fragment overlaps the NGram segment, got {result:?}"
+        );
+    } else {
+        result.unwrap();
     }
 }
 
@@ -635,11 +731,12 @@ fn action_txn(actions: Vec<TxnAction>) -> Transaction {
 }
 
 fn tombstone_txn(fragment: u64, field: i32) -> Transaction {
-    action_txn(vec![TxnAction::TombstoneFieldData(TombstoneFieldData {
-        fragment: ActionRef::Committed(fragment),
-        field_ids: vec![FieldRef::Committed(field)],
-        data_change: true,
-    })])
+    action_txn(vec![TxnAction::TombstoneFieldData(
+        TombstoneFieldData::new(
+            ActionRef::Committed(fragment),
+            vec![FieldRef::Committed(field)],
+        ),
+    )])
 }
 
 /// Assert the verdict holds whichever transaction is the one rebasing.

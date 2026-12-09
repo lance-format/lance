@@ -1,0 +1,299 @@
+/* Lance contributor cards: the roster on community/contributors/ and the card
+   view. Builds on tokens.css and site.css (the docs article); everything here
+   is prefixed lc-. Cards are always dark ink, like the code surfaces; the page
+   follows the light/dark theme. */
+
+.lc { overflow-x: clip; }
+.lc .lc-mono { font-family: var(--font-mono); }
+.lc .lc-dim, .lc-modal .lc-dim { color: var(--text-muted); }
+
+/* ---------- roster (inside the docs article) ---------- */
+.ld-article .lc-roster { margin: 8px 0 8px; }
+.ld-article .lc-roster p.lc-find__count { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-muted); margin: 0 0 10px; }
+.lc-roster__bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 10px; }
+.lc-roster__bar .lc-letters { margin-bottom: 0; }
+.lc-random {
+  flex-shrink: 0;
+  background: none;
+  border: 1px solid var(--line-2);
+  font: 500 12.5px var(--font-mono);
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  cursor: pointer;
+}
+.lc-random:hover { border-color: var(--beam-400); color: var(--fg-1); }
+.lc-find__controls {
+  display: flex;
+  gap: 12px;
+  align-items: stretch;
+  flex-wrap: wrap;
+  margin: 0 0 12px;
+}
+.lc-search {
+  flex: 1 1 280px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: 1px solid var(--line-1);
+  padding: 0 14px;
+  color: var(--text-muted);
+  background: var(--surface-card);
+}
+.lc-search:focus-within { border-color: var(--beam-400); box-shadow: 0 0 0 3px var(--beam-dim); }
+.lc-search input {
+  flex: 1;
+  border: 0;
+  outline: 0;
+  background: none;
+  font: 400 15px var(--font-body);
+  color: var(--fg-1);
+  padding: 13px 0;
+  min-width: 0;
+}
+.lc-chips { display: flex; border: 1px solid var(--line-1); }
+.lc-chips button {
+  background: none;
+  border: 0;
+  font: 500 12.5px var(--font-mono);
+  color: var(--text-secondary);
+  padding: 9px 12px;
+  cursor: pointer;
+}
+.lc-chips button + button { border-left: 1px solid var(--line-2); }
+.lc-chips button:hover { color: var(--fg-1); }
+.lc-chips button.active { background: var(--fg-1); color: var(--surface-page); }
+.lc-letters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  margin-bottom: 18px;
+}
+.lc-letters a, .lc-letters span { padding: 4px 7px; }
+.lc-letters a { color: var(--text-secondary); text-decoration: none; }
+.lc-letters a:hover { color: var(--beam-600); background: var(--beam-dim); }
+.lc-letters span { color: var(--line-2); }
+
+.ld-article .lc-list { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-1); }
+.ld-article .lc-list li { margin: 0; padding: 0; border-bottom: 1px solid var(--line-2); scroll-margin-top: 80px; }
+.ld-article .lc-list li::before, .ld-article .lc-list li::marker { content: none; }
+.lc-row {
+  width: 100%;
+  display: grid;
+  grid-template-columns: 32px 44px minmax(0, 1.5fr) minmax(0, 1fr) 84px 92px;
+  gap: 12px;
+  align-items: center;
+  padding: 10px 8px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+  text-align: left;
+  font: 400 15px var(--font-body);
+  color: var(--fg-1);
+}
+.lc-row:hover { background: var(--surface-overlay); }
+.lc-row:hover strong { color: var(--beam-600); }
+.lc-row__pic {
+  width: 36px;
+  height: 36px;
+  border-radius: 7px;
+  object-fit: cover;
+  background: var(--surface-overlay);
+}
+.lc-row__pic--mono {
+  display: grid;
+  place-items: center;
+  background: #221D30;
+  color: #B3B1FF;
+  font: 600 13px var(--font-display);
+}
+.lc-row__no { font-family: var(--font-mono); font-size: 13px; color: var(--text-muted); }
+.lc-row__who { display: flex; gap: 10px; align-items: baseline; min-width: 0; }
+.lc-row__who strong { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-row__who .lc-dim { font-family: var(--font-mono); font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-row__title { color: var(--text-secondary); font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.lc-row__tier { font: 500 11.5px var(--font-mono); letter-spacing: 0.08em; text-transform: uppercase; justify-self: start; }
+.lc-row__tier--maintainer { color: #6B7280; border: 1px solid #C9CDD4; padding: 1px 6px; }
+:root[data-theme="dark"] .lc-row__tier--maintainer { color: #C9CDD4; }
+.lc-row__tier--pmc { color: #ffffff; background: linear-gradient(135deg, #8C89FF, #4E4AE6); padding: 2px 7px; }
+.lc-row__n { font-family: var(--font-mono); font-size: 12.5px; color: var(--text-muted); text-align: right; }
+.ld-article .lc-more { margin-top: 18px; background: none; cursor: pointer; font-size: 13.5px; padding: 9px 18px; }
+.lc-empty { color: var(--text-secondary); padding: 24px 0; }
+.lc-empty a { color: var(--beam-600); }
+
+/* ---------- card view ---------- */
+.lc-modal {
+  border: 0;
+  padding: 0;
+  margin: 0;
+  width: 100vw;
+  height: 100vh;
+  max-width: none;
+  max-height: none;
+  background: color-mix(in srgb, var(--surface-page) 94%, transparent);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  color: var(--fg-1);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.lc-modal::backdrop { background: transparent; }
+.lc-modal[open] { animation: lc-in 220ms var(--ease-out); }
+@keyframes lc-in { from { opacity: 0; } to { opacity: 1; } }
+.lc-modal__inner {
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 72px 24px 64px;
+  position: relative;
+}
+.lc-modal__close {
+  position: fixed;
+  top: 20px;
+  right: 24px;
+  font: 500 12.5px var(--font-mono);
+  color: var(--text-secondary);
+  background: var(--surface-card);
+  border: 1px solid var(--line-1);
+  padding: 7px 12px;
+  cursor: pointer;
+  z-index: 2;
+}
+.lc-modal__close:hover { border-color: var(--beam-400); color: var(--fg-1); }
+
+/* PMC members: arrows switch between their card and their collectible card */
+.lc-view { display: flex; align-items: center; gap: 16px; max-width: 100%; }
+.lc-arrow {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px solid var(--line-1);
+  background: var(--surface-card);
+  color: var(--fg-1);
+  font: 400 20px var(--font-body);
+  cursor: pointer;
+}
+.lc-arrow:hover { border-color: var(--beam-400); color: var(--beam-600); }
+.lc-arrow[hidden] { display: block; visibility: hidden; }   /* keeps the card centred */
+.lc-view:not(.has-collectible) .lc-arrow { display: none; }
+.lc-collectible {
+  display: block;
+  width: auto;
+  border-radius: 2.4%;
+  box-shadow: 0 40px 80px -28px rgba(14, 12, 20, 0.55);
+}
+.lc-collectible[hidden] { display: none; }
+.lc-stage[hidden] { display: none; }
+
+.lc-stage {
+  --rx: 0deg; --ry: 0deg; --lx: 50%; --ly: 30%;
+  perspective: 1600px;
+  cursor: pointer;
+  max-width: 100%;
+}
+.lc-flip {
+  position: relative;
+  aspect-ratio: 1.6;
+  transform-style: preserve-3d;
+  transform: rotateX(var(--rx)) rotateY(var(--ry));
+  transition: transform 700ms var(--ease-out);
+}
+.lc-flip.is-flipped { transform: rotateX(var(--rx)) rotateY(calc(180deg + var(--ry))); }
+.lc-stage:hover .lc-flip { transition: transform 120ms linear; }
+.lc-stage:hover .lc-flip.is-flipped,
+.lc-stage:hover .lc-flip:not(.is-flipped) { transition: transform 700ms var(--ease-out); }
+.lc-face {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 3.4%/5.4%;
+  backface-visibility: hidden;
+  -webkit-backface-visibility: hidden;
+  box-shadow: 0 40px 80px -28px rgba(14, 12, 20, 0.55);
+}
+.lc-face--back { transform: rotateY(180deg); }
+.lc-flip::after {   /* light that follows the pointer */
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 3.4%/5.4%;
+  pointer-events: none;
+  background: radial-gradient(circle at var(--lx) var(--ly), rgba(255, 255, 255, 0.10), transparent 45%);
+  opacity: 0;
+  transition: opacity 200ms;
+}
+.lc-stage:hover .lc-flip::after { opacity: 1; }
+.lc-flip.is-flipped::after { display: none; }
+
+.lc-modal__hint {
+  display: flex;
+  gap: 28px;
+  align-items: center;
+  margin: 34px 0 22px;
+  font: 400 13px var(--font-mono);
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+.lc-modal__hint a { color: var(--beam-600); letter-spacing: 0.04em; text-transform: none; font-size: 15px; text-decoration: none; }
+.lc-modal__hint a:hover { text-decoration: underline; }
+.lc-actions { display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+.lc-actions button { cursor: pointer; border-style: solid; }
+/* <button>s don't inherit the page font the way the <a> buttons do */
+.lc-actions .ld-btn { font-family: var(--font-body); line-height: 1.6; }
+.lc-actions .ld-btn--primary { border: 0; }
+.lc-actions .ld-btn--outline { background: var(--surface-card); }
+
+.lc-changes { width: min(760px, 100%); margin-top: 80px; scroll-margin-top: 40px; }
+.lc-changes h3 {
+  font-family: var(--font-display);
+  font-size: 24px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  margin: 0 0 14px;
+}
+.lc-changes ol { list-style: none; margin: 0; padding: 0; border-top: 1px solid var(--line-1); }
+.lc-changes li {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) auto;
+  gap: 16px;
+  padding: 10px 0;
+  border-bottom: 1px solid var(--line-2);
+  font-size: 14.5px;
+  align-items: baseline;
+}
+.lc-changes li .lc-mono { font-size: 12.5px; }
+.lc-changes a { color: var(--fg-1); text-decoration: none; }
+.lc-changes a:hover { color: var(--beam-600); text-decoration: underline; }
+.lc-changes__head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.lc-changes__more { font: 500 13px var(--font-mono); color: var(--beam-600) !important; }
+.lc-changes__more[hidden] { display: none; }
+
+.lc-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  transform: translateX(-50%);
+  background: var(--fg-1);
+  color: var(--surface-page);
+  font: 500 13px var(--font-mono);
+  padding: 10px 16px;
+  z-index: 100;
+  transition: opacity 400ms, transform 400ms;
+}
+.lc-toast.is-out { opacity: 0; transform: translate(-50%, 8px); }
+
+/* ---------- small screens ---------- */
+@media (max-width: 960px) {
+  .lc-row { grid-template-columns: 36px 44px minmax(0, 1fr) auto; }
+  .lc-row__title, .lc-row__n { display: none; }
+  .lc-changes li { grid-template-columns: 1fr; gap: 2px; }
+}
+@media (prefers-reduced-motion: reduce) {
+}

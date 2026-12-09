@@ -81,7 +81,9 @@ pub enum BatchSize {
     /// rather than a count suits hierarchical training, where nodes hold
     /// different numbers of vectors.
     Law { scale: f64 },
-    /// This many vectors, in `[1, n]` for `n` training vectors.
+    /// This many vectors, in `[1, n]` for `n` training vectors. In
+    /// hierarchical training, a node with fewer than this many training
+    /// vectors uses all of them.
     Fixed(usize),
 }
 

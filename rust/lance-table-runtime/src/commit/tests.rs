@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
-use std::sync::Arc;
+use std::future::Future;
+use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Once};
+use std::time::Duration;
 
 use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
@@ -23,7 +28,11 @@ use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
-use lance_table::transaction::{Operation, Transaction};
+use lance_table::transaction::action::{
+    Action, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
+    TombstoneFieldData, UserStep,
+};
+use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -65,14 +74,142 @@ async fn append_transaction(table: &Table, name: &str, values: &[i32]) -> Transa
     )
 }
 
-#[derive(Debug, Default)]
-struct ConflictOnce {
+#[rstest::rstest]
+#[tokio::test]
+async fn test_catch_up_isolates_stores_with_matching_manifest_etags(
+    #[values(false, true)] reuse_uuid: bool,
+) {
+    let first = test_commit_table(4, 2).await;
+    let second = test_commit_table(4, 2).await;
+    assert_eq!(first.state.uri, second.state.uri);
+    assert!(!Arc::ptr_eq(
+        &first.state.object_store.inner,
+        &second.state.object_store.inner,
+    ));
+    let create_index = async |table: Table, index: IndexMetadata| {
+        CommitBuilder::new(Arc::new(table))
+            .execute(Transaction::new(
+                1,
+                Operation::CreateIndex {
+                    new_indices: vec![index],
+                    removed_indices: vec![],
+                },
+                None,
+            ))
+            .await
+            .unwrap()
+    };
+    let first_index = opaque_segment("idx", Some(RoaringBitmap::from_iter([0])));
+    let second_index = opaque_segment("idx", Some(RoaringBitmap::from_iter([0])));
+    let first = create_index(first, first_index.clone()).await;
+    let mut second = create_index(second, second_index.clone()).await;
+    let update_config = |key: &str| {
+        Transaction::new(
+            first.version_id(),
+            Operation::UpdateConfig {
+                config_updates: Some(translate_config_updates(
+                    &HashMap::from([(key.to_owned(), "value".to_owned())]),
+                    &[],
+                )),
+                table_metadata_updates: None,
+                schema_metadata_updates: None,
+                field_metadata_updates: Default::default(),
+            },
+            None,
+        )
+    };
+    let first_transaction = update_config("other");
+    let first_update = CommitBuilder::new(Arc::new(first.clone()))
+        .execute(first_transaction.clone())
+        .await
+        .unwrap();
+    let mut second_transaction = update_config("touch");
+    if reuse_uuid {
+        second_transaction.uuid.clone_from(&first_transaction.uuid);
+    }
+    let second_update = CommitBuilder::new(Arc::new(second.clone()))
+        .execute(second_transaction.clone())
+        .await
+        .unwrap();
+    let first_location = first_update.manifest_location();
+    let second_location = second_update.manifest_location();
+    assert_eq!(first_location.path, second_location.path);
+    assert_eq!(first_location.size, second_location.size);
+    assert_eq!(first_location.e_tag, second_location.e_tag);
+    assert!(first_location.e_tag.is_some());
+
+    // Share the caches after publication so B's catch-up starts cold against
+    // the entries for A, while each handle stays bound to its own store.
+    second.state.set_session(first.state.session.clone());
+    let (latest, transactions) =
+        super::load_and_sort_new_transactions(&second, super::TransactionReadSource::SessionCache)
+            .await
+            .unwrap();
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].1.as_ref(), &second_transaction);
+    assert_eq!(
+        latest.read_transaction().await.unwrap().unwrap(),
+        second_transaction
+    );
+    assert_eq!(
+        latest.load_index_metadata().await.unwrap()[0].uuid,
+        second_index.uuid
+    );
+    assert_eq!(
+        first_update.read_transaction().await.unwrap().unwrap(),
+        first_transaction
+    );
+    let (first_manifest, _) = first.latest_manifest().await.unwrap();
+    assert_eq!(
+        first_manifest.config.get("other").map(String::as_str),
+        Some("value")
+    );
+    assert!(!first_manifest.config.contains_key("touch"));
+    let first_latest = first
+        .checkout_version(first_location.version)
+        .await
+        .unwrap();
+    assert_eq!(
+        first_latest.load_index_metadata().await.unwrap()[0].uuid,
+        first_index.uuid
+    );
+    let result = super::check_versions_since_read(
+        &second,
+        &update_config("touch"),
+        &ManifestBuildConfig::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::IncompatibleTransaction { .. })));
+}
+
+#[derive(Clone, Copy, Debug)]
+enum InjectedConflict {
+    BeforeWrite,
+    AfterWrite,
+    AfterWriteWithoutVerification,
+}
+
+#[derive(Debug)]
+struct ConflictHandler {
+    conflict: InjectedConflict,
+    conflicts: u32,
     attempts: AtomicU32,
     latest_resolutions: AtomicU32,
 }
 
+impl Default for ConflictHandler {
+    fn default() -> Self {
+        Self {
+            conflict: InjectedConflict::BeforeWrite,
+            conflicts: 1,
+            attempts: AtomicU32::new(0),
+            latest_resolutions: AtomicU32::new(0),
+        }
+    }
+}
+
 #[async_trait::async_trait]
-impl CommitHandler for ConflictOnce {
+impl CommitHandler for ConflictHandler {
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
@@ -88,6 +225,24 @@ impl CommitHandler for ConflictOnce {
             .await
     }
 
+    async fn resolve_version_location(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &dyn object_store::ObjectStore,
+    ) -> lance_core::Result<ManifestLocation> {
+        if matches!(
+            self.conflict,
+            InjectedConflict::AfterWriteWithoutVerification
+        ) && self.attempts.load(Ordering::Relaxed) > 0
+        {
+            return Err(Error::io("injected manifest verification read error"));
+        }
+        ConditionalPutCommitHandler
+            .resolve_version_location(base_path, version, object_store)
+            .await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -98,10 +253,11 @@ impl CommitHandler for ConflictOnce {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<lance_table::format::Transaction>,
     ) -> Result<ManifestLocation, CommitError> {
-        if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+        let inject_conflict = self.attempts.fetch_add(1, Ordering::Relaxed) < self.conflicts;
+        if inject_conflict && matches!(self.conflict, InjectedConflict::BeforeWrite) {
             return Err(CommitError::CommitConflict);
         }
-        ConditionalPutCommitHandler
+        let location = ConditionalPutCommitHandler
             .commit(
                 manifest,
                 indices,
@@ -111,8 +267,79 @@ impl CommitHandler for ConflictOnce {
                 naming_scheme,
                 transaction,
             )
-            .await
+            .await?;
+        if inject_conflict {
+            return Err(CommitError::CommitConflict);
+        }
+        Ok(location)
     }
+}
+
+const CONFLICT_LOG_CHILD: &str = "LANCE_MANIFEST_COMMIT_LOG_TEST_CHILD";
+type ConflictLogs = Vec<(log::Level, String)>;
+
+#[test]
+fn manifest_commit_logs_in_isolated_process() {
+    // The log facade's max level is process-wide. Even rejected targets may
+    // evaluate their log arguments, so capture DEBUG in a dedicated child.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .arg("commit::tests::standalone_manifest_")
+        .env(CONFLICT_LOG_CHILD, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("test result: ok. 6 passed;"), "{stdout}");
+}
+
+thread_local! {
+    static CONFLICT_LOGS: RefCell<ConflictLogs> = const { RefCell::new(Vec::new()) };
+}
+
+struct ConflictLogger;
+
+impl log::Log for ConflictLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "lance::manifest_commit"
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            CONFLICT_LOGS.with_borrow_mut(|logs| {
+                logs.push((record.level(), record.args().to_string()));
+            });
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+// These tests use Tokio's current-thread runtime. Logging scopes from
+// parallel test cases stay on separate threads.
+async fn capture_conflict_logs<T>(future: impl Future<Output = T>) -> (T, Option<ConflictLogs>) {
+    if std::env::var_os(CONFLICT_LOG_CHILD).is_none() {
+        return (future.await, None);
+    }
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        log::set_logger(&ConflictLogger).unwrap();
+        log::set_max_level(log::LevelFilter::Debug);
+    });
+    CONFLICT_LOGS.with_borrow_mut(Vec::clear);
+    let result = future.await;
+    (result, Some(CONFLICT_LOGS.take()))
+}
+
+fn assert_conflict_log(log: &(log::Level, String), level: log::Level, prefix: &str) {
+    assert_eq!(log.0, level);
+    let elapsed = log.1.strip_prefix(prefix).unwrap_or_else(|| {
+        panic!("expected log prefix {prefix:?}, got {:?}", log.1);
+    });
+    assert!(
+        elapsed.parse::<u128>().is_ok(),
+        "invalid elapsed time: {log:?}"
+    );
 }
 
 /// Model a lazy backend with two keys per listing request.
@@ -281,7 +508,7 @@ async fn standalone_migrated_commit_retains_v2_across_retries(
     migrate_scheme_to_v2(&table.state.object_store, &table.state.base)
         .await
         .unwrap();
-    let handler = Arc::new(ConflictOnce::default());
+    let handler = Arc::new(ConflictHandler::default());
     if same_handler {
         table.state.commit_handler = handler.clone();
     }
@@ -361,7 +588,7 @@ async fn standalone_strict_overwrite_after_migration_with_pruned_history() {
 }
 
 #[tokio::test]
-async fn standalone_append_rebases_and_retries_manifest_conflict() {
+async fn standalone_manifest_conflict_rebase_and_retry() {
     let initial = test_commit_table(2, 1).await;
     let staged = append_transaction(&initial, "staged.lance", &[3, 4]).await;
     let concurrent = append_transaction(&initial, "concurrent.lance", &[2]).await;
@@ -371,13 +598,15 @@ async fn standalone_append_rebases_and_retries_manifest_conflict() {
         .unwrap();
     assert_eq!(competing.version_id(), 2);
 
-    let handler = Arc::new(ConflictOnce::default());
-    let committed = CommitBuilder::new(Arc::new(initial.clone()))
-        .with_commit_handler(handler.clone())
-        .with_max_retries(2)
-        .execute(staged.clone())
-        .await
-        .unwrap();
+    let handler = Arc::new(ConflictHandler::default());
+    let (result, logs) = capture_conflict_logs(
+        CommitBuilder::new(Arc::new(initial.clone()))
+            .with_commit_handler(handler.clone())
+            .with_max_retries(2)
+            .execute(staged.clone()),
+    )
+    .await;
+    let committed = result.unwrap();
     assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
     assert_eq!(committed.version_id(), 3);
     assert_eq!(initial.version_id(), 1);
@@ -405,6 +634,152 @@ async fn standalone_append_rebases_and_retries_manifest_conflict() {
         .unwrap();
     let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
     assert_eq!(actual, &Int32Array::from(vec![0, 1, 2, 3, 4]));
+    if let Some(logs) = logs {
+        assert_eq!(logs.len(), 1, "{logs:?}");
+        assert_conflict_log(
+            &logs[0],
+            log::Level::Debug,
+            "Manifest commit conflict retry attempts=1 versions_advanced=1 elapsed_ms=",
+        );
+    }
+}
+
+#[rstest::rstest]
+#[case::attempt_limit(false)]
+#[case::timeout(true)]
+#[tokio::test]
+async fn standalone_manifest_conflict_retry_exhaustion(#[case] timeout: bool) {
+    let initial = Arc::new(test_commit_table(2, 1).await);
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let handler = Arc::new(ConflictHandler {
+        conflicts: 2,
+        ..Default::default()
+    });
+    let builder = CommitBuilder::new(initial.clone())
+        .with_commit_handler(handler.clone())
+        .with_max_retries(2)
+        .with_retry_timeout(if timeout {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(30)
+        });
+    let (result, logs) = capture_conflict_logs(builder.execute(staged)).await;
+    let error = result.unwrap_err();
+
+    assert_eq!(initial.latest_version_id().await.unwrap(), 1);
+    assert_eq!(initial.count_rows().await.unwrap(), 2);
+    if timeout {
+        assert!(
+            matches!(error, Error::TooMuchWriteContention { .. }),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("Attempted 1 times, but failed on retry_timeout of 0.000 seconds"),
+            "{error}"
+        );
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+        if let Some(logs) = logs {
+            assert_eq!(logs.len(), 1, "{logs:?}");
+            assert_conflict_log(
+                &logs[0],
+                log::Level::Info,
+                "Manifest commit conflict retries exhausted reason=timeout attempts=1 versions_advanced=0 elapsed_ms=",
+            );
+        }
+    } else {
+        assert!(
+            matches!(error, Error::CommitConflict { version: 2, .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("after 2 retries"), "{error}");
+        assert_eq!(handler.attempts.load(Ordering::Relaxed), 2);
+        if let Some(logs) = logs {
+            assert_eq!(logs.len(), 2, "{logs:?}");
+            assert_conflict_log(
+                &logs[0],
+                log::Level::Debug,
+                "Manifest commit conflict retry attempts=1 versions_advanced=0 elapsed_ms=",
+            );
+            assert_conflict_log(
+                &logs[1],
+                log::Level::Info,
+                "Manifest commit conflict retries exhausted reason=attempt_limit attempts=2 versions_advanced=0 elapsed_ms=",
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
+#[case::uncontended(InjectedConflict::BeforeWrite, 0)]
+#[case::verified(InjectedConflict::AfterWrite, 1)]
+#[case::unverifiable(InjectedConflict::AfterWriteWithoutVerification, 1)]
+#[tokio::test]
+async fn standalone_manifest_commit_emits_no_conflict_retry_without_retry_decision(
+    #[case] conflict: InjectedConflict,
+    #[case] conflicts: u32,
+) {
+    let initial = test_commit_table(2, 1).await;
+    let staged = append_transaction(&initial, "staged.lance", &[2]).await;
+    let uuid = staged.uuid.clone();
+    let handler = Arc::new(ConflictHandler {
+        conflict,
+        conflicts,
+        ..Default::default()
+    });
+    let (result, logs) = capture_conflict_logs(
+        CommitBuilder::new(Arc::new(initial.clone()))
+            .with_commit_handler(handler.clone())
+            .with_max_retries(2)
+            .execute(staged),
+    )
+    .await;
+
+    if matches!(conflict, InjectedConflict::AfterWriteWithoutVerification) {
+        let error = result.unwrap_err();
+        assert!(error.is_commit_status_unknown(), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("could not be read back for verification"),
+            "{error}"
+        );
+    } else {
+        assert_eq!(result.unwrap().version_id(), 2);
+    }
+    assert_eq!(handler.attempts.load(Ordering::Relaxed), 1);
+    if let Some(logs) = logs {
+        assert!(logs.is_empty(), "{logs:?}");
+    }
+
+    let reopened = crate::TableBuilder::from_uri(initial.uri())
+        .with_session(initial.session())
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(reopened.version_id(), 2);
+    assert_eq!(reopened.count_rows().await.unwrap(), 3);
+    let actual = reopened
+        .take(&[0, 1, 2], &reopened.schema().project(&["a"]).unwrap())
+        .await
+        .unwrap();
+    let actual = actual["a"].as_any().downcast_ref::<Int32Array>().unwrap();
+    assert_eq!(actual, &Int32Array::from(vec![0, 1, 2]));
+    let txn_file = reopened
+        .transactions_dir()
+        .join(reopened.manifest.transaction_file.as_deref().unwrap());
+    assert!(reopened.state.object_store.exists(&txn_file).await.unwrap());
+    assert_eq!(
+        reopened
+            .read_version_transaction(2)
+            .await
+            .unwrap()
+            .transaction
+            .unwrap()
+            .uuid,
+        uuid
+    );
 }
 
 #[tokio::test]
@@ -467,7 +842,7 @@ async fn failed_resubmission_keeps_committed_transaction_file() {
     assert!(object_store.exists(&transaction_file).await.unwrap());
 
     let error = CommitBuilder::new(Arc::new(committed.clone()))
-        .with_commit_handler(Arc::new(ConflictOnce::default()))
+        .with_commit_handler(Arc::new(ConflictHandler::default()))
         .with_max_retries(1)
         .execute(staged)
         .await
@@ -512,7 +887,7 @@ async fn failed_resubmission_keeps_spilled_transaction(#[case] is_detached: bool
 
     // The resubmission writes its transaction file, then conclusively loses
     // publication at a different version and cleans up its own file.
-    let handler = Arc::new(ConflictOnce::default());
+    let handler = Arc::new(ConflictHandler::default());
     let destination = if is_detached { &initial } else { &committed };
     let error = CommitBuilder::new(Arc::new(destination.clone()))
         .with_detached(is_detached)
@@ -743,4 +1118,271 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
         "{error}"
     );
     assert_eq!(table.latest_version_id().await.unwrap(), version);
+}
+
+mod initial_history;
+mod publication;
+
+fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
+    Transaction::new_from_version(
+        table.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "step", actions,
+        )])),
+    )
+}
+
+/// Commit `theirs` on top of `read`, then `ours`, which read `read` too.
+async fn commit_after(
+    read: Table,
+    theirs: Transaction,
+    ours: Transaction,
+) -> lance_core::Result<Table> {
+    let read = Arc::new(read);
+    CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(theirs)
+        .await
+        .unwrap();
+    CommitBuilder::new(read)
+        .with_experimental_composite_operations(true)
+        .execute(ours)
+        .await
+}
+
+/// A table of `id` and a struct `s` of `children`, with no fragments, so no
+/// column needs data. Field 1 is `s`; its children follow from field 2.
+async fn nested_table(nullable: bool, children: &[&str]) -> Table {
+    let children = children
+        .iter()
+        .map(|name| ArrowField::new(*name, DataType::Int32, nullable))
+        .collect::<Vec<_>>();
+    let arrow_schema = ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("s", DataType::Struct(children.into()), nullable),
+    ]);
+    CommitBuilder::new("memory://")
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: Schema::try_from(&arrow_schema).unwrap(),
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+}
+
+fn declare_primary_key(field: i32) -> Action {
+    Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+        FieldRef::Committed(field),
+        UpdateMap {
+            update_entries: vec![(LANCE_UNENFORCED_PRIMARY_KEY, Some("true")).into()],
+            replace: false,
+        },
+    ))
+}
+
+#[derive(Debug)]
+enum RejectedBy {
+    EmptiedStruct,
+    NullableKeyParent,
+}
+
+/// Retryable whatever error the latest version raised: the shape check's
+/// `InvalidInput` or the primary key check's `Error::Schema`.
+#[rstest::rstest]
+#[case::emptied_struct(RejectedBy::EmptiedStruct)]
+#[case::nullable_key_parent(RejectedBy::NullableKeyParent)]
+#[tokio::test]
+async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
+    #[case] rejected_by: RejectedBy,
+) {
+    let (read, theirs, ours, apply_error) = match rejected_by {
+        RejectedBy::EmptiedStruct => {
+            // Each drops one child of `s`; together they leave it with none.
+            let read = nested_table(true, &["k1", "k2"]).await;
+            let theirs = action_set(
+                &read,
+                vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
+            );
+            let ours = action_set(
+                &read,
+                vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+            );
+            (read, theirs, ours, "but its type takes at least one child")
+        }
+        RejectedBy::NullableKeyParent => {
+            // Each is valid alone: `k` keys the table, or `s` may be null.
+            let read = nested_table(false, &["k"]).await;
+            let theirs = action_set(
+                &read,
+                vec![Action::AlterField(
+                    AlterField::new(FieldRef::Committed(1)).with_nullable(true),
+                )],
+            );
+            let ours = action_set(&read, vec![declare_primary_key(2)]);
+            (read, theirs, ours, "must not be nullable")
+        }
+    };
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 2, .. }),
+        "{error:?}"
+    );
+    // Raised by applying the set, not by the conflict check before it.
+    assert!(error.to_string().contains(apply_error), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("applies to the version it read, 1, but not to the latest, 2"),
+        "{error}"
+    );
+}
+
+/// Ours is valid only at version 1, so replaying at version 2 or at the
+/// handle's version 3 would report a rejection, not a conflict.
+#[tokio::test]
+async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits() {
+    let read = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let drop_child = |table: &Table, field| {
+        action_set(
+            table,
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                field,
+            )))],
+        )
+    };
+    let ours = drop_child(&read, 3);
+    let theirs = drop_child(&read, 2);
+    let mut latest = Arc::new(
+        CommitBuilder::new(read)
+            .with_experimental_composite_operations(true)
+            .execute(theirs)
+            .await
+            .unwrap(),
+    );
+    let unrelated = action_set(
+        &latest,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("concurrent", Some("true")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    latest = Arc::new(
+        CommitBuilder::new(latest)
+            .with_experimental_composite_operations(true)
+            .execute(unrelated)
+            .await
+            .unwrap(),
+    );
+
+    let error = CommitBuilder::new(latest)
+        .with_experimental_composite_operations(true)
+        .execute(ours)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("applies to the version it read, 1, but not to the latest, 3"),
+        "{error}"
+    );
+}
+
+/// A set that fails at the version it read too was malformed to begin with: a
+/// concurrent commit does not turn its error into a conflict.
+#[tokio::test]
+async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_commit() {
+    let read = test_commit_table(4, 2).await;
+    let theirs = action_set(
+        &read,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("concurrent", Some("true")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    // Field 0 is the fixture's required column, which cannot be tombstoned.
+    let ours = action_set(
+        &read,
+        vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+            Ref::Committed(0),
+            vec![FieldRef::Committed(0)],
+        ))],
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("does not contain non-nullable field"),
+        "{error}"
+    );
+}
+
+/// Read version 0 names no version, so an action set cannot use it.
+#[rstest::rstest]
+#[tokio::test]
+async fn standalone_action_set_without_a_read_version_is_rejected(
+    #[values(false, true)] detached: bool,
+) {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let mut transaction = action_set(
+        &table,
+        vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+    );
+    transaction.read_version = 0;
+
+    let error = CommitBuilder::new(table.clone())
+        .with_experimental_composite_operations(true)
+        .with_detached(detached)
+        .execute(transaction)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("an action set must name the version it read"),
+        "{error}"
+    );
+    assert_eq!(table.latest_version_id().await.unwrap(), 1);
+}
+
+/// Overwrite keeps the legacy convention: read version 0 commits onto the
+/// latest version.
+#[tokio::test]
+async fn standalone_overwrite_without_a_read_version_commits() {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let overwrite = Transaction::new(
+        0,
+        Operation::Overwrite {
+            schema: table.schema().clone(),
+            fragments: vec![],
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+
+    let committed = CommitBuilder::new(table).execute(overwrite).await.unwrap();
+
+    assert_eq!(committed.version_id(), 2);
 }

@@ -33,10 +33,11 @@ use lance_datagen::{
 use lance_encoding::constants::STRUCTURAL_ENCODING_META_KEY;
 use lance_encoding::decoder::{DecoderPlugins, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout as PageLayout;
-use lance_file::reader::{FileReader, FileReaderOptions};
+use lance_file::reader::{FOOTER_LEN, FileReader, FileReaderOptions};
 use lance_file::version::LanceFileVersion;
 use lance_index::IndexType;
 use lance_index::scalar::inverted::query::MatchQuery;
+use lance_index::scalar::minhash_lsh::MinHashQuery;
 use lance_index::scalar::{FullTextSearchQuery, ScalarIndexParams};
 use lance_index::vector::ApproxMode;
 use lance_index::vector::hnsw::builder::HnswBuildParams;
@@ -45,12 +46,15 @@ use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_io::object_store::ObjectStoreParams;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use lance_io::utils::tracking_store::IOTracker;
 use lance_linalg::distance::MetricType;
 use lance_testing::datagen::{BatchGenerator, IncrementingInt32, RandomVector};
 use object_store::throttle::ThrottleConfig;
 use rstest::rstest;
 
 use crate::blob::{BlobArrayBuilder, blob_field};
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::scanner::test_dataset::{
@@ -512,7 +516,7 @@ async fn test_list_structure_omits_image_payload(
 
     // Locate the input's actual, incompressible payloads in the written files.
     // This oracle does not use the new reader's offset/header parsing.
-    let mut forbidden = std::collections::HashMap::new();
+    let mut files = std::collections::HashMap::new();
     let mut found = 0;
     let mut actual_layouts = BTreeSet::new();
     let scheduler = ScanScheduler::new(
@@ -531,6 +535,12 @@ async fn test_list_structure_omits_image_payload(
                 .read_one_all(&path)
                 .await
                 .unwrap();
+            let file_size = bytes.len();
+            assert_eq!(
+                file.file_size_bytes.get().map(|size| size.get()),
+                Some(file_size as u64),
+                "manifest file size for {path}"
+            );
             let reader = FileReader::try_open(
                 scheduler
                     .open_file(&path, &file.file_size_bytes)
@@ -572,7 +582,7 @@ async fn test_list_structure_omits_image_payload(
                         })
                 })
                 .collect::<Vec<_>>();
-            forbidden.insert(path, spans);
+            files.insert(path, (file_size, spans));
         }
     }
     assert!(
@@ -585,13 +595,49 @@ async fn test_list_structure_omits_image_payload(
         "fixture must store each image inline and uncompressed"
     );
 
-    for expression in [
-        format!("array_length({column})"),
-        format!("list_length({column})"),
-        format!("array_length({column}, 1)"),
+    let small_file_block_size = files.values().map(|(size, _)| *size).max().unwrap();
+    let large_file_block_size = files.values().map(|(size, _)| *size).min().unwrap() - 1;
+    for (expression, block_size, clear_file_size) in [
+        (
+            format!("array_length({column})"),
+            small_file_block_size,
+            false,
+        ),
+        (
+            format!("list_length({column})"),
+            large_file_block_size,
+            false,
+        ),
+        (
+            format!("array_length({column}, 1)"),
+            small_file_block_size,
+            true,
+        ),
     ] {
-        let dataset = Dataset::open(&dir).await.unwrap();
-        dataset.table_state.object_store.io_stats_incremental();
+        let tracker = Arc::new(IOTracker::default());
+        let mut dataset = DatasetBuilder::from_uri(dir.as_str())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(block_size),
+                object_store_wrapper: Some(tracker.clone()),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let missing_size_path = if clear_file_size {
+            let file = &dataset.manifest.fragments[1].files[0];
+            let path = dataset
+                .data_file_dir(file)
+                .unwrap()
+                .join(file.path.as_str());
+            let manifest = Arc::make_mut(&mut dataset.manifest);
+            Arc::make_mut(&mut manifest.fragments)[1].files[0].file_size_bytes =
+                CachedFileSize::unknown();
+            Some(path)
+        } else {
+            None
+        };
+        tracker.incremental_stats();
         let lengths = dataset
             .scan()
             .project_with_transform(&[("length", expression.as_str())])
@@ -608,23 +654,42 @@ async fn test_list_structure_omits_image_payload(
                 .collect::<Vec<_>>(),
             vec![None, Some(0), Some(1), Some(1), Some(1), Some(2), Some(2)]
         );
-        let stats = dataset.table_state.object_store.io_stats_incremental();
-        assert!(stats.read_iops > 0);
-        for request in &stats.requests {
-            if let Some(payloads) = forbidden.get(&request.path) {
-                if let Some(range) = &request.range {
-                    assert!(
-                        !payloads
-                            .iter()
-                            .any(|payload| range.start < payload.end && payload.start < range.end),
-                        "{expression} read image payload: {request:?}"
-                    );
-                } else {
-                    assert_eq!(
-                        request.method, "head",
-                        "unexpected whole-file read: {request:?}"
-                    );
-                }
+        let stats = tracker.incremental_stats();
+        for (path, (file_size, payloads)) in &files {
+            let mut requests = stats
+                .requests
+                .iter()
+                .filter(|request| &request.path == path);
+            let expected_heads = usize::from(missing_size_path.as_ref() == Some(path));
+            assert_eq!(
+                requests
+                    .clone()
+                    .filter(|request| request.method == "head")
+                    .count(),
+                expected_heads,
+                "{expression}: HEAD count for {path}"
+            );
+            if expected_heads == 1 {
+                assert_eq!(requests.next().unwrap().method, "head", "{path}");
+            }
+            let mut ranges = requests.map(|request| {
+                assert_eq!(request.method, "get_opts", "{request:?}");
+                request.range.as_ref().unwrap()
+            });
+            let file_size = *file_size as u64;
+            let footer = file_size - FOOTER_LEN as u64..file_size;
+            let first_range = ranges
+                .next()
+                .unwrap_or_else(|| panic!("missing footer read for {path}"));
+            assert_eq!(first_range, &footer, "{expression}: first GET for {path}");
+            for range in std::iter::once(first_range).chain(ranges) {
+                assert_ne!(range, &(0..file_size), "{expression} read all of {path}");
+                assert!(
+                    !payloads
+                        .iter()
+                        .any(|payload| range.start < payload.end && payload.start < range.end),
+                    "{expression} read image payload in {path}: {range:?}"
+                );
             }
         }
         // Reusing this session must not expose placeholders or poison a normal read.
@@ -664,7 +729,7 @@ async fn test_list_structure_omits_image_payload(
         .io_stats_incremental()
         .requests
     {
-        if let (Some(payloads), Some(range)) = (forbidden.get(&request.path), &request.range) {
+        if let (Some((_, payloads)), Some(range)) = (files.get(&request.path), &request.range) {
             assert!(
                 !payloads
                     .iter()
@@ -1165,7 +1230,7 @@ async fn test_batch_size_bytes_across_data_files() {
 // Payloads vary per row so they do not collapse under compression.
 // The legacy `lance-encoding:blob` metadata marker is rejected for file
 // version >= 2.2, so fixtures must use the v2 logical array.
-fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
+pub(super) fn v2_blob_array(rows: usize, base: usize) -> ArrayRef {
     let mut builder = BlobArrayBuilder::new(rows);
     for r in 0..rows {
         let seed = (base + r).wrapping_mul(2654435761);
@@ -3389,5 +3454,311 @@ async fn test_derived_column_filter_on_wide_schema() {
             .as_primitive::<Int32Type>()
             .values(),
         &[6]
+    );
+}
+
+#[rstest]
+#[case::greater_than("_rowoffset > 2", vec![40, 50])]
+#[case::less_than("_rowoffset < 2", vec![10, 20])]
+#[case::not_equal("_rowoffset <> 2", vec![10, 20, 40, 50])]
+#[case::not_in("_rowoffset NOT IN (0, 1, 2)", vec![40, 50])]
+#[case::conjunction("x > 20 AND _rowoffset > 2", vec![40, 50])]
+#[case::disjunction("x < 20 OR _rowoffset > 3", vec![10, 50])]
+#[case::negation("NOT (_rowoffset <= 2)", vec![40, 50])]
+#[case::in_list_unchanged("_rowoffset IN (1, 3)", vec![20, 40])]
+#[case::in_list_with_conjunction("x > 20 AND _rowoffset IN (1, 3)", vec![40])]
+#[case::mixed_with_takeable_conjunct("_rowoffset IN (1, 3) AND _rowoffset > 2", vec![40])]
+#[case::mixed_two_rowoffset_predicates("_rowoffset > 2 AND _rowoffset IN (3, 4)", vec![40, 50])]
+#[tokio::test]
+async fn test_filter_on_row_offset(#[case] predicate: &str, #[case] expected: Vec<i32>) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_keeps_global_numbering() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("x > 20 AND _rowoffset > 2")
+        .unwrap()
+        .project_with_transform(&[("o", "_rowoffset")])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["o"].as_primitive::<UInt64Type>().values(), &[3, 4]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_limit_and_offset() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 1")
+        .unwrap()
+        .limit(Some(2), Some(1))
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_with_deletions() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.delete("x = 20").await.unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("_rowoffset > 2")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_precedes_ordered_limit() {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    dataset
+        .create_index(
+            &["x"],
+            IndexType::BTree,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.filter("x >= 10 AND _rowoffset > 2")
+        .unwrap()
+        .order_by(Some(vec![ColumnOrdering::asc_nulls_last("x".into())]))
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+
+    let plan = scan.explain_plan(false).await.unwrap();
+    assert!(!plan.contains("OrderedIndexScan"), "{plan}");
+
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[40, 50]);
+}
+
+#[tokio::test]
+async fn test_row_offset_filter_rejects_vector_search() {
+    let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+        (0..5).map(|i| Some([Some(i as f32), Some(0.0)])),
+        2,
+    );
+    let batch = RecordBatch::try_from_iter(vec![
+        (
+            "x",
+            Arc::new(Int32Array::from(vec![10, 20, 30, 40, 50])) as ArrayRef,
+        ),
+        ("vec", Arc::new(vectors) as ArrayRef),
+    ])
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), 2)
+        .unwrap()
+        .use_index(false)
+        .prefilter(true)
+        .filter("_rowoffset > 2")
+        .unwrap();
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with vector"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::full_text("full_text")]
+#[case::minhash("minhash")]
+#[tokio::test]
+async fn test_row_offset_filter_rejects_ranked_search(#[case] kind: &str) {
+    let mut fixture = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    fixture.make_fts_index().await.unwrap();
+
+    let mut scan = fixture.dataset.scan();
+    scan.filter("_rowoffset > 2")
+        .unwrap()
+        .limit(Some(2), None)
+        .unwrap();
+    match kind {
+        "full_text" => {
+            scan.full_text_search(FullTextSearchQuery::new("s-1".into()))
+                .unwrap();
+        }
+        "minhash" => {
+            scan.minhash_search(MinHashQuery::new("s-1", "s")).unwrap();
+        }
+        _ => unreachable!(),
+    }
+
+    let error = scan.create_plan().await.unwrap_err();
+    assert!(
+        error.to_string().contains("cannot be combined with"),
+        "{error}"
+    );
+}
+
+#[rstest]
+#[case::limit("_rowoffset > 2", Some(2), None, false, vec![40, 50])]
+#[case::limit_and_offset("_rowoffset > 1", Some(2), Some(1), false, vec![40, 50])]
+#[case::mixed_predicate("x > 20 AND _rowoffset > 2", Some(1), None, false, vec![40])]
+#[case::offset_only("_rowoffset > 2", Some(1), Some(1), false, vec![50])]
+#[case::multi_fragment("_rowoffset > 2", Some(2), None, true, vec![40, 50])]
+#[tokio::test]
+async fn test_row_offset_filter_applies_limit_after_filter(
+    #[case] predicate: &str,
+    #[case] limit: Option<i64>,
+    #[case] offset: Option<i64>,
+    #[case] multi_fragment: bool,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();
+    let params = multi_fragment.then(|| WriteParams {
+        max_rows_per_file: 2,
+        ..Default::default()
+    });
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        params,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter(predicate)
+        .unwrap()
+        .limit(limit, offset)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        result["x"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}, limit: {limit:?}, offset: {offset:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_filter_with_registered_udf() {
+    let udf = Arc::new(datafusion::logical_expr::create_udf(
+        "test_scanner_registered_udf",
+        vec![DataType::Utf8],
+        DataType::Utf8,
+        datafusion::logical_expr::Volatility::Immutable,
+        Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+    ));
+    lance_datafusion::udf::register_filter_function(udf).unwrap();
+
+    let batch = arrow_array::record_batch!(("s", Utf8, ["high", "low", "high"])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+
+    let result = dataset
+        .scan()
+        .filter("test_scanner_registered_udf(s) = 'high'")
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        result["s"]
+            .as_string::<i32>()
+            .iter()
+            .map(|value| value.unwrap().to_string())
+            .collect::<Vec<_>>(),
+        vec!["high".to_string(), "high".to_string()]
     );
 }
