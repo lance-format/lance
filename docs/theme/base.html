@@ -22,12 +22,12 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 {% if page and page.title and not page.is_homepage %}
-<title>{{ page.title }} — {{ config.site_name }}</title>
+<title>{{ page.title | e }} — {{ config.site_name }}</title>
 {% else %}
 <title>{{ config.site_name }} — The open lakehouse format for multimodal AI</title>
 {% endif %}
 {% if page and page.meta and page.meta.description %}
-<meta name="description" content="{{ page.meta.description }}">
+<meta name="description" content="{{ page.meta.description | e }}">
 {% elif config.site_description %}
 <meta name="description" content="{{ config.site_description }}">
 {% endif %}

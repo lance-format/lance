@@ -1,10 +1,11 @@
 """MkDocs hook: a page and a link preview image for every contributor card.
 
-Cards are drawn in the browser (`theme/assets/contributors.js`), so a roster
-link (`community/contributors/?c=<id>`) gives link unfurlers (Slack, X,
-LinkedIn) nothing to show for that person. After the site is built, this hook
-writes a small page per card at `community/contributors/<id>/` with Open Graph
-and Twitter tags, which sends people on to the roster with that card open.
+Every card gets its own address, `community/contributors/<id>/`: a copy of the
+Contributor Roster page (`community/contributors.md`) that opens with that card
+showing, and whose Open Graph and Twitter tags describe that person, so link
+unfurlers (Slack, X, LinkedIn) can show their card. The pages are added to the
+build in `on_files`; they stay out of the nav, and `on_post_build` drops them
+from the search index (MkDocs' search has no per-page exclude).
 
 The preview images (`<id>/og.jpg`, 1200 x 630, plus `community/contributors/og.jpg`
 for the roster itself) are drawn by the same `contributors.js` in headless
@@ -25,7 +26,6 @@ import asyncio
 import base64
 import functools
 import hashlib
-import html
 import http.server
 import json
 import logging
@@ -35,6 +35,9 @@ import shutil
 import threading
 import time
 from pathlib import Path
+
+import yaml
+from mkdocs.structure.files import File
 
 log = logging.getLogger("mkdocs.hooks.contributor_pages")
 
@@ -155,43 +158,25 @@ def describe(card):
     return title, " · ".join(parts)
 
 
-def page_html(card, site_url):
-    """The page at community/contributors/<id>/: tags for unfurlers, and a
-    hop to the roster with the card open for people."""
-    cid = card["id"]
+def card_page(card, roster_md):
+    """Markdown for community/contributors/<id>.md: the roster page, with
+    front matter that names this card and describes it for link previews."""
     title, description = describe(card)
-    url = f"{site_url}{ROSTER}/{cid}/" if site_url else ""
-    image = f"{url}{IMAGE}" if url else IMAGE
-    roster = f"../?c={cid}"
-    e = functools.partial(html.escape, quote=True)
-    canonical = f'<link rel="canonical" href="{e(url)}">\n' if url else ""
-    og_url = f'<meta property="og:url" content="{e(url)}">\n' if url else ""
-    return f"""<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{e(title)}</title>
-<meta name="description" content="{e(description)}">
-{canonical}<meta property="og:type" content="profile">
-<meta property="og:site_name" content="Lance">
-<meta property="og:title" content="{e(title)}">
-<meta property="og:description" content="{e(description)}">
-{og_url}<meta property="og:image" content="{e(image)}">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="{e(card["name"])}'s Lance contributor card">
-<meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{e(title)}">
-<meta name="twitter:description" content="{e(description)}">
-<meta name="twitter:image" content="{e(image)}">
-<script>location.replace("{roster}" + location.hash);</script>
-</head>
-<body>
-<p><a href="{roster}">See {e(card["name"])}'s card on the Lance Contributor Roster</a></p>
-</body>
-</html>
-"""
+    match = re.match(r"^---\n(.*?)\n---\n", roster_md, re.S)
+    meta = yaml.safe_load(match.group(1)) if match else {}
+    body = roster_md[match.end() :] if match else roster_md
+    meta.update(
+        {
+            "title": title,
+            "description": description,
+            "lc_card": card["id"],
+        }
+    )
+    # the page sits a folder below the roster, so relative links climb one more
+    body = re.sub(r"\]\((?![a-z]+:|#|/)", "](../", body)
+    return (
+        f"---\n{yaml.safe_dump(meta, sort_keys=False, allow_unicode=True)}---\n{body}"
+    )
 
 
 def _sha(data):
@@ -331,15 +316,19 @@ def _images(site_dir, cache_dir, data):
     return len(todo)
 
 
-def on_post_build(config):
+def _cards(config):
     data_path = Path(config["docs_dir"]) / "community/contributors.json"
-    site_dir = Path(config["site_dir"])
-    if not data_path.is_file() or not (site_dir / ROSTER / "index.html").is_file():
-        return
-    data = json.loads(data_path.read_text(encoding="utf-8"))
-    site_url = config.get("site_url") or ""
-    if site_url and not site_url.endswith("/"):
-        site_url += "/"
+    if not data_path.is_file():
+        return None
+    return json.loads(data_path.read_text(encoding="utf-8"))
+
+
+def on_files(files, config):
+    data = _cards(config)
+    roster = files.get_file_from_path("community/contributors.md")
+    if data is None or roster is None:
+        return files
+    roster_md = Path(roster.abs_src_path).read_text(encoding="utf-8")
     for card in data["cards"]:
         if not ID.match(card["id"]):
             log.warning(
@@ -347,12 +336,31 @@ def on_post_build(config):
                 card["id"],
             )
             continue
-        dest = site_dir / ROSTER / card["id"] / "index.html"
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(page_html(card, site_url), encoding="utf-8")
+        files.append(
+            File.generated(
+                config, f"{ROSTER}/{card['id']}.md", content=card_page(card, roster_md)
+            )
+        )
+    return files
 
+
+def drop_from_search(index_path):
+    """Leaves only the roster itself in the search index, not its copy per card."""
+    if not index_path.is_file():
+        return
+    index = json.loads(index_path.read_text(encoding="utf-8"))
+    card_page = re.compile(rf"^{ROSTER}/[^/#]+/")
+    index["docs"] = [d for d in index["docs"] if not card_page.match(d["location"])]
+    index_path.write_text(json.dumps(index), encoding="utf-8")
+
+
+def on_post_build(config):
+    data = _cards(config)
+    site_dir = Path(config["site_dir"])
+    if data is not None:
+        drop_from_search(site_dir / "search/search_index.json")
     mode = _mode()
-    if mode is None:
+    if data is None or mode is None or not (site_dir / ROSTER / "index.html").is_file():
         return
     cache_dir = Path(config["config_file_path"]).parent / ".cache/contributor-og"
     try:

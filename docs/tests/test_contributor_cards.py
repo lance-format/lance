@@ -7,9 +7,14 @@ import os
 import sys
 import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
+
+import yaml
+from mkdocs.commands.build import build
+from mkdocs.config import load_config
 
 DOCS_DIR = Path(__file__).resolve().parents[1]
 
@@ -203,18 +208,17 @@ class CardPageTests(unittest.TestCase):
         none = card(tier="maintainer", commits=0, title="Banner Bearer")
         self.assertTrue(pages.describe(none)[1].endswith("contributes outside the codebase"))
 
-    def test_page_has_absolute_preview_tags_and_opens_the_card(self):
-        out = pages.page_html(card(), "https://lance.org/")
-        self.assertIn('<meta property="og:image" content="https://lance.org/community/contributors/eddyxu/og.jpg">', out)
-        self.assertIn('<meta property="og:url" content="https://lance.org/community/contributors/eddyxu/">', out)
-        self.assertIn('<meta name="twitter:card" content="summary_large_image">', out)
-        self.assertIn('location.replace("../?c=eddyxu"', out)
-        self.assertIn('href="../?c=eddyxu"', out)
-
-    def test_names_are_escaped(self):
-        out = pages.page_html(card(name='Bob "<b>" O\'Neil'), "https://lance.org/")
-        self.assertNotIn("<b>", out)
-        self.assertIn("Bob &quot;&lt;b&gt;&quot; O&#x27;Neil", out)
+    def test_card_page_is_the_roster_with_this_card(self):
+        roster = "---\ntemplate: contributors.html\ntitle: Contributor Roster\n---\n" \
+            "See [governance](./index.md#contributors), [PMC](pmc.md), [titles](#titles) and [GitHub](https://github.com).\n"
+        out = pages.card_page(card(), roster)
+        meta = yaml.safe_load(out.split("---\n")[1])
+        self.assertEqual(meta["template"], "contributors.html")
+        self.assertEqual((meta["lc_card"], meta["title"]), ("eddyxu", "Lei Xu · Lance contributor No. 0001"))
+        self.assertTrue(meta["description"].startswith("PMC member"))
+        # one folder down from the roster, so relative links climb one more
+        self.assertIn("[governance](.././index.md#contributors), [PMC](../pmc.md), [titles](#titles)", out)
+        self.assertIn("[GitHub](https://github.com)", out)
 
     def test_preview_key_follows_the_front_of_the_card(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -248,31 +252,78 @@ class CardPageTests(unittest.TestCase):
             pages.on_startup("serve", False)
             self.assertEqual(pages._mode(), "require")
 
-    def test_post_build_writes_a_page_per_card(self):
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {pages.ENV: "0"}):
-            root = Path(tmp)
-            data = {"cards": [card(), card(id="hui-zhang", login=None, name="Hui Zhang"), card(id="Bad/Id")]}
-            (root / "src/community").mkdir(parents=True)
-            (root / "src/community/contributors.json").write_text(json.dumps(data))
-            roster = root / "site/community/contributors"
-            config = {"docs_dir": str(root / "src"), "site_dir": str(root / "site"),
-                      "site_url": "https://lance.org", "config_file_path": str(root / "mkdocs.yml")}
-            pages.on_post_build(config)   # no roster page built: nothing to add to
-            self.assertFalse(roster.exists())
-            roster.mkdir(parents=True)
-            (roster / "index.html").write_text("roster")
-            with self.assertLogs(pages.log, "WARNING"):
-                pages.on_post_build(config)
-            self.assertEqual(sorted(p.name for p in roster.iterdir()), ["eddyxu", "hui-zhang", "index.html"])
-            self.assertIn("https://lance.org/community/contributors/hui-zhang/og.jpg",
-                          (roster / "hui-zhang/index.html").read_text())
 
-    def test_roster_page_has_a_preview_and_shares_card_pages(self):
-        template = (DOCS_DIR / "theme/contributors.html").read_text()
-        self.assertIn("community/contributors/" + pages.IMAGE, template)
-        self.assertIn('name="twitter:card" content="summary_large_image"', template)
+
+class CardPageBuildTests(unittest.TestCase):
+    """Builds a small site with the theme and the hook: a page per card."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        community = root / "src/community"
+        community.mkdir(parents=True)
+        (root / "src/index.md").write_text("# Home\n")
+        (community / "contributors.md").write_text((DOCS_DIR / "src/community/contributors.md").read_text())
+        cards_ = [card(), card(id="hui-zhang", login=None, name='Hui "<x>" Zhang', no=16), card(id="Bad/Id")]
+        (community / "contributors.json").write_text(json.dumps({"cards": cards_}))
+        config = load_config(
+            config_file=StringIO("nav:\n  - Home: index.md\n  - Community:\n      - community/contributors.md\n"),
+            site_name="Lance",
+            site_url="https://lance.org/",
+            docs_dir=str(root / "src"),
+            site_dir=str(root / "site"),
+            theme={"name": None, "custom_dir": str(DOCS_DIR / "theme")},
+            plugins=["search"],
+            hooks=[str(DOCS_DIR / "hooks/contributor_pages.py")],
+            markdown_extensions=["attr_list", "md_in_html", "tables", "toc"],
+        )
+        with mock.patch.dict(os.environ, {pages.ENV: "0"}), cls.assertLogs(cls, "mkdocs", "INFO") as logs:
+            build(config)
+        cls.logs = "\n".join(logs.output)
+        cls.site = root / "site"
+
+    def page(self, cid):
+        return (self.site / "community/contributors" / cid / "index.html").read_text()
+
+    def test_every_card_gets_a_page(self):
+        self.assertEqual(
+            sorted(p.name for p in (self.site / "community/contributors").iterdir()),
+            ["eddyxu", "hui-zhang", "index.html"])
+        self.assertIn("'Bad/Id' can't be a URL path", self.logs)
+
+    def test_card_page_describes_the_card_for_link_previews(self):
+        out = self.page("eddyxu")
+        self.assertIn('<meta property="og:image" content="https://lance.org/community/contributors/eddyxu/og.jpg">', out)
+        self.assertIn('<meta property="og:url" content="https://lance.org/community/contributors/eddyxu/">', out)
+        self.assertIn('<meta property="og:title" content="Lei Xu · Lance contributor No. 0001">', out)
+        self.assertIn('<meta property="og:type" content="profile">', out)
+        self.assertIn('<meta name="twitter:card" content="summary_large_image">', out)
+        self.assertIn('window.LC_CARD = "eddyxu"', out)
+        self.assertIn('href="../../../assets/contributors.css"', out)   # paths from one folder down
+
+    def test_names_are_escaped(self):
+        out = self.page("hui-zhang")
+        self.assertNotIn("<x>", out)
+        self.assertIn('og:title" content="Hui &#34;&lt;x&gt;&#34; Zhang', out)
+
+    def test_roster_keeps_its_own_preview(self):
+        out = (self.site / "community/contributors/index.html").read_text()
+        self.assertIn('<meta property="og:image" content="https://lance.org/community/contributors/og.jpg">', out)
+        self.assertIn('<meta property="og:type" content="website">', out)
+        self.assertIn('window.LC_CARD = ""', out)
+
+    def test_card_pages_stay_out_of_search(self):
+        index = json.loads((self.site / "search/search_index.json").read_text())
+        locations = {d["location"].split("#")[0] for d in index["docs"]}
+        self.assertIn("community/contributors/", locations)
+        self.assertFalse([loc for loc in locations if loc.startswith("community/contributors/") and loc != "community/contributors/"])
+
+    def test_card_view_shares_and_shows_card_addresses(self):
         script = (DOCS_DIR / "theme/assets/contributors.js").read_text()
-        self.assertIn('encodeURIComponent(card.id) + "/"', script)
+        self.assertIn('(window.LC_SHARE_ROSTER || window.LC_ROSTER) + encodeURIComponent(card.id) + "/"', script)
+        self.assertIn('setUrl(window.LC_ROSTER + encodeURIComponent(card.id) + "/")', script)
 
 
 if __name__ == "__main__":

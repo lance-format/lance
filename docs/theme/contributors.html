@@ -6,22 +6,24 @@
     the assets. Data: community/contributors.json, built by
     docs/scripts/contributor_cards.py. -#}
 
-{#- Link previews. og.jpg, and a page with its own preview for every card
-    (community/contributors/<id>/), are written after the build by
-    hooks/contributor_pages.py. -#}
+{#- Link previews. Every card also has its own page, community/contributors/<id>/
+    (this template, with `lc_card` set), made by hooks/contributor_pages.py,
+    which also draws the og.jpg images after the build. -#}
 {% block extrahead %}
-{%- set og_image = (config.site_url ~ 'community/contributors/og.jpg') if config.site_url else 'og.jpg' %}
-<meta property="og:type" content="website">
+{%- set card = page.meta.lc_card %}
+{%- set og_path = 'community/contributors/' ~ (card ~ '/' if card else '') ~ 'og.jpg' %}
+{%- set og_image = (config.site_url ~ og_path) if config.site_url else og_path | url %}
+<meta property="og:type" content="{{ 'profile' if card else 'website' }}">
 <meta property="og:site_name" content="{{ config.site_name }}">
-<meta property="og:title" content="{{ page.title }}">
-<meta property="og:description" content="{{ page.meta.description }}">
+<meta property="og:title" content="{{ page.title | e }}">
+<meta property="og:description" content="{{ page.meta.description | e }}">
 {% if page.canonical_url %}<meta property="og:url" content="{{ page.canonical_url }}">{% endif %}
 <meta property="og:image" content="{{ og_image }}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<meta name="twitter:title" content="{{ page.title }}">
-<meta name="twitter:description" content="{{ page.meta.description }}">
+<meta name="twitter:title" content="{{ page.title | e }}">
+<meta name="twitter:description" content="{{ page.meta.description | e }}">
 <meta name="twitter:image" content="{{ og_image }}">
 {% endblock %}
 
@@ -80,6 +82,12 @@
     </div>
   </dialog>
 
-  <script>window.LC_DATA = "{{ 'community/contributors.json' | url }}"; window.LC_LOGO = "{{ 'logo/wide.png' | url }}";</script>
+  <script>
+    window.LC_DATA = "{{ 'community/contributors.json' | url }}";
+    window.LC_LOGO = "{{ 'logo/wide.png' | url }}";
+    window.LC_ROSTER = "{{ 'community/contributors/' | url }}";
+    window.LC_SHARE_ROSTER = "{{ (config.site_url ~ 'community/contributors/') if config.site_url else '' }}";
+    window.LC_CARD = "{{ page.meta.lc_card or '' }}";
+  </script>
   <script src="{{ 'assets/contributors.js' | url }}" defer></script>
 {% endblock %}
