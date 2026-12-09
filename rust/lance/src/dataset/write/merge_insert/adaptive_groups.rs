@@ -473,6 +473,55 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Patching a column does not depend on how many rows match, but moving
+    /// them pays one read per take. A dense fragment keeps its patch bytes.
+    #[tokio::test]
+    async fn adaptive_merge_keeps_patch_bytes_of_a_heavily_matched_fragment() {
+        use super::super::adaptive::FragmentCost;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("value", DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..1024)) as arrow_array::ArrayRef,
+                Arc::new(Int32Array::from_iter_values(0..1024)),
+            ],
+        )
+        .unwrap();
+        let source = batch.project(&[0, 1]).unwrap();
+        let dataset = Arc::new(
+            InsertBuilder::new("memory://heavily-matched")
+                .execute(vec![batch])
+                .await
+                .unwrap(),
+        );
+        let cost = FragmentWriteCost::new(&dataset, &source.schema(), &["id".into()])
+            .await
+            .unwrap();
+        let fragment = &dataset.get_fragments()[0];
+        // Below one carried row per batch, so every matched row costs a take.
+        let dense = cost.fragment_cost(fragment, 512, 16).await.unwrap();
+        let light = cost.fragment_cost(fragment, 1, 16).await.unwrap();
+        assert_eq!(
+            dense.patch_bytes, light.patch_bytes,
+            "a column patch does not grow with the matched row count"
+        );
+        assert!(dense.move_bytes > light.move_bytes);
+        let sparse = |patch_bytes| FragmentCost {
+            take: 1,
+            needs_move: false,
+            move_bytes: 100,
+            patch_bytes,
+        };
+        assert!(
+            !cost.moves_rows([&dense, &sparse(10_000), &sparse(10_000)]),
+            "two cheap patches outweigh one dense fragment's move"
+        );
+    }
+
     #[rstest::rstest]
     #[case::wide_payload("payload", "id")]
     #[case::wide_join_key("id", "payload")]

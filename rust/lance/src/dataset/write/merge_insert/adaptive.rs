@@ -214,15 +214,16 @@ impl FragmentWriteCost {
         }
         // Each separate take misses the opportunity to coalesce its reads with
         // the previous take. The I/O scheduler trades one additional request
-        // for gaps up to the store's configured block size.
+        // for gaps up to the store's configured block size. Only a row move
+        // takes the matched rows, so those requests belong to its side.
         let extra_takes = matched.div_ceil(rows_per_take) - 1;
         let request_cost =
             extra_takes as u128 * fragment.dataset().table_state.object_store.block_size() as u128;
         Ok(FragmentCost {
             take: rows_per_take,
             needs_move: false,
-            move_bytes: (matched as u128 * total).div_ceil(rows.max(1) as u128),
-            patch_bytes: patch.saturating_sub(request_cost),
+            move_bytes: (matched as u128 * total).div_ceil(rows.max(1) as u128) + request_cost,
+            patch_bytes: patch,
         })
     }
 
@@ -248,9 +249,12 @@ impl FragmentWriteCost {
 pub(super) struct FragmentCost {
     /// Matched rows to take at once when rows are moved.
     pub(super) take: usize,
-    needs_move: bool,
-    move_bytes: u128,
-    patch_bytes: u128,
+    /// A stale posting forces a move, whatever the bytes say.
+    pub(super) needs_move: bool,
+    /// Bytes to copy, plus the extra read requests the takes pay for.
+    pub(super) move_bytes: u128,
+    /// Bytes the patched columns occupy in this fragment.
+    pub(super) patch_bytes: u128,
 }
 
 /// Upper bound per decoded value, including a validity byte at each level.
