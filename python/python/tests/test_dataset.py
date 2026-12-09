@@ -8092,6 +8092,20 @@ def test_write_dataset_casts_empty_batch_to_schema(tmp_path: Path):
     assert ds.to_table().to_pylist() == [{"i": 2}]
 
 
+@pytest.mark.parametrize("source_kind", ["dataset", "scanner"])
+def test_write_dataset_casts_lance_input_to_schema(tmp_path: Path, source_kind: str):
+    source = lance.write_dataset(
+        pa.Table.from_batches([_int32_ids()]), tmp_path / "src"
+    )
+    if source_kind == "scanner":
+        source = source.scanner()
+    schema = pa.schema([pa.field("id", pa.int64())])
+
+    dataset = lance.write_dataset(source, tmp_path / "dst", schema=schema)
+    assert dataset.schema.field("id").type == pa.int64()
+    assert dataset.to_table()["id"].to_pylist() == [1, 2]
+
+
 @pytest.mark.parametrize(
     "source_kind",
     [

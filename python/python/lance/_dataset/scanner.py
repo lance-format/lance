@@ -41,7 +41,7 @@ from ..lance import (
     _serialize_row_addrs,
 )
 from ..query import FullTextQuery, MinHashQuery
-from ..types import _coerce_source, _WriteSource
+from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
 if TYPE_CHECKING:
@@ -2064,6 +2064,10 @@ class VectorSearchQuery:
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
+    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+
+
+def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
     snapshot = data_obj._snapshot
