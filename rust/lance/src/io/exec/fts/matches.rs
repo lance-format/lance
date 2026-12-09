@@ -57,6 +57,28 @@ impl PreparedMatch {
     }
 }
 
+/// Stable `(score DESC, _rowaddr ASC)` re-ranking and truncation shared by
+/// `MatchQueryExec` and `dataset::retrieval::fts` when completing cutoff ties.
+///
+/// Uses a stable sort on `(score DESC, row_id ASC)` without ordering by
+/// `doc_index`, preserving the index's tie order across `ListElement` hits
+/// within the same row.
+pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
+    if rerank {
+        documents.sort_by(|left, right| {
+            right
+                .score
+                .0
+                .partial_cmp(&left.score.0)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| left.row_id.cmp(&right.row_id))
+        });
+        if let Some(limit) = limit {
+            documents.truncate(limit);
+        }
+    }
+}
+
 /// The `(identity, score)` batch an FTS node emits, in
 /// [`FTS_SCHEMA`](lance_index::scalar::inverted::FTS_SCHEMA)'s `_rowaddr`
 /// domain.
@@ -72,19 +94,7 @@ pub(super) fn scored_documents_batch(
     rerank: bool,
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
-    if rerank {
-        documents.sort_by(|left, right| {
-            right
-                .score
-                .0
-                .partial_cmp(&left.score.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.row_id.cmp(&right.row_id))
-        });
-        if let Some(limit) = limit {
-            documents.truncate(limit);
-        }
-    }
+    rerank_scored_documents(&mut documents, rerank, limit);
     let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
     let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];

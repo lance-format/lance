@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use std::{cmp::Ordering, collections::HashSet, sync::Arc};
+use std::{collections::HashSet, sync::Arc};
 
 use futures::{FutureExt, future::BoxFuture};
 use lance_core::utils::address::RowAddress;
@@ -29,7 +29,7 @@ use crate::dataset::rowids::{
 use crate::index::scalar::inverted::{load_segments, resolve_named_fts_index};
 use crate::index::{DatasetIndexExt, prefilter::DatasetPreFilter, visibility::IndexVisibility};
 use crate::io::exec::fts::{
-    matches::PreparedMatch,
+    matches::{PreparedMatch, rerank_scored_documents},
     segments::{
         cutoff_may_be_tied, cutoff_tie_unresolved, filter_segments_for_prefilter,
         fts_completes_cutoff_ties, fts_segments_are_address_domain, open_fts_segments,
@@ -524,14 +524,10 @@ pub async fn search_prepared_fts_segments(
     }
 
     documents.retain(|doc| !doc.score.0.is_nan());
-    if completing_ties {
-        // Match `scored_documents_batch`: settle cutoff ties in physical
-        // `_rowaddr` order before translating surviving rows to logical row IDs.
-        documents.sort_unstable_by(compare_scored_docs);
-        if let Some(limit) = requested_limit {
-            documents.truncate(limit);
-        }
-    }
+    // Share `MatchQueryExec`'s exact stable `(score DESC, _rowaddr ASC)`
+    // tie-rerank and truncation before translating surviving rows to logical
+    // row IDs, preserving same-row `ListElement` order.
+    rerank_scored_documents(&mut documents, completing_ties, requested_limit);
 
     if stable_row_ids && !documents.is_empty() {
         let fragment_ids: HashSet<u32> = documents
@@ -550,15 +546,6 @@ pub async fn search_prepared_fts_segments(
     }
 
     Ok(fts_candidates(target.granularity, documents))
-}
-
-fn compare_scored_docs(left: &ScoredDoc, right: &ScoredDoc) -> Ordering {
-    right
-        .score
-        .0
-        .total_cmp(&left.score.0)
-        .then_with(|| left.row_id.cmp(&right.row_id))
-        .then_with(|| left.doc_index.cmp(&right.doc_index))
 }
 
 fn fts_candidates(granularity: DocumentGranularity, documents: Vec<ScoredDoc>) -> FtsCandidates {

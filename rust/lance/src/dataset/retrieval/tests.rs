@@ -1697,6 +1697,24 @@ async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later() {
         hits.row_ids, scanner_row_ids,
         "retrieval FTS tie cutoff must match Scanner physical-address tie-breaking"
     );
+
+    // Same-row ListElement tie order must remain stable (matching `MatchQueryExec`
+    // rather than re-sorting by `doc_index`).
+    let mut element_docs = vec![
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(10, vec![1], 1.5),
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(10, vec![0], 1.5),
+        lance_index::scalar::inverted::builder::ScoredDoc::with_doc_index(5, vec![2], 1.5),
+    ];
+    crate::io::exec::fts::matches::rerank_scored_documents(&mut element_docs, true, Some(2));
+    assert_eq!(element_docs.len(), 2);
+    assert_eq!(element_docs[0].row_id, 5);
+    assert_eq!(element_docs[0].doc_index, vec![2]);
+    assert_eq!(element_docs[1].row_id, 10);
+    assert_eq!(
+        element_docs[1].doc_index,
+        vec![1],
+        "same-row tied ListElement hits must preserve incoming index order"
+    );
 }
 
 #[tokio::test]
