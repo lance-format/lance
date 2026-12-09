@@ -4137,6 +4137,7 @@ async fn load_compound_partition(
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedPartition>> {
     // Resolve visibility BEFORE issuing posting reads so partitions filtered
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     // out by a selective prefilter skip 100% of posting and length I/O.
     let modern_prep = if partition.docs.legacy().is_none() {
         let documents = partition.docs.modern().cloned().ok_or_else(|| {
@@ -4151,7 +4152,7 @@ async fn load_compound_partition(
             Some(visibility) => visibility,
             None => {
                 documents
-                    .visibility(mask.clone(), materialize_selected)
+                    .visibility_with_io_stats(mask.clone(), materialize_selected, io_stats.clone())
                     .await?
             }
         };
@@ -4206,7 +4207,7 @@ async fn load_compound_partition(
             tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
                 match documents.cached_lengths() {
                     Some(lengths) => Ok(lengths),
-                    None => documents.lengths().await,
+                    None => documents.lengths_with_io_stats(io_stats).await,
                 }
             })?;
         let projection = documents.resident_address_projection();

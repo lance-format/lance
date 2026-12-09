@@ -1562,10 +1562,11 @@ impl InvertedPartition {
         // Only AND and phrase merge same-position postings; OR scores each
         // expansion separately and never needs union lengths.
         let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
-                    LoadedDocLengths::Modern(documents.lengths().await?)
+                    LoadedDocLengths::Modern(documents.lengths_with_io_stats(io_stats).await?)
                 }
             })
         } else {

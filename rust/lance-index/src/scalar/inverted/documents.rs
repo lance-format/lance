@@ -2367,7 +2367,14 @@ impl PartitionDocuments {
     }
 
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation(&self.index_cache, None, None)
+        self.address_projection_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_projection_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<ResidentAddressProjection> {
+        self.address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
             .await
             .map(|(proj, _)| proj)
     }
@@ -2494,6 +2501,7 @@ impl PartitionDocuments {
         Ok((resident, chosen_reservation))
     }
 
+    #[cfg(test)]
     pub(crate) async fn visibility(
         &self,
         mask: Arc<RowAddrMask>,
@@ -2589,6 +2597,7 @@ impl PartitionDocuments {
     }
 
     /// Resolve final global top-k DocIds to current row addresses.
+    #[cfg(test)]
     pub(crate) async fn resolve_addresses(&self, doc_ids: &[DocId]) -> Result<Vec<u64>> {
         self.resolve_addresses_with_io_stats(doc_ids, None).await
     }
@@ -2670,7 +2679,17 @@ impl PartitionDocuments {
     /// selective staged queries read only candidate rows; resident or dense
     /// queries reuse/populate the normal full-column cache. Returned values
     /// exactly match [`DocLengths::scoring`], including the quantized V3 path.
+    #[cfg(test)]
     pub(crate) async fn resolve_scoring_lengths(&self, doc_ids: &[DocId]) -> Result<Vec<u32>> {
+        self.resolve_scoring_lengths_with_io_stats(doc_ids, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_scoring_lengths_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u32>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2682,7 +2701,7 @@ impl PartitionDocuments {
                 .collect());
         }
         if !self.prefer_sparse_document_read(doc_ids.len()) {
-            let lengths = self.lengths().await?;
+            let lengths = self.lengths_with_io_stats(io_stats).await?;
             return Ok(doc_ids
                 .iter()
                 .map(|&doc_id| lengths.scoring(doc_id))
@@ -2697,7 +2716,7 @@ impl PartitionDocuments {
             })
             .collect::<Vec<_>>();
         let batch = self
-            .reader()
+            .reader_with_io_stats(io_stats)
             .await?
             .read_ranges(&ranges, Some(&[NUM_TOKEN_COL]))
             .await?;
@@ -2733,9 +2752,19 @@ impl PartitionDocuments {
     /// opening and scheduling the same document file twice during staged
     /// cross-column execution. Asymmetric cache states continue to reuse the
     /// resident side through the existing typed resolvers.
+    #[cfg(test)]
     pub(crate) async fn resolve_scoring_documents(
         &self,
         doc_ids: &[DocId],
+    ) -> Result<Vec<(u32, u64, u32)>> {
+        self.resolve_scoring_documents_with_io_stats(doc_ids, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_scoring_documents_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<(u32, u64, u32)>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
@@ -2757,7 +2786,7 @@ impl PartitionDocuments {
                     index..index + 1
                 })
                 .collect::<Vec<_>>();
-            let reader = self.reader().await?;
+            let reader = self.reader_with_io_stats(io_stats).await?;
             let identity = self.identity_column;
             let batch = reader
                 .read_ranges(&ranges, Some(&[identity, NUM_TOKEN_COL]))
@@ -2797,8 +2826,8 @@ impl PartitionDocuments {
         }
 
         let (row_addresses, scoring_lengths) = futures::try_join!(
-            self.resolve_addresses(doc_ids),
-            self.resolve_scoring_lengths(doc_ids)
+            self.resolve_addresses_with_io_stats(doc_ids, io_stats.clone()),
+            self.resolve_scoring_lengths_with_io_stats(doc_ids, io_stats)
         )?;
         if row_addresses.len() != doc_ids.len() || scoring_lengths.len() != doc_ids.len() {
             return Err(Error::internal(format!(

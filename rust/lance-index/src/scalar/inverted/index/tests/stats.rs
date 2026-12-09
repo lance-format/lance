@@ -2433,4 +2433,100 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         metrics_contains.local.comparisons.load(Ordering::Relaxed) > 0,
         "TokensContains must forward index metrics via record_into"
     );
+
+    // 4. Single-column `compound_search` with prewarmed postings and cold
+    //    document columns must attribute both cold visibility/address and
+    //    cold length reads 1:1 to the query recorder.
+    let compound_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let compound_index = InvertedIndex::load(store.clone(), None, &compound_cache)
+        .await
+        .unwrap();
+    compound_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_compound = store.scheduler_stats();
+    let rec_compound = Arc::new(LifecycleRecorder::default());
+    let metrics_compound = Arc::new(IoMetricsCollector::with_recorder(rec_compound.clone()));
+    let compound_query = FtsQuery::Boolean(BooleanQuery::new(vec![(
+        Occur::Must,
+        FtsQuery::Match(MatchQuery::new("alpha".to_string())),
+    )]));
+    let (compound_ids, _) = crate::scalar::inverted::compound::compound_search(
+        &[compound_index],
+        &compound_query,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Arc::new(NoFilter),
+        metrics_compound.clone(),
+    )
+    .await
+    .unwrap();
+    let sched_delta_compound =
+        store.scheduler_stats().bytes_read - sched_before_compound.bytes_read;
+    assert_eq!(compound_ids.len(), 16);
+    assert!(sched_delta_compound > 0);
+    assert_eq!(
+        rec_compound.bytes_read.load(Ordering::Relaxed),
+        sched_delta_compound,
+        "single-column compound_search must attribute cold document reads 1:1"
+    );
+
+    // 5. Cross-column `cross_column_compound_search` with prewarmed postings
+    //    and cold document columns must attribute cold document reads 1:1.
+    let cross_cache_a = LanceCache::with_capacity(4 * 1024 * 1024);
+    let cross_cache_b = LanceCache::with_capacity(4 * 1024 * 1024);
+    let cross_index_a = InvertedIndex::load(store.clone(), None, &cross_cache_a)
+        .await
+        .unwrap();
+    let cross_index_b = InvertedIndex::load(store.clone(), None, &cross_cache_b)
+        .await
+        .unwrap();
+    cross_index_a.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    cross_index_b.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_cross = store.scheduler_stats();
+    let rec_cross = Arc::new(LifecycleRecorder::default());
+    let metrics_cross = Arc::new(IoMetricsCollector::with_recorder(rec_cross.clone()));
+    let cross_query = FtsQuery::Boolean(BooleanQuery::new(vec![
+        (
+            Occur::Should,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some("col_a".to_string())),
+            ),
+        ),
+        (
+            Occur::Should,
+            FtsQuery::Match(
+                MatchQuery::new("alpha".to_string()).with_column(Some("col_b".to_string())),
+            ),
+        ),
+    ]));
+    let (cross_ids, _) = crate::scalar::inverted::cross_column::cross_column_compound_search(
+        &[
+            ("col_a".to_string(), vec![cross_index_a]),
+            ("col_b".to_string(), vec![cross_index_b]),
+        ],
+        &cross_query,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Arc::new(NoFilter),
+        metrics_cross.clone(),
+    )
+    .await
+    .unwrap();
+    let sched_delta_cross = store.scheduler_stats().bytes_read - sched_before_cross.bytes_read;
+    assert_eq!(cross_ids.len(), 16);
+    assert!(sched_delta_cross > 0);
+    assert_eq!(
+        rec_cross.bytes_read.load(Ordering::Relaxed),
+        sched_delta_cross,
+        "cross_column_compound_search must attribute cold document reads 1:1"
+    );
 }
