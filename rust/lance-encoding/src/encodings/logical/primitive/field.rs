@@ -2270,11 +2270,6 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            if take != 0 && is_fixed_size_list && page.dictionary_len().is_some() {
-                return Err(Error::not_supported(format!(
-                    "Repeated dictionary byte planning is unavailable for {data_type:?} on page {page_num}"
-                )));
-            }
             let page = if take != 0
                 && let Some(value_type) = dictionary_value_type
             {
@@ -3431,6 +3426,7 @@ mod tests {
         #[case] bytes: u64,
         #[case] max_items: u64,
         #[case] num_pages: u64,
+        #[values(false, true)] has_dictionary: bool,
     ) {
         let mut data_type = leaf_type;
         for _ in 0..depth {
@@ -3446,7 +3442,7 @@ mod tests {
                 .page_decoders
                 .push_back(Box::new(RepeatedEstimatePage {
                     estimate: RepeatedSizeEstimate { bytes, max_items },
-                    dictionary_len: None,
+                    dictionary_len: has_dictionary.then_some(1),
                 }));
         }
         assert_eq!(
@@ -3480,7 +3476,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoded_repeated_bytes_fsl_dictionary_page_unsupported() {
+    fn test_decoded_repeated_bytes_fsl_dictionary_pages() {
         let field = Arc::new(ArrowField::new(
             "items",
             DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3),
@@ -3498,7 +3494,7 @@ mod tests {
                     dictionary_len,
                 }));
         }
-        // Only selected pages affect whether an estimate is available.
+        // Dictionary cardinality does not change the enclosing list's item count.
         let first = decoder.decoded_repeated_bytes(2).unwrap();
         assert_eq!(
             first,
@@ -3507,13 +3503,13 @@ mod tests {
                 max_items: 4
             }
         );
-        let err = decoder.decoded_repeated_bytes(3).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Repeated dictionary byte planning")
+        assert_eq!(
+            decoder.decoded_repeated_bytes(3).unwrap(),
+            RepeatedSizeEstimate {
+                bytes: 112,
+                max_items: 8,
+            }
         );
-        assert!(err.to_string().contains("on page 1"));
         assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
     }
 
