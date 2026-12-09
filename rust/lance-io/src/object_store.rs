@@ -5419,6 +5419,10 @@ mod tests {
             store.inner.get(&own).await.unwrap().bytes().await.unwrap(),
             b"table".as_slice()
         );
+        assert_eq!(
+            store.inner.get_ranges(&own, &[1..3, 5..5]).await.unwrap(),
+            [Bytes::from_static(b"ab"), Bytes::new()]
+        );
         #[cfg(unix)]
         for path in [
             base.clone().join("linked"),

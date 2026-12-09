@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::fs::{File, Metadata};
-use std::io::{self, Read, Seek};
+use std::io;
 use std::ops::Range;
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, OnceLock};
 
@@ -158,22 +160,20 @@ impl RootedLocal {
         let path = path.clone();
         let ranges = ranges.to_vec();
         blocking(move || {
-            let mut file = root
+            let file = root
                 .open_file(&path, false)
                 .map_err(|error| local_error(&path, error))?;
-            let size = file
-                .metadata()
-                .map_err(|error| local_error(&path, error))?
-                .len();
+            #[cfg(windows)]
+            let file = Arc::new(file);
             ranges
                 .into_iter()
                 .map(|range| {
-                    let range = checked_range(&path, GetRange::Bounded(range), size)?;
                     let mut bytes = vec![0; crate::traits::buffer_length(&range)?];
-                    file.seek(io::SeekFrom::Start(range.start))
-                        .map_err(|error| local_error(&path, error))?;
-                    file.read_exact(&mut bytes)
-                        .map_err(|error| local_error(&path, error))?;
+                    #[cfg(unix)]
+                    let result = file.read_exact_at(&mut bytes, range.start);
+                    #[cfg(windows)]
+                    let result = crate::local::read_exact_at(file.clone(), &mut bytes, range.start);
+                    result.map_err(|error| local_error(&path, error))?;
                     Ok(bytes.into())
                 })
                 .collect()

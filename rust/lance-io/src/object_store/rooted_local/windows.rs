@@ -82,7 +82,7 @@ pub(super) fn open_relative(
         })
         .collect();
     let name_bytes = u16::try_from(size_of_val(name.as_slice())).map_err(io::Error::other)?;
-    let mut name = UNICODE_STRING {
+    let name = UNICODE_STRING {
         Length: name_bytes,
         MaximumLength: name_bytes,
         Buffer: name.as_mut_ptr(),
@@ -90,7 +90,7 @@ pub(super) fn open_relative(
     let attributes = OBJECT_ATTRIBUTES {
         Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
         RootDirectory: root.as_raw_handle(),
-        ObjectName: &mut name,
+        ObjectName: &name,
         Attributes: OBJ_DONT_REPARSE | OBJ_CASE_INSENSITIVE,
         SecurityDescriptor: null_mut(),
         SecurityQualityOfService: null_mut(),
