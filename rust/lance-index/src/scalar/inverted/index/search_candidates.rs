@@ -371,10 +371,12 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         return FtsSearchResults::collect(scored, memory);
     }
 
+    // Grouped expansions are emitted in query-position order by into_loaded.
     let mut grouped_positions = FtsSearchResults::with_capacity(grouped_expansions.len(), memory)?;
     grouped_positions
         .rows
         .extend(grouped_expansions.iter().map(|group| group.position));
+    debug_assert!(grouped_positions.is_sorted());
 
     let scored = candidates.into_iter().map(
         |DocCandidate {

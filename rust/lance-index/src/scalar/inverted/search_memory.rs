@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Reservations for materialized inputs and scoring in a native FTS query.
+//! Scratch charges follow capacity. Clearing a reusable buffer leaves its
+//! allocation charged, and refilling that capacity needs no new reservation.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex, Weak};

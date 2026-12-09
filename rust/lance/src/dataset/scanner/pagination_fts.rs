@@ -46,7 +46,9 @@ use crate::dataset::SnapshotIdentity;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
-use crate::io::exec::fts::search_after::{IndexedFtsLeaf, execute_indexed_fts_search_after};
+use crate::io::exec::fts::search_after::{
+    FtsCursorHeap, IndexedFtsLeaf, IndexedFtsSearch, execute_indexed_fts_search_after,
+};
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
 use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 
@@ -423,11 +425,14 @@ impl Scanner {
             .await;
         }
 
-        // Mixed indexed + unindexed leaf: keep the indexed arm strictly bounded
-        // at `O(probe_limit)` by running the flat residual arm (which also
-        // publishes the exact combined corpus scorer when applicable), then
-        // running `execute_indexed_fts_search_after(..., probe_limit, after)`
-        // and merging the two winner sets in `(score DESC, _rowaddr ASC)` order.
+        let Some(indexed_search) =
+            IndexedFtsSearch::open(&self.dataset, column, &segments, context.clone()).await?
+        else {
+            return Ok(None);
+        };
+        // The flat arm can publish the combined corpus scorer. Its retained
+        // hits already belong to the heap that will merge the indexed hits.
+        // Other memory used by flat scoring is outside indexed FTS accounting.
         let (match_query, match_params, is_fuzzy) = match &leaf {
             IndexedFtsLeaf::Match(m) => (
                 (*m).clone(),
@@ -517,9 +522,8 @@ impl Scanner {
             flat_plan = Arc::new(CoalescePartitionsExec::new(flat_plan));
         }
 
-        let mut heap: BinaryHeap<Reverse<(OrderedFloat, Reverse<u64>)>> =
-            BinaryHeap::with_capacity(probe_limit.min(4096));
-        let mut flat_stream = execute_plan_with_context(flat_plan, options, context.clone())?;
+        let mut heap = FtsCursorHeap::new(probe_limit, after, indexed_search.memory());
+        let mut flat_stream = execute_plan_with_context(flat_plan, options, context)?;
         while let Some(batch) = flat_stream.try_next().await.map_err(Error::from)? {
             if batch.num_rows() == 0 {
                 continue;
@@ -536,84 +540,34 @@ impl Scanner {
                 .as_primitive::<Float32Type>();
             for i in 0..batch.num_rows() {
                 let row_addr = row_addrs.value(i);
-                let norm = normalize_fts_score(scores.value(i));
-                if !norm.is_finite() {
+                let score = scores.value(i);
+                if !score.is_finite() {
                     return Err(Error::internal(format!(
-                        "FTS pagination encountered non-finite score {norm} for row_addr={row_addr}"
+                        "FTS pagination encountered non-finite score {score} for row_addr={row_addr}"
                     )));
                 }
-                if let Some(cursor) = after
-                    && !cursor.accepts(norm, row_addr)
-                {
-                    continue;
-                }
-                let key = (OrderedFloat(norm), Reverse(row_addr));
-                if heap.len() < probe_limit {
-                    heap.push(Reverse(key));
-                } else if heap.peek().is_some_and(|worst| worst.0 < key) {
-                    heap.pop();
-                    heap.push(Reverse(key));
-                }
+                heap.push(row_addr, score)?;
             }
         }
+        drop(flat_stream);
 
         let shared_scorer_override = match shared_scorer {
             Some(shared) => Some(shared.wait_with_prepared().await.map_err(Error::from)?),
             None => None,
         };
 
-        let Some(indexed_hits) = execute_indexed_fts_search_after(
-            self.dataset.clone(),
-            column,
-            leaf,
-            &segments,
-            &prefilter_source,
-            probe_limit,
-            after,
-            shared_scorer_override,
-            base_scanner.external_row_mask.clone(),
-            context,
-        )
-        .await?
-        else {
-            return Ok(None);
-        };
-
-        let (indexed_hits, indexed_memory) = indexed_hits.into_parts();
-        for (row_addr, score) in indexed_hits {
-            let norm = normalize_fts_score(score);
-            if let Some(cursor) = after
-                && !cursor.accepts(norm, row_addr)
-            {
-                continue;
-            }
-            let key = (OrderedFloat(norm), Reverse(row_addr));
-            if heap.len() < probe_limit {
-                heap.push(Reverse(key));
-            } else if heap.peek().is_some_and(|worst| worst.0 < key) {
-                heap.pop();
-                heap.push(Reverse(key));
-            }
-        }
-
-        let merged_memory = indexed_memory
-            .reservation()
-            .map(|reservation| reservation.new_empty());
-        drop(indexed_memory);
-        let mut merged: Vec<(u64, f32)> = heap
-            .into_iter()
-            .map(|Reverse((score, Reverse(addr)))| (addr, score.0))
-            .collect();
-        merged.sort_unstable_by(|a, b| {
-            OrderedFloat(b.1)
-                .cmp(&OrderedFloat(a.1))
-                .then_with(|| a.0.cmp(&b.0))
-        });
-        reserve_bytes(
-            merged_memory.as_ref(),
-            merged.capacity() * size_of::<(u64, f32)>(),
-        )?;
-        Ok(Some(FtsSearchResults::from_reserved(merged, merged_memory)))
+        let indexed_hits = indexed_search
+            .execute(
+                leaf,
+                &prefilter_source,
+                probe_limit,
+                after,
+                shared_scorer_override,
+                base_scanner.external_row_mask.clone(),
+            )
+            .await?;
+        heap.merge(indexed_hits)?;
+        Ok(Some(heap.finish()))
     }
 
     /// Path 3B: exact fallback for flat, mixed indexed+unindexed, overlay-backed,
@@ -735,6 +689,8 @@ mod tests {
     };
     use crate::dataset::{WriteMode, WriteParams};
     use crate::index::DatasetIndexExt;
+
+    mod memory;
 
     fn init_mock_clock() {
         mock_instant::thread_local::MockClock::set_system_time(std::time::Duration::from_secs(

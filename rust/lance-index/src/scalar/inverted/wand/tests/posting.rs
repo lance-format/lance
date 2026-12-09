@@ -154,8 +154,10 @@ fn test_shared_position_cursors_use_independent_scratch(
     let posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1)
         .with_memory(Some(&memory))?;
     let first = posting.position_cursor()?;
+    let single_cursor_bytes = pool.reserved();
     let second = posting.position_cursor()?;
     let simultaneous_bytes = pool.reserved();
+    assert!(simultaneous_bytes > single_cursor_bytes);
 
     assert_eq!(second.positions.as_slice(), &[1, 3, 10]);
     assert_eq!(first.positions.as_slice(), &[1, 3, 10]);
@@ -165,7 +167,7 @@ fn test_shared_position_cursors_use_independent_scratch(
     drop(second);
     assert_eq!(pool.reserved(), simultaneous_bytes);
     drop(first);
-    assert!(pool.reserved() < simultaneous_bytes);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
 
     // The iterator keeps the first returned allocation, even after both
     // cursors have gone away. The next cursor borrows that allocation again.
@@ -178,7 +180,9 @@ fn test_shared_position_cursors_use_independent_scratch(
     let reused = posting.position_cursor()?;
     assert_eq!(reused.positions.as_slice(), &[1, 3, 10]);
     assert_eq!(reused.positions.as_slice().as_ptr(), returned_buffer);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
     drop(reused);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
     drop(posting);
     assert_eq!(pool.reserved(), 0);
     Ok(())

@@ -6,22 +6,20 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-use arrow::array::ArrayData;
 use arrow::array::{AsArray, ListBuilder, UInt32Builder};
-use arrow::buffer::Buffer;
-use arrow::datatypes::{Float32Type, UInt64Type};
-use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array, make_array};
+use arrow::datatypes::{Float32Type, UInt32Type, UInt64Type};
+use arrow_array::{Array, Float32Array, ListArray, PrimitiveArray, RecordBatch, UInt64Array};
+use arrow_buffer::{ArrowNativeType, Buffer, OffsetBuffer, ScalarBuffer};
 use arrow_schema::{DataType, Field, SchemaRef};
 use datafusion::error::DataFusionError;
-use datafusion::execution::memory_pool::MemoryReservation;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer,
-    PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator, reserve_bytes,
+    DOC_INDEX_COL, FtsSearchMemory, FtsSearchResultMemory, FtsSearchResults, InvertedIndex,
+    MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator,
 };
 
 use super::selection::FtsIndexMetrics;
@@ -128,7 +126,7 @@ pub(super) fn native_scored_documents_batch(
         return scored_documents_batch(schema, documents.rows, rerank, limit);
     };
     let documents = &documents.rows;
-    let batch = if rerank {
+    if rerank {
         // Sort indices with the input ordinal as the final key to preserve
         // stable output order and let the task pool account for sort scratch.
         let mut order = FtsSearchResults::collect(0..documents.len(), Some(memory))?;
@@ -138,21 +136,67 @@ pub(super) fn native_scored_documents_batch(
         if let Some(limit) = limit {
             order.rows.truncate(limit);
         }
-        build_scored_documents_batch(schema, order.iter().map(|&index| &documents[index]))?
+        build_reserved_documents_batch(schema, order.iter().map(|&index| &documents[index]), memory)
     } else {
-        build_scored_documents_batch(schema, documents.iter())?
-    };
-    let columns = batch
-        .columns()
-        .iter()
-        .map(|column| reserve_output_array(column.to_data(), memory).map(make_array))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+        build_reserved_documents_batch(schema, documents.iter(), memory)
+    }
+}
+
+fn build_reserved_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl ExactSizeIterator<Item = &'a ScoredDoc> + Clone,
+    memory: &FtsSearchMemory,
+) -> Result<RecordBatch> {
+    let addresses =
+        FtsSearchResults::collect(documents.clone().map(|doc| doc.row_id), Some(memory))?;
+    let scores = FtsSearchResults::collect(documents.clone().map(|doc| doc.score.0), Some(memory))?;
+    let mut columns =
+        vec![Arc::new(UInt64Array::new(reserved_scalar_buffer(addresses), None)) as Arc<dyn Array>];
+    if let Ok(field) = schema.field_with_name(DOC_INDEX_COL) {
+        let DataType::List(item) = field.data_type() else {
+            return Err(Error::internal(format!(
+                "FTS {DOC_INDEX_COL} field must contain a List of UInt32 coordinates"
+            )));
+        };
+        let mut offsets = FtsSearchResults::with_capacity(documents.len() + 1, Some(memory))?;
+        offsets.rows.push(0_i32);
+        let mut offset = 0_i32;
+        for doc in documents.clone() {
+            offset = i32::try_from(doc.doc_index.len())
+                .ok()
+                .and_then(|len| offset.checked_add(len))
+                .ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "FTS {DOC_INDEX_COL} coordinate count exceeds the Arrow List offset range"
+                    ))
+                })?;
+            offsets.rows.push(offset);
+        }
+        let mut coordinates = FtsSearchResults::with_capacity(offset as usize, Some(memory))?;
+        for doc in documents {
+            coordinates.rows.extend_from_slice(&doc.doc_index);
+        }
+        let values = Arc::new(PrimitiveArray::<UInt32Type>::new(
+            reserved_scalar_buffer(coordinates),
+            None,
+        ));
+        columns.push(Arc::new(ListArray::try_new(
+            item.clone(),
+            OffsetBuffer::new(reserved_scalar_buffer(offsets)),
+            values,
+            None,
+        )?));
+    }
+    columns.push(Arc::new(Float32Array::new(
+        reserved_scalar_buffer(scores),
+        None,
+    )));
+    Ok(RecordBatch::try_new(schema, columns)?)
 }
 
 struct ReservedOutputBuffer {
     buffer: Buffer,
-    _reservation: MemoryReservation,
+    _memory: FtsSearchResultMemory,
 }
 
 impl AsRef<[u8]> for ReservedOutputBuffer {
@@ -161,32 +205,20 @@ impl AsRef<[u8]> for ReservedOutputBuffer {
     }
 }
 
-// Downstream slices and cloned batches keep the charge with their buffers.
-fn reserve_output_array(data: ArrayData, memory: &FtsSearchMemory) -> Result<ArrayData> {
-    let buffers = data
-        .buffers()
-        .iter()
-        .map(|buffer| {
-            let reservation = memory.reservation();
-            reserve_bytes(Some(&reservation), buffer.capacity())?;
-            Ok(Buffer::from(bytes::Bytes::from_owner(
-                ReservedOutputBuffer {
-                    buffer: buffer.clone(),
-                    _reservation: reservation,
-                },
-            )))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let children = data
-        .child_data()
-        .iter()
-        .map(|child| reserve_output_array(child.clone(), memory))
-        .collect::<Result<Vec<_>>>()?;
-    Ok(data
-        .into_builder()
-        .buffers(buffers)
-        .child_data(children)
-        .build()?)
+// Each output allocation was reserved before materializing the values. Arrow
+// slices and clones keep that individual reservation with the same backing.
+fn reserved_scalar_buffer<T: ArrowNativeType>(values: FtsSearchResults<T>) -> ScalarBuffer<T> {
+    let (values, memory) = values.into_parts();
+    if values.capacity() == 0 {
+        return ScalarBuffer::from(values);
+    }
+    let len = values.len();
+    let buffer = Buffer::from_vec(values);
+    let buffer = Buffer::from(bytes::Bytes::from_owner(ReservedOutputBuffer {
+        buffer,
+        _memory: memory,
+    }));
+    ScalarBuffer::new(buffer, 0, len)
 }
 
 pub(super) fn native_search_error(error: Error) -> DataFusionError {
@@ -400,3 +432,6 @@ pub(super) fn compound_query_uses_fuzzy_expansion(query: &FtsQuery) -> bool {
             .any(compound_query_uses_fuzzy_expansion),
     }
 }
+
+#[cfg(test)]
+mod memory_tests;
