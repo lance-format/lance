@@ -3,13 +3,16 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use arrow::datatypes::UInt64Type;
 use arrow::pyarrow::{PyArrowType, ToPyArrow};
-use arrow_array::{Array, FixedSizeListArray};
+use arrow_array::{Array, FixedSizeListArray, cast::AsArray};
 use arrow_data::ArrayData;
 use chrono::{DateTime, Utc};
+use futures::TryStreamExt;
 use lance::dataset::Dataset as LanceDataset;
+use lance::dataset::rowids::get_row_id_index;
 use lance::index::vector::ivf::builder::write_vector_storage;
 use lance::index::vector::pq::build_pq_model_in_fragments;
 use lance::index::{
@@ -19,6 +22,7 @@ use lance::index::{
     IndexScanStatistics, IndexSegment, IndexTermStatistics, IntoIndexSegment,
 };
 use lance::io::ObjectStore;
+use lance_core::ROW_ID;
 use lance_index::progress::NoopIndexBuildProgress;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::vector::ivf::shuffler::{IvfShuffler, shuffle_vectors};
@@ -38,6 +42,7 @@ use pyo3::{
     types::{PyList, PyModule},
     wrap_pyfunction,
 };
+use roaring::{RoaringBitmap, RoaringTreemap};
 
 use lance::index::DatasetIndexInternalExt;
 
@@ -562,6 +567,33 @@ pub fn shuffle_transformed_vectors(
     }
 }
 
+/// The fragments of `dataset` that hold at least one of `row_ids`.
+///
+/// Rows written after the vectors were transformed, or in fragments that were
+/// not transformed, are missing from the shuffled files. Marking their
+/// fragments as indexed would hide those rows from every vector search.
+async fn fragments_of_row_ids(
+    dataset: &LanceDataset,
+    row_ids: &RoaringTreemap,
+) -> lance::Result<RoaringBitmap> {
+    let mut fragments = RoaringBitmap::new();
+    match get_row_id_index(dataset).await? {
+        Some(row_id_index) => {
+            for row_id in row_ids.iter() {
+                if let Some(address) = row_id_index.get(row_id)? {
+                    fragments.insert(address.fragment_id());
+                }
+            }
+        }
+        None => {
+            for row_id in row_ids.iter() {
+                fragments.insert((row_id >> 32) as u32);
+            }
+        }
+    }
+    Ok(fragments & dataset.fragment_bitmap().as_ref())
+}
+
 async fn do_load_shuffled_vectors(
     filenames: Vec<String>,
     dir_path: &str,
@@ -575,6 +607,21 @@ async fn do_load_shuffled_vectors(
     let streams = IvfShuffler::load_partitioned_shuffles(&path, filenames)
         .await
         .infer_error()?;
+    // Record which rows the shuffled files hold: the index covers only their
+    // fragments, which need not be every fragment of the dataset now.
+    let row_ids = Arc::new(Mutex::new(RoaringTreemap::new()));
+    let streams = streams
+        .into_iter()
+        .map(|stream| {
+            let row_ids = row_ids.clone();
+            stream.inspect_ok(move |batch| {
+                if let Some(ids) = batch.column_by_name(ROW_ID) {
+                    let ids = ids.as_primitive::<UInt64Type>().values().iter().copied();
+                    row_ids.lock().unwrap().extend(ids);
+                }
+            })
+        })
+        .collect::<Vec<_>>();
 
     let index_id = Uuid::new_v4();
 
@@ -596,13 +643,15 @@ async fn do_load_shuffled_vectors(
     let files = list_index_files_with_sizes(object_store.as_ref(), &index_dir)
         .await
         .infer_error()?;
+    let row_ids = std::mem::take(&mut *row_ids.lock().unwrap());
+    let fragment_bitmap = fragments_of_row_ids(&ds, &row_ids).await.infer_error()?;
     let metadata = IndexMetadata {
         uuid: index_id,
         name: index_name.to_string(),
         fields: vec![ds.schema().field(column).unwrap().id],
         covering_fields: vec![],
         dataset_version: ds.manifest.version,
-        fragment_bitmap: Some(ds.fragments().iter().map(|f| f.id as u32).collect()),
+        fragment_bitmap: Some(fragment_bitmap),
         index_details: Some(Arc::new(
             prost_types::Any::from_msg(&lance_index::pb::VectorIndexDetails::default()).unwrap(),
         )),
