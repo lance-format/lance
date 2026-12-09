@@ -560,6 +560,15 @@ pub(crate) async fn unverified_coverage_at_commit(
     segment: &IndexMetadata,
     read_dataset: Option<&Dataset>,
 ) -> Result<RoaringBitmap> {
+    unverified_coverage(dataset, segment, read_dataset, false).await
+}
+
+async fn unverified_coverage(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+    read_dataset: Option<&Dataset>,
+    merging: bool,
+) -> Result<RoaringBitmap> {
     let Some(coverage) = &segment.fragment_bitmap else {
         return Ok(RoaringBitmap::new());
     };
@@ -583,6 +592,14 @@ pub(crate) async fn unverified_coverage_at_commit(
         return Ok(coverage);
     }
 
+    if let Some(record) = read_staged_coverage_record(dataset, segment).await? {
+        let indexed =
+            indexed_field_ids(dataset.schema(), &segment.fields, &segment.covering_fields)?;
+        coverage -=
+            check_staged_coverage_record(dataset, segment, &coverage, &indexed, record).await?;
+        return Ok(coverage);
+    }
+
     let built = match read_dataset.filter(|read| read.manifest.version == segment.dataset_version) {
         Some(read) => Some(read.clone()),
         None => match dataset.checkout_version(segment.dataset_version).await {
@@ -591,9 +608,25 @@ pub(crate) async fn unverified_coverage_at_commit(
             Err(error) => return Err(error),
         },
     };
-    // The oldest input version only establishes that a fragment could have
-    // been built there. All changes across the build window matter: a
-    // restore can make the endpoints look identical after an in-place edit.
+    if !merging
+        && (!segment_has_zonemap_details(segment)
+            || read_dataset.is_some_and(|read| read.manifest.version == segment.dataset_version))
+        && let Some(built) = &built
+    {
+        // A single-snapshot build owns the fragments it indexed at its read
+        // version. Commit/rebase and the reader's overlay watermark already
+        // govern which of those entries may answer in the current snapshot.
+        // A bitmap bit outside the build snapshot still needs proof. Older
+        // ZoneMap merges without a record can be checked against actual rows
+        // when the caller did not read the declared build snapshot.
+        coverage -= built.fragment_bitmap().as_ref();
+    }
+    if coverage.is_empty() {
+        return Ok(coverage);
+    }
+
+    // When merging inputs, check freshness before materializing new files.
+    // A restore can hide an intervening value change from endpoint checks.
     let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
         &coverage & built.fragment_bitmap().as_ref()
     });
@@ -677,9 +710,6 @@ pub(crate) async fn unverified_coverage_at_commit(
     if !coverage.is_empty() && segment_has_zonemap_details(segment) {
         coverage -=
             super::scalar::zonemap::verify_staged_coverage(dataset, segment, &coverage).await?;
-    }
-    if !coverage.is_empty() {
-        coverage -= check_staged_coverage_record(dataset, segment, &coverage, &indexed).await?;
     }
     Ok(coverage)
 }
@@ -835,19 +865,23 @@ fn index_file_details(segment: &IndexMetadata) -> Option<String> {
         .map(|details| blake3::hash(&details.encode_to_vec()).to_hex().to_string())
 }
 
-/// Record evidence for the output files of a merge whose inputs were validated.
-/// Persist it when the worker output can be published in a separate call.
+/// Bind a merge's output to the snapshot against which its inputs were
+/// validated. Its metadata can carry the oldest input's version for row
+/// address provenance, which does not describe when its indexed values held.
 pub(crate) async fn record_written_coverage(
     dataset: &Dataset,
     segment: &IndexMetadata,
 ) -> Result<()> {
     let is_local = LOCAL_OPTIMIZE_COVERAGE.try_with(|_| ()).is_ok();
     let snapshot_etag = dataset.manifest_location().e_tag.clone();
-    if segment.base_id.is_some() {
+    if segment.base_id.is_some() || segment.dataset_version >= dataset.manifest.version {
         return Ok(());
     }
-    let unverified = unverified_staged_coverage(dataset, segment).await?;
-    if unverified.is_empty() {
+    let Some(bitmap) = &segment.fragment_bitmap else {
+        return Ok(());
+    };
+    let covered = bitmap & dataset.fragment_bitmap().as_ref();
+    if covered.is_empty() {
         return Ok(());
     }
     let store = dataset.object_store_for_index(segment).await?;
@@ -858,7 +892,7 @@ pub(crate) async fn record_written_coverage(
     if files.is_empty() {
         return Ok(());
     }
-    let fragments = unverified.into_iter().collect::<Vec<_>>();
+    let fragments = covered.into_iter().collect::<Vec<_>>();
     let snapshot_digest = if is_local {
         None
     } else {
@@ -898,40 +932,41 @@ pub(crate) async fn record_written_coverage(
     Ok(())
 }
 
+async fn read_staged_coverage_record(
+    dataset: &Dataset,
+    segment: &IndexMetadata,
+) -> Result<Option<(StagedCoverageRecord, Option<Arc<Dataset>>)>> {
+    if let Some(local) = LOCAL_OPTIMIZE_COVERAGE
+        .try_with(|records| records.borrow().get(&segment.uuid).cloned())
+        .ok()
+        .flatten()
+    {
+        return Ok(Some((local.record, Some(local.snapshot))));
+    }
+    let store = dataset.object_store_for_index(segment).await?;
+    let location = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string())
+        .join(STAGED_COVERAGE_FILE);
+    let result = match store.inner.get(&location).await {
+        Ok(result) => result,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let record = serde_json::from_slice(&result.bytes().await?).map_err(|error| {
+        Error::corrupt_file(location, format!("Invalid staged coverage: {error}"))
+    })?;
+    Ok(Some((record, None)))
+}
+
 async fn check_staged_coverage_record(
     dataset: &Dataset,
     segment: &IndexMetadata,
     ambiguous: &RoaringBitmap,
     indexed: &HashSet<i32>,
+    (record, snapshot): (StagedCoverageRecord, Option<Arc<Dataset>>),
 ) -> Result<RoaringBitmap> {
     let empty = RoaringBitmap::new();
-    let store = dataset.object_store_for_index(segment).await?;
-    let directory = dataset
-        .indice_files_dir(segment)?
-        .join(segment.uuid.to_string());
-    let local_record = LOCAL_OPTIMIZE_COVERAGE
-        .try_with(|records| records.borrow().get(&segment.uuid).cloned())
-        .ok()
-        .flatten();
-    let (record, snapshot) = match local_record {
-        Some(local) => (local.record, Some(local.snapshot)),
-        None => {
-            let location = directory.clone().join(STAGED_COVERAGE_FILE);
-            let result = match store.inner.get(&location).await {
-                Ok(result) => result,
-                Err(object_store::Error::NotFound { .. }) => return Ok(empty),
-                Err(error) => return Err(error.into()),
-            };
-            let bytes = result.bytes().await?;
-            let Ok(record) = serde_json::from_slice::<StagedCoverageRecord>(&bytes) else {
-                return Ok(empty);
-            };
-            if record.snapshot_etag.is_none() && record.snapshot_digest.is_none() {
-                return Ok(empty);
-            }
-            (record, None)
-        }
-    };
     if segment.uuid != record.uuid
         || record.fields != segment.fields
         || record.covering_fields != segment.covering_fields
@@ -942,6 +977,10 @@ async fn check_staged_coverage_record(
     {
         return Ok(empty);
     }
+    let store = dataset.object_store_for_index(segment).await?;
+    let directory = dataset
+        .indice_files_dir(segment)?
+        .join(segment.uuid.to_string());
     let built = match snapshot {
         Some(snapshot) if snapshot.uri() == dataset.uri() => Arc::unwrap_or_clone(snapshot),
         Some(_) => return Ok(empty),
@@ -986,7 +1025,7 @@ pub(crate) async fn normalize_staged_coverage(
     segments: &mut [IndexMetadata],
 ) -> Result<()> {
     for segment in segments {
-        let unverified = unverified_staged_coverage(dataset, segment).await?;
+        let unverified = unverified_coverage(dataset, segment, None, true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
@@ -1074,7 +1113,7 @@ pub(super) async fn normalize_optimize_source_coverage(
         .iter_mut()
         .filter(|segment| !listing.contains(segment))
     {
-        let unverified = unverified_staged_coverage(dataset, segment).await?;
+        let unverified = unverified_coverage(dataset, segment, None, true).await?;
         withdraw_unverified_coverage(segment, &unverified);
     }
     Ok(())
