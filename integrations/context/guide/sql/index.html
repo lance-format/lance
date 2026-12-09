@@ -545,6 +545,11 @@ scans rather than being loaded into memory first.</p>
 <td>Separate admission for Lance read, decode and index allocations across this node's SQL queries and worker tasks; <code>0</code> selects the default. Required allocations fail with <code>resources_exhausted</code> when they do not fit.</td>
 </tr>
 <tr>
+<td><code>SQL_SCAN_IO_BUFFER_BYTES</code></td>
+<td>a share of the native budget, 8-512 MiB</td>
+<td>Bytes each Lance scan stream reads ahead of decoding. <code>0</code> uses <code>LANCE_DEFAULT_IO_BUFFER_SIZE</code> when set, otherwise gives each stream an equal share of half of <code>SQL_NATIVE_MEMORY_LIMIT_BYTES</code> for four concurrent scans of <code>SQL_TARGET_PARTITIONS</code> streams (see below).</td>
+</tr>
+<tr>
 <td><code>SQL_SPILL_DIR</code> / <code>SQL_SPILL_LIMIT_BYTES</code></td>
 <td>OS temp dir / 10 GiB</td>
 <td>Spill location and budget across all queries; <code>0</code> disables spilling.</td>
@@ -710,6 +715,18 @@ the limit; optional cache admission can be refused without failing a query.
 Cancellation or failure releases reservations when the last buffer owner is
 dropped. Cached backing remains charged while retained. The default is one
 eighth of effective memory, or 1 GiB if effective memory is unknown.</p>
+<p>Every read a scan issues is admitted first, so the read-ahead of the streams
+scanning at once must fit this budget. A stream reads ahead of decoding until
+its I/O buffer, <code>SQL_SCAN_IO_BUFFER_BYTES</code>, is full, which happens whenever its
+consumer falls behind, such as a repartition whose other output partitions are
+not read yet or an exchange whose readers are busy. Lance's own buffer for local
+files is 32 MiB per I/O thread (512 MiB at 16 threads), so sixteen stalled
+streams alone could hold 8 GiB. By default each stream gets an equal share of
+half the native budget, assuming four scans of <code>SQL_TARGET_PARTITIONS</code> streams
+each run at once, between 8 MiB and 512 MiB: 48 MiB for a 6 GiB budget and 16
+partitions. Lance's <code>LANCE_DEFAULT_IO_BUFFER_SIZE</code>, when set, replaces that
+default; <code>SQL_SCAN_IO_BUFFER_BYTES</code> replaces both. A larger buffer can help
+remote storage hide latency when the budget allows it.</p>
 <p>This budget is independent of the DataFusion pool and the per-query limit:
 DataFusion operators can also account for batches retaining native buffers.
 Neither budget is an RSS cap. Uninstrumented Lance allocations, cache metadata,
