@@ -1945,6 +1945,8 @@ impl MergeInsertJob {
                 new_fragments,
                 fields_modified,
                 matched_offsets,
+                removed_fragment_ids,
+                moved_rows,
             } = Self::update_fragments(
                 self.dataset.clone(),
                 stream,
@@ -1957,6 +1959,7 @@ impl MergeInsertJob {
                 ),
                 &self.params.on,
                 self.write_params.clone(),
+                self.params.write_mode == MergeInsertWriteMode::Auto,
             )
             .await?;
 
@@ -1965,24 +1968,38 @@ impl MergeInsertJob {
                 .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
                 .as_ref()
                 .map(KeyExistenceFilterBuilder::build);
+            let moved = moved_rows.is_some();
             let operation = Operation::Update {
-                removed_fragment_ids: Vec::new(),
+                removed_fragment_ids,
                 updated_fragments,
                 new_fragments,
                 fields_modified,
                 compacted_sstables: self.params.compacted_sstables.clone(),
                 mem_wal_dir_id: self.params.mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: vec![], // in-place update do not affect preserving frag bitmap
-                update_mode: Some(RewriteColumns),
+                // In-place column patches do not affect the preserving bitmap;
+                // moved rows do, as they do on the row-rewrite path.
+                fields_for_preserving_frag_bitmap: if moved {
+                    full_schema
+                        .fields_pre_order()
+                        .map(|f| f.id as u32)
+                        .collect()
+                } else {
+                    vec![]
+                },
+                update_mode: Some(if moved { RewriteRows } else { RewriteColumns }),
                 inserted_rows_filter: inserted_rows_filter.clone(),
                 // The version stamped above is a guess; carry the patched offsets
                 // so `build_manifest` can re-stamp them at the real commit
                 // version after a rebase.
-                updated_fragment_offsets: Some(matched_offsets),
+                updated_fragment_offsets: (!moved).then_some(matched_offsets),
             };
-            // We have rewritten the fragments, not just the deletion files, so
-            // we can't use affected rows here.
-            (operation, None, inserted_rows_filter)
+            // Patching rewrote the fragments, not just the deletion files, so
+            // there are no affected rows to report. Moving only added deletions.
+            (
+                operation,
+                moved_rows.map(RowAddrTreeMap::from),
+                inserted_rows_filter,
+            )
         } else {
             let cleanup_bases = target_bases_info.clone();
             // Bound the merge future's size as diagnostic writing adds another writer state.
@@ -2132,7 +2149,7 @@ impl MergeInsertJob {
     }
 
     // Delete a batch of rows by id, returns the fragments modified and the fragments removed
-    async fn apply_deletions(
+    pub(super) async fn apply_deletions(
         dataset: &Dataset,
         removed_row_ids: &RoaringTreemap,
     ) -> Result<(Vec<Fragment>, Vec<u64>)> {

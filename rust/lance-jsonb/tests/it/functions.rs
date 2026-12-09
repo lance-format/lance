@@ -24,6 +24,10 @@ use lance_jsonb::Timestamp;
 use lance_jsonb::TimestampTz;
 use lance_jsonb::Value;
 use lance_jsonb::from_raw_jsonb;
+use lance_jsonb::jsonpath::Expr;
+use lance_jsonb::jsonpath::JsonPath;
+use lance_jsonb::jsonpath::Path;
+use lance_jsonb::jsonpath::PathValue;
 use lance_jsonb::jsonpath::Selector;
 use lance_jsonb::jsonpath::parse_json_path;
 use lance_jsonb::parse_value;
@@ -397,6 +401,18 @@ fn test_select_by_filter_wildcard_compare() {
             r#"{"a":"x","b":"y"}"#,
             r#"$.a == 1 || $.b == 2"#,
             vec![r#"null"#],
+        ),
+        // Converting the integer to f64 would round it to the filter value.
+        (
+            r#"{"items":[{"n":9007199254740992},{"n":9007199254740993}]}"#,
+            r#"$.items[*]?(@.n == 9007199254740992.0)"#,
+            vec![r#"{"n":9007199254740992}"#],
+        ),
+        // The float's exact integer value differs from its shortest rendering.
+        (
+            r#"{"items":[{"n":1000000000000000100},{"n":1000000000000000128}]}"#,
+            r#"$.items[*]?(@.n == 1000000000000000128.0)"#,
+            vec![r#"{"n":1000000000000000128}"#],
         ),
         // unknown || false is still unknown, and true && unknown is too.
         (
@@ -1106,6 +1122,72 @@ fn test_to_string() {
         let res = raw_jsonb.to_string();
         assert_eq!(res, expect);
     }
+}
+
+/// A JEntry describes up to 2^28 - 1 payload bytes. A longer value cannot be
+/// stored; it has to be reported, not written with a length that spills into
+/// the type code and reads back as another kind of value.
+#[test]
+fn test_value_too_large_for_the_format_is_an_error() {
+    let text = "a".repeat(0x1000_0000);
+    let error = Value::String(Cow::Borrowed(&text))
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    let error = Value::Array(vec![Value::String(Cow::Borrowed(&text))])
+        .try_to_vec()
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+
+    // A path built in Rust can hold such a literal; selecting it reports the
+    // error instead of panicking.
+    let path = JsonPath {
+        paths: vec![Path::Expr(Box::new(Expr::Value(Box::new(
+            PathValue::String(Cow::Borrowed(&text)),
+        ))))],
+    };
+    let root: OwnedJsonb = "{}".parse().unwrap();
+    let error = Selector::new(root.as_raw())
+        .select_value(&path)
+        .unwrap_err();
+    assert!(error.to_string().contains("does not fit"), "{error}");
+}
+
+/// A timestamp with an offset orders by its UTC instant: an earlier instant
+/// with a positive offset sorts before a later one in UTC.
+#[test]
+fn test_timestamp_tz_orders_by_instant() {
+    let earlier_east = TimestampTz {
+        offset: 8 * 3600,
+        value: 0,
+    };
+    let later_utc = TimestampTz {
+        offset: 0,
+        value: 3_600_000_000,
+    };
+    assert_eq!(earlier_east.cmp(&later_utc), Ordering::Less);
+    assert_eq!(later_utc.cmp(&earlier_east), Ordering::Greater);
+
+    let earlier_bytes = Value::TimestampTz(earlier_east).to_vec();
+    let later_bytes = Value::TimestampTz(later_utc).to_vec();
+    let earlier = RawJsonb::new(&earlier_bytes);
+    let later = RawJsonb::new(&later_bytes);
+    assert_eq!(earlier.cmp(&later), Ordering::Less);
+    assert_eq!(later.cmp(&earlier), Ordering::Greater);
+
+    // The same instant in two zones stays distinct, adjacent in offset order.
+    let utc = TimestampTz {
+        offset: 0,
+        value: 0,
+    };
+    let plus_one_hour = TimestampTz {
+        offset: 3600,
+        value: 0,
+    };
+    assert_eq!(utc.cmp(&plus_one_hour), Ordering::Less);
+    assert_ne!(utc, plus_one_hour);
+    assert_eq!(utc.cmp(&utc.clone()), Ordering::Equal);
 }
 
 /// `char` is one character, not one byte: a single non-ASCII character is a

@@ -980,6 +980,91 @@ def test_full_text_search(dataset, with_position, base_tokenizer):
         )
 
 
+@pytest.mark.parametrize(
+    "profile, expected_ids",
+    [
+        pytest.param({}, [0, 1], id="text"),
+        pytest.param({"analyzer": "code"}, [1], id="code"),
+        pytest.param({"base_tokenizer": "ngram"}, [0, 1], id="ngram"),
+    ],
+)
+def test_fts_none_options_use_profile_defaults(tmp_path, profile, expected_ids):
+    values = ["running", "run", "getUserName", None, "", "walk"]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "omitted": values, "provided": values}),
+        tmp_path,
+        max_rows_per_file=3,
+    )
+    assert len(ds.get_fragments()) == 2
+    options = (
+        dict.fromkeys(
+            [
+                "analyzer",
+                "base_tokenizer",
+                "language",
+                "lower_case",
+                "stem",
+                "remove_stop_words",
+                "ascii_folding",
+                "min_ngram_length",
+                "max_ngram_length",
+                "prefix_only",
+                "split_identifiers",
+                "split_on_numerics",
+                "preserve_original",
+                "index_operators",
+            ]
+        )
+        | profile
+    )
+    expected_tokens = [
+        (token.text, token.position) for token in lance.tokenize("RUN", **profile)
+    ]
+    assert [
+        (token.text, token.position) for token in lance.tokenize("RUN", **options)
+    ] == expected_tokens
+
+    ds.create_scalar_index("omitted", "INVERTED", **profile)
+    ds.create_scalar_index("provided", "INVERTED", **options)
+    expected_params = ds.stats.index_stats("omitted_idx")["indices"][0]["params"]
+    actual_params = ds.stats.index_stats("provided_idx")["indices"][0]["params"]
+    assert actual_params == expected_params
+    for column in ["omitted", "provided"]:
+        result = ds.to_table(
+            columns=["id"],
+            full_text_query=MatchQuery("RUN", column, fuzziness=0),
+        )
+        assert sorted(result["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize("stem, expected_stem", [(None, True), (False, False)])
+@pytest.mark.parametrize(
+    "options, query, expected_ids",
+    [
+        pytest.param({"max_token_length": None}, "x" * 41, [0], id="unlimited"),
+        pytest.param({"custom_stop_words": None}, "the", [], id="default-stop-words"),
+        pytest.param({"custom_stop_words": []}, "the", [1], id="empty-stop-words"),
+    ],
+)
+def test_fts_none_options_preserve_nullable_settings(
+    tmp_path, stem, expected_stem, options, query, expected_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "text": ["x" * 41, "the", None, ""]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    assert len(ds.get_fragments()) == 2
+    ds.create_scalar_index("text", "INVERTED", stem=stem, **options)
+    params = ds.stats.index_stats("text_idx")["indices"][0]["params"]
+    assert params["stem"] is expected_stem
+    result = ds.to_table(
+        columns=["id"],
+        full_text_query=MatchQuery(query, "text", fuzziness=0),
+    )
+    assert sorted(result["id"].to_pylist()) == expected_ids
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})
@@ -1705,7 +1790,12 @@ import sys
 import lance
 import pyarrow as pa
 
-dataset = lance.write_dataset(pa.table({"code": ["getUserName"]}), sys.argv[1])
+dataset = lance.write_dataset(
+    pa.table({"code": ["getUserName", None]}),
+    sys.argv[1],
+    max_rows_per_file=1,
+)
+assert len(dataset.get_fragments()) == 2
 dataset.create_scalar_index("code", index_type="INVERTED", **json.loads(sys.argv[2]))
 expected = json.loads(sys.argv[3])
 if expected is not None:
@@ -1732,33 +1822,69 @@ if expected is not None:
     )
 
 
-def test_code_analyzer_format_version_from_env(tmp_path):
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", [None, "3"])
+def test_code_analyzer_format_version_from_env(tmp_path, code_parameter, env_value):
     result = _run_code_format_probe(
-        tmp_path, "3", {"analyzer": "code"}, expected_format_version=3
+        tmp_path, env_value, {code_parameter: "code"}, expected_format_version=3
     )
     assert result.returncode == 0, result.stderr
 
+
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", ["1", "2"])
+def test_code_analyzer_rejects_non_v3_env_format_version(
+    tmp_path, code_parameter, env_value
+):
+    result = _run_code_format_probe(tmp_path, env_value, {code_parameter: "code"})
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert "requires FTS format_version=3" in result.stderr
+    assert f"LANCE_FTS_FORMAT_VERSION={env_value}" in result.stderr
+    assert "pass format_version=3" in result.stderr
+    assert "unset" in result.stderr
+
+
+@pytest.mark.parametrize("env_value", ["1", "2"])
+def test_code_analyzer_block_size_error_names_env_format_version(tmp_path, env_value):
     result = _run_code_format_probe(
-        tmp_path, None, {"analyzer": "code"}, expected_format_version=3
+        tmp_path, env_value, {"analyzer": "code", "block_size": 256}
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert (
+        f"FTS format_version={env_value} is incompatible with block_size=256"
+        in result.stderr
+    )
+    assert f"LANCE_FTS_FORMAT_VERSION={env_value}" in result.stderr
+    assert "pass format_version=3" in result.stderr
+    assert "unset" in result.stderr
 
 
-def test_code_analyzer_rejects_non_v3_env_format_version(tmp_path):
-    for env_value in ("1", "2"):
-        result = _run_code_format_probe(tmp_path, env_value, {"analyzer": "code"})
-        assert result.returncode != 0
-        assert "requires FTS format_version=3" in result.stderr
-
-
-def test_code_analyzer_explicit_v3_overrides_env(tmp_path):
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", ["1", "2", "bogus"])
+def test_code_analyzer_explicit_v3_overrides_env(tmp_path, code_parameter, env_value):
     result = _run_code_format_probe(
         tmp_path,
-        "2",
-        {"analyzer": "code", "format_version": 3},
+        env_value,
+        {code_parameter: "code", "format_version": 3},
         expected_format_version=3,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_code_analyzer_explicit_invalid_version_is_not_attributed_to_env(
+    tmp_path, code_parameter, format_version
+):
+    result = _run_code_format_probe(
+        tmp_path, "3", {code_parameter: "code", "format_version": format_version}
+    )
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert "requires FTS format_version=3" in result.stderr
+    assert "LANCE_FTS_FORMAT_VERSION" not in result.stderr
 
 
 def test_unindexed_full_text_search_on_empty_index(tmp_path):

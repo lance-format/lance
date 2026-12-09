@@ -13,11 +13,15 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::physical_plan::{ExecutionPlan, limit::GlobalLimitExec};
 use datafusion::prelude::{Expr, col};
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_core::{Error, Result};
+use lance_datafusion::planner::Planner;
 use tracing::instrument;
 
 use crate::dataset::mem_wal::TOMBSTONE;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::scanner::ColumnOrdering;
+use crate::index::DatasetIndexExt;
 
 use super::collector::LsmDataSourceCollector;
 use super::data_source::LsmDataSource;
@@ -25,7 +29,7 @@ use super::exec::{
     MEMTABLE_GEN_COLUMN, MemtableGenTagExec, OrderedConcatExec, PkBlockFilterExec,
     ROW_ADDRESS_COLUMN,
 };
-use super::generation_read::{GenerationRead, memtable_matches_table};
+use super::generation_read::{GenerationRead, filter_above, memtable_matches_table};
 use super::projection::{
     build_scanner_projection, canonical_output_schema, null_columns, project_to_canonical,
     validate_projection_names,
@@ -116,6 +120,7 @@ pub struct LsmScanPlanner {
     warmer: Option<Arc<dyn SsTableWarmer>>,
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     memtable_filter_indexes: bool,
+    nested_btree: Option<NestedBTree>,
 }
 
 /// Source scans (one per base table, flushed generation and memtable) built
@@ -142,12 +147,18 @@ impl LsmScanPlanner {
             sstable_cache: None,
             warmer: None,
             memtable_filter_indexes: false,
+            nested_btree: None,
         }
     }
 
     /// See [`super::LsmScanner::with_memtable_filter_indexes`].
     pub fn with_memtable_filter_indexes(mut self, enabled: bool) -> Self {
         self.memtable_filter_indexes = enabled;
+        self
+    }
+
+    pub(super) fn with_nested_btree(mut self, nested_btree: Option<NestedBTree>) -> Self {
+        self.nested_btree = nested_btree;
         self
     }
 
@@ -478,7 +489,15 @@ impl LsmScanPlanner {
                 // for every row via `project_to_canonical`.
 
                 if let Some(expr) = filter {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = &self.nested_btree {
+                        // Legacy base BTree postings may have read a namesake
+                        // top-level column. Rechecking candidates cannot
+                        // recover rows that were omitted from those postings.
+                        scanner.use_scalar_index(false);
+                        scanner.filter_expr(nested.refine(expr.clone())?);
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // Per-source limit pushdown (post-filter rows): bounds the
                 // physical scan instead of trimming above the union.
@@ -539,7 +558,51 @@ impl LsmScanPlanner {
                     stored_filter.as_ref()
                 };
                 if let Some(expr) = effective {
-                    scanner.filter_expr(expr.clone());
+                    if let Some(nested) = self
+                        .nested_btree
+                        .as_ref()
+                        .and_then(|nested| nested.in_schema(dataset.schema()))
+                        .filter(|nested| nested.references(expr))
+                    {
+                        let refine = nested.refine(expr.clone())?;
+                        let candidate = nested.equality_candidate(expr).filter(|_| {
+                            dataset.version().version == 1
+                                && NestedBTree::generation_rows(&dataset).is_some()
+                                && dataset.schema().field(nested.path()).map(|f| f.id)
+                                    == Some(nested.field_id())
+                                && !dataset
+                                    .schema()
+                                    .fields
+                                    .iter()
+                                    .any(|f| f.name == nested.path())
+                        });
+                        if let Some(candidate) = candidate {
+                            let indices = dataset.load_indices().await?;
+                            let mut matching =
+                                indices.iter().filter(|index| index.name == nested.name);
+                            if matching.next().is_some_and(|index| {
+                                index.dataset_version == 1
+                                    && NestedBTree::index_field(index) == Some(nested.field_id())
+                            }) && matching.next().is_none()
+                            {
+                                scanner.with_ignored_scalar_indices(
+                                    indices
+                                        .iter()
+                                        .filter(|index| index.name != nested.name)
+                                        .map(|index| index.name.as_str()),
+                                );
+                                scanner.filter_expr(candidate.clone().and(refine));
+                            } else {
+                                scanner.use_scalar_index(false);
+                                scanner.filter_expr(refine);
+                            }
+                        } else {
+                            scanner.use_scalar_index(false);
+                            scanner.filter_expr(refine);
+                        }
+                    } else {
+                        scanner.filter_expr(expr.clone());
+                    }
                 }
                 // A limit under a filter that has not run would cut rows the
                 // filter never saw.
@@ -551,7 +614,7 @@ impl LsmScanPlanner {
                 // generation's own planning nests deeply enough that leaving
                 // this future inlined pushes the `Send` proof past rustc's
                 // recursion limit for callers stacked above it.
-                generation.reconcile_above(Box::pin(scanner.create_plan()).await?, &above)
+                self.reconcile_above(&generation, Box::pin(scanner.create_plan()).await?, &above)
             }
             LsmDataSource::ActiveMemTable {
                 batch_store,
@@ -619,13 +682,36 @@ impl LsmScanPlanner {
                     Some(generation) => generation.stored_pk_columns()?,
                     None => self.pk_columns.clone(),
                 };
-                let deduped = Box::pin(scanner.create_dedup_plan(&pk_columns)).await?;
+                let nested = if let Some(nested) = &self.nested_btree {
+                    nested.in_schema(&LanceSchema::try_from(schema.as_ref())?)
+                } else {
+                    None
+                };
+                let deduped =
+                    Box::pin(scanner.create_scoped_dedup_plan(&pk_columns, nested.as_ref()))
+                        .await?;
                 match generation {
-                    Some(generation) => generation.reconcile_above(deduped, &above),
+                    Some(generation) => self.reconcile_above(&generation, deduped, &above),
                     None => Ok(deduped),
                 }
             }
         }
+    }
+
+    fn reconcile_above(
+        &self,
+        generation: &GenerationRead,
+        plan: Arc<dyn ExecutionPlan>,
+        filter: &Option<Expr>,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        let (Some(nested), Some(expr)) = (&self.nested_btree, filter) else {
+            return generation.reconcile_above(plan, filter);
+        };
+        let plan = generation.reconcile(plan)?;
+        // A deferred predicate still has its SQL literal types. Coerce against
+        // the reconciled schema, which can also widen nullability for old rows.
+        let expr = Planner::new(plan.schema()).optimize_expr(nested.refine(expr.clone())?)?;
+        filter_above(plan, &expr)
     }
 
     /// Create an empty execution plan with the canonical scan output schema.

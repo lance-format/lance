@@ -565,7 +565,7 @@ pub async fn infer_vector_index_details(
     match (major_version, minor_version) {
         (0, 1) | (0, 0) => {
             // Legacy v0.1: read pb::Index, extract VectorIndex stages
-            let proto = open_index_proto(reader.as_ref()).await?;
+            let (proto, _) = open_index_proto(reader.as_ref()).await?;
             convert_legacy_proto_to_details(&proto)
         }
         _ => {
