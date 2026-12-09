@@ -161,6 +161,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       new ObjectMapper().registerModule(new JavaTimeModule());
 
   private final LockManager lockManager = new LockManager();
+  private final ThreadLocal<Boolean> inContextProvider = new ThreadLocal<>();
   private long nativeRestNamespaceHandle;
   private BufferAllocator allocator;
 
@@ -179,6 +180,9 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * context (e.g., authentication headers). Context keys that start with {@code headers.} are
    * converted to HTTP headers by stripping the prefix.
    *
+   * <p>Providers must not call {@code close()} or {@code initialize()} on this namespace. These
+   * lifecycle changes throw {@link IllegalStateException} from a provider callback.
+   *
    * <p>If contextProvider is null and the properties contain {@code dynamic_context_provider.impl},
    * the provider will be loaded from the class path. The class must implement {@link
    * DynamicContextProvider} and have a constructor accepting {@code Map<String, String>}.
@@ -191,6 +195,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> configProperties,
       BufferAllocator allocator,
       DynamicContextProvider contextProvider) {
+    ensureNotInContextProvider();
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       if (this.nativeRestNamespaceHandle != 0) {
         throw new IllegalStateException("RestNamespace already initialized");
@@ -207,7 +212,21 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> filteredProperties = filterProviderProperties(configProperties);
 
       if (provider != null) {
-        this.nativeRestNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
+        DynamicContextProvider delegate = provider;
+        this.nativeRestNamespaceHandle =
+            createNativeWithProvider(
+                filteredProperties,
+                (operation, objectId) -> {
+                  boolean wasActive = Boolean.TRUE.equals(inContextProvider.get());
+                  inContextProvider.set(true);
+                  try {
+                    return delegate.provideContext(operation, objectId);
+                  } finally {
+                    if (!wasActive) {
+                      inContextProvider.remove();
+                    }
+                  }
+                });
       } else {
         this.nativeRestNamespaceHandle = createNative(filteredProperties);
       }
@@ -692,9 +711,12 @@ public class RestNamespace implements LanceNamespace, Closeable {
   /**
    * Releases the namespace after in-flight native operations finish. Concurrent and repeated calls
    * are safe.
+   *
+   * @throws IllegalStateException if called from this namespace's context provider
    */
   @Override
   public void close() {
+    ensureNotInContextProvider();
     try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
       if (nativeRestNamespaceHandle != 0) {
         releaseNative(nativeRestNamespaceHandle);
@@ -762,6 +784,14 @@ public class RestNamespace implements LanceNamespace, Closeable {
    */
   public LockManager.ReadLock acquireReadLock() {
     return lockManager.acquireReadLock();
+  }
+
+  private void ensureNotInContextProvider() {
+    // The request waits for its callback, so a lifecycle write lock would deadlock it.
+    if (Boolean.TRUE.equals(inContextProvider.get())) {
+      throw new IllegalStateException(
+          "RestNamespace lifecycle changes are not allowed from its context provider");
+    }
   }
 
   private void ensureInitialized() {

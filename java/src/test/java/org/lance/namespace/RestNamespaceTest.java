@@ -52,6 +52,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
@@ -67,6 +69,7 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -241,6 +244,56 @@ public class RestNamespaceTest {
     } finally {
       executor.shutdownNow();
       assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @ParameterizedTest
+  @ValueSource(strings = {"close", "initialize"})
+  void testLifecycleReentryFromContextProvider(String lifecycleMethod) throws Exception {
+    RestNamespace client = new RestNamespace();
+    Map<String, String> config = Map.of("uri", "http://127.0.0.1:" + port);
+    AtomicInteger rejectedChanges = new AtomicInteger();
+    client.initialize(
+        config,
+        allocator,
+        (operation, objectId) -> {
+          IllegalStateException error =
+              assertThrows(
+                  IllegalStateException.class,
+                  () -> {
+                    if (lifecycleMethod.equals("close")) {
+                      client.close();
+                    } else {
+                      client.initialize(config, allocator);
+                    }
+                  });
+          assertTrue(error.getMessage().contains("context provider"));
+          rejectedChanges.incrementAndGet();
+          return Map.of();
+        });
+    ExecutorService executor =
+        Executors.newSingleThreadExecutor(
+            runnable -> {
+              // A regressed read-to-write lock upgrade cannot be interrupted.
+              Thread thread = new Thread(runnable);
+              thread.setDaemon(true);
+              return thread;
+            });
+    Future<?> request =
+        executor.submit(
+            () -> {
+              assertNotNull(client.listNamespaces(new ListNamespacesRequest()));
+              // The callback guard must be cleared on the same thread before closing.
+              client.close();
+            });
+    try {
+      request.get(5, TimeUnit.SECONDS);
+      assertEquals(1, rejectedChanges.get());
+    } finally {
+      executor.shutdownNow();
+      if (request.isDone()) {
+        client.close();
+      }
     }
   }
 
