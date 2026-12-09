@@ -71,7 +71,7 @@ pub enum IndexedFtsLeaf<'a> {
     Phrase(&'a PhraseQuery),
 }
 
-/// Execute a single-column indexed `Match(boost == 1.0)` or `Phrase` query
+/// Execute a single-column indexed `Match(boost > 0, finite)` or `Phrase` query
 /// (standalone or as the bounded indexed arm of a mixed indexed+unindexed query)
 /// with an optional exclusive [`FtsSearchAfter`] cursor, returning up to `limit`
 /// `(row_addr, score)` pairs strictly ordered by `(score DESC, _rowaddr ASC)`.
@@ -130,7 +130,7 @@ pub async fn execute_indexed_fts_search_after(
             .set_deleted_fragments(deleted_fragments);
     }
 
-    let (tokens, params, operator) = match leaf {
+    let (tokens, params, operator, boost) = match leaf {
         IndexedFtsLeaf::Match(query) => {
             let params = MatchQueryExec::effective_params(
                 query,
@@ -138,7 +138,7 @@ pub async fn execute_indexed_fts_search_after(
             );
             let mut tokenizer = tokenizer_for_match_query(first_index, query.fuzziness);
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
-            (tokens, params, query.operator)
+            (tokens, params, query.operator, query.boost)
         }
         IndexedFtsLeaf::Phrase(query) => {
             let params = FtsSearchParams::new()
@@ -146,7 +146,7 @@ pub async fn execute_indexed_fts_search_after(
                 .with_phrase_slop(Some(query.slop));
             let mut tokenizer = first_index.tokenizer();
             let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer)?;
-            (tokens, params, Operator::And)
+            (tokens, params, Operator::And, 1.0_f32)
         }
     };
 
@@ -224,6 +224,7 @@ pub async fn execute_indexed_fts_search_after(
         metrics,
         limit,
         after,
+        boost,
         row_id_to_addr,
         memory_pool,
     )
@@ -248,6 +249,7 @@ async fn search_segments_after(
     metrics: Arc<FtsIndexMetrics>,
     limit: usize,
     after: Option<FtsSearchAfter>,
+    boost: f32,
     row_id_to_addr: Option<RowIdToAddrFn>,
     memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
 ) -> Result<Vec<(u64, f32)>> {
@@ -260,6 +262,7 @@ async fn search_segments_after(
                 pre_filter,
                 metrics,
                 after,
+                boost,
                 row_id_to_addr,
                 memory_pool,
             )
@@ -285,6 +288,7 @@ async fn search_segments_after(
                     pre_filter,
                     metrics,
                     after,
+                    boost,
                     row_id_to_addr,
                     memory_pool,
                 )

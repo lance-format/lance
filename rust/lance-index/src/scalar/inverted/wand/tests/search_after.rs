@@ -86,6 +86,7 @@ fn test_search_after_500_way_tie_across_blocks(#[case] operator: Operator) -> Re
             .with_search_after(SearchAfterConfig {
                 after,
                 resolve_row_addr: &resolver,
+                boost: 1.0,
             });
         let hits = wand.search(&params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
@@ -197,6 +198,7 @@ fn test_search_after_evicted_tie_3_posting_counterexample(
             .with_search_after(SearchAfterConfig {
                 after,
                 resolve_row_addr: &resolver,
+                boost: 1.0,
             });
         let hits = wand.search(&params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
@@ -274,6 +276,7 @@ fn test_search_after_phrase_ties_across_blocks(#[case] slop: u32) -> Result<()> 
             .with_search_after(SearchAfterConfig {
                 after,
                 resolve_row_addr: &resolver,
+                boost: 1.0,
             });
         let hits = wand.search(&params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
@@ -374,6 +377,7 @@ fn test_search_after_maxscore_two_term_f64_vs_f32_rounding_counterexample() -> R
         .with_search_after(SearchAfterConfig {
             after,
             resolve_row_addr: &resolver,
+            boost: 1.0,
         });
         let hits = wand.search(&params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
@@ -499,6 +503,7 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
                 .with_search_after(SearchAfterConfig {
                     after,
                     resolve_row_addr: &resolver,
+                    boost: 1.0,
                 });
             let hits = wand.search(&params, &NoOpMetricsCollector)?;
             if hits.is_empty() {
@@ -625,6 +630,7 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
         .with_search_after(SearchAfterConfig {
             after,
             resolve_row_addr: &resolver,
+            boost: 1.0,
         });
         let hits = wand.search(&sparse_params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
@@ -639,5 +645,111 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
         after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
     }
     assert_eq!(paged_sparse, expected_sparse);
+    Ok(())
+}
+
+#[rstest]
+#[case(2.5_f32)]
+#[case(0.37_f32)]
+fn test_search_after_boosted_collector_peak_bounded_and_exact(#[case] boost: f32) -> Result<()> {
+    // Gate 2 R5 Finding 4: positive-boost search-after keeps TopKCollector
+    // strictly bounded at O(limit) even across 512 identical-score ties with
+    // reversed `_rowaddr` order, while producing bit-identical boosted scores.
+    use crate::scalar::inverted::wand::collector::{
+        last_search_after_collector_peak_len, reset_search_after_collector_peak_len,
+    };
+
+    const NUM_DOCS: usize = 512;
+    const PAGE_SIZE: usize = 2;
+
+    let doc_ids: Vec<u32> = (0..NUM_DOCS as u32).collect();
+    let freqs: Vec<u32> = (0..NUM_DOCS).map(|i| if i < 400 { 1 } else { 2 }).collect();
+    let doc_lengths: Vec<u32> = vec![5u32; NUM_DOCS];
+
+    let posting = generate_impact_posting_list_with_freqs(doc_ids, freqs.clone(), doc_lengths);
+    let row_addrs: Vec<u64> = (0..NUM_DOCS).map(|i| (NUM_DOCS - i) as u64).collect();
+    let mut docs = DocSet::default();
+    for &addr in &row_addrs {
+        docs.append(addr, 5);
+    }
+
+    let mut oracle: Vec<(u64, u32)> = row_addrs
+        .iter()
+        .enumerate()
+        .map(|(i, &addr)| {
+            let raw = VariedBm25ShapeScorer.doc_weight(freqs[i], 5);
+            let boosted = normalize_fts_score(raw * boost);
+            (addr, boosted.to_bits())
+        })
+        .collect();
+    oracle.sort_unstable_by(|a, b| {
+        f32::from_bits(b.1)
+            .total_cmp(&f32::from_bits(a.1))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let mut after: Option<FtsSearchAfter> = None;
+    let mut collected: Vec<(u64, u32)> = Vec::new();
+    let mut pages = 0usize;
+
+    loop {
+        reset_search_after_collector_peak_len();
+        let posting_iter = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            1.0,
+            posting.clone(),
+            NUM_DOCS,
+        );
+        let resolver = |key: u64| Ok(Some(key));
+        let mut wand = Wand::new(
+            Operator::Or,
+            std::iter::once(posting_iter),
+            &docs,
+            VariedBm25ShapeScorer,
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+            boost,
+        });
+        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        assert!(
+            last_search_after_collector_peak_len() <= PAGE_SIZE,
+            "boosted TopKCollector peak {} exceeded PAGE_SIZE {PAGE_SIZE}",
+            last_search_after_collector_peak_len()
+        );
+        if hits.is_empty() {
+            break;
+        }
+        let mut scored: Vec<(u64, u32)> = hits
+            .iter()
+            .map(|hit| {
+                let raw = score_candidate(hit, &VariedBm25ShapeScorer);
+                (hit.document, normalize_fts_score(raw * boost).to_bits())
+            })
+            .collect();
+        scored.sort_unstable_by(|a, b| {
+            f32::from_bits(b.1)
+                .total_cmp(&f32::from_bits(a.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        pages += 1;
+        assert!(scored.len() <= PAGE_SIZE);
+        collected.extend(scored.iter().copied());
+        if scored.len() < PAGE_SIZE {
+            break;
+        }
+        let &(last_doc, last_score_bits) = scored.last().unwrap();
+        after = Some(FtsSearchAfter::new(
+            f32::from_bits(last_score_bits),
+            last_doc,
+        ));
+    }
+
+    assert_eq!(pages, NUM_DOCS.div_ceil(PAGE_SIZE));
+    assert_eq!(collected, oracle);
     Ok(())
 }

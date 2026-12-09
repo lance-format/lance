@@ -755,6 +755,7 @@ impl InvertedIndex {
         prefilter: Arc<dyn PreFilter>,
         metrics: Arc<dyn MetricsCollector>,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<Vec<(u64, f32)>> {
@@ -762,6 +763,11 @@ impl InvertedIndex {
             return Err(Error::invalid_input(
                 "bm25_search_prepared_after does not support ListElement document granularity",
             ));
+        }
+        if !boost.is_finite() || boost <= 0.0 {
+            return Err(Error::invalid_input(format!(
+                "bm25_search_prepared_after requires finite positive boost, got {boost}"
+            )));
         }
         if params.wand_factor != 1.0 {
             return Err(Error::invalid_input(format!(
@@ -808,6 +814,7 @@ impl InvertedIndex {
                     impact_scorer,
                     limit,
                     after,
+                    boost,
                     row_id_to_addr,
                 )
                 .await;
@@ -838,6 +845,7 @@ impl InvertedIndex {
             limit,
             term_ids,
             after,
+            boost,
             row_id_to_addr,
             memory_pool,
         )
@@ -856,6 +864,7 @@ impl InvertedIndex {
         impact_scorer: Arc<MemBM25Scorer>,
         limit: usize,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
     ) -> Result<Vec<(u64, f32)>> {
         use crate::scalar::inverted::query::normalize_fts_score;
@@ -967,6 +976,7 @@ impl InvertedIndex {
                                     Some(SearchAfterConfig {
                                         after,
                                         resolve_row_addr: &resolver,
+                                        boost,
                                     }),
                                 )?
                             } else {
@@ -1010,7 +1020,12 @@ impl InvertedIndex {
                 }) else {
                     continue;
                 };
-                let score = normalize_fts_score(raw_score);
+                let boosted = if boost == 1.0 {
+                    raw_score
+                } else {
+                    raw_score * boost
+                };
+                let score = normalize_fts_score(boosted);
                 if score.is_nan() {
                     continue;
                 }
@@ -1041,6 +1056,7 @@ impl InvertedIndex {
         limit: usize,
         term_ids: Option<SegmentTermIds<'_>>,
         after: Option<crate::scalar::inverted::query::FtsSearchAfter>,
+        boost: f32,
         row_id_to_addr: Option<crate::scalar::inverted::query::RowIdToAddrFn>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
     ) -> Result<Vec<(u64, f32)>> {
@@ -1128,7 +1144,9 @@ impl InvertedIndex {
                             // unreserved cold decode before scoring. Also admit
                             // the worst-case `4N` reverse-lookup buffer when
                             // selective visibility may materialize `AddressDocIdLookup`.
-                            let resident_proj = documents.resident_address_projection();
+                            let resident_proj = documents
+                                .resident_address_projection()
+                                .filter(|proj| memory_pool.is_none() || proj.is_accounted());
                             let cold_addr_bytes = if resident_proj.is_none() {
                                 documents.address_projection_decode_bytes()
                             } else {
@@ -1160,7 +1178,13 @@ impl InvertedIndex {
                             };
                             let address_projection = match resident_proj {
                                 Some(proj) => proj,
-                                None => documents.address_projection().await?,
+                                None => {
+                                    documents
+                                        .address_projection_with_reservation(
+                                            addr_reservation.clone(),
+                                        )
+                                        .await?
+                                }
                             };
                             let visibility = documents
                                 .visibility_with_projection(
@@ -1284,6 +1308,7 @@ impl InvertedIndex {
                                         Some(SearchAfterConfig {
                                             after,
                                             resolve_row_addr: &resolver,
+                                            boost,
                                         }),
                                     )?
                                 } else {
@@ -1314,7 +1339,12 @@ impl InvertedIndex {
                                     let Some(row_addr) = resolver(u64::from(doc_id.get()))? else {
                                         continue;
                                     };
-                                    let score = normalize_fts_score(raw_score);
+                                    let boosted = if boost == 1.0 {
+                                        raw_score
+                                    } else {
+                                        raw_score * boost
+                                    };
+                                    let score = normalize_fts_score(boosted);
                                     if score.is_nan() {
                                         continue;
                                     }

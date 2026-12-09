@@ -7,15 +7,16 @@
 //! All FTS pagination modes share the single canonical total order
 //! `(normalize_fts_score(_score) DESC, _rowaddr ASC)`:
 //! - **Path 3A (`try_execute_indexed_fts_search_after`)**: single-column
-//!   fully-indexed `Match(boost == 1.0)` and `Phrase` queries execute directly
-//!   via `InvertedIndex::bm25_search_prepared_after` using WAND/MaxScore/
+//!   indexed (and mixed indexed+unindexed) `Match(boost > 0, finite)` and
+//!   `Phrase` queries execute the indexed arm directly via
+//!   `InvertedIndex::bm25_search_prepared_after` using WAND/MaxScore/
 //!   BulkConjunction with `CompetitiveFloorMode::Inclusive` and `O(k)` memory.
-//! - **Path 3B (`execute_general_fts_search_after`)**: flat, mixed
-//!   indexed+unindexed, overlay-backed, `boost != 1.0`, `MultiMatch`,
-//!   `Boolean`, `Boost`, and `CombinedFields` queries evaluate the exact
-//!   unbounded FTS plan, resolve `_rowid -> _rowaddr` under `stable_row_ids`,
-//!   filter strictly after `FtsSearchAfter`, and retain the top `page_limit + 1`
-//!   rows in an `O(k)` heap.
+//! - **Path 3B (`execute_general_fts_search_after`)**: flat, overlay-backed,
+//!   non-positive/non-finite `boost`, `MultiMatch`, `Boolean`, `Boost`, and
+//!   `CombinedFields` queries evaluate the exact unbounded FTS plan, resolve
+//!   `_rowid -> _rowaddr` under `stable_row_ids`, filter strictly after
+//!   `FtsSearchAfter`, and retain the top `page_limit + 1` rows in an `O(k)`
+//!   heap.
 
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
@@ -297,9 +298,10 @@ impl Scanner {
     }
 
     /// Path 3A: direct indexed WAND/MaxScore/BulkConjunction search-after for
-    /// single-column `Match(boost == 1.0)` or `Phrase` queries with no row-level
-    /// overlays — covering BOTH fully-indexed AND mixed indexed+unindexed tables
-    /// so the indexed arm always stays bounded at `O(probe_limit)` (`page_limit + 1`).
+    /// single-column `Match(boost > 0, finite)` or `Phrase` queries with no
+    /// row-level overlays — covering BOTH fully-indexed AND mixed
+    /// indexed+unindexed tables so the indexed arm always stays bounded at
+    /// `O(probe_limit)` (`page_limit + 1`).
     #[allow(clippy::too_many_arguments)]
     async fn try_execute_indexed_fts_search_after(
         &self,
@@ -312,7 +314,7 @@ impl Scanner {
         context: Arc<TaskContext>,
     ) -> Result<Option<Vec<(u64, f32)>>> {
         let (column, leaf, is_phrase) = match &resolved_fts.query {
-            FtsQuery::Match(m) if m.boost == 1.0 => {
+            FtsQuery::Match(m) if m.boost.is_finite() && m.boost > 0.0 => {
                 let Some(col) = m.column.as_deref() else {
                     return Ok(None);
                 };
@@ -2522,6 +2524,66 @@ mod tests {
         )
         .await
         .unwrap();
+
+        // Gate 2 R5 Finding 4 (fully-indexed boosted Match): 500 identical-score
+        // indexed rows with `boost = 2.5` at `page_size = 1` must route through
+        // bounded Path 3A (`limit = 2`, returned `<= 2`) and match the oracle.
+        let ds_indexed = Arc::new(ds.clone());
+        let boosted_q = FullTextSearchQuery::new_query(FtsQuery::Match(
+            MatchQuery::new("common".to_owned())
+                .with_column(Some(COL.to_owned()))
+                .with_boost(2.5),
+        ));
+        let indexed_boosted_oracle = collect_fts_oracle(&ds_indexed, |s| {
+            s.full_text_search(boosted_q.clone()).unwrap();
+        })
+        .await;
+        assert_eq!(indexed_boosted_oracle.len(), 500);
+        reset_indexed_search_after_stats_for_column(COL);
+        let mut scan_idx = ds_indexed.scan();
+        scan_idx
+            .full_text_search(boosted_q.clone())
+            .unwrap()
+            .with_row_address()
+            .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()));
+        let res_idx = scan_idx
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let meta_idx = res_idx.metadata_handle();
+        let batches_idx: Vec<RecordBatch> = res_idx.try_collect().await.unwrap();
+        let (idx_limit_used, idx_returned_count) = last_indexed_search_after_stats_for_column(COL);
+        assert_eq!(
+            idx_limit_used, 2,
+            "fully-indexed boosted Match must bound WAND collector to page_size + 1 (2)"
+        );
+        assert!(
+            idx_returned_count <= 2,
+            "fully-indexed boosted Match returned {idx_returned_count} > 2 candidates"
+        );
+        assert_eq!(
+            extract_id_addr_score(&batches_idx),
+            vec![indexed_boosted_oracle[0]]
+        );
+        assert!(meta_idx.metadata().unwrap().next_page_token.is_some());
+        let (idx_paged_batches, _, _) = collect_fts_pages(
+            &ds_indexed,
+            64,
+            |s| {
+                s.full_text_search(boosted_q.clone())
+                    .unwrap()
+                    .with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(
+            extract_id_addr_score(&idx_paged_batches),
+            indexed_boosted_oracle
+        );
+
         // Append one unindexed fragment so the query becomes mixed indexed + unindexed.
         let ds = Dataset::write(
             RecordBatchIterator::new(vec![Ok(make_batch(500, 12))], schema),
@@ -2535,56 +2597,65 @@ mod tests {
         .unwrap();
         let ds = Arc::new(ds);
 
-        let q = FullTextSearchQuery::new_query(FtsQuery::Match(
-            MatchQuery::new("common".to_owned()).with_column(Some(COL.to_owned())),
-        ));
-        let oracle = collect_fts_oracle(&ds, |s| {
-            s.full_text_search(q.clone()).unwrap();
-        })
-        .await;
-        assert_eq!(oracle.len(), 512);
+        // Test BOTH unboosted (`boost = 1.0`) and boosted (`boost = 2.5`) mixed queries.
+        for boost in [1.0_f32, 2.5_f32] {
+            let q = FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("common".to_owned())
+                    .with_column(Some(COL.to_owned()))
+                    .with_boost(boost),
+            ));
+            let oracle = collect_fts_oracle(&ds, |s| {
+                s.full_text_search(q.clone()).unwrap();
+            })
+            .await;
+            assert_eq!(oracle.len(), 512);
 
-        // Request page 1 with page_size = 1 and assert indexed arm stayed bounded at limit = 2.
-        reset_indexed_search_after_stats_for_column(COL);
-        let mut scan1 = ds.scan();
-        scan1
-            .full_text_search(q.clone())
-            .unwrap()
-            .with_row_address()
-            .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()));
-        let res1 = scan1
-            .try_into_stream_with_metadata(MetadataRequest::new())
-            .await
-            .unwrap();
-        let meta1 = res1.metadata_handle();
-        let batches1: Vec<RecordBatch> = res1.try_collect().await.unwrap();
-        let (limit_used, returned_count) = last_indexed_search_after_stats_for_column(COL);
-        assert_eq!(
-            limit_used, 2,
-            "mixed indexed arm must bound WAND collector to page_size + 1 (2)"
-        );
-        assert!(
-            returned_count <= 2,
-            "mixed indexed arm returned {returned_count} > 2 candidates"
-        );
-        let row0 = extract_id_addr_score(&batches1);
-        assert_eq!(row0.len(), 1);
-        assert_eq!(row0[0], oracle[0]);
-        assert!(meta1.metadata().unwrap().next_page_token.is_some());
+            // Request page 1 with page_size = 1 and assert indexed arm stayed bounded at limit = 2.
+            reset_indexed_search_after_stats_for_column(COL);
+            let mut scan1 = ds.scan();
+            scan1
+                .full_text_search(q.clone())
+                .unwrap()
+                .with_row_address()
+                .paginate(PageRequest::new(NonZeroUsize::new(1).unwrap()));
+            let res1 = scan1
+                .try_into_stream_with_metadata(MetadataRequest::new())
+                .await
+                .unwrap();
+            let meta1 = res1.metadata_handle();
+            let batches1: Vec<RecordBatch> = res1.try_collect().await.unwrap();
+            let (limit_used, returned_count) = last_indexed_search_after_stats_for_column(COL);
+            assert_eq!(
+                limit_used, 2,
+                "mixed indexed arm (boost={boost}) must bound WAND collector to page_size + 1 (2)"
+            );
+            assert!(
+                returned_count <= 2,
+                "mixed indexed arm (boost={boost}) returned {returned_count} > 2 candidates"
+            );
+            let row0 = extract_id_addr_score(&batches1);
+            assert_eq!(row0.len(), 1);
+            assert_eq!(row0[0], oracle[0]);
+            assert!(meta1.metadata().unwrap().next_page_token.is_some());
 
-        // Drain all 512 rows across larger pages and assert exact bit-for-bit oracle parity.
-        let (paged_batches, _, _) = collect_fts_pages(
-            &ds,
-            64,
-            |s| {
-                s.full_text_search(q.clone()).unwrap().with_row_address();
-            },
-            None,
-            None,
-            TrackTotalHits::Off,
-        )
-        .await;
-        assert_eq!(extract_id_addr_score(&paged_batches), oracle);
+            // Drain all 512 rows across larger pages and assert exact bit-for-bit oracle parity.
+            let (paged_batches, _, _) = collect_fts_pages(
+                &ds,
+                64,
+                |s| {
+                    s.full_text_search(q.clone()).unwrap().with_row_address();
+                },
+                None,
+                None,
+                TrackTotalHits::Off,
+            )
+            .await;
+            assert_eq!(
+                extract_id_addr_score(&paged_batches),
+                oracle,
+                "mixed boosted={boost} pagination mismatch"
+            );
+        }
     }
 
     #[tokio::test]
@@ -2889,15 +2960,14 @@ mod tests {
         let match_query = MatchQuery::new("alpha".to_owned()).with_column(Some("text".to_owned()));
 
         // Independent budgets for N = 128:
-        // - Old 48N budget (raw 8N + remapped 8N + 2*16N) MUST reject because
-        //   production `QueryRowIdRemapper::remap_row_ids_excluding` overlaps
-        //   result + output + owned + pending/positions + per-hop input/output.
+        // - Old 107N + 64 budget (missing `StablePartitionMapping` `+19N` for
+        //   `requests: Vec<(u64, usize)>` + `HeldLabels`) MUST reject.
         // - Independent sufficient budget: raw 8N + remapped 8N + bitmap (2N+64)
-        //   + production remap scratch 89N = 107N + 64 bytes.
-        let old_48n_budget = N * 48;
-        let independent_sufficient_budget = N * (8 + 8 + 2 + 89) + 64;
+        //   + production remap scratch 108N = 126N + 64 bytes.
+        let old_107n_budget = N * (8 + 8 + 2 + 89) + 64;
+        let independent_sufficient_budget = N * (8 + 8 + 2 + 108) + 64;
 
-        let tight_pool = Arc::new(GreedyMemoryPool::new(old_48n_budget));
+        let tight_pool = Arc::new(GreedyMemoryPool::new(old_107n_budget));
         let tight_runtime = Arc::new(
             RuntimeEnvBuilder::new()
                 .with_memory_pool(tight_pool.clone())
@@ -2922,7 +2992,7 @@ mod tests {
         let msg = err.to_string().to_lowercase();
         assert!(
             msg.contains("resources exhausted") || msg.contains("memory"),
-            "48N pool must reject cold production FRI remapping, got: {err}"
+            "107N+64 pool must reject cold production FRI remapping, got: {err}"
         );
         assert_eq!(tight_pool.reserved(), 0);
 
@@ -2961,6 +3031,232 @@ mod tests {
         let (paged_batches, _, _) = collect_fts_pages(
             &cold_ds,
             17,
+            |s| {
+                s.full_text_search(q.clone()).unwrap().with_row_address();
+            },
+            None,
+            None,
+            TrackTotalHits::Off,
+        )
+        .await;
+        assert_eq!(extract_id_addr_score(&paged_batches), oracle);
+    }
+
+    #[tokio::test]
+    async fn test_fts_pagination_cold_stable_partition_fri_memory_admission() {
+        // Gate 2 R5 Finding 2: real `StablePartitionMapping` FRI transition
+        // (`ResolvedRemapping::V1Translate` backed by `RowMap` + `HeldLabels`)
+        // must reject the old `107N + 64` budget and succeed on the independent
+        // `126N + 64` budget, matching the unpaginated oracle bit-for-bit.
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::index::frag_reuse_reader::tests::{install, prepare_partition};
+        use crate::io::exec::PreFilterSource;
+        use crate::session::Session;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+        use prost::Message;
+
+        init_mock_clock();
+        const N: usize = 128;
+        let dir = tempfile::tempdir().unwrap();
+        let uri = dir
+            .path()
+            .join("stable_partition_fri_fts")
+            .to_string_lossy()
+            .to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("text", DataType::Utf8, false),
+        ]));
+        let make_batch = |start: i32, count: i32| {
+            RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(Int32Array::from((start..start + count).collect::<Vec<_>>())),
+                    Arc::new(StringArray::from(
+                        (start..start + count)
+                            .map(|i| {
+                                if i % 2 == 0 {
+                                    "alpha common"
+                                } else {
+                                    "alpha beta common"
+                                }
+                            })
+                            .collect::<Vec<_>>(),
+                    )),
+                ],
+            )
+            .unwrap()
+        };
+        let _ = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(0, 64))], schema.clone()),
+            &uri,
+            Some(WriteParams {
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(make_batch(64, 64))], schema),
+            &uri,
+            Some(WriteParams {
+                mode: WriteMode::Append,
+                enable_stable_row_ids: false,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ds.fragments().len(), 2);
+        ds.create_index(
+            &["text"],
+            IndexType::Inverted,
+            None,
+            &InvertedIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Install and persist a real `StablePartitionMapping` FRI transition
+        // splitting the 2 source fragments across 2 destination fragments.
+        let source_ids: Vec<u64> = ds.fragments().iter().map(|f| f.id).collect();
+        let (transition, destinations) = prepare_partition(&ds, &source_ids, 10).await;
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec();
+        let _fri = install(&mut ds, content, destinations, false).await;
+        let indices = crate::index::loading::load_all_indices(&ds)
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        let mut manifest = ds.manifest.as_ref().clone();
+        let read_version = manifest.version;
+        manifest.version += 1;
+        manifest.update_max_fragment_id();
+        manifest.transaction_file = Some(format!("{read_version}-{}.txn", uuid::Uuid::new_v4()));
+        manifest.transaction_section = None;
+        let _location = crate::dataset::write_manifest_file(
+            &ds.table_state.object_store,
+            ds.table_state.commit_handler.as_ref(),
+            &ds.table_state.base,
+            &mut manifest,
+            Some(indices),
+            &lance_table::format::ManifestBuildConfig::default(),
+            ds.table_state.manifest_location.naming_scheme,
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+        let cold_session = Arc::new(Session::new(0, 0, Default::default()));
+        let cold_ds = Arc::new(
+            DatasetBuilder::from_uri(&uri)
+                .with_session(cold_session)
+                .load()
+                .await
+                .unwrap(),
+        );
+        let segments = cold_ds
+            .scan()
+            .fts_segments("text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .expect("FTS segments must exist");
+        let resolved = crate::index::frag_reuse::open_row_id_remapping(
+            &cold_ds,
+            &segments[0],
+            &lance_index::metrics::NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                resolved,
+                Some((
+                    _,
+                    crate::index::frag_reuse::ResolvedRemapping::V1Translate { .. }
+                ))
+            ),
+            "expected V1Translate on StablePartition FRI transition, got {resolved:?}"
+        );
+
+        let match_query = MatchQuery::new("alpha".to_owned()).with_column(Some("text".to_owned()));
+        let old_107n_budget = N * (8 + 8 + 2 + 89) + 64;
+        let independent_126n_budget = N * (8 + 8 + 2 + 108) + 64;
+
+        let tight_pool = Arc::new(GreedyMemoryPool::new(old_107n_budget));
+        let tight_ctx = Arc::new(
+            TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(tight_pool.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let err = execute_indexed_fts_search_after(
+            cold_ds.clone(),
+            "text",
+            IndexedFtsLeaf::Match(&match_query),
+            &segments,
+            &PreFilterSource::None,
+            4,
+            None,
+            None,
+            None,
+            tight_ctx,
+        )
+        .await
+        .unwrap_err();
+        let msg = err.to_string().to_lowercase();
+        assert!(
+            msg.contains("resources exhausted") || msg.contains("memory"),
+            "107N+64 pool must reject StablePartitionMapping FRI remapping, got: {err}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let ok_pool = Arc::new(GreedyMemoryPool::new(independent_126n_budget));
+        let ok_ctx = Arc::new(
+            TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(ok_pool.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let hits = execute_indexed_fts_search_after(
+            cold_ds.clone(),
+            "text",
+            IndexedFtsLeaf::Match(&match_query),
+            &segments,
+            &PreFilterSource::None,
+            4,
+            None,
+            None,
+            None,
+            ok_ctx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits.len(), 4);
+        assert_eq!(ok_pool.reserved(), 0);
+
+        let q = FullTextSearchQuery::new_query(FtsQuery::Match(match_query));
+        let oracle = collect_fts_oracle(&cold_ds, |s| {
+            s.full_text_search(q.clone()).unwrap();
+        })
+        .await;
+        assert_eq!(oracle.len(), N);
+        let (paged_batches, _, _) = collect_fts_pages(
+            &cold_ds,
+            19,
             |s| {
                 s.full_text_search(q.clone()).unwrap().with_row_address();
             },

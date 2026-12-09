@@ -13,7 +13,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
-use arc_swap::ArcSwapWeak;
+use arc_swap::ArcSwap;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
@@ -478,8 +478,25 @@ pub(super) struct ResidentAddressProjection {
 
 #[derive(Debug, Clone)]
 enum ResidentAddressValues {
-    Shared(Arc<UInt64Array>),
+    Shared {
+        values: Arc<UInt64Array>,
+        /// Shared query memory reservation for an uncached query-owned decode.
+        /// Any concurrent reader upgrading `shared_addresses` clones this handle
+        /// so the reservation stays charged until the last reader drops it.
+        _reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        /// True when `values` was retained by `index_cache` rather than purely
+        /// query-owned.
+        is_cache_backed: bool,
+    },
     Owned(Arc<Vec<u64>>),
+}
+
+#[derive(Debug, Default)]
+struct SharedAddressSlot {
+    values: Weak<UInt64Array>,
+    reservation: Weak<datafusion_execution::memory_pool::MemoryReservation>,
+    is_cache_backed: bool,
+    has_reservation: bool,
 }
 
 /// A row-granularity projection whose live row addresses are strictly ordered
@@ -900,9 +917,19 @@ impl VersionAddressProjection {
         })
     }
 
+    #[cfg(test)]
     fn resident(
         self: &Arc<Self>,
         shared_addresses: Option<Arc<UInt64Array>>,
+    ) -> Option<ResidentAddressProjection> {
+        self.resident_with_reservation(shared_addresses, None, false)
+    }
+
+    fn resident_with_reservation(
+        self: &Arc<Self>,
+        shared_addresses: Option<Arc<UInt64Array>>,
+        reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        is_cache_backed: bool,
     ) -> Option<ResidentAddressProjection> {
         match &self.addresses {
             AddressValues::Shared { len } => {
@@ -910,7 +937,11 @@ impl VersionAddressProjection {
                 debug_assert_eq!(shared_addresses.len(), *len);
                 Some(ResidentAddressProjection {
                     projection: self.clone(),
-                    addresses: ResidentAddressValues::Shared(shared_addresses),
+                    addresses: ResidentAddressValues::Shared {
+                        values: shared_addresses,
+                        _reservation: reservation,
+                        is_cache_backed,
+                    },
                 })
             }
             AddressValues::Owned(values) => Some(ResidentAddressProjection {
@@ -922,6 +953,17 @@ impl VersionAddressProjection {
 }
 
 impl ResidentAddressProjection {
+    pub(crate) fn is_accounted(&self) -> bool {
+        match &self.addresses {
+            ResidentAddressValues::Owned(_) => true,
+            ResidentAddressValues::Shared {
+                _reservation,
+                is_cache_backed,
+                ..
+            } => *is_cache_backed || _reservation.is_some(),
+        }
+    }
+
     fn len(&self) -> usize {
         self.projection.addresses.len()
     }
@@ -1043,7 +1085,7 @@ impl ResidentAddressProjection {
 
     fn stored_address(&self, index: usize) -> u64 {
         match &self.addresses {
-            ResidentAddressValues::Shared(values) => values.value(index),
+            ResidentAddressValues::Shared { values, .. } => values.value(index),
             ResidentAddressValues::Owned(values) => values[index],
         }
     }
@@ -1348,7 +1390,7 @@ pub(super) struct PartitionDocuments {
     batch_remapper: Option<Arc<dyn BatchRowIdRemapper>>,
     lengths: Arc<OnceCell<Arc<DocLengths>>>,
     projection: Arc<OnceCell<Arc<VersionAddressProjection>>>,
-    shared_addresses: Arc<ArcSwapWeak<UInt64Array>>,
+    shared_addresses: Arc<ArcSwap<SharedAddressSlot>>,
     prewarm_complete: Arc<OnceCell<()>>,
     #[cfg(test)]
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
@@ -1721,7 +1763,7 @@ impl PartitionDocuments {
             batch_remapper: None,
             lengths: Arc::new(OnceCell::new()),
             projection: Arc::new(OnceCell::new()),
-            shared_addresses: Arc::new(ArcSwapWeak::from(Weak::new())),
+            shared_addresses: Arc::new(ArcSwap::from_pointee(SharedAddressSlot::default())),
             prewarm_complete: Arc::new(OnceCell::new()),
             #[cfg(test)]
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
@@ -1848,13 +1890,18 @@ impl PartitionDocuments {
             //      `owned: Vec<bool>` (`1C`), `pending`/`positions: Vec<usize>` with
             //      growth headroom (`2 * size_of::<usize>() * C`), per-hop input
             //      `rows: Vec<u64>` (`8C`), and per-hop output `Vec<Option<u64>>` (`16C`).
+            //    - `StablePartitionMapping::remap_row_ids`: `requests: Vec<(u64, usize)>`
+            //      (`16C`) plus held `UInt16Array` label block + validity (`3C`).
             let batch_scratch = if self.batch_remapper.is_some() {
                 let chunk = self.num_docs.min(BATCH_REMAP_CHUNK_SIZE);
                 let per_row_scratch = std::mem::size_of::<Option<u64>>()
                     .saturating_mul(4)
                     .saturating_add(std::mem::size_of::<bool>())
                     .saturating_add(std::mem::size_of::<usize>().saturating_mul(2))
-                    .saturating_add(std::mem::size_of::<u64>());
+                    .saturating_add(std::mem::size_of::<u64>())
+                    .saturating_add(std::mem::size_of::<(u64, usize)>())
+                    .saturating_add(std::mem::size_of::<u16>())
+                    .saturating_add(1);
                 chunk.saturating_mul(per_row_scratch)
             } else {
                 0
@@ -1918,7 +1965,7 @@ impl PartitionDocuments {
 
     #[cfg(test)]
     pub(crate) fn address_buffer_handle(&self) -> Weak<UInt64Array> {
-        self.shared_addresses.load_full()
+        self.shared_addresses.load().values.clone()
     }
 
     pub(crate) fn projection_resident(&self) -> bool {
@@ -1955,13 +2002,16 @@ impl PartitionDocuments {
     }
 
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_cache(&self.index_cache).await
+        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None)
+            .await
+            .map(|(row_ids, _)| row_ids)
     }
 
-    async fn row_ids_column_with_cache(
+    async fn row_ids_column_with_cache_and_reservation(
         &self,
         index_cache: &WeakLanceCache,
-    ) -> Result<Arc<UInt64Array>> {
+        reservation: Option<&Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    ) -> Result<(Arc<UInt64Array>, bool)> {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
@@ -1996,9 +2046,21 @@ impl PartitionDocuments {
                 },
             )
             .await?;
+        let is_cache_backed = Arc::strong_count(&cached) > 1;
         let row_ids = cached.row_ids.clone();
-        self.shared_addresses.store(Arc::downgrade(&row_ids));
-        Ok(row_ids)
+        let has_reservation = !is_cache_backed && reservation.is_some();
+        let slot = SharedAddressSlot {
+            values: Arc::downgrade(&row_ids),
+            reservation: if has_reservation {
+                reservation.map(Arc::downgrade).unwrap_or_default()
+            } else {
+                Weak::new()
+            },
+            is_cache_backed,
+            has_reservation,
+        };
+        self.shared_addresses.store(Arc::new(slot));
+        Ok((row_ids, is_cache_backed))
     }
 
     fn lengths_from_batch(&self, batch: &RecordBatch) -> Result<Arc<DocLengths>> {
@@ -2058,26 +2120,59 @@ impl PartitionDocuments {
 
     pub(super) fn resident_address_projection(&self) -> Option<ResidentAddressProjection> {
         let projection = self.projection.get()?.clone();
-        let shared_addresses = match &projection.addresses {
-            AddressValues::Shared { .. } => self.shared_addresses.load().upgrade(),
-            AddressValues::Owned(_) => None,
+        let (shared_addresses, shared_reservation, is_cache_backed) = match &projection.addresses {
+            AddressValues::Shared { .. } => {
+                let slot = self.shared_addresses.load();
+                let values = slot.values.upgrade()?;
+                let reservation = if slot.has_reservation {
+                    // Require the shared query reservation to still be alive so a
+                    // concurrent reader cannot outlive an uncached owner uncharged.
+                    Some(slot.reservation.upgrade()?)
+                } else {
+                    None
+                };
+                (Some(values), reservation, slot.is_cache_backed)
+            }
+            AddressValues::Owned(_) => (None, None, true),
         };
-        projection.resident(shared_addresses)
+        projection.resident_with_reservation(shared_addresses, shared_reservation, is_cache_backed)
     }
 
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache(&self.index_cache).await
+        self.address_projection_with_cache_and_reservation(&self.index_cache, None)
+            .await
+    }
+
+    pub(crate) async fn address_projection_with_reservation(
+        &self,
+        reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    ) -> Result<ResidentAddressProjection> {
+        self.address_projection_with_cache_and_reservation(&self.index_cache, reservation)
+            .await
     }
 
     async fn address_projection_with_cache(
         &self,
         index_cache: &WeakLanceCache,
     ) -> Result<ResidentAddressProjection> {
-        if let Some(projection) = self.resident_address_projection() {
+        self.address_projection_with_cache_and_reservation(index_cache, None)
+            .await
+    }
+
+    async fn address_projection_with_cache_and_reservation(
+        &self,
+        index_cache: &WeakLanceCache,
+        reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    ) -> Result<ResidentAddressProjection> {
+        if let Some(projection) = self.resident_address_projection()
+            && (reservation.is_none() || projection.is_accounted())
+        {
             return Ok(projection);
         }
 
-        let row_ids = self.row_ids_column_with_cache(index_cache).await?;
+        let (row_ids, is_cache_backed) = self
+            .row_ids_column_with_cache_and_reservation(index_cache, reservation.as_ref())
+            .await?;
         let projection = self
             .projection
             .get_or_try_init(|| async {
@@ -2102,12 +2197,18 @@ impl PartitionDocuments {
             })
             .await
             .cloned()?;
-        projection.resident(Some(row_ids)).ok_or_else(|| {
-            Error::internal(format!(
-                "address projection for {} could not bind its cache-managed ROW_ID column",
-                self.path
-            ))
-        })
+        let bound_reservation = match &projection.addresses {
+            AddressValues::Shared { .. } if !is_cache_backed => reservation,
+            _ => None,
+        };
+        projection
+            .resident_with_reservation(Some(row_ids), bound_reservation, is_cache_backed)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "address projection for {} could not bind its cache-managed ROW_ID column",
+                    self.path
+                ))
+            })
     }
 
     pub(crate) async fn visibility(
@@ -2211,7 +2312,7 @@ impl PartitionDocuments {
         // so subsequent warm queries resolve addresses in O(1) memory with 0 I/O.
         const SPARSE_ADDRESS_MIN_PARTITION_DOCS: usize = 262_144;
         if self.len() > SPARSE_ADDRESS_MIN_PARTITION_DOCS
-            && self.shared_addresses.load().upgrade().is_none()
+            && self.shared_addresses.load().values.upgrade().is_none()
             && self.prefer_sparse_document_read(doc_ids.len())
             && self
                 .index_cache
@@ -2337,7 +2438,7 @@ impl PartitionDocuments {
         let addresses_need_sparse_read = self.resident_address_projection().is_none()
             && self.remapper.is_none()
             && self.batch_remapper.is_none()
-            && self.shared_addresses.load().upgrade().is_none()
+            && self.shared_addresses.load().values.upgrade().is_none()
             && self.prefer_sparse_document_read(doc_ids.len());
         let lengths_need_sparse_read =
             self.cached_lengths().is_none() && self.prefer_sparse_document_read(doc_ids.len());
@@ -2634,7 +2735,12 @@ impl PartitionDocuments {
                             cached_row_ids,
                         )
                         .await;
-                    self.shared_addresses.store(Arc::downgrade(&row_ids));
+                    self.shared_addresses.store(Arc::new(SharedAddressSlot {
+                        values: Arc::downgrade(&row_ids),
+                        reservation: Weak::new(),
+                        is_cache_backed: true,
+                        has_reservation: false,
+                    }));
 
                     // A concurrent single-column request may win either OnceCell.
                     // Awaiting the accessors below joins that initialization without

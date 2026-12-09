@@ -3,6 +3,8 @@
 
 //! Top-k result collection with reusable (term, frequency) slots.
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -17,6 +19,52 @@ use super::doc_source::DocCandidate;
 /// `row_id`/`row_addr` on legacy partitions) to its canonical snapshot `_rowaddr`.
 pub type RowAddrResolver<'a> = &'a (dyn Fn(u64) -> Result<Option<u64>> + Sync);
 
+#[cfg(test)]
+thread_local! {
+    static LAST_SEARCH_AFTER_COLLECTOR_PEAK_LEN: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(in crate::scalar::inverted) fn last_search_after_collector_peak_len() -> usize {
+    LAST_SEARCH_AFTER_COLLECTOR_PEAK_LEN.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(in crate::scalar::inverted) fn reset_search_after_collector_peak_len() {
+    LAST_SEARCH_AFTER_COLLECTOR_PEAK_LEN.with(|peak| peak.set(0));
+}
+
+#[inline]
+fn apply_search_after_boost(raw_score: f32, boost: f32) -> f32 {
+    if boost == 1.0 {
+        raw_score
+    } else {
+        raw_score * boost
+    }
+}
+
+/// Conservatively map a boosted top-k floor back into unboosted BM25 units so
+/// WAND's inclusive threshold pruning never drops any candidate whose boosted
+/// score is `>= kth_boosted`.
+#[inline]
+fn unboosted_floor(kth_boosted: f32, boost: f32) -> f32 {
+    if !kth_boosted.is_finite() {
+        return 0.0;
+    }
+    if boost == 1.0 || kth_boosted <= 0.0 {
+        return kth_boosted;
+    }
+    let floor_f64 = f64::from(kth_boosted) / f64::from(boost);
+    let mut f = floor_f64 as f32;
+    if !f.is_finite() || f <= 0.0 {
+        return 0.0;
+    }
+    while f > 0.0 && normalize_fts_score(f * boost) >= kth_boosted {
+        f = f.next_down();
+    }
+    f
+}
+
 /// Pagination search-after filter configuring exact `(score DESC, _rowaddr ASC)`
 /// top-k selection inside [`TopKCollector`] and [`super::Wand`].
 #[derive(Clone, Copy)]
@@ -26,6 +74,9 @@ pub struct SearchAfterConfig<'a> {
     pub after: Option<FtsSearchAfter>,
     /// Resolves a candidate's `document_key` to its canonical snapshot `_rowaddr`.
     pub resolve_row_addr: RowAddrResolver<'a>,
+    /// Positive finite query boost multiplier applied before cursor comparison
+    /// and top-k heap admission (`1.0` for unboosted queries).
+    pub boost: f32,
 }
 
 /// Top-k heap entry: (scored doc, tie key reversed, posting doc id, doc length, frequency slot).
@@ -134,7 +185,7 @@ impl<'a> TopKCollector<'a> {
         }
 
         let tie_key = if let Some(cfg) = self.search_after {
-            let norm_score = normalize_fts_score(doc.score.0);
+            let norm_score = normalize_fts_score(apply_search_after_boost(doc.score.0, cfg.boost));
             if norm_score.is_nan() {
                 return Ok(false);
             }
@@ -192,12 +243,21 @@ impl<'a> TopKCollector<'a> {
             doc_length,
             frequency_slot,
         )));
+        #[cfg(test)]
+        if self.search_after.is_some() {
+            let len = self.heap.len();
+            LAST_SEARCH_AFTER_COLLECTOR_PEAK_LEN.with(|peak| {
+                if len > peak.get() {
+                    peak.set(len);
+                }
+            });
+        }
         Ok(true)
     }
 
     pub(super) fn rejects_score(&self, score: f32) -> bool {
         if let Some(cfg) = self.search_after {
-            let norm = normalize_fts_score(score);
+            let norm = normalize_fts_score(apply_search_after_boost(score, cfg.boost));
             if norm.is_nan() {
                 return true;
             }
@@ -227,7 +287,13 @@ impl<'a> TopKCollector<'a> {
 
     pub(super) fn kth_score_if_full(&self) -> Option<f32> {
         if self.heap.len() == self.limit {
-            self.heap.peek().map(|entry| entry.0.0.score.0)
+            self.heap.peek().map(|entry| {
+                let kth = entry.0.0.score.0;
+                match self.search_after {
+                    Some(cfg) if cfg.boost != 1.0 => unboosted_floor(kth, cfg.boost),
+                    _ => kth,
+                }
+            })
         } else {
             None
         }
