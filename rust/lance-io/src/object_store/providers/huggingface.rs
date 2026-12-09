@@ -278,10 +278,8 @@ impl HuggingfaceStoreProvider {
         let accessor = params.get_accessor();
         let inner: Arc<dyn OSObjectStore> =
             if let Some(accessor) = accessor.filter(|a| a.has_provider()) {
-                let mut protected_keys = vec!["repo_type", "repo_id"];
-                if revision.is_some() {
-                    protected_keys.extend(["revision", "hf_revision"]);
-                }
+                #[allow(unused_mut)]
+                let mut protected_keys = vec!["repo_type", "repo_id", "revision", "hf_revision"];
                 #[cfg(any(test, feature = "test-util"))]
                 if endpoint.is_some() {
                     protected_keys.push(TEST_ENDPOINT_OPTION);
@@ -315,6 +313,7 @@ impl HuggingfaceStoreProvider {
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

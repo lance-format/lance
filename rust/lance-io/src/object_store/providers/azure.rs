@@ -302,6 +302,7 @@ impl ObjectStoreProvider for AzureBlobStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
             local_fsync: false,
             scheme,
             block_size,

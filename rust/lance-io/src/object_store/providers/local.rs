@@ -191,6 +191,7 @@ impl ObjectStoreProvider for FileStoreProvider {
             external_blob_inner: None,
             _external_blob_origin: None,
             local_dir_operations,
+            table_scope: None,
             local_fsync,
             scheme: base_path.scheme().to_owned(),
             block_size,

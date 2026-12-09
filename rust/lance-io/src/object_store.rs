@@ -77,6 +77,11 @@ pub mod metrics;
 pub(crate) mod opendal_store;
 pub mod providers;
 pub(crate) mod read_dir;
+pub(crate) mod rooted_local;
+mod scope;
+
+use rooted_local::RootedLocal;
+use scope::{ScopedStore, StoreScope};
 pub mod storage_options;
 #[cfg(test)]
 pub(crate) mod test_utils;
@@ -373,6 +378,7 @@ pub struct ObjectStore {
     commit_handler_type: Option<(CommitHandlerType, std::sync::Weak<dyn OSObjectStore>)>,
     // Provider-owned native directory operations for rooted local stores.
     local_dir_operations: Option<Arc<dyn LocalDirOperations>>,
+    table_scope: Option<Arc<StoreScope>>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
     scheme: String,
@@ -864,6 +870,69 @@ pub fn uri_to_url(uri: &str) -> Result<Url> {
     }
 }
 
+/// Identify local URI forms before looking up a provider or resolving a local path.
+#[doc(hidden)]
+pub fn is_local_storage_uri(uri: &str) -> bool {
+    match Url::parse(uri) {
+        Ok(url) => {
+            is_local_storage_scheme(url.scheme()) || (cfg!(windows) && url.scheme().len() == 1)
+        }
+        Err(_) => true,
+    }
+}
+
+fn is_local_storage_scheme(scheme: &str) -> bool {
+    scheme == "file" || scheme.starts_with("file+") || scheme.starts_with("file-")
+}
+
+/// Identify the storage authority and its key prefix without consulting a provider.
+#[doc(hidden)]
+pub fn normalized_storage_location(
+    uri: &str,
+    _options: Option<&HashMap<String, String>>,
+) -> Result<(String, String, Path)> {
+    let url = uri_to_url(uri)?;
+    #[cfg(feature = "huggingface")]
+    if url.scheme() == "hf" {
+        let parsed = parse_hf_url(&url)?;
+        let authority = hf_storage_authority(&parsed, _options)?;
+        return Ok((
+            url.scheme().to_owned(),
+            authority,
+            Path::from_url_path(parsed.relative_path)?,
+        ));
+    }
+
+    let authority = if url.scheme() == "file" && url.host_str() == Some("localhost") {
+        String::new()
+    } else {
+        url.authority().to_owned()
+    };
+    Ok((
+        url.scheme().to_owned(),
+        authority,
+        Path::from_url_path(url.path())?,
+    ))
+}
+
+#[cfg(feature = "huggingface")]
+fn hf_storage_authority(
+    parsed: &ParsedHfUrl,
+    options: Option<&HashMap<String, String>>,
+) -> Result<String> {
+    let revision = if parsed.repo_type == "bucket" {
+        None
+    } else {
+        resolve_hf_revision(parsed.revision.as_deref(), options)?
+    };
+    Ok(format!(
+        "{}/{}/{}",
+        parsed.repo_type,
+        parsed.repo_id,
+        revision.as_deref().unwrap_or("main")
+    ))
+}
+
 fn expand_path(str_path: impl AsRef<str>) -> Result<std::path::PathBuf> {
     let str_path = str_path.as_ref();
     let expanded = expand_tilde_path(str_path).unwrap_or_else(|| str_path.into());
@@ -1150,7 +1219,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, true).await
+        Self::from_uri_and_params_impl(registry, uri, params, true, false).await
     }
 
     /// Parse a URI and build a fresh object store outside the registry cache.
@@ -1163,7 +1232,27 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
     ) -> Result<(Arc<Self>, Path)> {
-        Self::from_uri_and_params_impl(registry, uri, params, false).await
+        Self::from_uri_and_params_impl(registry, uri, params, false, false).await
+    }
+
+    /// Open a store confined to the given table's root.
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_table(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, true, true).await
+    }
+
+    /// Open a confined store without sharing provider state through the registry.
+    #[doc(hidden)]
+    pub async fn from_uri_and_params_for_table_uncached(
+        registry: Arc<ObjectStoreRegistry>,
+        uri: &str,
+        params: &ObjectStoreParams,
+    ) -> Result<(Arc<Self>, Path)> {
+        Self::from_uri_and_params_impl(registry, uri, params, false, true).await
     }
 
     async fn from_uri_and_params_impl(
@@ -1171,6 +1260,7 @@ impl ObjectStore {
         uri: &str,
         params: &ObjectStoreParams,
         use_registry_cache: bool,
+        confine_to_table: bool,
     ) -> Result<(Arc<Self>, Path)> {
         #[allow(deprecated)]
         if let Some((store, path)) = params.object_store.as_ref() {
@@ -1204,6 +1294,7 @@ impl ObjectStore {
                 mutation_backend: None,
                 commit_handler_type: None,
                 local_dir_operations: None,
+                table_scope: None,
                 local_fsync: false,
                 scheme: path.scheme().to_string(),
                 block_size: params.resolved_block_size()?.unwrap_or(64 * 1024),
@@ -1219,20 +1310,101 @@ impl ObjectStore {
                 paginated_lister: None,
             };
             let path = Path::parse(path.path())?;
-            return Ok((Arc::new(store), path));
+            let store = Arc::new(store);
+            let store = if confine_to_table {
+                store.scoped_to(&path)?
+            } else {
+                store
+            };
+            return Ok((store, path));
         }
         let url = uri_to_url(uri)?;
-
-        let store = if use_registry_cache {
-            registry.get_store(url.clone(), params).await?
-        } else {
-            registry.new_store(url.clone(), params).await?
-        };
-        // We know the scheme is valid if we got a store back.
-        let provider = registry.get_provider(url.scheme()).expect_ok()?;
+        let provider = registry
+            .get_provider(url.scheme())
+            .ok_or_else(|| registry.scheme_not_found_error(url.scheme()))?;
         let path = provider.extract_path(&url)?;
 
+        // The native local guard replaces OS reads in the physical store so
+        // user-configured wrappers still observe operations through `inner`.
+        if confine_to_table && is_local_storage_scheme(url.scheme()) {
+            let store = registry
+                .new_store_with_scope(url, params, Some(&path))
+                .await?;
+            return Ok((store, path));
+        }
+        let store = if use_registry_cache {
+            registry.get_store(url, params).await?
+        } else {
+            registry.new_store(url, params).await?
+        };
+        let store = if confine_to_table {
+            store.scoped_to(&path)?
+        } else {
+            store
+        };
         Ok((store, path))
+    }
+
+    /// Bind a store to a table path without translating the backend's object keys.
+    /// A branch inside the same table keeps the existing binding.
+    #[doc(hidden)]
+    pub fn scoped_to(self: Arc<Self>, root: &Path) -> Result<Arc<Self>> {
+        if let Some(scope) = self.table_scope.as_ref() {
+            scope.check(root)?;
+            return Ok(self);
+        }
+        let mut store = self.as_ref().clone();
+        store.apply_table_scope(root, Some(self))?;
+        Ok(Arc::new(store))
+    }
+
+    /// Path of the root supplied by the caller, if this store is table-scoped.
+    #[doc(hidden)]
+    pub fn table_root(&self) -> Option<&Path> {
+        self.table_scope.as_ref().map(|scope| &scope.root)
+    }
+
+    fn apply_table_scope(&mut self, root: &Path, origin: Option<Arc<Self>>) -> Result<()> {
+        let mutation_backend = self.selected_mutation_backend();
+        let commit_handler_type = self.commit_handler_type();
+        let local_directory = if let Some(operations) = &self.local_dir_operations {
+            Some(operations.directory_to_filesystem(root)?)
+        } else if self.has_absolute_local_mapping() {
+            Some(PathBuf::from(super::local::to_local_path(root)))
+        } else {
+            None
+        };
+        let scope = Arc::new(StoreScope {
+            root: root.clone(),
+            local: local_directory
+                .map(|directory| Arc::new(RootedLocal::new(root.clone(), directory))),
+            _origin: origin,
+        });
+        let scoped = |inner| {
+            Arc::new(ScopedStore {
+                inner,
+                scope: scope.clone(),
+            }) as Arc<dyn OSObjectStore>
+        };
+        self.inner = scoped(self.inner.clone());
+        if let Some(external) = self.external_blob_inner.take() {
+            self.external_blob_inner = Some(ExternalBlobStore::new(scoped(external.inner)));
+        }
+        self.mutation_backend = mutation_backend.map(|kind| (kind, Arc::downgrade(&self.inner)));
+        self.commit_handler_type =
+            commit_handler_type.map(|kind| (kind, Arc::downgrade(&self.inner)));
+        self.table_scope = Some(scope);
+        Ok(())
+    }
+
+    fn rooted_local(&self) -> Option<Arc<RootedLocal>> {
+        self.table_scope
+            .as_ref()
+            .and_then(|scope| scope.local.clone())
+    }
+
+    fn has_native_local_reader(&self) -> bool {
+        self.has_direct_local_paths() || (self.rooted_local().is_some() && !self.has_wrapper())
     }
 
     /// Extract the path component from a URI without initializing the object store.
@@ -1319,7 +1491,10 @@ impl ObjectStore {
     /// Local stores rooted below the filesystem root, such as UNC-backed stores, use
     /// their inner object-store implementation instead of direct filesystem access.
     pub fn has_direct_local_paths(&self) -> bool {
-        self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
+        self.has_absolute_local_mapping()
+            && self.is_local()
+            && !self.has_wrapper()
+            && self.table_scope.is_none()
     }
 
     /// File durability policy for an unwrapped native store with absolute paths.
@@ -1514,7 +1689,7 @@ impl ObjectStore {
     /// The lite scheduler is designed for backends like io_uring where
     /// tasks should only be polled when the consumer polls them.
     pub fn prefers_lite_scheduler(&self) -> bool {
-        self.scheme == "file+uring" && self.has_direct_local_paths()
+        self.scheme == "file+uring" && self.has_native_local_reader()
     }
 
     pub fn scheme(&self) -> &str {
@@ -1757,7 +1932,7 @@ impl ObjectStore {
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
         match self.scheme.as_str() {
-            "file" if self.has_direct_local_paths() => {
+            "file" if self.has_native_local_reader() => {
                 LocalObjectReader::open_with_tracker(
                     path,
                     self.block_size,
@@ -1765,22 +1940,24 @@ impl ObjectStore {
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
                     None,
+                    self.rooted_local(),
                 )
                 .await
             }
             #[cfg(target_os = "linux")]
-            "file+direct" if self.has_direct_local_paths() => {
+            "file+direct" if self.has_native_local_reader() => {
                 DirectObjectReader::open_with_tracker(
                     path,
                     self.block_size,
                     known_size,
                     Arc::new(self.io_tracker.clone()),
                     io_parallelism,
+                    self.rooted_local(),
                 )
                 .await
             }
             #[cfg(target_os = "linux")]
-            "file+uring" if self.has_direct_local_paths() => {
+            "file+uring" if self.has_native_local_reader() => {
                 // Check if current-thread mode enabled
                 let use_current_thread = std::env::var("LANCE_URING_CURRENT_THREAD")
                     .map(|v| str_is_truthy(&v))
@@ -1793,6 +1970,7 @@ impl ObjectStore {
                         known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
+                        self.rooted_local(),
                     )
                     .await
                 } else {
@@ -1802,6 +1980,7 @@ impl ObjectStore {
                         known_size,
                         Arc::new(self.io_tracker.clone()),
                         self.io_parallelism.override_value(),
+                        self.rooted_local(),
                     )
                     .await
                 }
@@ -1881,7 +2060,7 @@ impl ObjectStore {
         etag: &str,
     ) -> Result<Box<dyn Reader>> {
         let io_parallelism = self.io_parallelism();
-        if self.has_direct_local_paths() {
+        if self.has_native_local_reader() && self.scheme != "file-object-store" {
             return LocalObjectReader::open_with_tracker(
                 path,
                 self.block_size,
@@ -1889,6 +2068,7 @@ impl ObjectStore {
                 Arc::new(self.io_tracker.clone()),
                 io_parallelism,
                 Some(etag),
+                self.rooted_local(),
             )
             .await;
         }
@@ -1989,7 +2169,10 @@ impl ObjectStore {
         diagnostics: &CopyDiagnostics,
     ) -> Result<Box<dyn Writer>> {
         match self.scheme.as_str() {
-            "file" if self.has_direct_local_paths() => {
+            "file" if self.has_absolute_local_mapping() && !self.has_wrapper() => {
+                if let Some(scope) = &self.table_scope {
+                    scope.check(path)?;
+                }
                 let local_path = super::local::to_local_path(path);
                 let local_path = std::path::PathBuf::from(&local_path);
                 let parent = local_path
@@ -3589,6 +3772,7 @@ impl ObjectStore {
             mutation_backend: None,
             commit_handler_type: None,
             local_dir_operations: None,
+            table_scope: None,
             local_fsync: false,
             scheme: scheme.into(),
             block_size,
@@ -5147,6 +5331,104 @@ mod tests {
         // hard to compare two trait pointers as the point to vtables
         // using the ref count as a proxy to make sure that the store is correctly kept
         assert_eq!(Arc::strong_count(&mock_inner_store), 2);
+    }
+
+    #[tokio::test]
+    async fn scoped_store_rejects_keys_outside_its_root() {
+        let store = Arc::new(ObjectStore::memory());
+        let root = Path::from("table");
+        let own = root.clone().join("object");
+        let sibling = Path::from("table-other/object");
+        store.put(&own, b"table").await.unwrap();
+        store.put(&sibling, b"other").await.unwrap();
+        let scoped = store.clone().scoped_to(&root).unwrap();
+        assert_eq!(
+            scoped.inner.get(&own).await.unwrap().bytes().await.unwrap(),
+            b"table".as_slice()
+        );
+        let before = store.io_stats_snapshot().read_iops;
+        let error = scoped.inner.head(&sibling).await.unwrap_err();
+        assert!(
+            matches!(error, object_store::Error::PermissionDenied { .. }),
+            "{error}"
+        );
+        assert_eq!(store.io_stats_snapshot().read_iops, before);
+        let objects = scoped
+            .inner
+            .list(None)
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(
+            objects
+                .into_iter()
+                .map(|meta| meta.location)
+                .collect::<Vec<_>>(),
+            [own]
+        );
+    }
+
+    #[cfg(unix)]
+    #[rstest]
+    #[case::pread("file")]
+    #[case::object_store("file-object-store")]
+    #[cfg_attr(target_os = "linux", case::uring("file+uring"))]
+    #[tokio::test]
+    async fn scoped_local_read_uses_root_relative_no_follow_open(#[case] scheme: &str) {
+        let directory = tempfile::tempdir().unwrap();
+        let table = directory.path().join("table");
+        let fixture = directory.path().join("fixture");
+        std::fs::create_dir(&table).unwrap();
+        std::fs::create_dir(&fixture).unwrap();
+        std::fs::write(table.join("own"), b"table").unwrap();
+        std::fs::write(fixture.join("sample"), b"sample").unwrap();
+        std::os::unix::fs::symlink(fixture.join("sample"), table.join("linked")).unwrap();
+        std::os::unix::fs::symlink(&fixture, table.join("directory")).unwrap();
+        let uri = format!(
+            "{scheme}://{}",
+            Url::from_directory_path(&table).unwrap().path()
+        );
+        let (store, base) = ObjectStore::from_uri_and_params_for_table(
+            Arc::new(ObjectStoreRegistry::default()),
+            &uri,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let own = base.clone().join("own");
+        assert_eq!(store.open(&own).await.unwrap().size_u64().await.unwrap(), 5);
+        assert_eq!(
+            store.inner.get(&own).await.unwrap().bytes().await.unwrap(),
+            b"table".as_slice()
+        );
+        for path in [
+            base.clone().join("linked"),
+            base.clone().join("directory").join("sample"),
+        ] {
+            assert!(store.inner.head(&path).await.is_err(), "listed {path}");
+            if scheme != "file-object-store" {
+                assert!(
+                    store.open_range_reader(&path, Some(6)).await.is_err(),
+                    "opened {path}"
+                );
+            }
+        }
+        assert_eq!(store.read_dir(base).await.unwrap(), ["own"]);
+    }
+
+    #[cfg(feature = "huggingface")]
+    #[test]
+    fn normalized_hf_authority_includes_repository_and_revision() {
+        let at = |uri, options| normalized_storage_location(uri, options).unwrap();
+        let primary = at("hf://datasets/owner/repo@rev/media", None);
+        assert_eq!(primary, at("hf://dataset/owner/repo@rev/media/", None));
+        assert_ne!(primary, at("hf://dataset/owner/other@rev/media", None));
+        assert_ne!(primary, at("hf://datasets/owner/repo@other/media", None));
+        let options = HashMap::from([("hf_revision".to_owned(), "rev".to_owned())]);
+        assert_eq!(
+            primary,
+            normalized_storage_location("hf://datasets/owner/repo/media", Some(&options)).unwrap()
+        );
     }
 
     #[tokio::test]

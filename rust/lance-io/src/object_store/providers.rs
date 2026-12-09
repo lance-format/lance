@@ -384,7 +384,7 @@ impl ObjectStoreRegistry {
         }
     }
 
-    fn scheme_not_found_error(&self, scheme: &str) -> Error {
+    pub(super) fn scheme_not_found_error(&self, scheme: &str) -> Error {
         let mut message = format!("No object store provider found for scheme: '{}'", scheme);
         if let Ok(providers) = self.providers.read() {
             let valid_schemes = providers.keys().cloned().collect::<Vec<_>>().join(", ");
@@ -400,8 +400,12 @@ impl ObjectStoreRegistry {
         params: &ObjectStoreParams,
         metrics_base: &str,
         scheduler_error_mode: SchedulerErrorMode,
+        root: Option<&Path>,
     ) -> Result<Arc<ObjectStore>> {
         let mut store = provider.new_store(base_path, params).await?;
+        if let Some(root) = root {
+            store.apply_table_scope(root, None)?;
+        }
         let mutation_backend = store.selected_mutation_backend();
         // Providers only know the explicit parameter; the storage option is
         // applied here so every store honours it the same way.
@@ -461,6 +465,15 @@ impl ObjectStoreRegistry {
         base_path: Url,
         params: &ObjectStoreParams,
     ) -> Result<Arc<ObjectStore>> {
+        self.new_store_with_scope(base_path, params, None).await
+    }
+
+    pub(super) async fn new_store_with_scope(
+        &self,
+        base_path: Url,
+        params: &ObjectStoreParams,
+        root: Option<&Path>,
+    ) -> Result<Arc<ObjectStore>> {
         // Base-scoped storage options (`base_<id>.<key>`) are directives for
         // other registered base paths; resolve them away before building a
         // store for this location.
@@ -481,6 +494,7 @@ impl ObjectStoreRegistry {
             params,
             &metrics_base,
             scheduler_error_mode,
+            root,
         )
         .await
     }
@@ -533,8 +547,20 @@ impl ObjectStoreRegistry {
         let store_prefix =
             provider.calculate_object_store_prefix(&base_path, params.storage_options())?;
         let cache_path = crate::object_store::metrics_base(&store_prefix, &base_path);
+        // Legacy HF metric labels can be shared by different repositories.
+        // Use the full repository and revision for the physical store cache.
+        #[cfg(feature = "huggingface")]
+        let cache_identity = if scheme == "hf" {
+            let parsed = super::parse_hf_url(&base_path)?;
+            let authority = super::hf_storage_authority(&parsed, params.storage_options())?;
+            format!("{cache_path}\0{authority}")
+        } else {
+            cache_path.clone()
+        };
+        #[cfg(not(feature = "huggingface"))]
+        let cache_identity = cache_path.clone();
         let cache_key =
-            ObjectStoreCacheKey::new(&provider, cache_path.clone(), params, scheduler_error_mode);
+            ObjectStoreCacheKey::new(&provider, cache_identity, params, scheduler_error_mode);
 
         // Check if we have a cached store for this base path and params
         {
@@ -604,6 +630,7 @@ impl ObjectStoreRegistry {
                 params,
                 &cache_path,
                 scheduler_error_mode,
+                None,
             )
             .await?;
 
