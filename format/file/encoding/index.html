@@ -1368,6 +1368,52 @@ adjacent offsets in memory, and restores null validity from the control word.</p
 layers. The new leaf codecs and compositions apply only to unstable Lance 2.3 planar values. Stable
 Lance 2.1 and 2.2 fixed-size list descriptors retain nested <code>FixedSizeList</code> with a <code>Flat</code> or <code>Constant</code>
 leaf.</p>
+<h4 id="per-value-packed-struct-constant-and-fixed-length-variable-values">Per-Value Packed Struct, Constant, and Fixed-Length Variable Values<a class="headerlink" href="#per-value-packed-struct-constant-and-fixed-length-variable-values" title="Permanent link">&para;</a></h4>
+<p>In unstable Lance 2.3 planar <code>ZippedValues</code>, three additional per-value compositions reuse existing
+<code>encodings_v2_3.proto</code> messages without adding buffers (<code>ZippedValues</code> always uses one value buffer,
+plus a second repetition index buffer only when <code>bits_per_offset</code> addressing is used or dense
+<code>bits_repetition</code> is positive):</p>
+<ul>
+<li><strong>Per-value <code>Constant</code> (<code>bits_per_value = 0</code>):</strong> A <code>Constant</code> descriptor in a 2.3 fixed per-value
+  position (either top-level in <code>ZippedValues</code> or as a <code>VariablePackedStruct</code> child with
+  <code>bits_per_value = 0</code>) must carry a present <code>value</code> scalar (<code>Some(bytes)</code>). It contributes zero
+  bytes per row to the zipped value buffer. For a fixed-width Arrow type (excluding structs and
+  fixed-size lists), <code>value.len()</code> must equal the type's byte width (one byte for <code>Boolean</code>, where
+  zero is false and nonzero is true). For <code>Utf8</code>, <code>LargeUtf8</code>, <code>Binary</code>, and <code>LargeBinary</code>, <code>value</code>
+  stores the raw scalar bytes (an empty string or binary is <code>Some(b"")</code>), and UTF-8 types validate
+  UTF-8. Materializing <code>N</code> rows validates <code>N * value.len()</code> against signed Arrow offset limits
+  (<code>i32::MAX</code> for 32-bit offsets, <code>i64::MAX</code> for 64-bit offsets). Readers reject absent <code>value</code>
+  (<code>None</code>), mismatched byte widths, invalid UTF-8, and offset overflow. Stable Lance 2.2 keeps its
+  existing <code>Constant(None)</code> behavior.</li>
+<li><strong>Fixed-length per-value <code>Variable</code> (<code>bits_per_value = L * 8</code>):</strong> A <code>Variable</code> descriptor in a 2.3
+  fixed per-value position encodes equal-length binary or string values with <code>values</code> unset and
+  <code>offsets</code> set to <code>Range { uncompressed_bits_per_value: 32 | 64, start: 0, step: L }</code> where <code>L &gt; 0</code>
+  and <code>L * 8</code> fits in <code>u64</code>. The offset bit width must match the target Arrow type (<code>32</code> for
+  <code>Utf8</code>/<code>Binary</code>, <code>64</code> for <code>LargeUtf8</code>/<code>LargeBinary</code>). Each value stores <code>L</code> raw payload bytes
+  directly in the zipped row frame with no per-value length prefix. Decoding <code>N</code> values checks exact
+  buffer length <code>N * L</code>, signed Arrow offset ceilings (<code>i32::MAX</code> / <code>i64::MAX</code>), and valid UTF-8
+  boundaries on every individual <code>L</code>-byte slice for string types. Among per-value and buffer-backed
+  block positions, <code>Range</code> offsets are permitted only in fixed per-value <code>Variable.offsets</code> and
+  remain rejected in variable-width per-value and buffer-backed block positions.</li>
+<li><strong>Fixed-width <code>VariablePackedStruct</code> promotion (including <code>bits_per_value = 0</code>):</strong> When every
+  field in a non-empty <code>VariablePackedStruct</code> uses <code>bits_per_value(b_i)</code> with <code>b_i % 8 == 0</code>
+  (allowing <code>b_i == 0</code> for <code>Constant</code> children and <code>b_i == L * 8</code> for fixed-length
+  <code>Variable(Range(0, L))</code> children) and the checked sum <code>B = sum(b_i)</code> fits in <code>u32</code>, the struct is
+  valid in fixed-width <code>ZippedValues { addressing: bits_per_value(B) }</code>. Each child's declared <code>b_i</code>
+  must match its child codec width, and plain <code>Flat(0)</code> remains rejected. If any child uses
+  <code>bits_per_length</code>, the struct remains in variable-width <code>ZippedValues(bits_per_offset)</code>, where
+  zero-width <code>Constant</code> and fixed-length <code>Variable(Range)</code> children are still permitted alongside
+  variable-length children.</li>
+</ul>
+<p>For fixed-width <code>ZippedValues</code> with <code>bits_per_value = B</code>, <code>B == 0</code> is permitted only when the value
+compression is a <code>Constant</code> or an all-zero-width <code>VariablePackedStruct</code>. Buffer 0 byte length must
+equal <code>num_items * bytes_per_cw + num_visible_items * (B / 8)</code> with dense structure (or the legacy
+single-byte-padded stride when <code>B &gt; 0</code> and control words are absent) and <code>num_items * (B / 8)</code> with
+sparse structure. When <code>B == 0</code> and dense <code>bits_repetition &gt; 0</code> or <code>bits_definition &gt; 0</code>, Buffer 0
+still holds <code>num_items * bytes_per_cw</code> control-word bytes (and Buffer 1 still holds the repetition
+index when <code>bits_repetition &gt; 0</code>). Readers skip reading Buffer 0 only when both <code>bytes_per_cw == 0</code>
+and <code>B == 0</code> (where Buffer 0 length must be zero). Repetition index endpoints must be monotonically
+non-decreasing and within Buffer 0's byte length.</p>
 <h4 id="sparse-structural-domains">Sparse Structural Domains<a class="headerlink" href="#sparse-structural-domains" title="Permanent link">&para;</a></h4>
 <p>A domain is a layer-local coordinate space <code>[0, size)</code>. Layers are ordered from outer-most to inner-most:</p>
 <ul>
@@ -1575,7 +1621,10 @@ access but will prevent the ability to read a single field at a time. This is us
 are always accessed together.</p>
 <p>Packed struct is always opt-in (see section on configuration below).</p>
 <p>In Lance 2.1, packed struct is limited to fixed-width children (<code>PackedStruct</code>).
-Starting with Lance 2.2, variable-width children are also supported via <code>VariablePackedStruct</code>.</p>
+Starting with Lance 2.2, variable-width children are also supported via <code>VariablePackedStruct</code>.
+In unstable Lance 2.3 planar pages, <code>VariablePackedStruct</code> may also be promoted to fixed-width
+<code>ZippedValues</code> when all children are fixed-width (including zero-byte <code>Constant</code> and fixed-length
+<code>Variable(Range)</code> children); see <a href="#per-value-packed-struct-constant-and-fixed-length-variable-values">Per-Value Packed Struct, Constant, and Fixed-Length Variable Values</a>.</p>
 <h3 id="fixed-size-list">Fixed Size List<a class="headerlink" href="#fixed-size-list" title="Permanent link">&para;</a></h3>
 <p>Fixed size lists are an Arrow data type that needs specialized handling at the structural level. If the underlying
 data type is primitive then the fixed size list will be primitive (e.g. a tensor). If the underlying data type

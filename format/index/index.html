@@ -641,6 +641,7 @@ file format code for reading and writing index data.</p>
 <li><code>version</code>: The format version of this index type</li>
 <li><code>index_feature_flags</code>: The capabilities a client needs to use this segment that are
      independent of its version.</li>
+<li><code>minor_version</code>: The segment's <a href="#minor-version">minor version</a> within <code>version</code></li>
 <li>
 <p>See the full protobuf definition in <a href="https://github.com/lance-format/lance/blob/main/protos/table.proto">table.proto</a>.</p>
 </li>
@@ -667,7 +668,7 @@ index.</p>
 <p><strong>Check the version</strong>: The <code>version</code> field in <code>IndexMetadata</code> indicates the format
    version of the index segment. If the engine does not support this version, it should
    skip this index segment. This allows index formats to evolve over time while
-   maintaining backwards compatibility.</p>
+   maintaining backwards compatibility. Readers do not check <code>minor_version</code>.</p>
 </li>
 <li>
 <p><strong>Check the feature flags</strong>: The <code>index_feature_flags</code> field in <code>IndexMetadata</code> is a
@@ -975,7 +976,15 @@ There are both part of the `table.proto` file in the Lance source code.
 </span><span id="__span-0-154"><a id="__codelineno-0-154" name="__codelineno-0-154" href="#__codelineno-0-154"></a><span class="cm">   */</span>
 </span><span id="__span-0-155"><a id="__codelineno-0-155" name="__codelineno-0-155" href="#__codelineno-0-155"></a><span class="w">  </span><span class="kt">uint64</span><span class="w"> </span><span class="na">index_feature_flags</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">15</span><span class="p">;</span>
 </span><span id="__span-0-156"><a id="__codelineno-0-156" name="__codelineno-0-156" href="#__codelineno-0-156"></a>
-</span><span id="__span-0-157"><a id="__codelineno-0-157" name="__codelineno-0-157" href="#__codelineno-0-157"></a><span class="p">}</span>
+</span><span id="__span-0-157"><a id="__codelineno-0-157" name="__codelineno-0-157" href="#__codelineno-0-157"></a><span class="w">  </span><span class="cm">/* Minor version of this segment's layout within its index_version: a</span>
+</span><span id="__span-0-158"><a id="__codelineno-0-158" name="__codelineno-0-158" href="#__codelineno-0-158"></a><span class="cm">   * staleness signal for maintenance that readers ignore. Absent reads as 0.</span>
+</span><span id="__span-0-159"><a id="__codelineno-0-159" name="__codelineno-0-159" href="#__codelineno-0-159"></a><span class="cm">   * Recorded only in a manifest that sets writer flag 1 &lt;&lt; 25</span>
+</span><span id="__span-0-160"><a id="__codelineno-0-160" name="__codelineno-0-160" href="#__codelineno-0-160"></a><span class="cm">   * (FLAG_INDEX_MINOR_VERSIONS), and absent otherwise. See "Minor version" in</span>
+</span><span id="__span-0-161"><a id="__codelineno-0-161" name="__codelineno-0-161" href="#__codelineno-0-161"></a><span class="cm">   * the index format specification.</span>
+</span><span id="__span-0-162"><a id="__codelineno-0-162" name="__codelineno-0-162" href="#__codelineno-0-162"></a><span class="cm">   */</span>
+</span><span id="__span-0-163"><a id="__codelineno-0-163" name="__codelineno-0-163" href="#__codelineno-0-163"></a><span class="w">  </span><span class="k">optional</span><span class="w"> </span><span class="kt">uint32</span><span class="w"> </span><span class="na">minor_version</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">16</span><span class="p">;</span>
+</span><span id="__span-0-164"><a id="__codelineno-0-164" name="__codelineno-0-164" href="#__codelineno-0-164"></a>
+</span><span id="__span-0-165"><a id="__codelineno-0-165" name="__codelineno-0-165" href="#__codelineno-0-165"></a><span class="p">}</span>
 </span></code></pre></div>
 
 </details>
@@ -1027,6 +1036,40 @@ must remain valid after changes to the segment.</p>
 </ul>
 <p>A nonempty map requires <code>FLAG_OBJECT_METADATA</code> (<code>1 &lt;&lt; 17</code>) in
 <code>writer_feature_flags</code>. Readers may ignore it.</p>
+<h3 id="minor-version">Minor version<a class="headerlink" href="#minor-version" title="Permanent link">&para;</a></h3>
+<p><code>IndexMetadata.minor_version</code> tells maintenance that a segment is stale. It is not a
+capability declaration: readers must ignore it, and must not reject a segment for its minor
+version, lower or higher than they know. An absent value reads as 0.</p>
+<p>Each index type numbers minor versions within each <code>version</code>. The minor version starts at
+0, never decreases, and increments with each change to the layout the type's writer
+produces that every reader of that <code>version</code> can still read, such as an added optional
+column or a writer fix. It resets to 0 when <code>version</code> is raised. Segments of one index are
+rebuilt independently, so segments at every minor version of one <code>version</code> must remain
+usable together in one index; a layout that cannot be queried beside the earlier ones
+raises <code>version</code> instead.</p>
+<p>A type may compute its latest minor version from a segment's <code>index_details</code>, so that a
+change to one layout the details select, such as a full text search posting format, leaves
+segments with other details current.</p>
+<p>A writer records the minor version of the layout it wrote; callers do not choose it.</p>
+<ul>
+<li>A segment built from source rows records the latest minor version for its <code>version</code> and
+  details.</li>
+<li>A segment built from the contents of other segments without rereading source rows, such
+  as a remap after compaction or a merge of segments, records the lowest minor version
+  among them, or the latest one the writer produces if that is lower: a writer may
+  re-encode the contents in its own layout. A writer that rewrote the contents in its
+  latest layout records that minor version instead. A <code>Rewrite</code> transaction states it in
+  <code>RewrittenIndex.new_minor_version</code>; a remapped segment whose transaction states none
+  records 0.</li>
+</ul>
+<p>A segment is <strong>behind</strong> when its minor version is lower than the latest one the writer
+produces for its <code>version</code> and details. An engine may rebuild a behind segment, keeping its
+<code>version</code> and details, and should bound how much it rebuilds at a time.</p>
+<p>Recording minor versions is opt-in per table, because it refuses older writers. A table
+opts in by setting <code>FLAG_INDEX_MINOR_VERSIONS</code> (<code>1 &lt;&lt; 25</code>) in <code>writer_feature_flags</code>,
+which refuses writers that do not record minor versions. A writer sets the flag only when
+the application asks for it, and does not clear it. In a manifest without the flag,
+writers leave <code>minor_version</code> absent and maintenance does not use it.</p>
 <h2 id="handling-deleted-and-invalidated-rows">Handling deleted and invalidated rows<a class="headerlink" href="#handling-deleted-and-invalidated-rows" title="Permanent link">&para;</a></h2>
 <p>Since index segments are immutable, they may contain references to rows that have been deleted
 or updated. These should be filtered out during query execution.</p>
@@ -1136,6 +1179,7 @@ when the tradeoff is worthwhile.</p>
       <a class="ld-toc__h2" href="#loading-an-index">Loading an index</a>
       <a class="ld-toc__h3" href="#local-fragment-aliases">Local fragment aliases</a>
       <a class="ld-toc__h3" href="#index-segment-metadata">Index Segment Metadata</a>
+      <a class="ld-toc__h3" href="#minor-version">Minor version</a>
       <a class="ld-toc__h2" href="#handling-deleted-and-invalidated-rows">Handling deleted and invalidated rows</a>
       <a class="ld-toc__h2" href="#compaction-and-remapping">Compaction and remapping</a>
       <a class="ld-toc__h2" href="#stable-row-id-for-index">Stable Row ID for Index</a>

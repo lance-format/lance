@@ -1030,6 +1030,16 @@ references immediately. Existing partition streams retain their own references.<
 <td>Empty-stage elimination (see <a href="#empty-stages">Empty stages</a>): a staged stage whose committed inputs prove it produces no rows runs no tasks.</td>
 </tr>
 <tr>
+<td><code>SQL_SCALES_SKEW_THRESHOLD_BYTES</code></td>
+<td><code>0</code></td>
+<td>Skew splits (see <a href="#skew-splits">Skew splits</a>): a planned task of a staged join stage that reads more than this many committed (encoded) bytes from a splittable join input, and more than <code>SQL_SCALES_SKEW_FACTOR</code> times that input's median task, runs as several tasks, each reading a range of the input's producers. <code>0</code> never splits.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_SKEW_FACTOR</code></td>
+<td><code>5</code></td>
+<td>How many times its input's median task a skewed task reads, at least (see <code>SQL_SCALES_SKEW_THRESHOLD_BYTES</code>); 1 or more.</td>
+</tr>
+<tr>
 <td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
 <td><code>86400</code></td>
 <td>Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed <code>SQL_MAX_TIMEOUT_MS</code>.</td>
@@ -1457,14 +1467,16 @@ partitions as empty.</p>
 <p>Every decision is reported: the query's <code>stats.adaptive</code> lists, for each
 stage planned as several tasks, the decision (<code>coalesced</code>,
 <code>inputs_at_target</code>, <code>splits_sources</code>, <code>task_dependent</code> or
-<code>no_shuffle_input</code>), its planned and executed tasks and, for a stage that
+<code>no_shuffle_input</code>, and with skew splits enabled <code>split_skewed</code> or
+<code>not_skewed</code>), its planned and executed tasks and, for a stage that
 qualified, the committed bytes its shuffle reads select in total and for its
 largest task. A coalesced stage's <code>stats.stages</code> entry carries
 <code>planned_tasks</code> next to the <code>tasks</code> it ran as, and the <code>ScalesExec</code> line of
-<code>EXPLAIN ANALYZE</code> shows both. Staged readers carry their groups in plan
-format 2 (<code>codec/2</code> in the worker version, whether or not coalescing is
-enabled), so members of earlier versions and this one refuse each other's
-tasks instead of reading the wrong partitions.</p>
+<code>EXPLAIN ANALYZE</code> shows both. Staged readers carry their groups (and the
+producer ranges of <a href="#skew-splits">skew splits</a>) in plan format 3 (<code>codec/3</code>
+in the worker version, whether or not adaptive execution is enabled), so
+members of earlier versions and this one refuse each other's tasks instead
+of reading the wrong partitions.</p>
 <h4 id="empty-stages">Empty stages<a class="headerlink" href="#empty-stages" title="Permanent link">&para;</a></h4>
 <p>With <code>SQL_SCALES_SKIP_EMPTY_STAGES=true</code>, a stage whose committed inputs prove
 that it produces no rows runs no tasks: the owner commits it as a stage of
@@ -1481,6 +1493,44 @@ An eliminated stage is reported in <code>stats.adaptive</code> with the decision
 <code>empty_inputs</code> and <code>tasks</code> 0, and its <code>stats.stages</code> entry shows <code>tasks</code> 0
 next to its <code>planned_tasks</code>. Its inputs' outputs stay committed for lineage;
 nothing reads them, so losing them later recomputes nothing.</p>
+<h4 id="skew-splits">Skew splits<a class="headerlink" href="#skew-splits" title="Permanent link">&para;</a></h4>
+<p>With <code>SQL_SCALES_SKEW_THRESHOLD_BYTES</code> set, the same decision point splits
+skewed tasks of a stage that joins shuffled inputs with a partitioned hash
+join. A planned task is skewed on an input of the join when it reads more
+than the threshold in committed encoded bytes from it and more than
+<code>SQL_SCALES_SKEW_FACTOR</code> (5) times the input's median planned task (the
+lower median). It then runs as several tasks, its parts: each part reads a
+consecutive range of that input's producer tasks, about the largest of the
+median, the threshold and the coalescing target in bytes, and the planned
+task's whole share of every other input; a task that reads no more than
+that stays whole. Every row of the split input meets the rows it
+could match in exactly one part, so the parts together return what the
+planned task would; the price is that every part reads the other input
+again. A task skewed on two inputs splits the one it reads more from, and
+one whose skewed input came from a single producer task cannot divide it.</p>
+<p>Only an input whose rows the join returns or matches one at a time splits:
+the left input of inner, left outer, left semi, left anti and left mark
+joins, and the right input of inner, right outer, right semi, right anti and
+right mark joins. Full outer joins, the null-aware anti joins of <code>NOT IN</code>,
+collect-left joins and an input the stage reads twice never split. The split
+input must reach the join from its shuffle through projections, filters,
+batch coalescing and repartitions alone, and between the join and its output
+the stage may only do the same or aggregate partially (a later stage
+finishes the aggregate). Since a split stage runs as more tasks than
+planned, only a stage its consumer reads through a shuffle splits; one read
+through a coalescing exchange (the owner's last stage) keeps its tasks.</p>
+<p>Coalescing never groups a split task with others, so one stage can group
+some planned tasks and split others. Its decision is <code>coalesced</code> when it
+grouped tasks, <code>split_skewed</code> when it only split them, and <code>not_skewed</code> when
+coalescing is off and no task was skewed. Its <code>stats.adaptive</code> entry lists
+each split in <code>splits</code>: the planned task, the input stage (<code>input_stage</code>)
+whose producers its parts divide, the number of <code>parts</code>, and the committed
+bytes the planned task reads from that input (<code>input_bytes</code>) next to the
+input's median (<code>median_bytes</code>) and the most one part reads from it
+(<code>max_part_bytes</code>); <code>EXPLAIN ANALYZE</code> shows them as
+<code>split task &lt;task&gt;=[stage &lt;input&gt;, parts=&lt;n&gt;, ...]</code> within the stage's
+decision. Like coalescing groups, the split is decided once and kept for
+retries and recomputation of the stage.</p>
 <h4 id="adaptive-join-selection">Adaptive join selection<a class="headerlink" href="#adaptive-join-selection" title="Permanent link">&para;</a></h4>
 <p>With <code>SQL_SCALES_ADAPTIVE_JOINS=true</code>, the same decision point also selects
 which input of each partitioned hash join builds its in-memory table. The
@@ -1573,8 +1623,8 @@ fragments each task scans (for <code>scales</code>, under a <code>ScalesExec</co
 intermediate storage). <code>EXPLAIN ANALYZE</code> runs the statement in the chosen
 mode; when it streams, its plan includes the metrics of every stage, when it
 is staged, its <code>ScalesExec</code> line reports the attempts, retries,
-recomputations, every stage's tasks (and planned tasks when it was
-coalesced), rows and bytes written and every adaptive decision, followed by the owner's stage reading
+recomputations, every stage's tasks (and planned tasks when adaptive
+execution changed them), rows and bytes written and every adaptive decision, followed by the owner's stage reading
 the committed outputs with its metrics; its output ends with the <code>routing</code>
 row.</p>
 <p><strong>Failures.</strong> A streaming query whose member fails or becomes unreachable
