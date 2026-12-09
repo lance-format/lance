@@ -1344,7 +1344,11 @@ async fn test_take_respects_session_read_budget_for_fullzip_prefetch(#[case] lim
     store.io_stats_incremental();
     let projection = ProjectionRequest::from_columns(["text"], dataset.schema());
     let actual = dataset.take(&[row as u64], projection).await.unwrap();
-    assert_eq!(actual["text"], batch.slice(row, 1)["text"]);
+    let expected = batch.slice(row, 1);
+    assert_eq!(
+        actual["text"].as_string::<i32>(),
+        expected["text"].as_string::<i32>()
+    );
     let reads = store
         .io_stats_incremental()
         .requests
