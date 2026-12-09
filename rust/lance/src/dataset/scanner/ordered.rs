@@ -886,6 +886,9 @@ mod tests {
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
+    use lance_datafusion::exec::{
+        ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
+    };
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::optimize::OptimizeOptions;
@@ -2044,11 +2047,14 @@ mod tests {
 
     #[tokio::test]
     async fn sparse_cross_column_top_k_skips_ordering_index_pages() {
-        use lance_datafusion::exec::{
-            ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
-        };
-
-        async fn check(dataset: &Dataset, predicate: &str, expected: &[Option<i32>], taken: usize) {
+        async fn check(
+            dataset: &Dataset,
+            predicate: &str,
+            expected: &[Option<i32>],
+            taken: usize,
+            offset: Option<i64>,
+            batch_size: Option<usize>,
+        ) {
             let mut scan = dataset.scan();
             scan.project(&["ts"])
                 .unwrap()
@@ -2056,11 +2062,17 @@ mod tests {
                 .unwrap()
                 .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
                 .unwrap()
-                .limit(Some(10), None)
+                .limit(Some(10), offset)
                 .unwrap();
+            if let Some(batch_size) = batch_size {
+                scan.batch_size(batch_size);
+            }
             let report = analyze_plan_report(
                 scan.create_plan().await.unwrap(),
-                LanceExecutionOptions::default(),
+                LanceExecutionOptions {
+                    batch_size,
+                    ..Default::default()
+                },
             )
             .await
             .unwrap();
@@ -2084,6 +2096,11 @@ mod tests {
             assert_eq!(count("pages_loaded"), 0, "{}", report.plan);
             assert_eq!(count("rows_scanned"), 0, "{}", report.plan);
             assert_eq!(count("sparse_take_rows"), taken, "{}", report.plan);
+            assert!(
+                count("output_rows") <= (10 + offset.unwrap_or(0)) as usize,
+                "{}",
+                report.plan
+            );
             let actual = scan.try_into_batch().await.unwrap();
             let baseline = scan
                 .ordered_index(OrderedIndexMode::Off)
@@ -2105,7 +2122,14 @@ mod tests {
             (
                 "cat",
                 Int32,
-                (0..256).map(|i| i32::from(i == 0)).collect::<Vec<_>>()
+                (0..256)
+                    .map(|i| match i {
+                        0 => 1,
+                        1..=11 => 3,
+                        12..=24 => 4,
+                        _ => 0,
+                    })
+                    .collect::<Vec<_>>()
             )
         )
         .unwrap();
@@ -2138,13 +2162,17 @@ mod tests {
             .await
             .unwrap();
 
-        check(&dataset, "cat = 2", &[], 0).await;
-        check(&dataset, "cat = 1", &[Some(0)], 1).await;
-        check(&dataset, "cat = 1 AND ts > 0", &[], 1).await;
+        let top_ten = (2..=11).rev().map(Some).collect::<Vec<_>>();
+        check(&dataset, "cat = 3", &top_ten, 11, None, None).await;
+        let page = (13..=22).rev().map(Some).collect::<Vec<_>>();
+        check(&dataset, "cat = 4", &page, 13, Some(2), Some(4)).await;
+        check(&dataset, "cat = 2", &[], 0, None, None).await;
+        check(&dataset, "cat = 1", &[Some(0)], 1, None, None).await;
+        check(&dataset, "cat = 1 AND ts > 0", &[], 1, None, None).await;
 
         let extra = arrow_array::record_batch!(
-            ("ts", Int32, [Some(300), None, Some(400)]),
-            ("cat", Int32, [1, 1, 2])
+            ("ts", Int32, [Some(300), None, Some(400), Some(350)]),
+            ("cat", Int32, [1, 1, 2, 3])
         )
         .unwrap();
         dataset
@@ -2154,10 +2182,22 @@ mod tests {
             )
             .await
             .unwrap();
-        check(&dataset, "cat = 1", &[Some(300), Some(0), None], 1).await;
-        check(&dataset, "cat = 2", &[Some(400)], 0).await;
+        let merged_top_ten = std::iter::once(Some(350))
+            .chain(top_ten.into_iter().take(9))
+            .collect::<Vec<_>>();
+        check(&dataset, "cat = 3", &merged_top_ten, 11, None, None).await;
+        check(
+            &dataset,
+            "cat = 1",
+            &[Some(300), Some(0), None],
+            1,
+            None,
+            None,
+        )
+        .await;
+        check(&dataset, "cat = 2", &[Some(400)], 0, None, None).await;
         dataset.delete("ts = 0").await.unwrap();
-        check(&dataset, "cat = 1", &[Some(300), None], 1).await;
+        check(&dataset, "cat = 1", &[Some(300), None], 1, None, None).await;
     }
 
     #[tokio::test]

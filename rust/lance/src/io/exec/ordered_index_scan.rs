@@ -51,6 +51,7 @@ use lance_datafusion::utils::{
     SCALAR_INDEX_SEARCH_TIME_METRIC,
 };
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
+use lance_index::scalar::btree::DEFAULT_BTREE_BATCH_SIZE;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrMask, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -490,12 +491,13 @@ impl OrderedIndexScanExec {
         Ok(batches)
     }
 
-    /// Enumerate bounded allow-lists in the indexed scope. A whole-fragment
-    /// selection has no explicit offsets and keeps the streaming index path.
-    fn small_filter_matches(&self, filter: &RowAddrMask, batch_size: usize) -> Option<Vec<u64>> {
+    /// Enumerate up to one default B-tree page's worth of matching addresses.
+    /// The bound limits the take, independently of the query's fetch and output
+    /// batch size. A whole-fragment selection keeps the streaming index path.
+    fn small_filter_matches(&self, filter: &RowAddrMask) -> Option<Vec<u64>> {
         let selected = filter.allow_list()?;
         let max_rows = if self.take_sparse_matches {
-            self.fetch.unwrap_or(0).min(batch_size)
+            DEFAULT_BTREE_BATCH_SIZE
         } else {
             0
         };
@@ -507,7 +509,7 @@ impl OrderedIndexScanExec {
             let RowAddrSelection::Partial(offsets) = selection else {
                 return None;
             };
-            if offsets.len() > (max_rows - addrs.len()) as u64 {
+            if offsets.len() > max_rows - addrs.len() as u64 {
                 return None;
             }
             addrs.extend(
@@ -544,7 +546,9 @@ impl OrderedIndexScanExec {
             let expr = Planner::new(schema).optimize_expr(query.to_expr(self.column.clone()))?;
             input = Arc::new(LanceFilterExec::try_new(expr, input)?);
         }
-        Ok(SortExec::new(self.merge_order(), input).execute(0, context)?)
+        Ok(SortExec::new(self.merge_order(), input)
+            .with_fetch(self.fetch)
+            .execute(0, context)?)
     }
 
     fn merge_order(&self) -> LexOrdering {
@@ -597,12 +601,11 @@ impl OrderedIndexScanExec {
         let pages_loaded = self.metrics.new_count("pages_loaded", partition);
         let metrics = RowMetrics::new(&self.metrics, partition);
         let schema = self.schema();
-        let batch_size = context.session_config().batch_size();
         let mut streams = if let Some(addrs) = filter_mask
             .as_deref()
-            .and_then(|mask| self.small_filter_matches(mask, batch_size))
+            .and_then(|mask| self.small_filter_matches(mask))
         {
-            if addrs.is_empty() {
+            if addrs.is_empty() || self.fetch == Some(0) {
                 Vec::new()
             } else {
                 self.metrics
