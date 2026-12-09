@@ -89,10 +89,9 @@ pub const TOMBSTONE: &str = "_tombstone";
 ///
 /// Managed Blob v2 payloads are written beneath `data_file_name` before the
 /// corresponding Lance data file exists, so this identity follows the
-/// MemTable through WAL persistence, recovery, and SSTable flush. A successor
-/// writer may continue a recovered target after reserving its persisted Blob
-/// IDs; `creator_epoch` identifies the writer that originally created the
-/// target, not necessarily the writer currently appending to it.
+/// MemTable through WAL persistence, recovery, and SSTable flush. The
+/// `creator_epoch` tells a successor to flush recovered rows with their
+/// original target before appending new rows to the next generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct MemTableDataTarget {
     pub generation: u64,

@@ -3,6 +3,8 @@
 
 //! MemTable flush to persistent storage.
 
+mod recovery;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -13,12 +15,13 @@ use lance_core::cache::LanceCache;
 use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, Result};
+use lance_datafusion::utils::StreamingWriteSource;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::mem_wal::{ShardManifest, SsTable};
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_table::format::IndexMetadata;
-use lance_table::io::commit::write_manifest_file_to_path;
+use lance_table::io::commit::{CommitError, write_manifest_file_to_path};
 use lance_table::io::deletion::write_deletion_file;
 use object_store::path::Path;
 use roaring::RoaringBitmap;
@@ -350,29 +353,21 @@ impl MemTableFlusher {
 
         let storage_version = self.base_storage_version().await?;
         let write_stage = stages.start("write_fragments");
-        let (rows_flushed, deleted) = self
+        let (rows_flushed, deleted, dataset) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
                 storage_version,
+                epoch,
             )
             .await?;
         write_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        // Persist the within-generation deletion vector so the
-        // SSTable exposes newest-per-PK on every read path.
-        if !deleted.is_empty() {
-            let uri = self.path_to_uri(&gen_path);
-            let dataset = self.open_generation(&uri).await?;
-            self.finalize_generation(&dataset, &deleted, None).await?;
-        }
-
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
             .await?;
-        finalize_stage.complete();
 
         let index_stage = stages.start("build_indices");
         // Write the standalone primary-key dedup sidecar. A primary key needs
@@ -381,6 +376,10 @@ impl MemTableFlusher {
         // writes it on the indexed path.) No-op when the memtable has no PK.
         self.create_pk_index(&gen_path, memtable.indexes()).await?;
         index_stage.complete();
+
+        self.finalize_generation(&dataset, &deleted, None, epoch, memtable.target().is_some())
+            .await?;
+        finalize_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
         let warm_uri = self.path_to_uri(&gen_path);
@@ -425,18 +424,13 @@ impl MemTableFlusher {
         memtable: &MemTable,
         preassigned_data_file_name: Option<&str>,
         storage_version: ConcreteFileVersion,
-    ) -> Result<(usize, RoaringBitmap)> {
+        epoch: u64,
+    ) -> Result<(usize, RoaringBitmap, Dataset)> {
         use arrow_array::RecordBatchIterator;
-
-        use crate::dataset::WriteParams;
-
-        if memtable.row_count() == 0 {
-            return Ok((0, RoaringBitmap::new()));
-        }
 
         let batches = memtable.scan_batches().await?;
         if batches.is_empty() {
-            return Ok((0, RoaringBitmap::new()));
+            return Err(Error::internal("nonempty MemTable has no batches"));
         }
         let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
 
@@ -482,11 +476,27 @@ impl MemTableFlusher {
                             .iter()
                             .any(|file| file.path == preassigned_data_file_name);
                     if is_expected {
-                        return Ok((total_rows, deleted));
+                        if memtable.replayed_target().is_some() {
+                            recovery::check_existing_generation_schema(
+                                &dataset,
+                                memtable.schema(),
+                                &pk_columns,
+                                &batches,
+                            )?;
+                        }
+                        return Ok((total_rows, deleted, dataset));
                     }
-                    return Err(Error::io(format!(
-                        "generation {} already exists but does not describe the expected file {} and {} rows",
-                        path, preassigned_data_file_name, total_rows
+                    let physical_rows = dataset
+                        .manifest()
+                        .fragments
+                        .iter()
+                        .try_fold(0_usize, |total, fragment| {
+                            total.checked_add(fragment.physical_rows?)
+                        });
+                    let physical_rows = physical_rows
+                        .map_or_else(|| "unknown".to_string(), |rows| rows.to_string());
+                    return Err(Error::invalid_input(format!(
+                        "reserved generation {path} has {physical_rows} physical rows in its manifest and does not match {total_rows} replayed rows in {preassigned_data_file_name}"
                     )));
                 }
                 Err(Error::DatasetNotFound { .. }) => {}
@@ -496,6 +506,28 @@ impl MemTableFlusher {
 
         let reader =
             RecordBatchIterator::new(batches.into_iter().map(Ok), memtable.schema().clone());
+        let dataset = match self
+            .write_generation(&uri, preassigned_data_file_name, storage_version, reader)
+            .await
+        {
+            Ok(dataset) => dataset,
+            Err(error) if memtable.replayed_target().is_some() => {
+                self.recover_reserved_file(memtable, &pk_columns, epoch, storage_version, error)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
+        Ok((total_rows, deleted, dataset))
+    }
+
+    async fn write_generation(
+        &self,
+        uri: &str,
+        preassigned_data_file_name: Option<&str>,
+        storage_version: ConcreteFileVersion,
+        source: impl StreamingWriteSource,
+    ) -> Result<Dataset> {
+        use crate::dataset::WriteParams;
 
         // A fragment stores its physical row count as u32, so this is the
         // largest limit that still guarantees one fragment per SSTable.
@@ -515,7 +547,7 @@ impl MemTableFlusher {
         };
         // The batches carry the base table's field ids and the new table keeps
         // them, however large: reads and the merge into base find columns by id.
-        let mut builder = InsertBuilder::new(uri.as_str())
+        let mut builder = InsertBuilder::new(uri)
             .with_params(&write_params)
             .with_inherited_field_ids()
             .with_dictionary_split_disabled()
@@ -523,34 +555,32 @@ impl MemTableFlusher {
         if let Some(preassigned_data_file_name) = preassigned_data_file_name {
             builder = builder.with_preassigned_data_file_name(preassigned_data_file_name);
         }
-        builder.execute_stream(reader).await?;
-
-        Ok((total_rows, deleted))
+        builder.execute_stream(source).await
     }
 
-    /// Persist the within-generation deletion vector (and any indexes) onto the
-    /// just-written generation by rewriting its manifest in place.
-    ///
-    /// The generation dataset is brand-new and not yet published in the shard
-    /// manifest, so overwriting its v1 manifest is safe. A no-op when there is
-    /// neither a deletion vector nor an index to record.
+    /// Finalize the validated generation snapshot. A reserved Blob generation
+    /// can be shared by two writer epochs, so publish a new version even when
+    /// there is no index or deletion vector to record. An overwrite already
+    /// submitted by a drained legacy writer then only affects the old version.
     async fn finalize_generation(
         &self,
         dataset: &Dataset,
         deleted: &RoaringBitmap,
         indexes: Option<Vec<IndexMetadata>>,
+        epoch: u64,
+        reserved_target: bool,
     ) -> Result<()> {
         let indexes = indexes.filter(|i| !i.is_empty());
-        if deleted.is_empty() && indexes.is_none() {
+        if !reserved_target && deleted.is_empty() && indexes.is_none() {
             return Ok(());
         }
 
         let mut manifest = dataset.manifest().clone();
-        let manifest_path = dataset.manifest_location().path.clone();
-
-        if !deleted.is_empty() {
+        let deletion_file = if deleted.is_empty() {
+            None
+        } else {
             let dv = DeletionVector::from(deleted.clone());
-            let deletion_file = write_deletion_file(
+            write_deletion_file(
                 &dataset.table_state.base,
                 0, // 1 fragment per SSTable
                 dataset.version().version,
@@ -558,11 +588,10 @@ impl MemTableFlusher {
                 dataset.table_state.object_store.as_ref(),
                 dataset.inline_deletions_max_bytes()?,
             )
-            .await?;
-            let fragments = Arc::make_mut(&mut manifest.fragments);
-            if let Some(fragment) = fragments.first_mut() {
-                fragment.deletion_file = deletion_file;
-            }
+            .await?
+        };
+        if let Some(fragment) = Arc::make_mut(&mut manifest.fragments).first_mut() {
+            fragment.deletion_file = deletion_file;
         }
 
         // Clear stale section offsets from the v1 manifest since the rewritten
@@ -570,11 +599,47 @@ impl MemTableFlusher {
         manifest.index_section = None;
         manifest.transaction_section = None;
         manifest.transaction_file = None;
+
+        if reserved_target {
+            let version = manifest
+                .version
+                .checked_add(1)
+                .ok_or_else(|| Error::internal("generation manifest version overflow"))?;
+            manifest.version = version;
+            // The validated input version was captured before this check. A
+            // predecessor cannot use the successor's latest snapshot after it
+            // loses ownership, or reuse the same version on a collision.
+            self.manifest_store.check_fenced(epoch).await?;
+            return match dataset
+                .commit_handler()
+                .commit(
+                    &mut manifest,
+                    indexes,
+                    &dataset.table_state.base,
+                    dataset.table_state.object_store.as_ref(),
+                    write_manifest_file_to_path,
+                    dataset.manifest_location().naming_scheme,
+                    None,
+                )
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(CommitError::CommitConflict) => {
+                    self.manifest_store.check_fenced(epoch).await?;
+                    // The next flush attempt reopens and validates the winner.
+                    Err(Error::retryable_commit_conflict_source(
+                        version,
+                        "competing generation finalization".into(),
+                    ))
+                }
+                Err(CommitError::OtherError(error)) => Err(error),
+            };
+        }
         write_manifest_file_to_path(
             &self.object_store,
             &mut manifest,
             indexes,
-            &manifest_path,
+            &dataset.manifest_location().path,
             None,
         )
         .await
@@ -644,12 +709,13 @@ impl MemTableFlusher {
 
         let storage_version = self.base_storage_version().await?;
         let write_stage = stages.start("write_fragments");
-        let (total_rows, deleted) = self
+        let (total_rows, deleted, dataset) = self
             .write_data_file(
                 &gen_path,
                 memtable,
                 preassigned_data_file_name.as_deref(),
                 storage_version,
+                epoch,
             )
             .await?;
         write_stage.complete();
@@ -657,16 +723,20 @@ impl MemTableFlusher {
         let index_stage = stages.start("build_indices");
         // Dataset::write already committed the data; the indexes join it in
         // one manifest below.
-        let uri = self.path_to_uri(&gen_path);
-        let mut dataset = self.open_generation(&uri).await?;
+        if memtable.target().is_some() {
+            self.manifest_store.check_fenced(epoch).await?;
+        }
+        let mut index_input = recovery::index_build_view(&dataset);
         let all_indexes = self
             .create_indexes(
-                &mut dataset,
+                &mut index_input,
                 &gen_path,
                 index_specs,
                 memtable.indexes(),
                 total_rows,
-                crate::dataset::versions::index_file_version(storage_version),
+                crate::dataset::versions::index_file_version(
+                    dataset.manifest().data_storage_format.lance_file_format(),
+                ),
                 observing_progress(&stages, noop_progress()),
             )
             .await?;
@@ -682,15 +752,17 @@ impl MemTableFlusher {
         index_stage.complete();
 
         let finalize_stage = stages.start("finalize");
-        // Write a single manifest that records the fragments, the
-        // within-generation deletion vector, and all indexes, overwriting the
-        // data-only v1 manifest created by Dataset::write.
-        self.finalize_generation(&dataset, &deleted, Some(all_indexes))
-            .await?;
-
         let bloom_path = gen_path.clone().join("bloom_filter.bin");
         self.write_bloom_filter(&bloom_path, memtable.bloom_filter())
             .await?;
+        self.finalize_generation(
+            &dataset,
+            &deleted,
+            Some(all_indexes),
+            epoch,
+            memtable.target().is_some(),
+        )
+        .await?;
         finalize_stage.complete();
 
         // Warm before commit (zero cold window); no-op without a warmer.
@@ -744,6 +816,16 @@ impl MemTableFlusher {
 
         let mut created = Vec::new();
         for spec in index_specs {
+            let schema = dataset.schema();
+            if spec.field_ids.iter().any(|id| {
+                schema.field_by_id(*id).is_none_or(|field| {
+                    field.name == super::super::TOMBSTONE
+                        || lance_core::is_system_column(&field.name)
+                })
+            }) {
+                debug!(index = %spec.name, "generation does not hold every index field");
+                continue;
+            }
             let Some(index) = store.get_index(&spec.name) else {
                 debug!(index = %spec.name, "memtable does not hold this index; not flushed");
                 continue;
@@ -784,7 +866,16 @@ impl MemTableFlusher {
                 FlushOutcome::TrainingData(stream) => Some(stream),
                 FlushOutcome::BuildFromGeneration => None,
             };
-            created.push(build_scalar_index(dataset, spec, training_data, progress.clone()).await?);
+            let mut physical_spec = spec.clone();
+            physical_spec.columns = spec
+                .field_ids
+                .iter()
+                .map(|id| dataset.schema().field_path(*id))
+                .collect::<Result<Vec<_>>>()?;
+            created.push(
+                build_scalar_index(dataset, &physical_spec, training_data, progress.clone())
+                    .await?,
+            );
         }
         Ok(created)
     }

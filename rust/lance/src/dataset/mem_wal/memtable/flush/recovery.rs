@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Validate and reuse a recovered Blob target without changing its files.
+
+use std::sync::Arc;
+
+use arrow_array::RecordBatch;
+use arrow_schema::SchemaRef;
+use datafusion::physical_plan::{SendableRecordBatchStream, stream::RecordBatchStreamAdapter};
+use futures::{TryStreamExt, stream};
+use lance_core::datatypes::{Field, LANCE_FIELD_ID_KEY, Schema};
+use lance_core::{Error, Result, is_system_column};
+use lance_file::reader::{CachedFileMetadata, FileReader};
+use lance_file::version::ConcreteFileVersion;
+use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+use lance_io::utils::CachedFileSize;
+use object_store::path::Path;
+
+use super::{Dataset, MemTable, MemTableFlusher};
+use crate::blob::logical_to_prepared_blob_schema;
+use crate::dataset::DATA_DIR;
+use crate::dataset::mem_wal::memtable::ReplayedDataTarget;
+use crate::dataset::mem_wal::reconcile::{Plan, without_field_id};
+use crate::dataset::mem_wal::wal::WalTailer;
+use crate::dataset::mem_wal::{
+    MemTableDataTarget, TOMBSTONE, arrow_schema_with_field_ids, relax_non_pk_nullability,
+    schema_with_tombstone, tombstone_field,
+};
+
+fn reserved_file_conflict(error: &Error, destination: &Path) -> bool {
+    if let Error::InvalidInput { source, .. } = error
+        && let Some(object_store::Error::AlreadyExists { path, .. }) =
+            source.downcast_ref::<object_store::Error>()
+    {
+        return path == destination.as_ref();
+    }
+    false
+}
+
+fn local_system_field(name: &str) -> bool {
+    name == TOMBSTONE || is_system_column(name)
+}
+
+fn without_local_system_ids(schema: &SchemaRef) -> SchemaRef {
+    if !schema.fields().iter().any(|field| {
+        local_system_field(field.name()) && field.metadata().contains_key(LANCE_FIELD_ID_KEY)
+    }) {
+        return schema.clone();
+    }
+    let fields: Vec<_> = schema
+        .fields()
+        .iter()
+        .map(|field| {
+            if field.name() == TOMBSTONE {
+                Arc::new(tombstone_field())
+            } else if is_system_column(field.name()) {
+                Arc::new(without_field_id(field))
+            } else {
+                field.clone()
+            }
+        })
+        .collect();
+    Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    ))
+}
+
+fn prepared_schema(schema: &Schema, pk_columns: &[String]) -> Result<SchemaRef> {
+    let arrow = schema_with_tombstone(&arrow_schema_with_field_ids(schema));
+    let storage = relax_non_pk_nullability(&without_local_system_ids(&arrow), pk_columns);
+    Ok(Arc::new(logical_to_prepared_blob_schema(&storage)?))
+}
+
+fn conform(batch: &RecordBatch, target: &SchemaRef, pk_columns: &[String]) -> Result<RecordBatch> {
+    let source = without_local_system_ids(&batch.schema());
+    let plan = Plan::resolve(&source, target, pk_columns)?;
+    if plan.is_identity() && batch.schema().as_ref() == target.as_ref() {
+        return Ok(batch.clone());
+    }
+    plan.apply(batch)
+}
+
+fn check_projection(
+    current: &RecordBatch,
+    candidate: &RecordBatch,
+    pk_columns: &[String],
+    target: &str,
+) -> Result<()> {
+    let projected = conform(candidate, &current.schema(), pk_columns)?;
+    if projected.columns() != current.columns() {
+        return Err(Error::invalid_input(format!(
+            "reserved generation {target} would lose replayed row values under its stored schema"
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn check_existing_generation_schema(
+    dataset: &Dataset,
+    current: &SchemaRef,
+    pk_columns: &[String],
+    batches: &[RecordBatch],
+) -> Result<()> {
+    let candidate = prepared_schema(dataset.schema(), pk_columns)?;
+    if candidate.fields() == current.fields() {
+        return Ok(());
+    }
+    for batch in batches {
+        let projected = conform(batch, &candidate, pk_columns)?;
+        check_projection(batch, &projected, pk_columns, dataset.uri())?;
+    }
+    Ok(())
+}
+
+pub(super) fn index_build_view(dataset: &Dataset) -> Dataset {
+    let manifest = dataset.manifest();
+    if manifest.index_section.is_none()
+        && manifest
+            .fragments
+            .iter()
+            .all(|fragment| fragment.deletion_file.is_none())
+    {
+        return dataset.clone();
+    }
+    // Train against all physical rows and keep uncommitted derivatives out
+    // of both cache layers for the actual immutable input snapshot.
+    let mut data_only = manifest.clone();
+    data_only.index_section = None;
+    for fragment in Arc::make_mut(&mut data_only.fragments) {
+        fragment.deletion_file = None;
+    }
+    let session = Arc::new(dataset.session().with_cache_identity(None));
+    let view = dataset.table_view().with_manifest_view(Arc::new(data_only));
+    let (mut state, manifest, refs) = view.into_parts();
+    state.set_session(session.table_session.clone());
+    Dataset::from_table(
+        lance_table_runtime::Table::from_parts(state, manifest, refs),
+        session,
+    )
+}
+
+impl MemTableFlusher {
+    pub(super) async fn recover_reserved_file(
+        &self,
+        memtable: &MemTable,
+        pk_columns: &[String],
+        epoch: u64,
+        attempted_version: ConcreteFileVersion,
+        conflict: Error,
+    ) -> Result<Dataset> {
+        let target = memtable.target().expect("replayed target was recorded");
+        let path = target.generation_path(&self.base_path, &self.dir_id, &self.shard_id);
+        let destination = path
+            .clone()
+            .join(DATA_DIR)
+            .join(target.data_file_name.as_str());
+        if !reserved_file_conflict(&conflict, &destination) {
+            return Err(conflict);
+        }
+        self.manifest_store.check_fenced(epoch).await?;
+        let scheduler = ScanScheduler::new(
+            self.object_store.clone(),
+            SchedulerConfig::max_bandwidth(&self.object_store),
+        );
+        let file = scheduler
+            .open_file(&destination, &CachedFileSize::unknown())
+            .await?;
+        let winner = FileReader::read_all_metadata(&file)
+            .await
+            .map_err(|error| {
+                if matches!(
+                    error,
+                    Error::CorruptFile { .. }
+                        | Error::InvalidInput { .. }
+                        | Error::VersionConflict { .. }
+                ) || matches!(&error, Error::IO { source, .. } if source.is::<prost::DecodeError>())
+                {
+                    Error::invalid_input(format!(
+                        "{conflict}; invalid reserved file metadata: {error}"
+                    ))
+                } else {
+                    error
+                }
+            })?;
+        if winner.num_rows != memtable.row_count() as u64 {
+            return Err(Error::invalid_input(format!(
+                "reserved generation {path} has {} physical rows in {} and does not match {} replayed rows",
+                winner.num_rows,
+                target.data_file_name,
+                memtable.row_count()
+            )));
+        }
+
+        let restage = Restage {
+            flusher: self,
+            uri: self.path_to_uri(&path),
+            destination,
+            winner,
+            memtable,
+            target,
+            replay: memtable
+                .replayed_target()
+                .expect("replayed target was recorded"),
+            pk_columns,
+            epoch,
+        };
+        let mut checked = Vec::new();
+        if restage.winner.version == attempted_version {
+            checked.push(memtable.schema().clone());
+        }
+        for schema in std::iter::once(memtable.schema()).chain(&restage.replay.schemas) {
+            if let Some(dataset) = restage.try_schema(schema.clone(), &mut checked).await? {
+                return Ok(dataset);
+            }
+        }
+        match self.open_base().await {
+            Ok(base) => {
+                const PAGE_SIZE: usize = 32;
+                let mut offset = 0;
+                loop {
+                    let versions = base
+                        .versions_with_options(offset, Some(PAGE_SIZE), true)
+                        .await?;
+                    for version in &versions {
+                        let historical = match base.checkout_version(version.version).await {
+                            Ok(dataset) => dataset,
+                            Err(Error::NotFound { .. } | Error::VersionNotFound { .. }) => continue,
+                            Err(error) => return Err(error),
+                        };
+                        let schema = prepared_schema(historical.schema(), pk_columns)?;
+                        if let Some(dataset) = restage.try_schema(schema, &mut checked).await? {
+                            return Ok(dataset);
+                        }
+                    }
+                    if versions.len() < PAGE_SIZE {
+                        break;
+                    }
+                    offset += versions.len();
+                }
+            }
+            Err(Error::DatasetNotFound { .. }) => {}
+            Err(error) => return Err(error),
+        }
+        Err(Error::invalid_input(format!(
+            "{conflict}; no recorded WAL or committed base schema could verify the reserved file"
+        )))
+    }
+}
+
+struct Restage<'a> {
+    flusher: &'a MemTableFlusher,
+    uri: String,
+    destination: Path,
+    winner: CachedFileMetadata,
+    memtable: &'a MemTable,
+    target: &'a MemTableDataTarget,
+    replay: &'a ReplayedDataTarget,
+    pk_columns: &'a [String],
+    epoch: u64,
+}
+
+impl Restage<'_> {
+    async fn try_schema(
+        &self,
+        schema: SchemaRef,
+        checked: &mut Vec<SchemaRef>,
+    ) -> Result<Option<Dataset>> {
+        let schema = without_local_system_ids(&schema);
+        if checked.contains(&schema) {
+            return Ok(None);
+        }
+        let candidate = Schema::try_from(schema.as_ref())?;
+        if !same_field_layout(&candidate.fields, &self.winner.file_schema.fields) {
+            return Ok(None);
+        }
+        checked.push(schema.clone());
+        self.flusher.manifest_store.check_fenced(self.epoch).await?;
+        match self
+            .flusher
+            .write_generation(
+                &self.uri,
+                Some(&self.target.data_file_name),
+                self.winner.version,
+                self.replayed_batches(schema),
+            )
+            .await
+        {
+            Ok(dataset) => Ok(Some(dataset)),
+            Err(error) if reserved_file_conflict(&error, &self.destination) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn replayed_batches(&self, schema: SchemaRef) -> SendableRecordBatchStream {
+        let tailer = Arc::new(WalTailer::new(
+            self.flusher.object_store.clone(),
+            self.flusher.base_path.clone(),
+            &self.flusher.dir_id,
+            self.flusher.shard_id,
+        ));
+        let target = self.target.clone();
+        let pk_columns = self.pk_columns.to_vec();
+        let candidate = schema.clone();
+        let current = self.memtable.schema().clone();
+        let expected = self.memtable.row_count();
+        let epoch = self.epoch;
+        let entries = stream::try_unfold(
+            (self.replay.positions.clone(), 0_usize),
+            move |(mut positions, mut rows)| {
+                let tailer = tailer.clone();
+                let target = target.clone();
+                let pk_columns = pk_columns.clone();
+                let candidate = candidate.clone();
+                let current = current.clone();
+                async move {
+                    let Some(position) = positions.next() else {
+                        if rows != expected {
+                            return Err(Error::invalid_input(format!(
+                                "reserved generation {} read {rows} WAL rows, expected {expected}",
+                                target.generation
+                            )));
+                        }
+                        return Ok(None);
+                    };
+                    let entry = tailer.read_entry(position).await?.ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "missing WAL entry {position} during reserved file recovery"
+                        ))
+                    })?;
+                    if entry.writer_epoch > epoch {
+                        return Err(Error::fenced_by_peer(format!(
+                            "WAL recovery entry {position} has epoch {} newer than {epoch}",
+                            entry.writer_epoch
+                        )));
+                    }
+                    if entry.batches.is_empty()
+                        && entry.generation.is_none()
+                        && entry.target.is_none()
+                    {
+                        return Ok(Some((Vec::new(), (positions, rows))));
+                    }
+                    if entry.target.as_ref() != Some(&target)
+                        || entry.generation != Some(target.generation)
+                        || entry.writer_epoch < target.creator_epoch
+                    {
+                        return Err(Error::invalid_input(format!(
+                            "WAL entry {position} does not belong to reserved generation {}",
+                            target.generation
+                        )));
+                    }
+                    let mut batches = Vec::with_capacity(entry.batches.len());
+                    for source in entry.batches {
+                        let staged = conform(&source, &candidate, &pk_columns)?;
+                        let visible = conform(&source, &current, &pk_columns)?;
+                        check_projection(&visible, &staged, &pk_columns, &target.generation_dir)?;
+                        rows += staged.num_rows();
+                        batches.push(staged);
+                    }
+                    if rows > expected {
+                        return Err(Error::invalid_input(format!(
+                            "reserved generation {} read {rows} WAL rows, expected {expected}",
+                            target.generation
+                        )));
+                    }
+                    Ok(Some((batches, (positions, rows))))
+                }
+            },
+        );
+        let batches = entries
+            .map_ok(|entry| stream::iter(entry.into_iter().map(Ok::<_, Error>)))
+            .try_flatten();
+        Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            batches.map_err(Into::into),
+        ))
+    }
+}
+
+// Blob children use different physical representations in WAL and data
+// files. Filter candidates by the enclosing field and the other field paths;
+// the byte comparison still verifies every payload and descriptor field.
+fn same_field_layout(candidate: &[Field], existing: &[Field]) -> bool {
+    let user_fields = |fields: &[Field]| {
+        fields
+            .iter()
+            .filter(|field| !local_system_field(&field.name))
+            .count()
+    };
+    user_fields(candidate) == user_fields(existing)
+        && candidate
+            .iter()
+            .filter(|field| !local_system_field(&field.name))
+            .zip(
+                existing
+                    .iter()
+                    .filter(|field| !local_system_field(&field.name)),
+            )
+            .all(|(w, r)| {
+                w.id == r.id
+                    && w.name == r.name
+                    && if w.is_blob() || w.is_blob_v2() {
+                        r.is_blob() || r.is_blob_v2()
+                    } else {
+                        same_field_layout(&w.children, &r.children)
+                    }
+            })
+}
