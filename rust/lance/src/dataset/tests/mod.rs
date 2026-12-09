@@ -8,6 +8,7 @@ mod dataset_blob;
 mod dataset_clustering_metadata;
 mod dataset_common;
 mod dataset_concurrency_store;
+mod dataset_extension_types;
 mod dataset_fts_combined_fields;
 mod dataset_fts_plan_state;
 #[cfg(feature = "geo")]
@@ -19,7 +20,10 @@ mod dataset_memory_switch;
 mod dataset_merge_update;
 mod dataset_migrations;
 mod dataset_overlay_index_masking;
+mod dataset_read_budget;
+mod dataset_read_budget_shapes;
 mod dataset_scanner;
+mod dataset_scanner_empty_prefilter;
 mod dataset_scanner_knn;
 mod dataset_scanner_knn_adaptive;
 mod dataset_scanner_plans;

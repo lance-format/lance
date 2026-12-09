@@ -85,7 +85,9 @@ pub use lance_table_runtime::refs;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;
+mod snapshot_identity;
 pub mod sql;
+pub use snapshot_identity::SnapshotIdentity;
 pub mod statistics;
 mod take;
 /// Transaction definitions for updating datasets
@@ -256,6 +258,9 @@ pub struct Dataset {
     pub refs: Refs,
     pub(crate) session: Arc<Session>,
     pub(crate) index_cache: Arc<DSIndexCache>,
+    pub(crate) opened_vector_indices: crate::index::loading::OpenedVectorIndexCache,
+    /// The table and system columns filters resolve against, for `manifest`.
+    pub(crate) filter_schema: Arc<scanner::TableFilterSchema>,
 }
 
 impl std::fmt::Debug for Dataset {
@@ -535,6 +540,8 @@ impl Dataset {
             refs,
             session,
             index_cache,
+            opened_vector_indices: Arc::default(),
+            filter_schema: Default::default(),
         }
     }
 
@@ -587,6 +594,9 @@ impl Dataset {
     fn set_manifest(&mut self, manifest: Arc<Manifest>, manifest_location: ManifestLocation) {
         self.table_state
             .set_manifest(&mut self.manifest, manifest, manifest_location);
+        // Drop any cached live index references tied to the previous snapshot.
+        self.opened_vector_indices = Arc::default();
+        self.filter_schema = Default::default();
     }
 
     /// Check out the latest version of the branch.
@@ -885,6 +895,9 @@ impl Dataset {
                 }
                 let declare_request = DeclareTableRequest {
                     id: Some(table_id.clone()),
+                    // Some servers vend credentials only when asked, and the
+                    // write needs them to reach the table's storage.
+                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let response = namespace_client
@@ -945,6 +958,9 @@ impl Dataset {
             WriteMode::Append | WriteMode::Overwrite => {
                 let request = DescribeTableRequest {
                     id: Some(table_id.clone()),
+                    // Some servers vend credentials only when asked, and the
+                    // write needs them to reach the table's storage.
+                    vend_credentials: Some(true),
                     ..Default::default()
                 };
                 let response = namespace_client
@@ -1079,6 +1095,14 @@ impl Dataset {
 
     pub fn manifest_location(&self) -> &ManifestLocation {
         self.table_view().manifest_location()
+    }
+
+    /// Compute the immutable [`SnapshotIdentity`] for this opened dataset snapshot.
+    ///
+    /// Returns `None` when the manifest lacks a non-reused `<version>-<uuid>.txn`
+    /// transaction filename or a non-zero commit timestamp.
+    pub fn snapshot_identity(&self) -> Option<SnapshotIdentity> {
+        SnapshotIdentity::for_dataset(self)
     }
 
     /// Create a [`delta::DatasetDeltaBuilder`] to explore changes between dataset versions.
@@ -2195,6 +2219,7 @@ impl Dataset {
         let commit_handler_replaced = config.commit_handler.is_some();
         if let Some(commit_handler) = config.commit_handler {
             ds.table_state.commit_handler = commit_handler;
+            ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
             // Refs binds the primary store and commit handler when it is built.

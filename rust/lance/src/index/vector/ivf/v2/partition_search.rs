@@ -115,6 +115,14 @@ pub(super) trait PartitionSearchSource: Send + Sync + 'static {
         metrics: Arc<dyn MetricsCollector>,
     ) -> BoxFuture<'static, Result<Box<dyn BatchPartition>>>;
 
+    fn validate_partition_ids(
+        &self,
+        _partitions: &UInt32Array,
+        _range: Range<usize>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     fn raw_query_context(&self, query: &ArrayRef) -> Result<Option<Arc<RabitRawQueryContext>>>;
 
     fn scratch_pool(&self) -> Arc<QueryScratchPool>;
@@ -136,6 +144,7 @@ pub(super) struct PartitionSearchRequest {
     pub(super) pre_filter: Arc<dyn PreFilter>,
     pub(super) control: Option<Arc<dyn PartitionSearchControl>>,
     pub(super) metrics: Arc<dyn MetricsCollector>,
+    pub(super) preloaded_probes: usize,
 }
 
 /// Pull prepared partitions off `prepared` until their pinned storage reaches
@@ -168,18 +177,23 @@ where
     }
 }
 
+/// Score small single-task chunks inline instead of paying CPU-pool dispatch
+/// overhead (~100-600us on large-core-count machines).
+const INLINE_SCORING_BYTES: usize = 512 * 1024;
+
 /// Scores `chunk` into `heap` on the CPU pool. A chunk holding enough
 /// prepared bytes (see [`SCORING_TASK_BYTES`]) is split over concurrent
 /// tasks with heaps of their own, merged back to the `heap_capacity` best.
 async fn score_chunk(
     chunk: Vec<Box<dyn PreparedPartition>>,
-    heap: BinaryHeap<OrderedNode<u64>>,
+    mut heap: BinaryHeap<OrderedNode<u64>>,
     heap_capacity: usize,
     max_tasks: usize,
     scratch_pool: Arc<QueryScratchPool>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<BinaryHeap<OrderedNode<u64>>> {
     let bytes: Vec<usize> = chunk.iter().map(|prepared| prepared.size_bytes()).collect();
+    let total_bytes: usize = bytes.iter().sum();
     let task_bytes = *SCORING_TASK_BYTES;
     #[cfg(test)]
     let task_bytes = test_observation::current()
@@ -189,6 +203,15 @@ async fn score_chunk(
     #[cfg(test)]
     test_observation::record_chunk(&chunk, &ranges);
     if ranges.is_empty() {
+        return Ok(heap);
+    }
+    if ranges.len() == 1 && total_bytes <= INLINE_SCORING_BYTES {
+        scratch_pool.with_scratch(|scratch| -> Result<()> {
+            for prepared in chunk {
+                prepared.accumulate_topk(&mut heap, scratch, metrics.as_ref())?;
+            }
+            Ok(())
+        })?;
         return Ok(heap);
     }
     #[cfg(test)]
@@ -201,9 +224,7 @@ async fn score_chunk(
         .into_iter()
         .map(|range| {
             let group: Vec<_> = chunk.by_ref().take(range.len()).collect();
-            let mut heap = first_heap
-                .take()
-                .unwrap_or_else(|| BinaryHeap::with_capacity(heap_capacity));
+            let mut heap = first_heap.take().unwrap_or_default();
             let scratch_pool = scratch_pool.clone();
             let metrics = metrics.clone();
             let queued = Instant::now();
@@ -238,6 +259,7 @@ pub(super) async fn search_partitions(
         pre_filter,
         control,
         metrics,
+        preloaded_probes,
     } = request;
     if partitions.len() != q_c_dists.len() {
         return Err(Error::invalid_input(format!(
@@ -257,6 +279,42 @@ pub(super) async fn search_partitions(
     #[cfg(test)]
     let observation = test_observation::current();
     let raw_query_context = source.raw_query_context(&query.key)?;
+
+    let shared_heap = control.is_none() && supports_global_topk_heap;
+    if shared_heap {
+        if native_rabit_scan.is_some() {
+            let factor = query.refine_factor.unwrap_or(1);
+            if factor == 0 {
+                return Err(Error::invalid_input(
+                    "refine_factor must be positive, got refine_factor=0",
+                ));
+            }
+            query.k.checked_mul(factor as usize).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "RaBitQ candidate count overflow: k={}, refine_factor={factor}",
+                    query.k
+                ))
+            })?;
+        }
+        {
+            let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
+            pre_filter.wait_for_ready().await?;
+        }
+        if pre_filter.selects_nothing() {
+            source.validate_partition_ids(&partitions, start_idx..end_idx)?;
+            if preloaded_probes > 0 {
+                let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
+                return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    VECTOR_RESULT_SCHEMA.clone(),
+                    stream::once(async move { Ok(empty) }),
+                )));
+            }
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(
+                VECTOR_RESULT_SCHEMA.clone(),
+                stream::empty(),
+            )));
+        }
+    }
 
     let mut declined_fast = None;
     if supports_global_topk_heap
@@ -315,11 +373,6 @@ pub(super) async fn search_partitions(
         declined_fast = None;
     }
 
-    let shared_heap = control.is_none() && supports_global_topk_heap;
-    if shared_heap {
-        let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
-        pre_filter.wait_for_ready().await?;
-    }
     let prepare_source = source.clone();
     let prepare_metrics = metrics.clone();
     let shared_query = Arc::new(query.clone());
@@ -336,13 +389,9 @@ pub(super) async fn search_partitions(
             // A strategy can decline scheduling and still configure a plane cache.
             // Feed eligible signs into the same CPU scheduler as whole partitions.
             if let Some(context) = fast
-                && let Some(prepared) = Box::pin(context.prepare_declined_fast(
-                    partition_id,
-                    query.clone(),
-                    dist_q_c,
-                    shared_heap,
-                ))
-                .await?
+                && let Some(prepared) = context
+                    .prepare_declined_fast(partition_id, query.clone(), dist_q_c, shared_heap)
+                    .await?
             {
                 return Ok(Box::new(prepared) as Box<dyn PreparedPartition>);
             }
@@ -389,7 +438,8 @@ pub(super) async fn search_partitions(
             .and_then(|trace| trace.chunk_bytes)
             .unwrap_or(chunk_bytes);
 
-        let mut heap = BinaryHeap::with_capacity(heap_capacity);
+        // The limit can exceed the indexed row count. Grow with actual candidates.
+        let mut heap = BinaryHeap::new();
         // Score each chunk on the CPU pool while the next chunk prepares (the
         // same overlap `search_partitions_batch` uses): `spawn_cpu` starts the
         // scoring immediately and the async task, never a CPU-pool thread, does
@@ -705,6 +755,13 @@ pub(super) async fn search_partitions_batch(
     {
         let _wait_timer = IndexTimer::new(metrics.as_ref(), IndexTiming::PrefilterWait);
         pre_filter.wait_for_ready().await?;
+    }
+    if pre_filter.selects_nothing() {
+        for parts in &partitions_per_query {
+            source.validate_partition_ids(parts, 0..parts.len())?;
+        }
+        let empty = RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone());
+        return Ok(vec![empty; query_count]);
     }
 
     // Score partitions in a deterministic order. `assignments` is a HashMap,

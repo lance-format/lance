@@ -25,6 +25,7 @@ on:
       - ci/check_dependency_age.py
       - ci/check_advisory_ignores.py
       - ci/arrow_upgrade.py
+      - ci/check_arrow_row_goldens.py
 
 permissions:
   contents: read
@@ -50,6 +51,8 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt -- --check
+      - name: Check Arrow row golden cases
+        run: python3 ci/check_arrow_row_goldens.py
 
   protobuf:
     name: Check protobuf sources and build without protoc

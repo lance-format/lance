@@ -44,7 +44,9 @@ use datafusion_physical_expr::{
 use futures::future::try_join_all;
 use futures::{Stream, StreamExt, TryStreamExt, stream};
 use lance_core::{Error, ROW_ADDR, ROW_ADDR_FIELD, Result, utils::address::RowAddress};
-use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC};
+use lance_datafusion::utils::{
+    ExecutionPlanMetricsSetExt, ROWS_SCANNED_METRIC, SCALAR_INDEX_EVALUATIONS_METRIC,
+};
 use lance_index::metrics::{MetricsCollector, NoOpMetricsCollector};
 use lance_index::scalar::{AnyQuery, ScalarIndex};
 use lance_select::{RowAddrTreeMap, RowSetOps};
@@ -97,6 +99,7 @@ pub struct OrderedIndexScanExec {
     column: String,
     query: Option<Arc<dyn AnyQuery>>,
     options: SortOptions,
+    resume_after: Option<ScalarValue>,
     fetch: Option<usize>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -225,6 +228,20 @@ impl OrderedIndexScanExec {
         options: SortOptions,
         fragments: Option<&RoaringBitmap>,
     ) -> Result<Self> {
+        Self::try_new_with_segments_from(dataset, segments, query, options, fragments, None).await
+    }
+
+    /// Like [`Self::try_new_with_segments`], with an optional orthogonal key-order
+    /// resume bound (`resume_after`) passed through
+    /// [`lance_index::scalar::OrderedScalarIndex::search_ordered_from`].
+    pub async fn try_new_with_segments_from(
+        dataset: Arc<Dataset>,
+        segments: Vec<IndexMetadata>,
+        query: Option<Arc<dyn AnyQuery>>,
+        options: SortOptions,
+        fragments: Option<&RoaringBitmap>,
+        resume_after: Option<ScalarValue>,
+    ) -> Result<Self> {
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "ordered index scan needs at least one index segment",
@@ -343,6 +360,7 @@ impl OrderedIndexScanExec {
             column,
             query,
             options,
+            resume_after,
             fetch: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -370,7 +388,12 @@ impl OrderedIndexScanExec {
                 self.column
             )));
         };
-        let batches = index.search_ordered(self.query.as_deref(), self.options, metrics)?;
+        let batches = index.search_ordered_from(
+            self.query.as_deref(),
+            self.options,
+            self.resume_after.as_ref(),
+            metrics,
+        )?;
         let schema = self.schema();
         let key_type = schema.field(0).data_type();
         let returned = batches.schema();
@@ -398,6 +421,13 @@ impl OrderedIndexScanExec {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        // `search_ordered` bypasses the scalar index evaluator, so its predicate
+        // search is counted here: once per index, not per segment.
+        if self.query.is_some() {
+            self.metrics
+                .new_count(SCALAR_INDEX_EVALUATIONS_METRIC, partition)
+                .add(1);
+        }
         let pages_loaded: Arc<dyn MetricsCollector> = Arc::new(PagesLoaded(
             self.metrics.new_count("pages_loaded", partition),
         ));

@@ -1457,7 +1457,7 @@ async fn test_create_and_fill_empty_dataset(
         schema
             .as_ref()
             .clone()
-            .with_metadata([("key".to_string(), "value".to_string())].into()),
+            .with_metadata(HashMap::from([("key".to_string(), "value".to_string())])),
     );
     let batches = vec![
         RecordBatch::try_new(
@@ -5352,13 +5352,13 @@ async fn test_bfloat16_roundtrip(
     data_storage_version: LanceFileVersion,
 ) -> Result<()> {
     let inner_field = Arc::new(
-        ArrowField::new("item", DataType::FixedSizeBinary(2), true).with_metadata(
-            [
-                (ARROW_EXT_NAME_KEY.into(), BFLOAT16_EXT_NAME.into()),
-                (ARROW_EXT_META_KEY.into(), "".into()),
-            ]
-            .into(),
-        ),
+        ArrowField::new("item", DataType::FixedSizeBinary(2), true).with_metadata(HashMap::from([
+            (
+                ARROW_EXT_NAME_KEY.to_string(),
+                BFLOAT16_EXT_NAME.to_string(),
+            ),
+            (ARROW_EXT_META_KEY.to_string(), "".to_string()),
+        ])),
     );
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "fsl",
@@ -6857,4 +6857,358 @@ async fn test_append_converts_all_null_dictionary(#[case] table_type: DataType) 
     assert_eq!(result["value"].data_type(), &table_type);
     assert_eq!(result.num_rows(), 4);
     assert_eq!(result["value"].slice(2, 2).null_count(), 2);
+}
+
+/// Reading a `FixedSizeList<Struct, 3>` whose fixed-width child page exceeds 64 MiB
+/// forces a simple FullZip shard boundary at 32 MiB (`32_768 % 3 == 2`, mid-parent-row).
+/// All parent rows and struct fields must survive intact.
+#[tokio::test]
+async fn test_fullzip_simple_fsl_struct_dim3_mid_row_sharding() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const DIM: i32 = 3;
+    const ITEM_BYTES: i32 = 1024;
+    const PARENT_ROWS: usize = 22_000; // 66,000 child items * 1024 B = 64.45 MiB (> 64 MiB)
+    let child_rows = PARENT_ROWS * DIM as usize;
+
+    let mut raw = vec![0_u8; child_rows * ITEM_BYTES as usize];
+    for child_idx in 0..child_rows {
+        let base = child_idx * ITEM_BYTES as usize;
+        let tag = (child_idx as u32).to_le_bytes();
+        raw[base..base + 4].copy_from_slice(&tag);
+        raw[base + ITEM_BYTES as usize - 4..base + ITEM_BYTES as usize].copy_from_slice(&tag);
+    }
+
+    let bytes_field = Arc::new(ArrowField::new(
+        "v",
+        DataType::FixedSizeList(
+            Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+            ITEM_BYTES,
+        ),
+        false,
+    ));
+    let fsl_bytes = FixedSizeListArray::try_new(
+        Arc::new(ArrowField::new("item", DataType::UInt8, false)),
+        ITEM_BYTES,
+        Arc::new(UInt8Array::from(raw)),
+        None,
+    )
+    .unwrap();
+    let struct_array = StructArray::try_new(
+        vec![bytes_field.clone()].into(),
+        vec![Arc::new(fsl_bytes)],
+        None,
+    )
+    .unwrap();
+    let struct_field = Arc::new(ArrowField::new(
+        "item",
+        struct_array.data_type().clone(),
+        false,
+    ));
+    let triples =
+        FixedSizeListArray::try_new(struct_field.clone(), DIM, Arc::new(struct_array), None)
+            .unwrap();
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "triples",
+        triples.data_type().clone(),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(triples)]).unwrap();
+
+    let ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let batches: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["triples"])
+            .unwrap()
+            .batch_size(1024)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("FixedSizeList<Struct, 3> sharded scan timed out")
+    .unwrap();
+
+    let total_rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+    assert_eq!(total_rows, PARENT_ROWS);
+
+    let mut parent_idx = 0usize;
+    for batch in &batches {
+        let triples = batch["triples"].as_fixed_size_list();
+        let structs = triples.values().as_struct();
+        let vectors = structs.column(0).as_fixed_size_list();
+        let flat = vectors
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        for row in 0..batch.num_rows() {
+            for slot in 0..DIM as usize {
+                let expected = (parent_idx * DIM as usize + slot) as u32;
+                let offset = (row * DIM as usize + slot) * ITEM_BYTES as usize;
+                let head = u32::from_le_bytes(flat[offset..offset + 4].try_into().unwrap());
+                let tail = u32::from_le_bytes(
+                    flat[offset + ITEM_BYTES as usize - 4..offset + ITEM_BYTES as usize]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(
+                    head, expected,
+                    "mismatch at parent={parent_idx} slot={slot}"
+                );
+                assert_eq!(
+                    tail, expected,
+                    "tail mismatch at parent={parent_idx} slot={slot}"
+                );
+            }
+            parent_idx += 1;
+        }
+    }
+    assert_eq!(parent_idx, PARENT_ROWS);
+}
+
+/// Multi-file (`add_columns`) and shared-pool (`[A]` then `[A, B]`) scan mixing a
+/// simple FullZip page starting at row `r > 0` with a cached-repetition-index FullZip
+/// page starting at row `0` under a 4 MiB `io_buffer_size` window must complete without
+/// deadlock and return exact values for both columns.
+#[tokio::test]
+async fn test_fullzip_simple_and_cached_rep_two_column_add_columns_no_deadlock() {
+    let tmpdir = TempStdDir::default();
+    let uri = tmpdir.to_str().unwrap();
+
+    const ITEM_BYTES: usize = 1024;
+    const PAGE0_ROWS: usize = 9_000; // > 8 MiB cache_bytes_per_column so Page 0 flushes separately
+    const PAGE1_ROWS: usize = 66_000; // 64.45 MiB (> 64 MiB) starting at row r = 9_000 > 0
+    const TOTAL_ROWS: usize = PAGE0_ROWS + PAGE1_ROWS;
+
+    let make_fsl_batch = |start_row: usize, count: usize| -> RecordBatch {
+        let mut raw = vec![0_u8; count * ITEM_BYTES];
+        for i in 0..count {
+            let tag = ((start_row + i) as u32).to_le_bytes();
+            let base = i * ITEM_BYTES;
+            raw[base..base + 4].copy_from_slice(&tag);
+        }
+        let item_field = Arc::new(ArrowField::new("item", DataType::UInt8, false));
+        let arr = FixedSizeListArray::try_new(
+            item_field,
+            ITEM_BYTES as i32,
+            Arc::new(UInt8Array::from(raw)),
+            None,
+        )
+        .unwrap();
+        let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+            "a",
+            arr.data_type().clone(),
+            false,
+        )]));
+        RecordBatch::try_new(schema, vec![Arc::new(arr)]).unwrap()
+    };
+
+    let b0 = make_fsl_batch(0, PAGE0_ROWS);
+    let b1 = make_fsl_batch(PAGE0_ROWS, PAGE1_ROWS);
+    let schema_a = b0.schema();
+    let mut ds = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(b0), Ok(b1)], schema_a),
+        uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_1),
+            max_rows_per_file: TOTAL_ROWS + 1024,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Add variable-width column `b` in a separate data file with a single >64 MiB
+    // repetition-indexed page starting at row 0.
+    let mut offsets = Vec::with_capacity(TOTAL_ROWS + 1);
+    offsets.push(0_i64);
+    let mut payload = vec![0_u8; TOTAL_ROWS * ITEM_BYTES];
+    for row in 0..TOTAL_ROWS {
+        let tag = ((row as u32).wrapping_mul(3).wrapping_add(7)).to_le_bytes();
+        let base = row * ITEM_BYTES;
+        payload[base..base + 4].copy_from_slice(&tag);
+        offsets.push(((row + 1) * ITEM_BYTES) as i64);
+    }
+    let col_b = arrow_array::LargeBinaryArray::new(
+        arrow_buffer::OffsetBuffer::new(offsets.into()),
+        arrow_buffer::Buffer::from_vec(payload),
+        None,
+    );
+    let schema_b = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "b",
+        DataType::LargeBinary,
+        false,
+    )]));
+    use crate::dataset::NewColumnTransform;
+    let batch_b = RecordBatch::try_new(schema_b.clone(), vec![Arc::new(col_b)]).unwrap();
+    ds.add_columns(
+        NewColumnTransform::Reader(Box::new(RecordBatchIterator::new(
+            vec![Ok(batch_b)],
+            schema_b,
+        ))),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(ds.get_fragments()[0].metadata().files.len(), 2);
+
+    // First scan `[a]` alone, then `[a, b]` together under a 4 MiB io_buffer_size
+    // (covers both shared PageSchedulerPool reuse and multi-file MergeStream liveness).
+    let a_only: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("single-column simple FullZip scan timed out")
+    .unwrap();
+    assert_eq!(
+        a_only.iter().map(|b| b.num_rows()).sum::<usize>(),
+        TOTAL_ROWS
+    );
+
+    let both: Vec<RecordBatch> = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        ds.scan()
+            .project(&["a", "b"])
+            .unwrap()
+            .batch_size(4096)
+            .batch_readahead(1)
+            .io_buffer_size(4 * 1024 * 1024)
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect(),
+    )
+    .await
+    .expect("multi-file [a, b] scan under 4 MiB io_buffer_size timed out")
+    .unwrap();
+
+    let mut row_idx = 0usize;
+    for batch in &both {
+        let a_col = batch["a"].as_fixed_size_list();
+        let a_flat = a_col
+            .values()
+            .as_primitive::<arrow_array::types::UInt8Type>()
+            .values();
+        let b_col = batch["b"].as_binary::<i64>();
+        for i in 0..batch.num_rows() {
+            let a_off = i * ITEM_BYTES;
+            let a_tag = u32::from_le_bytes(a_flat[a_off..a_off + 4].try_into().unwrap());
+            assert_eq!(a_tag, row_idx as u32, "column a mismatch at row {row_idx}");
+
+            let b_val = b_col.value(i);
+            assert_eq!(b_val.len(), ITEM_BYTES);
+            let b_tag = u32::from_le_bytes(b_val[0..4].try_into().unwrap());
+            assert_eq!(
+                b_tag,
+                (row_idx as u32).wrapping_mul(3).wrapping_add(7),
+                "column b mismatch at row {row_idx}"
+            );
+            row_idx += 1;
+        }
+    }
+    assert_eq!(row_idx, TOTAL_ROWS);
+}
+
+/// Deterministic negative + positive control for the multi-file (`add_columns`)
+/// waiting cycle where sibling file B holds an unconsumed priority-0 response
+/// filling the 4 MiB `ScanScheduler` window while file A (page start row `r > 0`)
+/// has already consumed shard 0 and triggers lazy shard 1.
+#[tokio::test]
+async fn test_fullzip_lazy_shard_bypass_breaks_multi_file_priority_waiting_cycle() {
+    use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
+    use lance_io::utils::CachedFileSize;
+    use object_store::path::Path as ObjectPath;
+
+    let tmpdir = TempStdDir::default();
+    let store = Arc::new(ObjectStore::local());
+    let base = ObjectPath::from_filesystem_path(std::path::Path::new(&*tmpdir)).unwrap();
+    let path_a = base.clone().join("col_a.lance");
+    let path_b = base.join("col_b.lance");
+
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    let data_a: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 7 + 1) & 0xff) as u8)
+        .collect();
+    let data_b: Vec<u8> = (0..(WINDOW as usize * 2))
+        .map(|i| ((i * 13 + 3) & 0xff) as u8)
+        .collect();
+    store.put(&path_a, &data_a).await.unwrap();
+    store.put(&path_b, &data_b).await.unwrap();
+
+    let scan_scheduler = ScanScheduler::new(store, SchedulerConfig::new(WINDOW));
+    let file_a = scan_scheduler
+        .open_file_with_priority(&path_a, 0, &CachedFileSize::new(data_a.len() as u64))
+        .await
+        .unwrap();
+    let file_b = scan_scheduler
+        .open_file_with_priority(&path_b, 0, &CachedFileSize::new(data_b.len() as u64))
+        .await
+        .unwrap();
+
+    // 1. File A consumes shard 0 at page start row r = 9_000 > 0.
+    let a_shard0 = file_a
+        .submit_request(vec![0..1024 * 1024], 9_000)
+        .await
+        .unwrap();
+    assert_eq!(a_shard0[0].as_ref(), &data_a[0..1024 * 1024]);
+
+    // 2. File B holds an unconsumed priority-0 response occupying the full 4 MiB window.
+    let b_held = file_b.submit_request(vec![0..WINDOW], 0);
+    // Allow the scheduler task to dispatch B's priority-0 read into the window.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // 3. Negative control: without bypass, file A's lazy shard 1 (priority 9_000 > 0)
+    // blocks indefinitely on bytes_avail and times out.
+    let blocked = tokio::time::timeout(
+        std::time::Duration::from_millis(250),
+        file_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await;
+    assert!(
+        blocked.is_err(),
+        "without bypass_backpressure, priority-r shard 1 must block behind B's priority-0 window"
+    );
+
+    // 4. Positive control: with `with_bypass_backpressure()` (used by lazy shards 1..N
+    // via LanceEncodingsIo::with_bypass_backpressure), file A's shard 1 completes
+    // immediately and returns exact bytes.
+    let bypass_a = file_a.with_bypass_backpressure();
+    let a_shard1 = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        bypass_a.submit_request(vec![1024 * 1024..2 * 1024 * 1024], 9_000),
+    )
+    .await
+    .expect("bypass_backpressure shard 1 should not time out")
+    .unwrap();
+    assert_eq!(a_shard1[0].as_ref(), &data_a[1024 * 1024..2 * 1024 * 1024]);
+
+    // 5. File B's held response also completes with exact bytes.
+    let b_bytes = b_held.await.unwrap();
+    assert_eq!(b_bytes[0].as_ref(), &data_b[0..WINDOW as usize]);
 }

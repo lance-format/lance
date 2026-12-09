@@ -30,7 +30,10 @@ if TYPE_CHECKING:
 
 def _normalize_vectors(vectors, ndim):
     if ndim is None:
-        ndim = len(next(iter(vectors)))
+        if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
+            ndim = vectors.shape[1]
+        else:
+            ndim = len(next(iter(vectors)))
     values = np.array(vectors, dtype="float32").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 

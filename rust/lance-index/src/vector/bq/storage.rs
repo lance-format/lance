@@ -6,10 +6,10 @@ use lance_core::utils::parse::str_is_truthy;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use std::borrow::Cow;
 use std::collections::{BinaryHeap, HashMap};
-use std::ops::{Add, Sub};
+use std::ops::{Add, Range, Sub};
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
 use arrow::array::AsArray;
@@ -58,7 +58,10 @@ use crate::vector::bq::ex_dot::{
     padded_query_len, repack_sequential_row, sequential_matches_blocked,
 };
 use crate::vector::bq::pairwise::{RQKernel, RQPairScorer};
-use crate::vector::bq::prune::{PRUNE_LANES, ScaledLowerBoundTerms, scaled_prune_mask_kernel};
+use crate::vector::bq::prune::{
+    PRUNE_LANES, ScaledLowerBoundTerms, dequant_u16_to_f32, dequant_u32_to_f32,
+    scaled_prune_mask_kernel,
+};
 use crate::vector::bq::rotation::{
     apply_fast_rotation, apply_fast_rotation_in_place, fast_rotation_signs_len,
 };
@@ -673,82 +676,13 @@ impl RabitQuantizationStorage {
         rotated_centroid: Option<&[f32]>,
     ) -> RabitQueryFactors {
         let gated = self.metadata.num_bits > 1 && self.error_factors.is_some();
-        match self.distance_type {
-            DistanceType::L2 | DistanceType::Cosine => RabitQueryFactors {
-                add_scale: 1.0,
-                add_offset: 0.0,
-                add: if self.distance_type == DistanceType::Cosine {
-                    dist_q_c - 1.0
-                } else {
-                    dist_q_c
-                },
-                error: if gated { dist_q_c.max(0.0).sqrt() } else { 0.0 },
-            },
-            DistanceType::Dot => {
-                // With x=c+r and a quantized residual r_hat, the stored add factor
-                // is 1-c·(r-r_hat). Scale that correction by the projection of q
-                // onto c: alpha=(q·c)/||c||². Then the score is linear in q and
-                // its error is (q-alpha*c)·(r-r_hat), rather than (q-c)·(r-r_hat).
-                // The projection also minimizes the query norm in the error bound.
-                let (ip, alpha) = rotated_centroid.map_or((1.0 - dist_q_c, 0.0), |c| {
-                    let ip = dot(rotated_query, c);
-                    let norm_square = dot(c, c);
-                    let alpha = ip / norm_square;
-                    // An unrepresentable projection cannot be applied to f32
-                    // factors. Use the uncorrected residual estimator instead.
-                    (ip, if alpha.is_finite() { alpha } else { 0.0 })
-                });
-                RabitQueryFactors {
-                    add_scale: alpha,
-                    // Center the stored factor before scaling: splitting the
-                    // constant as alpha*A + (1-alpha-ip) loses it for large alpha.
-                    add_offset: 1.0,
-                    add: 1.0 - ip,
-                    error: if gated {
-                        // Subtract components before squaring. The difference
-                        // ||q||²-alpha*(q·c) cancels for nearly parallel vectors,
-                        // which can erase the margin and incorrectly prune rows.
-                        // f64 also keeps finite f32 queries from overflowing here.
-                        let norm_square: f64 = if let Some(c) = rotated_centroid {
-                            let (query_blocks, query_tail) = rotated_query.as_chunks::<8>();
-                            let (centroid_blocks, centroid_tail) = c.as_chunks::<8>();
-                            // Independent accumulators let this per-partition
-                            // reduction vectorize without f32 cancellation.
-                            let mut sums = [0.0f64; 8];
-                            for (query, centroid) in query_blocks.iter().zip(centroid_blocks) {
-                                for lane in 0..8 {
-                                    let residual =
-                                        query[lane] as f64 - alpha as f64 * centroid[lane] as f64;
-                                    sums[lane] += residual * residual;
-                                }
-                            }
-                            let tail: f64 = query_tail
-                                .iter()
-                                .zip(centroid_tail)
-                                .map(|(&q, &c)| (q as f64 - alpha as f64 * c as f64).powi(2))
-                                .sum();
-                            sums.into_iter().sum::<f64>() + tail
-                        } else {
-                            rotated_query.iter().map(|&q| (q as f64).powi(2)).sum()
-                        };
-                        let norm = norm_square.sqrt();
-                        let rounded = norm as f32;
-                        // Rounding the query norm downward would narrow the bound.
-                        if (rounded as f64) < norm {
-                            rounded.next_up()
-                        } else {
-                            rounded
-                        }
-                    } else {
-                        0.0
-                    },
-                }
-            }
-            _ => unimplemented!(
-                "RabitQ does not support distance type: {}",
-                self.distance_type
-            ),
-        }
+        compute_raw_query_factors(
+            self.distance_type,
+            gated,
+            dist_q_c,
+            rotated_query,
+            rotated_centroid,
+        )
     }
 
     fn distance_calculator_from_parts<'a>(
@@ -975,6 +909,149 @@ fn copy_subtract_f32(lhs: &[f32], rhs: &[f32], output: &mut [f32]) {
     }
 }
 
+/// Physical offset of the first live row whose compacted live index is `>= live_simd`
+/// (`live_count - live_count % BATCH_SIZE`). Matches the eager FRI reader's
+/// SIMD/scalar boundary without unpacking or repacking codes.
+#[inline]
+fn live_simd_cutoff(row_ids: &[u64], n: usize, simd_len: usize, has_tombstones: bool) -> usize {
+    if !has_tombstones {
+        return simd_len;
+    }
+    let live_count = row_ids
+        .iter()
+        .take(n)
+        .filter(|&&id| id != RowAddress::TOMBSTONE_ROW)
+        .count();
+    if live_count == n {
+        return simd_len;
+    }
+    let live_simd = live_count - (live_count % BATCH_SIZE);
+    if live_simd == 0 {
+        return 0;
+    }
+    let mut seen = 0usize;
+    for (offset, &rid) in row_ids.iter().take(n).enumerate() {
+        if rid != RowAddress::TOMBSTONE_ROW {
+            if seen == live_simd {
+                return offset;
+            }
+            seen += 1;
+        }
+    }
+    n
+}
+
+#[inline]
+fn normal_quantized_ip(
+    codes: &[u8],
+    id: usize,
+    n: usize,
+    code_len: usize,
+    dist_table: &[u8],
+    range: f32,
+    sum_min: f32,
+) -> f32 {
+    let sum: u32 = get_rq_code(codes, id, n, code_len)
+        .enumerate()
+        .map(|(byte, code)| {
+            u32::from(dist_table[byte * 32 + usize::from(code & 15)])
+                + u32::from(dist_table[byte * 32 + 16 + usize::from(code >> 4)])
+        })
+        .sum();
+    (sum as f32) * range + sum_min
+}
+
+/// Encode a non-NaN `f32` into a `u32` whose unsigned ordering matches `f32`
+/// ordering, enabling lock-free `AtomicU32::fetch_min` for shared top-k bounds
+/// across parallel scoring shards (including negative Dot/Cosine distances).
+#[inline]
+pub fn f32_to_ordered_u32(v: f32) -> u32 {
+    let bits = v.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+/// Inverse of [`f32_to_ordered_u32`].
+#[inline]
+pub fn ordered_u32_to_f32(bits: u32) -> f32 {
+    let raw = if bits & 0x8000_0000 != 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    };
+    f32::from_bits(raw)
+}
+
+#[inline]
+fn compute_raw_query_factors(
+    distance_type: DistanceType,
+    gated: bool,
+    dist_q_c: f32,
+    rotated_query: &[f32],
+    rotated_centroid: Option<&[f32]>,
+) -> RabitQueryFactors {
+    match distance_type {
+        DistanceType::L2 | DistanceType::Cosine => RabitQueryFactors {
+            add_scale: 1.0,
+            add_offset: 0.0,
+            add: if distance_type == DistanceType::Cosine {
+                dist_q_c - 1.0
+            } else {
+                dist_q_c
+            },
+            error: if gated { dist_q_c.max(0.0).sqrt() } else { 0.0 },
+        },
+        DistanceType::Dot => {
+            let (ip, alpha) = rotated_centroid.map_or((1.0 - dist_q_c, 0.0), |c| {
+                let ip = dot(rotated_query, c);
+                let norm_square = dot(c, c);
+                let alpha = ip / norm_square;
+                (ip, if alpha.is_finite() { alpha } else { 0.0 })
+            });
+            RabitQueryFactors {
+                add_scale: alpha,
+                add_offset: 1.0,
+                add: 1.0 - ip,
+                error: if gated {
+                    let norm_square: f64 = if let Some(c) = rotated_centroid {
+                        let (query_blocks, query_tail) = rotated_query.as_chunks::<8>();
+                        let (centroid_blocks, centroid_tail) = c.as_chunks::<8>();
+                        let mut sums = [0.0f64; 8];
+                        for (query, centroid) in query_blocks.iter().zip(centroid_blocks) {
+                            for lane in 0..8 {
+                                let residual =
+                                    query[lane] as f64 - alpha as f64 * centroid[lane] as f64;
+                                sums[lane] += residual * residual;
+                            }
+                        }
+                        let tail: f64 = query_tail
+                            .iter()
+                            .zip(centroid_tail)
+                            .map(|(&q, &c)| (q as f64 - alpha as f64 * c as f64).powi(2))
+                            .sum();
+                        sums.into_iter().sum::<f64>() + tail
+                    } else {
+                        rotated_query.iter().map(|&q| (q as f64).powi(2)).sum()
+                    };
+                    let norm = norm_square.sqrt();
+                    let rounded = norm as f32;
+                    if (rounded as f64) < norm {
+                        rounded.next_up()
+                    } else {
+                        rounded
+                    }
+                } else {
+                    0.0
+                },
+            }
+        }
+        _ => unimplemented!("RabitQ does not support distance type: {}", distance_type),
+    }
+}
+
 struct RabitQueryFactors {
     add_scale: f32,
     add_offset: f32,
@@ -1151,6 +1228,610 @@ impl<'a> RabitDistCalculator<'a> {
     pub fn with_raw_query_context(mut self, raw_query: Option<&'a RabitRawQueryContext>) -> Self {
         self.raw_query = raw_query;
         self
+    }
+
+    /// Construct a zero-copy calculator directly from borrowed code-only and
+    /// resident-store slices, bypassing `RecordBatch`, `StoreRows`, and
+    /// `RabitQuantizationMetadata` cloning on warm hits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_native_raw_query(
+        metadata: &'a RabitQuantizationMetadata,
+        distance_type: DistanceType,
+        raw_query: &'a RabitRawQueryContext,
+        dist_q_c: f32,
+        rotated_centroid: Option<&'a [f32]>,
+        codes: &'a [u8],
+        ex_codes: Option<&'a [u8]>,
+        ex_code_len: usize,
+        add_factors: &'a [f32],
+        scale_factors: &'a [f32],
+        error_factors: Option<&'a [f32]>,
+        ex_add_factors: Option<&'a [f32]>,
+        ex_scale_factors: Option<&'a [f32]>,
+        approx_mode: ApproxMode,
+    ) -> Self {
+        let distance_type = match (metadata.query_estimator, distance_type) {
+            (RabitQueryEstimator::RawQuery, DistanceType::Cosine) => DistanceType::L2,
+            _ => distance_type,
+        };
+        let gated = metadata.num_bits > 1 && error_factors.is_some();
+        let query_factors = compute_raw_query_factors(
+            distance_type,
+            gated,
+            dist_q_c,
+            &raw_query.rotated_query,
+            rotated_centroid,
+        );
+        let ex_query = Cow::Borrowed(kernel_query(&raw_query.rotated_query, &raw_query.ex_query));
+        let mut calc = Self::new(
+            raw_query.code_dim,
+            metadata.num_bits,
+            metadata.query_estimator,
+            Cow::Borrowed(raw_query.dist_table()),
+            ex_query,
+            raw_query.sum_q,
+            codes,
+            ex_codes,
+            ex_code_len,
+            add_factors,
+            scale_factors,
+            error_factors,
+            ex_add_factors,
+            ex_scale_factors,
+            None,
+            query_factors.add,
+            query_factors.error,
+            approx_mode,
+        );
+        calc.add_factor_scale = query_factors.add_scale;
+        calc.add_factor_offset = query_factors.add_offset;
+        calc.with_raw_query_context(Some(raw_query))
+    }
+
+    /// Score a `BATCH_SIZE`-aligned sub-range `[row_range.start, row_range.end)`
+    /// of a native packed raw-query partition directly into `res`, optionally
+    /// sharing the global `k`-th distance threshold across parallel shards via
+    /// `shared_max_dist` (encoded with [`f32_to_ordered_u32`]).
+    ///
+    /// Supports `ApproxMode::Normal`, `ApproxMode::Fast`, and
+    /// `ApproxMode::Accurate`, optional `RowAddrMask` prefiltering, and in-place
+    /// FRI tombstone skipping (`has_tombstones`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn accumulate_topk_range_with_scratch(
+        &self,
+        row_range: Range<usize>,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        row_ids: &[u64],
+        mask: Option<&RowAddrMask>,
+        has_tombstones: bool,
+        shared_max_dist: Option<&AtomicU32>,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+        quantized_dists_table: &mut Vec<u8>,
+    ) {
+        let code_len = rabit_binary_code_bytes(self.dim);
+        let n = self.codes.len() / code_len;
+        let range_start = row_range.start.min(n);
+        let range_end = row_range.end.min(n);
+        if k == 0 || range_start >= range_end {
+            return;
+        }
+        debug_assert_eq!(range_start % BATCH_SIZE, 0);
+        debug_assert!(range_end == n || range_end.is_multiple_of(BATCH_SIZE));
+
+        let simd_len = n - (n % BATCH_SIZE);
+        let simd_end = range_end.min(simd_len);
+        let simd_cutoff = live_simd_cutoff(row_ids, n, simd_len, has_tombstones);
+        let query_lower = lower_bound.unwrap_or(f32::MIN);
+        let query_upper = upper_bound.unwrap_or(f32::MAX);
+
+        let resolve_row_id = |id: usize| -> Option<u64> {
+            let rid = row_ids[id];
+            if has_tombstones && rid == RowAddress::TOMBSTONE_ROW {
+                return None;
+            }
+            Some(rid)
+        };
+
+        let load_shared_bound = || -> Option<f32> {
+            let shared = shared_max_dist?;
+            let val = ordered_u32_to_f32(shared.load(Ordering::Relaxed));
+            val.is_finite().then_some(val)
+        };
+        let publish_shared_bound = |d: f32| {
+            if let Some(shared) = shared_max_dist
+                && d.is_finite()
+            {
+                shared.fetch_min(f32_to_ordered_u32(d), Ordering::Relaxed);
+            }
+        };
+
+        // Fast mode: binary sign-only scoring in 256-row L1 tiles without
+        // touching ex-codes at all.
+        if self.approx_mode == ApproxMode::Fast || self.num_bits <= 1 {
+            let memo = self.raw_query.map(|rq| rq.normal_lut());
+            let (dist_table, num_tables, dequant) = match memo {
+                Some(lut) => (lut.table.as_slice(), lut.num_tables, lut.dequant),
+                None => {
+                    let dequant = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
+                    (
+                        quantized_dists_table.as_slice(),
+                        quantized_dists_table.len() / SEGMENT_NUM_CODES,
+                        dequant,
+                    )
+                }
+            };
+            let affine = match dequant {
+                DistTableDequant::Affine { qmin, qmax } => {
+                    Some(((qmax - qmin) / 255.0, num_tables as f32 * qmin))
+                }
+                DistTableDequant::Exact => None,
+            };
+            let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
+            let mut max_dist = res.peek().map(|node| node.dist);
+            let mut push_fast = |id: usize, binary_ip: f32| {
+                let Some(rid) = resolve_row_id(id) else {
+                    return;
+                };
+                if mask.is_some_and(|m| !m.selected(rid)) {
+                    return;
+                }
+                let dist = self.raw_query_binary_distance(id, binary_ip);
+                if dist < query_lower || dist >= query_upper {
+                    return;
+                }
+                let dist = OrderedFloat(dist);
+                if res.len() < k {
+                    res.push(OrderedNode::new(rid, dist));
+                    if res.len() == k {
+                        max_dist = res.peek().map(|node| node.dist);
+                        if let Some(md) = max_dist {
+                            publish_shared_bound(md.0);
+                        }
+                    }
+                } else if max_dist.is_some_and(|md| md > dist) {
+                    if let Some(mut top) = res.peek_mut() {
+                        top.id = rid;
+                        top.dist = dist;
+                    }
+                    max_dist = res.peek().map(|node| node.dist);
+                    if let Some(md) = max_dist {
+                        publish_shared_bound(md.0);
+                    }
+                }
+            };
+            if let Some((range, sum_min)) = affine {
+                const TILE_ROWS: usize = 256;
+                let mut tile_u16 = [std::mem::MaybeUninit::<u16>::uninit(); TILE_ROWS];
+                let mut tile_u32 = [std::mem::MaybeUninit::<u32>::uninit(); TILE_ROWS];
+                let mut tile_start = range_start;
+                while tile_start < simd_end {
+                    let tile_len = (simd_end - tile_start).min(TILE_ROWS);
+                    let tile_codes =
+                        &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
+                    if is_wide {
+                        simd::dist_table::sum_4bit_dist_table_u32_uninit(
+                            tile_len,
+                            code_len,
+                            tile_codes,
+                            dist_table,
+                            &mut tile_u32[..tile_len],
+                        );
+                        let q_slice = unsafe {
+                            std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
+                        };
+                        for (off, &q) in q_slice.iter().enumerate() {
+                            let id = tile_start + off;
+                            let bip = if id < simd_cutoff {
+                                (q as f32) * range + sum_min
+                            } else {
+                                self.binary_ip(id, code_len)
+                            };
+                            push_fast(id, bip);
+                        }
+                    } else {
+                        simd::dist_table::sum_4bit_dist_table_uninit(
+                            tile_len,
+                            code_len,
+                            tile_codes,
+                            dist_table,
+                            &mut tile_u16[..tile_len],
+                        );
+                        let q_slice = unsafe {
+                            std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
+                        };
+                        for (off, &q) in q_slice.iter().enumerate() {
+                            let id = tile_start + off;
+                            let bip = if id < simd_cutoff {
+                                (q as f32) * range + sum_min
+                            } else {
+                                self.binary_ip(id, code_len)
+                            };
+                            push_fast(id, bip);
+                        }
+                    }
+                    tile_start += tile_len;
+                }
+                for id in simd_end..range_end {
+                    let bip = if id < simd_cutoff {
+                        normal_quantized_ip(self.codes, id, n, code_len, dist_table, range, sum_min)
+                    } else {
+                        self.binary_ip(id, code_len)
+                    };
+                    push_fast(id, bip);
+                }
+            } else {
+                for id in range_start..range_end {
+                    push_fast(id, self.binary_ip(id, code_len));
+                }
+            }
+            return;
+        }
+
+        // Multi-bit Normal or Accurate mode with lower-bound pruning.
+        let ctx = self.raw_query_topk_parameters(k, lower_bound, upper_bound, n);
+        let scale_factors = &self.scale_factors[..n];
+        let add_factors = &self.add_factors[..n];
+        let error_factors = &self
+            .error_factors
+            .expect("raw-query lower-bound gating requires error factors")[..n];
+        let lower_bound_of = |id: usize, binary_ip: f32| {
+            self.raw_query_binary_distance(id, binary_ip) - error_factors[id] * self.query_error
+        };
+        let terms = ScaledLowerBoundTerms {
+            half_sum_q: 0.5 * self.sum_q,
+            add_factor_scale: self.add_factor_scale,
+            add_factor_offset: self.add_factor_offset,
+            query_factor: self.query_factor,
+            query_error: self.query_error,
+        };
+        let prune_masks = scaled_prune_mask_kernel();
+        let mut max_dist = res.peek().map(|node| node.dist);
+        let mut counters = RabitPruneCounters::default();
+
+        // Sparse filtered fast path for Normal mode when prefilter selects a
+        // small subset of rows in `row_range` (avoids full FastScan over dead rows).
+        if self.approx_mode == ApproxMode::Normal
+            && let Some(mask) = mask
+            && let Some(raw_query) = self.raw_query
+            && let DistTableDequant::Affine { qmin, qmax } = raw_query.normal_lut().dequant
+        {
+            let range_len = range_end - range_start;
+            let mut selected_ids = Vec::new();
+            let mut sparse_ok = true;
+            let sparse_limit = (range_len / 16).max(16);
+            for id in range_start..range_end {
+                let Some(rid) = resolve_row_id(id) else {
+                    continue;
+                };
+                if mask.selected(rid) {
+                    if selected_ids.len() >= sparse_limit {
+                        sparse_ok = false;
+                        break;
+                    }
+                    selected_ids.push((id, rid));
+                }
+            }
+            if sparse_ok {
+                let lut = raw_query.normal_lut();
+                let range = (qmax - qmin) / 255.0;
+                let sum_min = lut.num_tables as f32 * qmin;
+                for &(id, rid) in &selected_ids {
+                    counters.candidates += 1;
+                    let binary_ip = if id < simd_cutoff {
+                        if id < simd_len {
+                            let q_sum = compute_single_rq_quantized_ip(
+                                self.codes, id, code_len, &lut.table,
+                            );
+                            (q_sum as f32) * range + sum_min
+                        } else {
+                            normal_quantized_ip(
+                                self.codes, id, n, code_len, &lut.table, range, sum_min,
+                            )
+                        }
+                    } else {
+                        self.binary_ip(id, code_len)
+                    };
+                    let lb = lower_bound_of(id, binary_ip);
+                    if let Some(sb) = load_shared_bound()
+                        && lb >= sb
+                    {
+                        counters.pruned_heap += 1;
+                        continue;
+                    }
+                    let prev_max = max_dist;
+                    self.accumulate_raw_query_multi_bit_row(
+                        &ctx,
+                        id,
+                        || Some(rid),
+                        binary_ip,
+                        lb,
+                        res,
+                        &mut max_dist,
+                        &mut counters,
+                    );
+                    if res.len() >= k
+                        && max_dist != prev_max
+                        && let Some(md) = max_dist
+                    {
+                        publish_shared_bound(md.0);
+                    }
+                }
+                record_rabit_prune_stats(&counters);
+                return;
+            }
+        }
+
+        // Resolve FastScan LUT for Normal vs Accurate mode.
+        let is_accurate = self.approx_mode == ApproxMode::Accurate;
+        let (dist_table, range, sum_min, is_exact_lut) = if is_accurate {
+            if let Some(rq) = self.raw_query {
+                let lut = rq.accurate_lut();
+                match lut.dequant {
+                    DistTableDequant::Affine { qmin, qmax } => (
+                        lut.table.as_slice(),
+                        (qmax - qmin) / u16::MAX as f32,
+                        lut.num_tables as f32 * qmin,
+                        false,
+                    ),
+                    DistTableDequant::Exact => (&[][..], 0.0, 0.0, true),
+                }
+            } else {
+                (&[][..], 0.0, 0.0, true)
+            }
+        } else if let Some(rq) = self.raw_query {
+            let lut = rq.normal_lut();
+            match lut.dequant {
+                DistTableDequant::Affine { qmin, qmax } => (
+                    lut.table.as_slice(),
+                    (qmax - qmin) / 255.0,
+                    lut.num_tables as f32 * qmin,
+                    false,
+                ),
+                DistTableDequant::Exact => (&[][..], 0.0, 0.0, true),
+            }
+        } else {
+            let dequant = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
+            match dequant {
+                DistTableDequant::Affine { qmin, qmax } => (
+                    quantized_dists_table.as_slice(),
+                    (qmax - qmin) / 255.0,
+                    (quantized_dists_table.len() / SEGMENT_NUM_CODES) as f32 * qmin,
+                    false,
+                ),
+                DistTableDequant::Exact => (&[][..], 0.0, 0.0, true),
+            }
+        };
+
+        let compute_eligible = |global_off: usize, count: usize| -> u16 {
+            if mask.is_none() && !has_tombstones {
+                return if count == PRUNE_LANES {
+                    u16::MAX
+                } else {
+                    ((1u32 << count) - 1) as u16
+                };
+            }
+            let mut bits = 0u16;
+            for lane in 0..count {
+                let rid = row_ids[global_off + lane];
+                if has_tombstones && rid == RowAddress::TOMBSTONE_ROW {
+                    continue;
+                }
+                if mask.is_some_and(|m| !m.selected(rid)) {
+                    continue;
+                }
+                bits |= 1u16 << lane;
+            }
+            bits
+        };
+
+        let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
+        const TILE_ROWS: usize = 256;
+        let mut tile_u16 = [std::mem::MaybeUninit::<u16>::uninit(); TILE_ROWS];
+        let mut tile_u32 = [std::mem::MaybeUninit::<u32>::uninit(); TILE_ROWS];
+        let mut tile_f32 = [0.0f32; TILE_ROWS];
+
+        let mut tile_start = range_start;
+        while tile_start < simd_end {
+            let tile_len = (simd_end - tile_start).min(TILE_ROWS);
+            let tile_codes = &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
+            if is_exact_lut {
+                for (off, dst) in tile_f32.iter_mut().enumerate().take(tile_len) {
+                    *dst = self.binary_ip(tile_start + off, code_len);
+                }
+            } else if is_accurate {
+                simd::dist_table::sum_4bit_hacc_dist_table_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u32[..tile_len],
+                );
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
+                };
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
+            } else if is_wide {
+                simd::dist_table::sum_4bit_dist_table_u32_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u32[..tile_len],
+                );
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
+                };
+                dequant_u32_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
+            } else {
+                simd::dist_table::sum_4bit_dist_table_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u16[..tile_len],
+                );
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
+                };
+                dequant_u16_to_f32(q_slice, range, sum_min, &mut tile_f32[..tile_len]);
+            }
+            if !is_exact_lut && tile_start + tile_len > simd_cutoff {
+                let adj_start = simd_cutoff.saturating_sub(tile_start);
+                for (off, dst) in tile_f32
+                    .iter_mut()
+                    .enumerate()
+                    .take(tile_len)
+                    .skip(adj_start)
+                {
+                    let id = tile_start + off;
+                    if !has_tombstones || row_ids[id] != RowAddress::TOMBSTONE_ROW {
+                        *dst = self.binary_ip(id, code_len);
+                    }
+                }
+            }
+
+            let mut shared_bound = load_shared_bound();
+            let groups_in_tile = tile_len / PRUNE_LANES;
+            for local_group in 0..groups_in_tile {
+                let local_off = local_group * PRUNE_LANES;
+                let global_off = tile_start + local_off;
+                let eligible = compute_eligible(global_off, PRUNE_LANES);
+                if eligible == 0 {
+                    continue;
+                }
+                counters.candidates += eligible.count_ones() as usize;
+                let local_threshold = (res.len() >= ctx.k)
+                    .then(|| max_dist.map(|d| d.0))
+                    .flatten();
+                let heap_threshold = match (local_threshold, shared_bound) {
+                    (Some(l), Some(s)) => Some(l.min(s)),
+                    (Some(l), None) => Some(l),
+                    (None, Some(s)) => Some(s),
+                    (None, None) => None,
+                };
+                let dist16: &[f32; PRUNE_LANES] = tile_f32[local_off..local_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let scale16: &[f32; PRUNE_LANES] = scale_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let add16: &[f32; PRUNE_LANES] = add_factors[global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let error16: &[f32; PRUNE_LANES] = error_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let (pruned_upper_bound, pruned_heap) = prune_masks.call(
+                    dist16,
+                    scale16,
+                    add16,
+                    error16,
+                    &terms,
+                    ctx.query_upper_bound,
+                    heap_threshold,
+                );
+                let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                    (pruned_upper_bound, pruned_heap)
+                } else {
+                    (eligible & pruned_upper_bound, eligible & pruned_heap)
+                };
+                counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
+                counters.pruned_heap += pruned_heap.count_ones() as usize;
+                let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
+                while survivors != 0 {
+                    let lane = survivors.trailing_zeros() as usize;
+                    survivors &= survivors - 1;
+                    let id = global_off + lane;
+                    if survivors != 0 {
+                        let next_id = global_off + survivors.trailing_zeros() as usize;
+                        let start = next_id * self.ex_code_len;
+                        let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
+                        if start < end {
+                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                        }
+                    }
+                    let binary_ip = tile_f32[local_off + lane];
+                    let lb = lower_bound_of(id, binary_ip);
+                    if let Some(sb) = shared_bound
+                        && lb >= sb
+                    {
+                        counters.pruned_heap += 1;
+                        continue;
+                    }
+                    let prev_max = max_dist;
+                    self.accumulate_raw_query_multi_bit_row(
+                        &ctx,
+                        id,
+                        || Some(row_ids[id]),
+                        binary_ip,
+                        lb,
+                        res,
+                        &mut max_dist,
+                        &mut counters,
+                    );
+                    if res.len() >= k
+                        && max_dist != prev_max
+                        && let Some(md) = max_dist
+                    {
+                        publish_shared_bound(md.0);
+                        shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
+                    }
+                }
+            }
+            tile_start += tile_len;
+        }
+
+        // Remainder `simd_end..range_end` (`< BATCH_SIZE = 32` rows at end of partition).
+        let mut shared_bound = load_shared_bound();
+        for id in simd_end..range_end {
+            let Some(rid) = resolve_row_id(id) else {
+                continue;
+            };
+            if mask.is_some_and(|m| !m.selected(rid)) {
+                continue;
+            }
+            counters.candidates += 1;
+            let binary_ip = if !is_exact_lut && id < simd_cutoff {
+                if is_accurate {
+                    let sum = hacc_rq_ip(get_rq_code(self.codes, id, n, code_len), dist_table);
+                    (sum as f32) * range + sum_min
+                } else {
+                    normal_quantized_ip(self.codes, id, n, code_len, dist_table, range, sum_min)
+                }
+            } else {
+                self.binary_ip(id, code_len)
+            };
+            let lb = lower_bound_of(id, binary_ip);
+            if let Some(sb) = shared_bound
+                && lb >= sb
+            {
+                counters.pruned_heap += 1;
+                continue;
+            }
+            let prev_max = max_dist;
+            self.accumulate_raw_query_multi_bit_row(
+                &ctx,
+                id,
+                || Some(rid),
+                binary_ip,
+                lb,
+                res,
+                &mut max_dist,
+                &mut counters,
+            );
+            if res.len() >= k
+                && max_dist != prev_max
+                && let Some(md) = max_dist
+            {
+                publish_shared_bound(md.0);
+                shared_bound = Some(shared_bound.map_or(md.0, |s| s.min(md.0)));
+            }
+        }
+        record_rabit_prune_stats(&counters);
     }
 
     /// `sum_d query[d] * ex_code[d]` for the candidate's packed ex codes.
@@ -1767,13 +2448,7 @@ impl<'a> RabitDistCalculator<'a> {
             }
             let binary_ip = if let Some((table, range, sum_min)) = sparse {
                 if id < n - n % BATCH_SIZE {
-                    let sum: u32 = get_rq_code(self.codes, id, n, code_len)
-                        .enumerate()
-                        .map(|(byte, code)| {
-                            u32::from(table[byte * 32 + usize::from(code & 15)])
-                                + u32::from(table[byte * 32 + 16 + usize::from(code >> 4)])
-                        })
-                        .sum();
+                    let sum = compute_single_rq_quantized_ip(self.codes, id, code_len, table);
                     sum as f32 * range + sum_min
                 } else {
                     compute_single_rq_distance(self.codes, id, n, code_len, &self.dist_table)
@@ -1816,6 +2491,49 @@ impl<'a> RabitDistCalculator<'a> {
         quantized_dists_table: &mut Vec<u8>,
         hacc_quantized_dists: &mut Vec<u32>,
     ) {
+        let code_len = rabit_binary_code_bytes(self.dim);
+        let n = self.codes.len() / code_len;
+
+        // L1-tiled fused path for packed Normal-mode scans without tombstones:
+        // processes 256 rows (8 FastScan batches) at a time in stack-resident
+        // buffers so quantized sums and binary IPs never spill out of L1D, and
+        // tightens `heap_threshold` tile-by-tile.
+        if n > 0
+            && self.approx_mode == ApproxMode::Normal
+            && !self.has_row_major_codes
+            && self.sign_row_ids.is_none()
+        {
+            let memo = self.raw_query.map(|raw_query| raw_query.normal_lut());
+            let (dist_table, num_tables, dequant) = match memo {
+                Some(lut) => (lut.table.as_slice(), lut.num_tables, lut.dequant),
+                None => {
+                    let dequant = quantize_dist_table_into(&self.dist_table, quantized_dists_table);
+                    (
+                        quantized_dists_table.as_slice(),
+                        quantized_dists_table.len() / SEGMENT_NUM_CODES,
+                        dequant,
+                    )
+                }
+            };
+            if let DistTableDequant::Affine { qmin, qmax } = dequant {
+                self.accumulate_raw_query_multi_bit_topk_tiled(
+                    n,
+                    code_len,
+                    k,
+                    lower_bound,
+                    upper_bound,
+                    dist_table,
+                    num_tables,
+                    qmin,
+                    qmax,
+                    eligible_lanes,
+                    row_id,
+                    res,
+                );
+                return;
+            }
+        }
+
         let Some(ctx) = self.raw_query_multi_bit_topk_context(
             k,
             lower_bound,
@@ -1890,6 +2608,14 @@ impl<'a> RabitDistCalculator<'a> {
                 let lane = survivors.trailing_zeros() as usize;
                 survivors &= survivors - 1;
                 let id = group * PRUNE_LANES + lane;
+                if survivors != 0 {
+                    let next_id = group * PRUNE_LANES + survivors.trailing_zeros() as usize;
+                    let start = next_id * self.ex_code_len;
+                    let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
+                    if start < end {
+                        do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                    }
+                }
                 let binary_ip = dists[id];
                 self.accumulate_raw_query_multi_bit_row(
                     &ctx,
@@ -1922,6 +2648,246 @@ impl<'a> RabitDistCalculator<'a> {
                 &mut max_dist,
                 &mut counters,
             );
+        }
+        record_rabit_prune_stats(&counters);
+    }
+
+    /// Fused L1-tiled FastScan + dequant + SIMD lower-bound pruning + survivor
+    /// ex-code rerank with software prefetching. Keeps intermediate sums and
+    /// binary IPs in stack-resident 256-row tiles (2 KiB) instead of writing
+    /// full-partition `quantized_dists` and `dists` buffers to RAM.
+    #[allow(clippy::too_many_arguments)]
+    fn accumulate_raw_query_multi_bit_topk_tiled(
+        &self,
+        n: usize,
+        code_len: usize,
+        k: usize,
+        lower_bound: Option<f32>,
+        upper_bound: Option<f32>,
+        dist_table: &[u8],
+        num_tables: usize,
+        qmin: f32,
+        qmax: f32,
+        mut eligible_lanes: impl FnMut(usize) -> u16,
+        row_id: impl Fn(u32) -> Option<u64>,
+        res: &mut BinaryHeap<OrderedNode<u64>>,
+    ) {
+        const TILE_ROWS: usize = 256; // 8 * BATCH_SIZE, 16 * PRUNE_LANES
+        let ctx = self.raw_query_topk_parameters(k, lower_bound, upper_bound, n);
+        let scale_factors = &self.scale_factors[..n];
+        let add_factors = &self.add_factors[..n];
+        let error_factors = &self
+            .error_factors
+            .expect("raw-query lower-bound gating requires error factors")[..n];
+        let lower_bound_of = |id: usize, binary_ip: f32| {
+            self.raw_query_binary_distance(id, binary_ip) - error_factors[id] * self.query_error
+        };
+        let terms = ScaledLowerBoundTerms {
+            half_sum_q: 0.5 * self.sum_q,
+            add_factor_scale: self.add_factor_scale,
+            add_factor_offset: self.add_factor_offset,
+            query_factor: self.query_factor,
+            query_error: self.query_error,
+        };
+        let prune_masks = scaled_prune_mask_kernel();
+        let mut max_dist = res.peek().map(|node| node.dist);
+        let mut counters = RabitPruneCounters::default();
+
+        let simd_len = n - (n % BATCH_SIZE);
+        let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
+        let range = (qmax - qmin) / 255.0;
+        let sum_min = num_tables as f32 * qmin;
+
+        let mut tile_u16 = [std::mem::MaybeUninit::<u16>::uninit(); TILE_ROWS];
+        let mut tile_u32 = [std::mem::MaybeUninit::<u32>::uninit(); TILE_ROWS];
+        let mut tile_f32 = [0.0f32; TILE_ROWS];
+
+        let mut tile_start = 0;
+        while tile_start < simd_len {
+            let tile_len = (simd_len - tile_start).min(TILE_ROWS);
+            let tile_codes = &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
+            if is_wide {
+                simd::dist_table::sum_4bit_dist_table_u32_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u32[..tile_len],
+                );
+                // SAFETY: the kernel initialized `tile_u32[..tile_len]`.
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
+                };
+                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
+                    *dst = (q as f32) * range + sum_min;
+                }
+            } else {
+                simd::dist_table::sum_4bit_dist_table_uninit(
+                    tile_len,
+                    code_len,
+                    tile_codes,
+                    dist_table,
+                    &mut tile_u16[..tile_len],
+                );
+                // SAFETY: the kernel initialized `tile_u16[..tile_len]`.
+                let q_slice = unsafe {
+                    std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
+                };
+                for (dst, &q) in tile_f32[..tile_len].iter_mut().zip(q_slice.iter()) {
+                    *dst = (q as f32) * range + sum_min;
+                }
+            }
+
+            let base_group = tile_start / PRUNE_LANES;
+            let groups_in_tile = tile_len / PRUNE_LANES;
+            for local_group in 0..groups_in_tile {
+                let group = base_group + local_group;
+                let eligible = eligible_lanes(group);
+                if eligible == 0 {
+                    continue;
+                }
+                counters.candidates += eligible.count_ones() as usize;
+                let heap_threshold = (res.len() >= ctx.k)
+                    .then(|| max_dist.map(|max_dist| max_dist.0))
+                    .flatten();
+                let local_off = local_group * PRUNE_LANES;
+                let global_off = tile_start + local_off;
+                let dist16: &[f32; PRUNE_LANES] = tile_f32[local_off..local_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let scale16: &[f32; PRUNE_LANES] = scale_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let add16: &[f32; PRUNE_LANES] = add_factors[global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let error16: &[f32; PRUNE_LANES] = error_factors
+                    [global_off..global_off + PRUNE_LANES]
+                    .try_into()
+                    .unwrap();
+                let (pruned_upper_bound, pruned_heap) = prune_masks.call(
+                    dist16,
+                    scale16,
+                    add16,
+                    error16,
+                    &terms,
+                    ctx.query_upper_bound,
+                    heap_threshold,
+                );
+                let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                    (pruned_upper_bound, pruned_heap)
+                } else {
+                    (eligible & pruned_upper_bound, eligible & pruned_heap)
+                };
+                counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
+                counters.pruned_heap += pruned_heap.count_ones() as usize;
+                let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
+                while survivors != 0 {
+                    let lane = survivors.trailing_zeros() as usize;
+                    survivors &= survivors - 1;
+                    let id = global_off + lane;
+                    if survivors != 0 {
+                        let next_id = global_off + survivors.trailing_zeros() as usize;
+                        let start = next_id * self.ex_code_len;
+                        let end = (start + self.ex_code_len.min(256)).min(ctx.ex_codes.len());
+                        if start < end {
+                            do_prefetch(ctx.ex_codes[start..end].as_ptr_range());
+                        }
+                    }
+                    let binary_ip = tile_f32[local_off + lane];
+                    self.accumulate_raw_query_multi_bit_row(
+                        &ctx,
+                        id,
+                        || row_id(id as u32),
+                        binary_ip,
+                        lower_bound_of(id, binary_ip),
+                        res,
+                        &mut max_dist,
+                        &mut counters,
+                    );
+                }
+            }
+            tile_start += tile_len;
+        }
+
+        // Exact scalar remainder `simd_len..n` (`< BATCH_SIZE = 32` rows),
+        // preserving the exact `PRUNE_LANES` group + tail split of the untiled path.
+        let mut id = simd_len;
+        while id + PRUNE_LANES <= n {
+            let group = id / PRUNE_LANES;
+            let eligible = eligible_lanes(group);
+            if eligible != 0 {
+                let mut dist16 = [0.0f32; PRUNE_LANES];
+                for (lane, dst) in dist16.iter_mut().enumerate() {
+                    *dst = self.binary_ip(id + lane, code_len);
+                }
+                counters.candidates += eligible.count_ones() as usize;
+                let heap_threshold = (res.len() >= ctx.k)
+                    .then(|| max_dist.map(|max_dist| max_dist.0))
+                    .flatten();
+                let scale16: &[f32; PRUNE_LANES] =
+                    scale_factors[id..id + PRUNE_LANES].try_into().unwrap();
+                let add16: &[f32; PRUNE_LANES] =
+                    add_factors[id..id + PRUNE_LANES].try_into().unwrap();
+                let error16: &[f32; PRUNE_LANES] =
+                    error_factors[id..id + PRUNE_LANES].try_into().unwrap();
+                let (pruned_upper_bound, pruned_heap) = prune_masks.call(
+                    &dist16,
+                    scale16,
+                    add16,
+                    error16,
+                    &terms,
+                    ctx.query_upper_bound,
+                    heap_threshold,
+                );
+                let (pruned_upper_bound, pruned_heap) = if eligible == u16::MAX {
+                    (pruned_upper_bound, pruned_heap)
+                } else {
+                    (eligible & pruned_upper_bound, eligible & pruned_heap)
+                };
+                counters.pruned_upper_bound += pruned_upper_bound.count_ones() as usize;
+                counters.pruned_heap += pruned_heap.count_ones() as usize;
+                let mut survivors = eligible & !(pruned_upper_bound | pruned_heap);
+                while survivors != 0 {
+                    let lane = survivors.trailing_zeros() as usize;
+                    survivors &= survivors - 1;
+                    let row = id + lane;
+                    let binary_ip = dist16[lane];
+                    self.accumulate_raw_query_multi_bit_row(
+                        &ctx,
+                        row,
+                        || row_id(row as u32),
+                        binary_ip,
+                        lower_bound_of(row, binary_ip),
+                        res,
+                        &mut max_dist,
+                        &mut counters,
+                    );
+                }
+            }
+            id += PRUNE_LANES;
+        }
+        if id < n {
+            let tail_lanes = eligible_lanes(id / PRUNE_LANES);
+            for offset in 0..(n - id) {
+                if tail_lanes & (1 << offset) == 0 {
+                    continue;
+                }
+                let row = id + offset;
+                let binary_ip = self.binary_ip(row, code_len);
+                counters.candidates += 1;
+                self.accumulate_raw_query_multi_bit_row(
+                    &ctx,
+                    row,
+                    || row_id(row as u32),
+                    binary_ip,
+                    lower_bound_of(row, binary_ip),
+                    res,
+                    &mut max_dist,
+                    &mut counters,
+                );
+            }
         }
         record_rabit_prune_stats(&counters);
     }
@@ -3467,6 +4433,36 @@ fn hacc_rq_ip(row: impl Iterator<Item = u8>, dist_table: &[u8]) -> u32 {
 
 /// Compute the raw distance for a single vector without allocating.
 ///
+/// Zero-allocation quantized LUT inner product for a single row in the packed
+/// FastScan region (`id < n - n % BATCH_SIZE`), avoiding the `Vec<u8>`
+/// allocation in [`get_rq_code`].
+#[inline]
+fn compute_single_rq_quantized_ip(
+    codes: &[u8],
+    id: usize,
+    num_code_bytes: usize,
+    table: &[u8],
+) -> u32 {
+    let batch_start = (id / BATCH_SIZE) * BATCH_SIZE * num_code_bytes;
+    let batch_codes = &codes[batch_start..batch_start + BATCH_SIZE * num_code_bytes];
+    let id_in_batch = id % BATCH_SIZE;
+    let idx = PERM0_INVERSE[id_in_batch % 16];
+    let is_lower = id_in_batch < 16;
+
+    let mut sum = 0u32;
+    for (byte, block) in batch_codes.as_chunks::<BATCH_SIZE>().0.iter().enumerate() {
+        let code_byte = if is_lower {
+            (block[idx] & 0xF) | (block[idx + 16] << 4)
+        } else {
+            (block[idx] >> 4) | (block[idx + 16] & 0xF0)
+        };
+        let base = byte * 32;
+        sum += u32::from(table[base + usize::from(code_byte & 0x0F)])
+            + u32::from(table[base + 16 + usize::from(code_byte >> 4)]);
+    }
+    sum
+}
+
 /// Fuses code extraction from the packed layout with distance accumulation
 /// in a single pass, avoiding the intermediate `Vec` allocation that
 /// `get_rq_code` + iterator would require.
@@ -3479,11 +4475,7 @@ fn compute_single_rq_distance(
     dist_table: &[f32],
 ) -> f32 {
     let remainder = num_vectors % BATCH_SIZE;
-    let mut dist_table_iter = dist_table
-        .as_chunks::<SEGMENT_NUM_CODES>()
-        .0
-        .iter()
-        .tuples();
+    let dist_table_pairs = dist_table.as_chunks::<{ SEGMENT_NUM_CODES * 2 }>().0;
 
     if id < num_vectors - remainder {
         let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
@@ -3491,19 +4483,22 @@ fn compute_single_rq_distance(
 
         let id_in_batch = id % BATCH_SIZE;
         let idx = PERM0_INVERSE[id_in_batch % 16];
-        let is_lower = id_in_batch < 16;
+        let blocks = batch_codes.as_chunks::<BATCH_SIZE>().0;
 
+        // Hoist `is_lower` and decode both nibbles directly without packing
+        // and unpacking a byte, preserving exact left-to-right f32 addition order.
         let mut dist = 0.0f32;
-        for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
-            let code_byte = if is_lower {
-                (block[idx] & 0xF) | (block[idx + 16] << 4)
-            } else {
-                (block[idx] >> 4) | (block[idx + 16] & 0xF0)
-            };
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
+        if id_in_batch < 16 {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] & 0x0F) as usize;
+                let next_code = (block[idx + 16] & 0x0F) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
+            }
+        } else {
+            for (block, dt_pair) in blocks.iter().zip(dist_table_pairs.iter()) {
+                let current_code = (block[idx] >> 4) as usize;
+                let next_code = (block[idx + 16] >> 4) as usize;
+                dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
             }
         }
         dist
@@ -3512,12 +4507,15 @@ fn compute_single_rq_distance(
         let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
 
         let mut dist = 0.0f32;
-        for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
-            if let Some((current_dt, next_dt)) = dist_table_iter.next() {
-                let current_code = (code_byte & 0x0F) as usize;
-                let next_code = (code_byte >> 4) as usize;
-                dist += current_dt[current_code] + next_dt[next_code];
-            }
+        for (&code_byte, dt_pair) in remainder_codes
+            .iter()
+            .skip(offset_id)
+            .step_by(remainder)
+            .zip(dist_table_pairs.iter())
+        {
+            let current_code = (code_byte & 0x0F) as usize;
+            let next_code = (code_byte >> 4) as usize;
+            dist += dt_pair[current_code] + dt_pair[SEGMENT_NUM_CODES + next_code];
         }
         dist
     }
@@ -6662,5 +7660,118 @@ mod tests {
             "{context}"
         );
         assert_eq!(row_ids.contains(&target), reranked_in_range, "{context}");
+    }
+
+    #[test]
+    fn test_f32_ordered_u32_roundtrip_and_monotonicity() {
+        let samples = [
+            f32::NEG_INFINITY,
+            -1e20,
+            -1.0,
+            -f32::MIN_POSITIVE,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+            1e20,
+            f32::INFINITY,
+        ];
+        let mut prev = None;
+        for &v in &samples {
+            let enc = f32_to_ordered_u32(v);
+            let dec = ordered_u32_to_f32(enc);
+            assert_eq!(dec.to_bits(), v.to_bits(), "roundtrip failed for {v}");
+            if let Some(p) = prev {
+                assert!(enc > p, "ordering failed for {v}");
+            }
+            prev = Some(enc);
+        }
+    }
+
+    #[test]
+    fn test_compute_single_rq_distance_matches_reference_bit_for_bit() {
+        use rand::{Rng, SeedableRng, rngs::SmallRng};
+
+        fn reference_compute_single_rq_distance(
+            codes: &[u8],
+            id: usize,
+            num_vectors: usize,
+            num_code_bytes: usize,
+            dist_table: &[f32],
+        ) -> f32 {
+            let remainder = num_vectors % BATCH_SIZE;
+            let mut dist_table_iter = dist_table
+                .as_chunks::<SEGMENT_NUM_CODES>()
+                .0
+                .iter()
+                .tuples();
+
+            if id < num_vectors - remainder {
+                let batch_codes = &codes[id / BATCH_SIZE * BATCH_SIZE * num_code_bytes
+                    ..(id / BATCH_SIZE + 1) * BATCH_SIZE * num_code_bytes];
+                let id_in_batch = id % BATCH_SIZE;
+                let idx = PERM0_INVERSE[id_in_batch % 16];
+                let is_lower = id_in_batch < 16;
+
+                let mut dist = 0.0f32;
+                for block in batch_codes.as_chunks::<BATCH_SIZE>().0 {
+                    let code_byte = if is_lower {
+                        (block[idx] & 0xF) | (block[idx + 16] << 4)
+                    } else {
+                        (block[idx] >> 4) | (block[idx + 16] & 0xF0)
+                    };
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            } else {
+                let offset_id = id - (num_vectors - remainder);
+                let remainder_codes = &codes[(num_vectors - remainder) * num_code_bytes..];
+
+                let mut dist = 0.0f32;
+                for &code_byte in remainder_codes.iter().skip(offset_id).step_by(remainder) {
+                    if let Some((current_dt, next_dt)) = dist_table_iter.next() {
+                        let current_code = (code_byte & 0x0F) as usize;
+                        let next_code = (code_byte >> 4) as usize;
+                        dist += current_dt[current_code] + next_dt[next_code];
+                    }
+                }
+                dist
+            }
+        }
+
+        let mut rng = SmallRng::seed_from_u64(0x5eed_1234);
+        for &(num_vectors, num_code_bytes) in &[(64, 16), (77, 32), (33, 128), (19, 8)] {
+            let codes: Vec<u8> = (0..num_vectors * num_code_bytes)
+                .map(|_| rng.random::<u8>())
+                .collect();
+            let dist_table: Vec<f32> = (0..num_code_bytes * 2 * SEGMENT_NUM_CODES)
+                .map(|_| rng.random_range(-3.0f32..3.0f32))
+                .collect();
+            for id in 0..num_vectors {
+                let expected = reference_compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                let actual = compute_single_rq_distance(
+                    &codes,
+                    id,
+                    num_vectors,
+                    num_code_bytes,
+                    &dist_table,
+                );
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "mismatch for num_vectors={num_vectors} num_code_bytes={num_code_bytes} id={id}"
+                );
+            }
+        }
     }
 }

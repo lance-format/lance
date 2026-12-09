@@ -107,6 +107,61 @@ mod tests {
         versions::create_writer(version, object_writer, schema, options)
     }
 
+    #[rstest]
+    #[tokio::test]
+    async fn metadata_size_opens_current_file_in_one_read(
+        #[values(
+            ConcreteFileVersion::V2_0,
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+    ) {
+        let fs = FsFixture::default();
+        let num_columns = 128;
+        let arrow_schema = Arc::new(ArrowSchema::new(
+            (0..num_columns)
+                .map(|index| ArrowField::new(format!("value_{index}"), DataType::Int32, false))
+                .collect::<Vec<_>>(),
+        ));
+        let schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
+        let batch = RecordBatch::try_new(
+            arrow_schema,
+            (0..num_columns)
+                .map(|index| {
+                    Arc::new(Int32Array::from(vec![index, index + 1, index + 2])) as ArrayRef
+                })
+                .collect(),
+        )
+        .unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        writer.write_batch(&batch).await.unwrap();
+        let result = writer.finish_with_metadata_size().await.unwrap();
+        let summary = result.summary();
+        assert!(result.metadata_size_bytes().get() >= crate::reader::FOOTER_LEN as u64);
+        assert!(result.metadata_size_bytes().get() <= summary.size_bytes);
+
+        fs.object_store.io_stats_incremental();
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::new(summary.size_bytes))
+            .await
+            .unwrap()
+            .with_metadata_read_size(result.metadata_size_bytes().get() as usize)
+            .unwrap();
+        let metadata = FileReader::read_all_metadata(&scheduler).await.unwrap();
+        let stats = fs.object_store.io_stats_incremental();
+        assert_eq!(metadata.num_rows, 3);
+        assert_eq!(stats.read_iops, 1);
+    }
+
     fn create_v2_1_writer_with_compression(
         object_writer: Box<dyn Writer>,
         schema: LanceSchema,
@@ -1960,8 +2015,11 @@ mod tests {
                 encoding.to_string(),
             )
         });
-        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true)
-            .with_metadata(metadata.into_iter().collect());
+        let tags_field = ArrowField::new("tags", tags.data_type().clone(), true).with_metadata(
+            metadata
+                .into_iter()
+                .collect::<std::collections::HashMap<_, _>>(),
+        );
         let schema = Arc::new(ArrowSchema::new(vec![tags_field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![tags]).unwrap();
         let fs = FsFixture::default();
@@ -2605,45 +2663,22 @@ mod tests {
         writer.finish().await.unwrap();
     }
 
-    /// Fixed-size-list child slots under null parent rows are not logically
-    /// encoded, while null structs under valid parent rows remain invalid.
-    #[rstest]
-    #[case::masked_child_null(true, false, true)]
-    #[case::masked_non_nullable_child_null(true, true, true)]
-    #[case::selected_child_null(false, false, false)]
+    /// The 2.0 reader cannot decode a fixed-size list of structs, so the 2.0
+    /// writer must refuse one instead of writing a file that cannot be read.
     #[tokio::test]
-    async fn test_v2_0_writer_validates_logical_fixed_size_list_structs(
-        #[case] mask_child_null: bool,
-        #[case] has_non_nullable_child_null: bool,
-        #[case] should_succeed: bool,
-    ) {
+    async fn test_v2_0_writer_rejects_fixed_size_list_of_structs() {
         let struct_fields: ArrowFields = vec![
-            ArrowField::new("a", DataType::Int32, !has_non_nullable_child_null),
+            ArrowField::new("a", DataType::Int32, true),
             ArrowField::new("b", DataType::Int32, true),
         ]
         .into();
-        let struct_values = if has_non_nullable_child_null {
-            StructArray::new(
-                struct_fields.clone(),
-                vec![
-                    Arc::new(Int32Array::from(vec![None, Some(99), Some(30)])),
-                    Arc::new(Int32Array::from(vec![11, 98, 31])),
-                ],
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        } else {
-            struct_array(
-                struct_fields.clone(),
-                Some(NullBuffer::from(vec![false, true, true])),
-            )
-        };
+        let struct_values = struct_array(struct_fields.clone(), None);
         let item_field = Arc::new(ArrowField::new(
             "item",
             DataType::Struct(struct_fields),
             true,
         ));
-        let parent_nulls = mask_child_null.then(|| NullBuffer::from(vec![false, true, true]));
-        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), parent_nulls);
+        let list = FixedSizeListArray::new(item_field, 1, Arc::new(struct_values), None);
         let arrow_schema = Arc::new(ArrowSchema::new(vec![
             ArrowField::new("id", DataType::Int32, false),
             ArrowField::new("items", list.data_type().clone(), true),
@@ -2656,23 +2691,23 @@ mod tests {
         let lance_schema = LanceSchema::try_from(arrow_schema.as_ref()).unwrap();
 
         let fs = FsFixture::default();
-        let mut writer = create_writer(
-            fs.object_store.create(&fs.tmp_path).await.unwrap(),
-            lance_schema,
-            ConcreteFileVersion::V2_0,
-            FileWriterOptions::default(),
-        )
-        .unwrap();
-
-        let result = writer.write_batch(&batch).await;
-        if !should_succeed {
-            let error = result.unwrap_err();
-            assert!(matches!(error, lance_core::Error::InvalidInput { .. }));
-            assert!(error.to_string().contains("struct validity"));
-            return;
+        let result = async {
+            let mut writer = create_writer(
+                fs.object_store.create(&fs.tmp_path).await?,
+                lance_schema,
+                ConcreteFileVersion::V2_0,
+                FileWriterOptions::default(),
+            )?;
+            writer.write_batch(&batch).await?;
+            writer.finish().await
         }
-        result.unwrap();
-        writer.finish().await.unwrap();
+        .await;
+        let error = result.expect_err("a 2.0 fixed-size list of structs was written");
+        assert!(
+            matches!(error, lance_core::Error::NotSupported { .. }),
+            "{error}"
+        );
+        assert!(error.to_string().contains("FixedSizeList"), "{error}");
     }
 
     /// The public in-memory v2.0 encoder must enforce the invariant for both
@@ -4805,5 +4840,183 @@ mod tests {
         .await
         .unwrap();
         assert_minichunk_scan_and_take(&reader, &batch).await;
+    }
+
+    async fn write_primitive_fsl(
+        fs: &FsFixture,
+        lists: &FixedSizeListArray,
+        version: ConcreteFileVersion,
+        is_column_write: bool,
+    ) -> u64 {
+        let batch =
+            RecordBatch::try_from_iter(vec![("lists", Arc::new(lists.clone()) as ArrayRef)])
+                .unwrap();
+        let schema = LanceSchema::try_from(batch.schema().as_ref()).unwrap();
+        let mut writer = create_writer(
+            fs.object_store.create(&fs.tmp_path).await.unwrap(),
+            schema,
+            version,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        for part in [batch.slice(0, 1), batch.slice(1, batch.num_rows() - 1)] {
+            if is_column_write {
+                writer.write_column(0, part.column(0).clone()).await
+            } else {
+                writer.write_batch(&part).await
+            }
+            .expect("Arrow-valid fixed-size lists should be writable");
+        }
+        writer.add_schema_metadata("foo", "bar");
+        writer.finish().await.unwrap().size_bytes
+    }
+
+    #[rstest]
+    #[case::masked_values(true, false)]
+    #[case::sliced_masked_values(true, true)]
+    #[case::nullable_item(false, false)]
+    #[tokio::test]
+    async fn test_primitive_fsl_masked_items(
+        #[case] item_is_non_nullable: bool,
+        #[case] is_sliced: bool,
+        #[values(
+            ConcreteFileVersion::V2_1,
+            ConcreteFileVersion::V2_2,
+            ConcreteFileVersion::V2_3
+        )]
+        version: ConcreteFileVersion,
+        #[values(false, true)] is_column_write: bool,
+    ) {
+        let item = Arc::new(ArrowField::new(
+            "item",
+            DataType::Int32,
+            !item_is_non_nullable,
+        ));
+        let values = Arc::new(Int32Array::from(vec![
+            Some(1),
+            Some(3),
+            None,
+            None,
+            Some(7),
+            item_is_non_nullable.then_some(9),
+        ]));
+        let lists = FixedSizeListArray::try_new(
+            item,
+            2,
+            values,
+            Some(NullBuffer::from(vec![true, false, true])),
+        )
+        .unwrap();
+        let lists = if is_sliced { lists.slice(1, 2) } else { lists };
+        let fs = FsFixture::default();
+        let size = write_primitive_fsl(&fs, &lists, version, is_column_write).await;
+
+        let batches = crate::testing::read_lance_file(
+            &fs,
+            Arc::default(),
+            lance_encoding::decoder::FilterExpression::no_filter(),
+        )
+        .await;
+        let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let output = batch["lists"]
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(output.len(), lists.len());
+        assert_eq!(output.nulls(), lists.nulls());
+        for row in 0..lists.len() {
+            if lists.is_valid(row) {
+                assert_eq!(output.value(row).to_data(), lists.value(row).to_data());
+            }
+        }
+
+        // The stable format already treats the primitive list item field
+        // as nullable. Compare against writing the same data with that schema.
+        if version != ConcreteFileVersion::V2_3 && item_is_non_nullable {
+            let canonical = FixedSizeListArray::new(
+                Arc::new(ArrowField::new("item", DataType::Int32, true)),
+                2,
+                lists.values().clone(),
+                lists.nulls().cloned(),
+            );
+            let control = FsFixture::default();
+            let control_size =
+                write_primitive_fsl(&control, &canonical, version, is_column_write).await;
+            let actual = fs
+                .object_store
+                .open(&fs.tmp_path)
+                .await
+                .unwrap()
+                .get_range_u64(0..size)
+                .await
+                .unwrap();
+            let expected = control
+                .object_store
+                .open(&control.tmp_path)
+                .await
+                .unwrap()
+                .get_range_u64(0..control_size)
+                .await
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_primitive_fsl_masked_items_sparse_mixed_chunks() {
+        let fs = FsFixture::default();
+        let width = 64;
+        let values = Int32Array::from_iter(
+            (0..width)
+                .map(Some)
+                .chain(std::iter::repeat_n(None, 4 * width as usize)),
+        );
+        let lists = FixedSizeListArray::new(
+            Arc::new(ArrowField::new("item", DataType::Int32, false)),
+            width,
+            Arc::new(values),
+            Some(NullBuffer::from(vec![true, false, false, false, false])),
+        );
+        write_primitive_fsl(&fs, &lists, ConcreteFileVersion::V2_3, false).await;
+        let scheduler = fs
+            .scheduler
+            .open_file(&fs.tmp_path, &CachedFileSize::unknown())
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            scheduler,
+            None,
+            Arc::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let pages = &reader.metadata().column_infos[0].page_infos;
+        assert_eq!(pages.len(), 1);
+        assert!(matches!(
+            &pages[0].encoding,
+            lance_encoding::decoder::PageEncoding::Planar(layout) if layout.sparse().is_some()
+        ));
+        let batches = futures::TryStreamExt::try_collect::<Vec<RecordBatch>>(
+            reader
+                .read_stream(
+                    lance_io::ReadBatchParams::RangeFull,
+                    2,
+                    1,
+                    lance_encoding::decoder::FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        let batch = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let output = batch["lists"]
+            .as_any()
+            .downcast_ref::<FixedSizeListArray>()
+            .unwrap();
+        assert_eq!(output.nulls(), lists.nulls());
+        assert_eq!(output.value(0).to_data(), lists.value(0).to_data());
     }
 }

@@ -375,6 +375,8 @@ def dataset(
                 commit_lock=commit_lock,
                 index_cache_size=index_cache_size,
                 storage_options=storage_options,
+                # The first open already consumed any scope iterators.
+                default_scan_options=ds._default_scan_options,
                 metadata_cache_size_bytes=metadata_cache_size_bytes,
                 index_cache_size_bytes=index_cache_size_bytes,
                 read_params=read_params,

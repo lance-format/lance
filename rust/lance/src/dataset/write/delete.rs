@@ -1202,6 +1202,95 @@ mod tests {
         assert_eq!(final_result.new_dataset.count_rows(None).await.unwrap(), 0);
     }
 
+    #[rstest]
+    #[case::literal_lower(
+        "ts BETWEEN TIMESTAMP '1970-01-01 00:00:00.5' AND upper_bound",
+        &[3, 4], &[5], &[0, 1, 2, 5],
+    )]
+    #[case::literal_upper_negated(
+        "ts NOT BETWEEN lower_bound AND TIMESTAMP '1969-12-31 23:59:59.5'",
+        &[0, 2, 3, 4], &[1, 5], &[1, 5],
+    )]
+    #[case::literal_probe(
+        "TIMESTAMP '1969-12-31 23:59:59.5' BETWEEN ts AND upper_bound",
+        &[0, 1], &[5], &[2, 3, 4, 5],
+    )]
+    #[tokio::test]
+    async fn test_delete_with_mixed_timestamp_bounds(
+        #[case] predicate: &str,
+        #[case] selected_ids: &[u32],
+        #[case] unknown_ids: &[u32],
+        #[case] surviving_ids: &[u32],
+    ) {
+        fn ids(batch: &RecordBatch) -> &[u32] {
+            batch["id"].as_primitive::<UInt32Type>().values().as_ref()
+        }
+
+        let timestamps = vec![Some(-2), Some(-1), Some(0), Some(1), Some(2), None];
+        let ts = arrow_array::TimestampSecondArray::from(timestamps);
+        // Under NOT BETWEEN, a NULL lower bound gives UNKNOWN at -1 second
+        // and TRUE at zero when the upper bound is -0.5 seconds.
+        let lower_bound = arrow_array::TimestampMicrosecondArray::from(vec![
+            Some(-1_000_000),
+            None,
+            None,
+            Some(-3_000_000),
+            Some(-3_000_000),
+            Some(-3_000_000),
+        ]);
+        let upper_bound = arrow_array::TimestampMicrosecondArray::from(vec![3_000_000; 6]);
+        let ids_array: arrow_array::ArrayRef = Arc::new(UInt32Array::from_iter_values(0..6));
+        let batch = RecordBatch::try_from_iter([
+            ("id", ids_array),
+            ("ts", Arc::new(ts)),
+            ("lower_bound", Arc::new(lower_bound)),
+            ("upper_bound", Arc::new(upper_bound)),
+        ])
+        .unwrap();
+        let params = WriteParams {
+            max_rows_per_file: 3,
+            ..Default::default()
+        };
+        let mut dataset = InsertBuilder::new("memory://")
+            .with_params(&params)
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(dataset.count_fragments(), 2);
+
+        let mut scan = dataset.scan();
+        scan.project(&["id"]).unwrap();
+        let selected = scan
+            .filter(predicate)
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let count = dataset
+            .count_rows(Some(predicate.to_owned()))
+            .await
+            .unwrap();
+        let unknown = scan
+            .filter(&format!("({predicate}) IS NULL"))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        dataset.delete(predicate).await.unwrap();
+        let surviving = dataset
+            .scan()
+            .project(&["id"])
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            (ids(&selected), count, ids(&unknown), ids(&surviving)),
+            (selected_ids, selected_ids.len(), unknown_ids, surviving_ids)
+        );
+    }
+
     #[tokio::test]
     async fn test_delete_with_expr_filter() {
         use datafusion::prelude::{col, lit};
@@ -1233,5 +1322,57 @@ mod tests {
 
         dataset.checkout_latest().await.unwrap();
         assert_eq!(dataset.count_rows(None).await.unwrap(), 90);
+    }
+
+    /// A compound item of an `IN` list on an `Int8` struct field keeps numeric
+    /// promotion, so the delete removes only the row that matches: `100 + 100`
+    /// is not the -56 it wraps to as `Int8`, and `x + 128` adds as `Int64`.
+    #[rstest]
+    #[case::constant_sum("s.q IN (100 + 100, 44)", 2)]
+    #[case::column_sum("s.q IN (x + 128)", 3)]
+    #[tokio::test]
+    async fn test_delete_in_list_compound_items_on_int8_field(
+        #[case] predicate: &str,
+        #[case] deleted: i64,
+    ) {
+        use arrow_array::{ArrayRef, Int8Array, Int64Array, StructArray};
+
+        let q = StructArray::from(vec![(
+            Arc::new(ArrowField::new("q", DataType::Int8, true)),
+            Arc::new(Int8Array::from(vec![0, -56, 44, 1, 4])) as ArrayRef,
+        )]);
+        let batch = RecordBatch::try_from_iter([
+            (
+                "id",
+                Arc::new(Int64Array::from_iter_values(0..5)) as ArrayRef,
+            ),
+            (
+                "x",
+                Arc::new(Int64Array::from(vec![0, 0, 0, -127, 0])) as ArrayRef,
+            ),
+            ("s", Arc::new(q) as ArrayRef),
+        ])
+        .unwrap();
+        let dir = TempStrDir::default();
+        let mut dataset = InsertBuilder::new(dir.as_str())
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        dataset.delete(predicate).await.unwrap();
+
+        let batch = Dataset::open(dir.as_str())
+            .await
+            .unwrap()
+            .scan()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let mut ids = batch["id"]
+            .as_primitive::<arrow::datatypes::Int64Type>()
+            .values()
+            .to_vec();
+        ids.sort();
+        let expected = (0..5).filter(|id| *id != deleted).collect::<Vec<_>>();
+        assert_eq!(ids, expected, "{predicate}");
     }
 }

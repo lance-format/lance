@@ -1349,7 +1349,7 @@ version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2680,7 +2680,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2859,7 +2859,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fsst"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "rand 0.9.5",
@@ -4127,7 +4127,7 @@ checksum = "e037a2e1d8d5fdbd49b16a4ea09d5d6401c1f29eca5ff29d03d3824dba16256a"
 
 [[package]]
 name = "lance"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4140,6 +4140,7 @@ dependencies = [
  "arrow-row",
  "arrow-schema",
  "arrow-select",
+ "async-channel",
  "async-recursion",
  "async-trait",
  "async_cell",
@@ -4192,6 +4193,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "snafu",
  "tokio",
  "tokio-stream",
@@ -4203,7 +4205,7 @@ dependencies = [
 
 [[package]]
 name = "lance-arrow"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4228,7 +4230,7 @@ dependencies = [
 
 [[package]]
 name = "lance-bitpacking"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrayref",
  "crunchy",
@@ -4237,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "lance-core"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4275,7 +4277,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4307,7 +4309,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datafusion-exec"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4333,7 +4335,7 @@ dependencies = [
 
 [[package]]
 name = "lance-datagen"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4350,7 +4352,7 @@ dependencies = [
 
 [[package]]
 name = "lance-derive"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4359,7 +4361,7 @@ dependencies = [
 
 [[package]]
 name = "lance-encoding"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4393,7 +4395,7 @@ dependencies = [
 
 [[package]]
 name = "lance-file"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-arith",
  "arrow-array",
@@ -4423,7 +4425,7 @@ dependencies = [
 
 [[package]]
 name = "lance-geo"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4454,7 +4456,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4526,7 +4528,7 @@ dependencies = [
 
 [[package]]
 name = "lance-index-core"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-schema",
@@ -4549,7 +4551,7 @@ dependencies = [
 
 [[package]]
 name = "lance-io"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4596,7 +4598,7 @@ dependencies = [
 
 [[package]]
 name = "lance-jsonb"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "byteorder",
  "ethnum",
@@ -4613,10 +4615,11 @@ dependencies = [
 
 [[package]]
 name = "lance-linalg"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "argminmax",
  "arrow-array",
+ "arrow-buffer",
  "arrow-schema",
  "cc",
  "half",
@@ -4628,7 +4631,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "async-trait",
@@ -4642,7 +4645,7 @@ dependencies = [
 
 [[package]]
 name = "lance-namespace-impls"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arc-swap",
  "arrow",
@@ -4691,7 +4694,7 @@ dependencies = [
 
 [[package]]
 name = "lance-select"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4705,7 +4708,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -4746,7 +4749,7 @@ dependencies = [
 
 [[package]]
 name = "lance-table-runtime"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -4781,6 +4784,7 @@ dependencies = [
  "semver",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "snafu",
  "tokio",
  "tracing",
@@ -4790,7 +4794,7 @@ dependencies = [
 
 [[package]]
 name = "lance-tokenizer"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "frostem",
  "icu_segmenter",
@@ -6422,7 +6426,7 @@ dependencies = [
 
 [[package]]
 name = "pylance"
-version = "16.0.0-beta.10"
+version = "16.0.0-beta.11"
 dependencies = [
  "arrow",
  "arrow-array",
@@ -7360,14 +7364,14 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "rustls"
-version = "0.23.46"
+version = "0.23.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "48e13bd8c0e9365c43cfa5c9e8f9ad49d3c8444926c9aac819e0e4dc503c8fdf"
+checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "aws-lc-rs",
  "once_cell",
@@ -7418,7 +7422,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8254,7 +8258,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -9126,7 +9130,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

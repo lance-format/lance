@@ -1572,6 +1572,11 @@ pub fn try_fixed_size_list_block(
 pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     fn decompress(&self, data: Vec<LanceBuffer>, num_values: u64) -> Result<DataBlock>;
 
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
+
     /// Decompress only `range` (`0 <= range.start <= range.end <= num_values`) from a mini-block
     /// chunk containing `num_values` items.
     ///
@@ -1602,6 +1607,26 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
         let mut builder = DataBlockBuilder::with_capacity_estimate(estimated_bytes);
         builder.append(&block, range)?;
         Ok(builder.finish())
+    }
+
+    /// Decode a single fixed-width element at `row_idx` directly into `out`
+    /// (whose length must match the element byte width), avoiding `Vec` and
+    /// `DataBlock` allocation on point lookups.
+    ///
+    /// Returns `None` when this codec does not support direct single-element extraction.
+    fn decompress_single_fixed(
+        &self,
+        _buffers: &[&[u8]],
+        _num_values: u64,
+        _row_idx: u64,
+        _out: &mut [u8],
+    ) -> Option<Result<()>> {
+        None
+    }
+
+    /// Physical width in bits when this decompressor is an `IntegerMiniBlockDecompressor`.
+    fn integer_bitpacking_width(&self) -> Option<u32> {
+        None
     }
 
     /// Number of payload buffers consumed by each independently decoded chunk.
@@ -1646,18 +1671,94 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// available without decompression. Implementations for variable-width types
     /// (e.g. binary) should override this to read the offset table from
     /// `chunk_buffers` directly.
-    ///
-    /// # Known gaps (byte-budget planning accuracy)
-    ///
-    /// The following mini-block decoders currently return `None`, causing the byte budget
-    /// to fall back to schema-based estimates:
-    ///
-    /// - **`PackedStructFixedWidthMiniBlockDecompressor`**: all child fields are
-    ///   fixed-width so the total decoded size is the sum of `bits_per_values` × rows,
-    ///   but this is not yet wired through `decoded_bytes_from_chunk`.
     fn decoded_bytes_from_chunk(
         &self,
         _chunk_buffers: &[crate::buffer::LanceBuffer],
+        _offset_in_chunk: u64,
+        _num_rows: u64,
+    ) -> Option<u64> {
+        None
+    }
+
+    /// Estimates decoded bytes for a selected range in a chunk containing `num_values` items.
+    ///
+    /// Unlike [`Self::decoded_bytes_from_chunk`], this provides the full chunk count so
+    /// codecs can decode compressed offsets without decompressing value bytes. Returns
+    /// `None` for invalid ranges or when no reliable estimate is available. The default
+    /// delegates to the existing chunk estimator after checking the range.
+    ///
+    /// ```
+    /// use lance_encoding::{
+    ///     buffer::LanceBuffer, compression::MiniBlockDecompressor,
+    ///     encodings::physical::binary::BinaryMiniBlockDecompressor,
+    ///     format::{EncodingUtils, metadata::Variable},
+    /// };
+    /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
+    ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
+    ///     values: None,
+    /// })?;
+    /// let buffers = [LanceBuffer::from(vec![0_u8; 6])];
+    /// // One three-byte value and two four-byte output offsets.
+    /// assert_eq!(decoder.decoded_bytes_from_range(&buffers, 2, 1..2), Some(11));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn decoded_bytes_from_range(
+        &self,
+        chunk_buffers: &[LanceBuffer],
+        num_values: u64,
+        range: Range<u64>,
+    ) -> Option<u64> {
+        if range.start > range.end || range.end > num_values {
+            return None;
+        }
+        self.decoded_bytes_from_chunk(chunk_buffers, range.start, range.end - range.start)
+    }
+
+    /// Additional buffer bytes to include in the stored-chunk allocation bound.
+    ///
+    /// The MiniBlock planner takes the maximum of the selected decoded size and the
+    /// stored chunk size plus this allowance before accounting for allocation growth.
+    /// The default preserves existing codec bounds. Returns `None` if the allowance
+    /// cannot be represented.
+    ///
+    /// ```
+    /// use lance_encoding::{
+    ///     compression::MiniBlockDecompressor,
+    ///     encodings::physical::binary::BinaryMiniBlockDecompressor,
+    ///     format::{EncodingUtils, metadata::Variable},
+    /// };
+    /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
+    ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
+    ///     values: None,
+    /// })?;
+    /// // Two four-byte output offsets are allocated separately from value bytes.
+    /// assert_eq!(decoder.stored_chunk_allocation_overhead(1), Some(8));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn stored_chunk_allocation_overhead(&self, _num_values: u64) -> Option<u64> {
+        Some(0)
+    }
+
+    /// Returns a conservative decoded byte bound using only the lengths of this
+    /// codec's input buffers, for example after an outer General wrapper.
+    ///
+    /// The range has the same meaning as in [`Self::decoded_bytes_from_chunk`].
+    /// Unlike that method, this cannot inspect offsets or other buffer contents,
+    /// so it may bound the whole chunk even for a partial selection. Returns
+    /// `None` when lengths alone cannot bound expansion by this codec.
+    ///
+    /// ```
+    /// use lance_encoding::compression::MiniBlockDecompressor;
+    /// use lance_encoding::encodings::physical::binary::BinaryMiniBlockDecompressor;
+    ///
+    /// let decoder = BinaryMiniBlockDecompressor::new(32)?;
+    /// // The 64-byte chunk includes the offset table and values for this selection.
+    /// assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 1, 2), Some(64));
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    fn decoded_bytes_from_buffer_sizes(
+        &self,
+        _buffer_sizes: &[u64],
         _offset_in_chunk: u64,
         _num_rows: u64,
     ) -> Option<u64> {
@@ -1668,6 +1769,11 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
 pub trait FixedPerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: FixedWidthDataBlock, num_values: u64) -> Result<DataBlock>;
+
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
     /// The number of bits in each value
     ///
     /// Currently (and probably long term) this must be a multiple of 8
@@ -1696,6 +1802,11 @@ pub enum VariableWidthOffsets {
 pub trait VariablePerValueDecompressor: std::fmt::Debug + Send + Sync {
     /// Decompress one or more values
     fn decompress(&self, data: VariableWidthBlock) -> Result<DataBlock>;
+
+    /// Estimated inline + owned heap memory footprint of this decompressor.
+    fn estimated_size_bytes(&self) -> usize {
+        std::mem::size_of_val(self)
+    }
 
     /// Returns the exact number of bytes that [`Self::decompress_into`] will append
     /// to `out_data` for the values delimited by `offsets` in `data`.
@@ -1806,6 +1917,32 @@ pub trait BlockDecompressor: std::fmt::Debug + Send + Sync {
         _declared_count: u16,
     ) -> Result<Option<u64>> {
         Ok(None)
+    }
+    /// Decode a single `u16` value at `index` from a block of `num_values` elements
+    /// without materializing the rest of the block.
+    ///
+    /// Returns `None` when this codec does not support single-element random access.
+    fn decompress_single_u16(
+        &self,
+        _data: &[u8],
+        _num_values: u64,
+        _index: usize,
+    ) -> Option<Result<u16>> {
+        None
+    }
+
+    /// Decode a single fixed-width element at `index` directly into `out`
+    /// without materializing the rest of the block.
+    ///
+    /// Returns `None` when this codec does not support direct single-element access.
+    fn decompress_single_fixed(
+        &self,
+        _data: &[u8],
+        _num_values: u64,
+        _index: usize,
+        _out: &mut [u8],
+    ) -> Option<Result<()>> {
+        None
     }
 }
 

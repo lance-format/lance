@@ -264,6 +264,18 @@ pub trait IndexReader: Send + Sync {
             .try_collect()
             .await
     }
+    /// Read several record batches with an optional column projection.
+    ///
+    /// Readers that support range-based column projection override this to skip
+    /// reading unprojected columns (e.g. `values` on fully-matched BTree pages).
+    async fn read_record_batches_projected(
+        &self,
+        batch_numbers: &[u64],
+        batch_size: u64,
+        _projection: Option<&[&str]>,
+    ) -> Result<Vec<RecordBatch>> {
+        self.read_record_batches(batch_numbers, batch_size).await
+    }
     /// Reads a global buffer by index.
     async fn read_global_buffer(&self, _index: u32) -> Result<Bytes> {
         Err(Error::not_supported(
@@ -1069,6 +1081,26 @@ pub trait OrderedScalarIndex: ScalarIndex {
         options: SortOptions,
         metrics: Arc<dyn MetricsCollector>,
     ) -> Result<SendableRecordBatchStream>;
+
+    /// Stream rows satisfying `query` in `options` order, optionally starting at
+    /// or before `resume_after` (an inclusive key-order resume bound, including
+    /// `ScalarValue::is_null()` for null keys).
+    ///
+    /// This is a sound page-pruning optimization orthogonal to `query`: it never
+    /// skips any row whose key is equal to or after `resume_after` in `options`
+    /// order, and callers apply exact row-level tie filtering (e.g. `_rowaddr >
+    /// last_row_addr`) downstream. Implementations that do not support key-based
+    /// seeking default to [`Self::search_ordered`].
+    fn search_ordered_from(
+        &self,
+        query: Option<&dyn AnyQuery>,
+        options: SortOptions,
+        resume_after: Option<&ScalarValue>,
+        metrics: Arc<dyn MetricsCollector>,
+    ) -> Result<SendableRecordBatchStream> {
+        let _ = resume_after;
+        self.search_ordered(query, options, metrics)
+    }
 }
 
 /// Abstraction over any type that can remap row IDs during index loading.

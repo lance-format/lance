@@ -294,6 +294,31 @@ impl Scanner {
         ordering: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
     ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, true, None)
+            .await
+    }
+
+    /// Build a key-ordered B-tree scan WITHOUT an inner `with_fetch` cap, with an
+    /// optional orthogonal `resume_after` bound, so [`EqualKeyTieSortExec`] can
+    /// sort complete equal-key runs across pages and segments before the first
+    /// irreversible fetch.
+    pub(super) async fn try_ordered_read_unbounded(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, false, resume_after)
+            .await
+    }
+
+    async fn try_ordered_read_impl(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        apply_fetch: bool,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
         let [ordering] = ordering else {
             return Err(OrderedIndexDecline::MultipleOrderKeys {
                 columns: ordering
@@ -337,11 +362,19 @@ impl Scanner {
                 column: column.clone(),
             });
         };
-        let fetch = self.ordered_fetch(column)?;
+        let fetch = if apply_fetch {
+            Some(self.ordered_fetch(column)?)
+        } else {
+            self.check_ordered_scan_eligibility(column)?;
+            None
+        };
         let residual_filter = |filter: String| OrderedIndexDecline::ResidualFilter {
             column: column.clone(),
             filter: filter.into(),
         };
+        if let Some(expr) = filter_plan.post_materialization_expr() {
+            return Err(residual_filter(format!("filter `{expr}`")));
+        }
         let expr_filter = &filter_plan.expr_filter_plan;
         let search = match (&expr_filter.index_query, &expr_filter.full_expr) {
             (None, None) => None,
@@ -431,21 +464,25 @@ impl Scanner {
                 };
                 continue;
             }
-            let plan = OrderedIndexScanExec::try_new_with_segments(
+            let plan = OrderedIndexScanExec::try_new_with_segments_from(
                 self.dataset.clone(),
                 segments,
                 query,
                 options,
                 None,
+                resume_after.clone(),
             )
             .await
-            .map_err(unreadable)?
-            .with_fetch(Some(fetch))
-            .ok_or_else(|| {
-                unreadable(Error::internal(
-                    "OrderedIndexScanExec does not accept a fetch",
-                ))
-            })?;
+            .map_err(unreadable)?;
+            let plan: Arc<dyn ExecutionPlan> = if let Some(fetch) = fetch {
+                plan.with_fetch(Some(fetch)).ok_or_else(|| {
+                    unreadable(Error::internal(
+                        "OrderedIndexScanExec does not accept a fetch",
+                    ))
+                })?
+            } else {
+                Arc::new(plan)
+            };
             filter_plan.disable_refine();
             return Ok(plan);
         }
@@ -497,6 +534,11 @@ impl Scanner {
                 .into(),
             });
         };
+        self.check_ordered_scan_eligibility(column)?;
+        Ok(fetch)
+    }
+
+    fn check_ordered_scan_eligibility(&self, column: &str) -> Result<(), OrderedIndexDecline> {
         let dataset_fragments = self.dataset.fragments();
         let unsupported: Option<Cow<'static, str>> = if self
             .dataset
@@ -555,7 +597,7 @@ impl Scanner {
                 filter: filter.into(),
             });
         }
-        Ok(fetch)
+        Ok(())
     }
 }
 

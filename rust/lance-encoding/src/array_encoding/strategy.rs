@@ -27,10 +27,7 @@ use crate::{
         },
     },
     compression::validate_packed_struct_children,
-    constants::{
-        COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_LEGACY_META_KEY,
-        PACKED_STRUCT_META_KEY,
-    },
+    constants::{COMPRESSION_LEVEL_META_KEY, COMPRESSION_META_KEY, PACKED_STRUCT_META_KEY},
     encoder::{
         ArrayEncoder, ArrayEncodingStrategy, ColumnIndexSequence, EncodeTask, EncodedColumn,
         FieldEncoder, FieldEncodingContext, FieldEncodingStrategy, OutOfLineBuffers,
@@ -45,7 +42,6 @@ use crate::{
 };
 
 use lance_core::datatypes::{BLOB_DESC_FIELD, Field};
-use lance_core::utils::parse::str_is_truthy;
 use lance_core::{Error, Result};
 
 /// Field-to-column composition for the `pb::ArrayEncoding` grammar.
@@ -136,10 +132,11 @@ impl ArrayFieldEncodingStrategy {
 
     fn is_primitive_type(data_type: &DataType) -> bool {
         if let DataType::FixedSizeList(item, _) = data_type {
-            // The 2.0 reader cannot decode a fixed-size list of variable-width items.
+            // The 2.0 reader cannot decode a fixed-size list of variable-width or
+            // struct items.
             return match item.data_type() {
                 nested @ DataType::FixedSizeList(..) => Self::is_primitive_type(nested),
-                DataType::Dictionary(..) => false,
+                DataType::Dictionary(..) | DataType::Struct(_) => false,
                 item => !item.is_binary_like(),
             };
         }
@@ -552,12 +549,7 @@ impl ArrayFieldEncodingStrategy {
                     )))
                 }
                 DataType::Struct(_) => {
-                    let field_metadata = &field.metadata;
-                    if field_metadata
-                        .get(PACKED_STRUCT_LEGACY_META_KEY)
-                        .map(|v| str_is_truthy(v))
-                        .unwrap_or(field_metadata.contains_key(PACKED_STRUCT_META_KEY))
-                    {
+                    if field.is_packed_struct() {
                         validate_packed_struct_children(field)?;
                         Ok(Box::new(PrimitiveFieldEncoder::try_new(
                             options,

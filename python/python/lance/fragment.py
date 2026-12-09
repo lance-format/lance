@@ -634,6 +634,7 @@ class LanceFragment(pa.dataset.Fragment):
             re-raised.
         """
         from ._dataset.scanner import (
+            ColumnOrdering,
             LanceScanner,
             _check_non_negative,
             _check_positive,
@@ -658,6 +659,12 @@ class LanceFragment(pa.dataset.Fragment):
         elif isinstance(columns, list):
             columns_arg = {"columns": columns}
 
+        if order_by is not None:
+            # Native scan and pandas replay must use the same captured sort keys.
+            order_by = [
+                ColumnOrdering(order.column_name, order.ascending, order.nulls_first)
+                for order in order_by
+            ]
         s = self._fragment.scanner(
             batch_size=batch_size,
             filter=filter_str,

@@ -150,6 +150,18 @@ pub enum IndexDetailsType {
 }
 
 impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
     /// Recognize the complete case-insensitive protobuf name, including
     /// explicitly supported historical spellings.
     pub fn from_url(type_url: &str) -> Option<Self> {
@@ -321,6 +333,23 @@ impl IndexMetadata {
             .unwrap_or_default()
     }
 
+    /// Returns a map of relative file paths to their persisted Lance file
+    /// metadata tail size hints (bytes from schema/global-buffers start to EOF).
+    pub fn file_metadata_size_map(&self) -> HashMap<String, u64> {
+        self.files
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        f.file_metadata_size_bytes
+                            .map(|meta_size| (f.path.clone(), meta_size.get()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the total size of all files in this index segment in bytes.
     /// Returns None if file information is not available.
     pub fn total_size_bytes(&self) -> Option<u64> {
@@ -345,7 +374,7 @@ impl IndexMetadata {
     /// Such an index cannot follow its data through a rewrite the way a row-id-domain
     /// index can: the addresses it stores name fragments and offsets, which a rewrite
     /// invalidates. A type whose index supports remap (BTree) can still be rewritten in
-    /// place; a type that cannot (ZoneMap, BloomFilter, FM) instead loses coverage of the
+    /// place; a type that cannot (e.g. ZoneMap or BloomFilter) instead loses coverage of the
     /// rewritten fragments until it is rebuilt, or is kept in step through the fragment
     /// reuse index's read-time translation.
     ///
@@ -385,10 +414,9 @@ impl IndexMetadata {
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
-    /// Of the address-domain types, BTree, Bitmap, LabelList, ListElement, NGram,
-    /// RTree, MinHash LSH and Inverted's indexes support this today
-    /// (`ScalarIndexPlugin::can_remap`); ZoneMap, BloomFilter and FM cannot remap. This gate recognizes the
-    /// supported built-in address-domain formats without opening index files.
+    /// BTree, Bitmap, FMIndex, LabelList, ListElement, NGram, RTree, MinHash LSH,
+    /// and Inverted support eager remapping in their address-domain formats.
+    /// This gate recognizes those formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
             let kind = IndexDetailsType::from_url(&details.type_url);
@@ -397,6 +425,7 @@ impl IndexMetadata {
                 Some(
                     IndexDetailsType::BTree
                         | IndexDetailsType::Bitmap
+                        | IndexDetailsType::Fm
                         | IndexDetailsType::LabelList
                         | IndexDetailsType::ListElement
                         | IndexDetailsType::NGram
@@ -827,6 +856,18 @@ impl IndexMetadata {
             ));
         }
 
+        // Zero means the segment needs nothing beyond its details type and
+        // index version. Refusing a nonzero word here rather than dropping it
+        // keeps this build from rewriting the segment without its declared
+        // requirements, should one reach it past the manifest-level fence.
+        if proto.index_feature_flags != 0 {
+            return Err(Error::not_supported(format!(
+                "index segment declares index feature flags {:#x}, which this build does not \
+                 check yet",
+                proto.index_feature_flags
+            )));
+        }
+
         Ok(Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
@@ -901,6 +942,9 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             base_id: idx.base_id,
             files,
             local_fragment_aliases: Default::default(),
+            // No segment this build produces declares requirements, and
+            // `from_manifest_proto` refuses one that does.
+            index_feature_flags: 0,
         }
     }
 }
@@ -1081,6 +1125,22 @@ mod tests {
         assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
         assert!(
             err.to_string().contains("local fragment aliases"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_index_feature_flags() {
+        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+        assert_eq!(proto.index_feature_flags, 0);
+        proto.index_feature_flags = 1;
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.index_feature_flags, 1);
+
+        let err = IndexMetadata::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("index feature flags"),
             "got: {err}"
         );
     }

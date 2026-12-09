@@ -304,14 +304,25 @@ def _pandas_source(data_obj, schema=None) -> _WriteSource:
 
 
 def _polars_source(data_obj, schema=None) -> _WriteSource:
-    return _coerce_source(data_obj.to_arrow())
+    return _coerce_source(data_obj.to_arrow(), schema)
 
 
 def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
     from .dependencies import datasets as hf_datasets
 
     if isinstance(data_obj, hf_datasets.Dataset):
-        return _WriteSource.from_reader(data_obj.data.to_reader())
+        # ``Dataset.data`` is the backing table, which still holds the rows
+        # that ``select``, ``filter``, ``shuffle`` or ``train_test_split``
+        # removed or reordered through an indices mapping. Iterating in Arrow
+        # format applies that mapping. The mapped tables come in one-row
+        # chunks, so combine them to avoid writing one-row batches.
+        def hf_batches():
+            for table in data_obj.with_format("arrow").iter(batch_size=1000):
+                yield from table.combine_chunks().to_batches()
+
+        return _WriteSource.from_reader(
+            pa.RecordBatchReader.from_batches(data_obj.data.schema, hf_batches())
+        )
     if isinstance(data_obj, hf_datasets.DatasetDict):
         raise ValueError(
             "DatasetDict is not yet supported. For now please "
