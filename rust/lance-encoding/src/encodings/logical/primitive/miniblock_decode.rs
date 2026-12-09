@@ -1615,6 +1615,36 @@ impl MiniBlockDecoder {
             .dictionary
             .as_ref()
             .map_or(0, |values| values.data_size());
+        if matches!(value_layout, RepeatedValueLayout::Plain(Some(0)))
+            && let Some(dictionary) = &self.dictionary
+        {
+            // Byte-aligned FSL leaves gather into exactly sized buffers. Packed
+            // bits use a fallback builder whose reservations can exceed the
+            // materialized sizes supplied by the field decoder.
+            let mut values = dictionary.as_ref();
+            loop {
+                values = match values {
+                    DataBlock::FixedSizeList(list) if list.dimension > 0 => &list.child,
+                    DataBlock::Nullable(nullable) => &nullable.data,
+                    DataBlock::FixedWidth(values)
+                        if values.bits_per_value > 0 && values.bits_per_value.is_multiple_of(8) =>
+                    {
+                        break;
+                    }
+                    DataBlock::AllNull(_) => break,
+                    _ => {
+                        return Err(Error::not_supported(
+                            "Repeated FSL dictionary planning requires byte-aligned or all-null scalar values",
+                        ));
+                    }
+                };
+            }
+            // Cross-page FSL concatenation can round the scalar values buffer
+            // even when all fields are non-nullable. The field covers bitmaps.
+            estimate.bytes = estimate.bytes.checked_add(64).ok_or_else(|| {
+                Error::not_supported("Repeated FSL dictionary allocation padding overflowed u64")
+            })?;
+        }
         // Field composition counts logical validity bits. Each nullable layer
         // can also retain Arrow's 64-byte bitmap allocation rounding, including
         // FSL and ancestors outside a field decoder's own schema subtree.
@@ -1663,8 +1693,15 @@ impl MiniBlockDecoder {
                 }
                 RepeatedValueLayout::Plain(bits_per_value) => {
                     if let Some(dictionary) = &self.dictionary {
-                        // Levels also cover output offsets for empty selections.
-                        let expanded = self.expanded_dictionary_bytes(dictionary, num_levels)?;
+                        // A zero width lets the FSL field count materialized
+                        // children and validity from its schema and max_items.
+                        // The page still retains the dictionary and indices.
+                        let expanded = if bits_per_value == Some(0) {
+                            0
+                        } else {
+                            // Levels cover output offsets for empty selections.
+                            self.expanded_dictionary_bytes(dictionary, num_levels)?
+                        };
                         chunk
                             .items_in_chunk
                             .checked_mul(8)
@@ -3202,6 +3239,7 @@ mod tests {
     #[rstest]
     #[case::fixed(Some(32), false)]
     #[case::boolean(Some(1), false)]
+    #[case::fsl(Some(0), false)]
     #[case::overflow(Some(u64::MAX), true)]
     #[case::unknown_variable(None, true)]
     fn test_plan_decoded_bytes_list_metadata_only(
@@ -3230,6 +3268,12 @@ mod tests {
         chunk.resize(MINIBLOCK_ALIGNMENT, 0);
         let dictionary = has_dictionary.then(|| {
             Arc::new(match bits_per_value {
+                Some(0) => DataBlock::from_decoded_array(Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new("item", DataType::Int32, false)),
+                    2,
+                    Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
+                    None,
+                ))),
                 Some(bits_per_value) => DataBlock::FixedWidth(FixedWidthDataBlock {
                     data: LanceBuffer::empty(),
                     bits_per_value,
@@ -3322,6 +3366,7 @@ mod tests {
                     + per_chunk * num_chunks as u64
                     + u64::from(is_nullable) * 3 * 64
                     + u64::from(bits_per_value == Some(1)) * 64
+                    + u64::from(has_dictionary && bits_per_value == Some(0)) * 64
             );
         }
         assert_eq!(
@@ -5109,6 +5154,105 @@ mod tests {
         .unwrap();
         assert_eq!(decoded.array.to_data().child_data()[0], expected.to_data());
         assert!(planned >= actual, "planned {planned}, actual {actual}");
+    }
+
+    #[rstest]
+    #[case::all_valid(false, false)]
+    #[case::nullable(true, false)]
+    #[case::all_null(true, true)]
+    fn test_miniblock_planned_list_expanded_fsl_dictionary_allocations(
+        #[case] is_child_nullable: bool,
+        #[case] has_all_null_values: bool,
+        #[values(DataType::Int8, DataType::Int32, DataType::Boolean)] leaf_type: DataType,
+        #[values(1, 2, 128, 1024)] dimension: i32,
+        #[values(false, true)] is_nested: bool,
+        #[values(1, 2)] num_pages: u64,
+        #[values(1, 17)] rows_per_page: u64,
+    ) {
+        let mut expected = Vec::new();
+        for page_index in 0..num_pages {
+            let values = Int32Array::from_iter((0..dimension).map(|i| {
+                (!has_all_null_values && (!is_child_nullable || i % 2 == 0))
+                    .then_some((i + page_index as i32) % 128)
+            }));
+            let values = arrow_cast::cast(&values, &leaf_type).unwrap();
+            let mut values: ArrayRef = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", leaf_type.clone(), is_child_nullable)),
+                dimension,
+                values,
+                None,
+            ));
+            if is_nested {
+                values = Arc::new(FixedSizeListArray::new(
+                    Arc::new(Field::new(
+                        "item",
+                        values.data_type().clone(),
+                        is_child_nullable,
+                    )),
+                    1,
+                    values,
+                    None,
+                ));
+            }
+            expected.push(values);
+        }
+        let field = Arc::new(Field::new("items", expected[0].data_type().clone(), false));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        for values in &expected {
+            let mut page = dictionary_test_page(
+                DataBlock::from_decoded_array(values.clone()),
+                &vec![0; rows_per_page as usize],
+                false,
+            );
+            page.def_meaning = Arc::from([
+                DefinitionInterpretation::AllValidItem,
+                DefinitionInterpretation::AllValidList,
+            ]);
+            decoder
+                .accept_page(LoadedPageShard {
+                    decoder: Box::new(page),
+                    path: VecDeque::new(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            Default::default()
+        );
+        let num_rows = num_pages * rows_per_page;
+        let planned = decoder.decoded_repeated_bytes(num_rows);
+        if let Ok(planned) = planned {
+            assert_eq!(decoder.decoded_repeated_bytes(num_rows).unwrap(), planned);
+            assert_eq!(planned.max_items, num_rows);
+        }
+        let decoded = decoder.drain(num_rows).unwrap().decode().unwrap();
+        let expected = arrow_select::concat::concat(
+            &expected
+                .iter()
+                .flat_map(|array| std::iter::repeat_n(array.as_ref(), rows_per_page as usize))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        assert_eq!(decoded.array.as_ref(), expected.as_ref());
+        if leaf_type == DataType::Boolean && !has_all_null_values {
+            // The current writer excludes packed-bit FSL dictionary values.
+            // Their fallback decoder can retain oversized bitmap reservations.
+            let error = planned.unwrap_err();
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("byte-aligned or all-null scalar values")
+            );
+            return;
+        }
+        let planned = planned.unwrap();
+        let retained = decoded.array.get_buffer_memory_size() as u64;
+        assert!(
+            planned.bytes >= retained,
+            "planned {}, retained {retained}",
+            planned.bytes
+        );
     }
 
     #[rstest]
