@@ -1056,6 +1056,21 @@ references immediately. Existing partition streams retain their own references.<
 <td>Exchange reuse (see <a href="#exchange-reuse">Exchange reuse</a>): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both.</td>
 </tr>
 <tr>
+<td><code>SQL_SCALES_STAGE_CACHE_BYTES</code></td>
+<td><code>0</code></td>
+<td>Stage cache (see <a href="#stage-cache">Stage cache</a>): committed bytes of stage outputs this node keeps for later staged queries it owns that run an equal stage; <code>0</code> disables it. Enabling it also reuses exchanges within queries.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_STAGE_CACHE_ENTRY_BYTES</code></td>
+<td><code>0</code></td>
+<td>The most committed bytes of one cached stage; <code>0</code> means a quarter of <code>SQL_SCALES_STAGE_CACHE_BYTES</code>. Larger stages run without the cache.</td>
+</tr>
+<tr>
+<td><code>SQL_SCALES_STAGE_CACHE_TTL_SECONDS</code></td>
+<td><code>3600</code></td>
+<td>Cached stages are not read once this old. Plus twice <code>SQL_MAX_TIMEOUT_MS</code>, it must be less than <code>SQL_SCALES_RETENTION_SECONDS</code>.</td>
+</tr>
+<tr>
 <td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
 <td><code>86400</code></td>
 <td>Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed <code>SQL_MAX_TIMEOUT_MS</code>.</td>
@@ -1618,6 +1633,61 @@ draws the reused stage under each of its consumers, and the <code>routing</code>
 lists only the stages that run. Streaming (<code>streaming</code>) queries do not
 reuse exchanges: their stages hand rows to their consumers as they go,
 without committing them.</p>
+<h4 id="stage-cache">Stage cache<a class="headerlink" href="#stage-cache" title="Permanent link">&para;</a></h4>
+<p>With <code>SQL_SCALES_STAGE_CACHE_BYTES</code> above 0, a node keeps the committed
+outputs of reproducible stages of the staged queries it owns, and a later
+query it owns that runs an equal stage commits that stage from the cache
+instead of running its tasks. Stages are keyed as exchange reuse compares
+them (so enabling the cache reuses exchanges too): by their task plan, which
+names every table with the version the query bound, and by the keys of the
+stages below. Each key also holds the query's scope: its session options,
+the functions it can call, the staged execution settings and whom it acts
+for. The HTTP API takes the last from a digest of the request's
+<code>Authorization</code> header (requests without one share an anonymous scope), so
+requests with other credentials, as an authenticating proxy forwards them,
+never read each other's stages. A query that reads a newer table version
+runs new stages; nothing has to be invalidated when tables change.</p>
+<p>Only stages exchange reuse may reuse are cached, and only when they run as
+planned: a stage adaptive execution changed (coalesced, split, with swapped
+joins or skipped as empty) runs without the cache, while the stages it reads
+can still come from it. Before a stage first runs, its owner looks it up:</p>
+<ul>
+<li>a published entry younger than <code>SQL_SCALES_STAGE_CACHE_TTL_SECONDS</code> is
+  read: the stage commits from it and runs no task;</li>
+<li>an entry another query is building is waited for, then read (or, when
+  that query failed before the stage committed, built anew);</li>
+<li>otherwise the query builds the entry: the stage's tasks write into the
+  entry's own directory, charged to the query's output budget, and the entry
+  is published when the stage commits, if it fits. Publishing evicts the
+  least recently used entries no query reads; a stage larger than
+  <code>SQL_SCALES_STAGE_CACHE_ENTRY_BYTES</code>, or one that still does not fit, is
+  not cached, and its outputs go with the query. At most 1,024 entries are
+  built or published at once; past that, stages run without the cache.</li>
+</ul>
+<p>Every query that reads or builds an entry holds it until its results are
+read, and an entry in use is never removed: eviction, expiry and clearing
+only stop later queries from reading it. A query that finds objects of an
+entry lost stops the entry from being read again and recomputes the lost
+tasks into its own outputs, from the table versions it bound (the versions
+the entry was built from), as it repairs any committed stage; when those
+versions are gone the query fails. Entry directories are named like query
+directories and carry the owner's retention: the owner's cleaner keeps them
+while they are cached. A stopping node removes them itself when it can;
+after a restart (the cache starts empty) every member's cleaner removes what
+is left after the retention.</p>
+<p>The query's <code>stats.cached_stages</code> lists how the cache served each stage it
+may keep: <code>hit</code>, <code>built</code>, <code>not_cached</code> (it did not fit), <code>adapted</code> or
+<code>uncached</code> (the cache was full of builds), and whether the query <code>waited</code>
+for another query's build. The <code>ScalesExec</code> line of <code>EXPLAIN ANALYZE</code> shows
+them as <code>cached stage &lt;stage&gt;=[&lt;outcome&gt;]</code>. <code>GET /api/v1/sql/cache</code> reports
+the node's cache: its bounds, entries, bytes, entries removed once no query
+reads them, and its hits, builds, waits, evictions, expiries and
+invalidations (<code>GET /api/v1/sql/pool</code> includes the same as <code>stage_cache</code>).
+<code>DELETE /api/v1/sql/cache</code> stops every published entry from being read and
+returns how many were <code>cleared</code>. See the
+<a href="../../design/sql-stage-cache/">design</a> for the key, lease and lifetime
+rules.</p>
+<h4 id="intermediate-outputs">Intermediate outputs<a class="headerlink" href="#intermediate-outputs" title="Permanent link">&para;</a></h4>
 <p>Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1756,6 +1826,14 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 <td><code>GET /api/v1/sql/pool</code></td>
 <td>This node's state and the state of every query pool member (see <a href="#query-pools">Query pools</a>).</td>
 </tr>
+<tr>
+<td><code>GET /api/v1/sql/cache</code></td>
+<td>This node's stage cache: bounds, entries, bytes and counters (see <a href="#stage-cache">Stage cache</a>); <code>400</code> with <code>unsupported_mode</code> when the node has none.</td>
+</tr>
+<tr>
+<td><code>DELETE /api/v1/sql/cache</code></td>
+<td>Stop every entry of this node's stage cache from being read; each goes once no query reads it. Returns <code>{"cleared": &lt;entries&gt;}</code>.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="submitting">Submitting<a class="headerlink" href="#submitting" title="Permanent link">&para;</a></h3>
@@ -1890,6 +1968,10 @@ the query ran:</p>
 <tr>
 <td><code>reused_stages</code></td>
 <td>For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: <code>stage</code> and the stage it <code>reuses</code>. Absent when none.</td>
+</tr>
+<tr>
+<td><code>cached_stages</code></td>
+<td>For a staged query on a node with a stage cache, each stage the cache may keep: <code>stage</code>, how the cache served it (<code>outcome</code>: <code>hit</code>, <code>built</code>, <code>not_cached</code>, <code>adapted</code> or <code>uncached</code>) and whether the query <code>waited</code> for another query's build (see <a href="#stage-cache">Stage cache</a>). Absent otherwise.</td>
 </tr>
 </tbody>
 </table>

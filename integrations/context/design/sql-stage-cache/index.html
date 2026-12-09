@@ -1,0 +1,721 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>SQL stage cache — Lance</title>
+
+
+<meta name="description" content="Documentation for Lance, an open lakehouse format for Multimodal AI">
+
+<link rel="canonical" href="https://lance.org/integrations/context/design/sql-stage-cache/">
+<link rel="icon" href="../../../../logo/logo.png">
+<link rel="stylesheet" href="../../../../assets/tokens.css">
+<link rel="stylesheet" href="../../../../assets/site.css">
+<script>
+/* Set the theme before first paint to avoid a light-mode flash. */
+(function () {
+  try {
+    var t = localStorage.getItem("ld-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.dataset.theme = t;
+  } catch (e) { document.documentElement.dataset.theme = "light"; }
+})();
+</script>
+</head>
+<body>
+<div class="ld-shell">
+  <header class="ld-header">
+    <a class="ld-brand" href="../../../.." aria-label="Lance">
+      <img src="../../../../logo/wide.png" alt="Lance">
+    </a>
+    <nav class="ld-topnav" aria-label="Sections">
+      <a class="ld-toptab" href="../../../..">Home</a>
+      <a class="ld-toptab" href="../../../../quickstart/">Getting Started</a>
+      <a class="ld-toptab" href="../../../../guide/read_and_write/">User Guide</a>
+      <a class="ld-toptab" href="../../../../format/">Specification</a>
+      <a class="ld-toptab" href="../../../../examples/python/llm_dataset_creation/">Examples</a>
+      <a class="ld-toptab active" href="../../../">Integrations</a>
+      <a class="ld-toptab" href="../../../../community/">Community</a>
+      <a class="ld-toptab" href="../../../../sdk_docs/">SDK Docs</a>
+    </nav>
+    <div class="ld-header__actions">
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="search-open" type="button" aria-label="Search docs" title="Search (/)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--ghost" href="https://github.com/lance-format/lance" target="_blank" rel="noopener" aria-label="Lance on GitHub">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span class="ld-btn__label">GitHub</span>
+        <span class="ld-btn__count" id="gh-stars" hidden></span>
+      </a>
+      <a class="ld-btn ld-btn--ghost ld-btn--icon" href="https://discord.gg/lance" target="_blank" rel="noopener" aria-label="Join the Lance Discord" title="Discord">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.27 18.27 0 0 0-5.48 0 12.64 12.64 0 0 0-.62-1.25.08.08 0 0 0-.08-.04c-1.71.3-3.35.81-4.88 1.52a.07.07 0 0 0-.04.03C.53 9.05-.32 13.58.1 18.06c0 .02.01.04.03.05a19.9 19.9 0 0 0 6 3.03c.03.01.06 0 .08-.02.46-.63.87-1.3 1.22-2a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 2 .02.02.05.03.08.02a19.84 19.84 0 0 0 6.02-3.03.08.08 0 0 0 .03-.05c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03ZM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42Zm7.97 0c-1.18 0-2.15-1.08-2.15-2.42 0-1.33.95-2.42 2.15-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42Z"/></svg>
+      </a>
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="theme-toggle" type="button" aria-label="Toggle light / dark theme" title="Toggle theme">
+        <svg class="ld-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        <svg class="ld-icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--primary" href="../../../../quickstart/">Get started</a>
+    </div>
+  </header>
+
+  
+
+  <main class="ld-docs">
+    <button class="ld-sidenav-toggle" type="button" aria-expanded="false" aria-controls="ld-sidenav">
+      Integrations
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <aside class="ld-sidenav" id="ld-sidenav" aria-label="Section pages">
+        
+          <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Integrations</div>
+      
+    <a href="../../../">Overview</a>
+      
+    <a href="../../../datafusion/">Apache DataFusion</a>
+      
+    <a href="https://github.com/lance-format/pglance" target="_blank" rel="noopener">PostgreSQL <span class="ext">↗</span></a>
+      
+    <a href="../../../pytorch/">PyTorch</a>
+      
+    <a href="../../../tensorflow/">TensorFlow</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">DuckDB</div>
+      
+    <a href="../../../duckdb/">Overview</a>
+      
+    <a href="../../../duckdb/sql/">SQL Reference</a>
+      
+    <a href="../../../duckdb/rest/">REST Namespace</a>
+      
+    <a href="../../../duckdb/cloud/">Cloud Storage</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Huggingface</div>
+      
+    <a href="../../../huggingface/">Home</a>
+      
+    <a href="../../../huggingface/examples/">Examples</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Apache Spark</div>
+      
+    <a href="../../../spark/">Welcome</a>
+      
+    <a href="../../../spark/install/">Install</a>
+      
+    <a href="../../../spark/config/">Config</a>
+      
+    <a href="../../../spark/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/ddl/create-namespace/">CREATE NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/drop-namespace/">DROP NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/show-namespaces/">SHOW NAMESPACES</a>
+        
+    <a href="../../../spark/operations/ddl/describe-namespace/">DESCRIBE NAMESPACE</a>
+        
+    <a href="../../../spark/operations/ddl/create-table/">CREATE TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/show-tables/">SHOW TABLES</a>
+        
+    <a href="../../../spark/operations/ddl/describe-table/">DESCRIBE TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/alter-table/">ALTER TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/set-unenforced-primary-key/">SET UNENFORCED PRIMARY KEY</a>
+        
+    <a href="../../../spark/operations/ddl/show-tblproperties/">SHOW TBLPROPERTIES</a>
+        
+    <a href="../../../spark/operations/ddl/drop-table/">DROP TABLE</a>
+        
+    <a href="../../../spark/operations/ddl/create-index/">CREATE INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/drop-index/">DROP INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/refresh-index/">REFRESH INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/show-indexes/">SHOW INDEXES</a>
+        
+    <a href="../../../spark/operations/ddl/optimize-index/">OPTIMIZE INDEX</a>
+        
+    <a href="../../../spark/operations/ddl/create-branch/">CREATE BRANCH</a>
+        
+    <a href="../../../spark/operations/ddl/drop-branch/">DROP BRANCH</a>
+        
+    <a href="../../../spark/operations/ddl/show-branches/">SHOW BRANCHES</a>
+        
+    <a href="../../../spark/operations/ddl/create-tag/">CREATE TAG</a>
+        
+    <a href="../../../spark/operations/ddl/drop-tag/">DROP TAG</a>
+        
+    <a href="../../../spark/operations/ddl/show-tags/">SHOW TAGS</a>
+        
+    <a href="../../../spark/operations/ddl/optimize/">OPTIMIZE</a>
+        
+    <a href="../../../spark/operations/ddl/vacuum/">VACUUM</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/dql/select/">SELECT</a>
+        
+    <a href="../../../spark/operations/dql/fts/">Full-Text Search</a>
+        
+    <a href="../../../spark/operations/dql/vector-search/">VECTOR_SEARCH</a>
+        
+    <a href="../../../spark/operations/dql/search/">SEARCH</a>
+        
+    <a href="../../../spark/operations/dql/hybrid-search/">HYBRID_SEARCH</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/operations/dml/insert-into/">INSERT INTO</a>
+        
+    <a href="../../../spark/operations/dml/insert-overwrite/">INSERT OVERWRITE</a>
+        
+    <a href="../../../spark/operations/dml/update/">UPDATE SET</a>
+        
+    <a href="../../../spark/operations/dml/delete/">DELETE FROM</a>
+        
+    <a href="../../../spark/operations/dml/add-columns/">ADD COLUMNS FROM</a>
+        
+    <a href="../../../spark/operations/dml/update-columns/">UPDATE COLUMNS FROM</a>
+      </div>
+    </details>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Vendors</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../spark/vendors/databricks/">Databricks</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Ray</div>
+      
+    <a href="../../../ray/">Welcome</a>
+      
+    <a href="../../../ray/read/">Read</a>
+      
+    <a href="../../../ray/write/">Write</a>
+      
+    <a href="../../../ray/distributed-indexing/">Index</a>
+      
+    <a href="../../../ray/compaction/">Compaction</a>
+      
+    <a href="../../../ray/data-evolution/">Data Evolution</a>
+      
+    <a href="../../../ray/examples/">Examples</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Trino</div>
+      
+    <a href="../../../trino/">Welcome</a>
+      
+    <a href="../../../trino/install/">Install</a>
+      
+    <a href="../../../trino/config/">Config</a>
+      
+    <a href="../../../trino/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/data-types/">Data Types</a>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/ddl/show-schemas/">SHOW SCHEMAS</a>
+        
+    <a href="../../../trino/operations/ddl/create-schema/">CREATE SCHEMA</a>
+        
+    <a href="../../../trino/operations/ddl/drop-schema/">DROP SCHEMA</a>
+        
+    <a href="../../../trino/operations/ddl/show-tables/">SHOW TABLES</a>
+        
+    <a href="../../../trino/operations/ddl/describe-table/">DESCRIBE</a>
+        
+    <a href="../../../trino/operations/ddl/create-table/">CREATE TABLE / REPLACE TABLE</a>
+        
+    <a href="../../../trino/operations/ddl/alter-table/">ALTER TABLE</a>
+        
+    <a href="../../../trino/operations/ddl/drop-table/">DROP TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/dml/insert/">INSERT</a>
+        
+    <a href="../../../trino/operations/dml/update/">UPDATE</a>
+        
+    <a href="../../../trino/operations/dml/delete/">DELETE</a>
+        
+    <a href="../../../trino/operations/dml/merge/">MERGE</a>
+        
+    <a href="../../../trino/operations/dml/truncate/">TRUNCATE TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/dql/select/">SELECT</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Procedures</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../trino/operations/procedures/vacuum/">VACUUM</a>
+      </div>
+    </details>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Lance Context</div>
+      
+    <a href="../../">Home</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Guide</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../guide/quickstart/">Quickstart</a>
+        
+    <a href="../../guide/rollouts/">Rollouts (RolloutDB)</a>
+        
+    <a href="../../guide/storage/">Storage backends</a>
+        
+    <a href="../../guide/sql/">SQL queries</a>
+        
+    <a href="../../guide/sql-tpch/">TPC-H benchmark</a>
+        
+    <a href="../../guide/development/">Development</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Specs</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../specs/rollout-schema-design/">Rollout schema</a>
+        
+    <a href="../../specs/rollout-deployment/">Rollout deployment</a>
+        
+    <a href="../../specs/rollout-blob-streaming/">Blob streaming</a>
+        
+    <a href="../../specs/datagen-checkpoint-schema/">Datagen checkpoints</a>
+      </div>
+    </details>
+      
+    <details class="ld-sidenav__sub" open="open">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Design</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../partitioned-namespace/">Partitioned namespace</a>
+        
+    <a href="../auto-dream/">Auto-dream</a>
+        
+    <a href="../using-datagen-store/">Using the datagen store</a>
+        
+    <a href="../sql-owner-recovery/">SQL query owner recovery</a>
+      </div>
+    </details>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Apache Flink</div>
+      
+    <a href="../../../flink/">Welcome</a>
+      
+    <a href="../../../flink/install/">Install</a>
+      
+    <a href="../../../flink/config/">Config</a>
+      
+    <a href="../../../flink/performance/">Performance</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Operations</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DDL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/ddl/create-catalog/">CREATE CATALOG</a>
+        
+    <a href="../../../flink/operations/ddl/create-table/">CREATE TABLE</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DQL</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/dql/select/">SELECT</a>
+        
+    <a href="../../../flink/operations/dql/vector-search/">Vector Search</a>
+        
+    <a href="../../../flink/operations/dql/time-travel/">Time Travel</a>
+      </div>
+    </details>
+        
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>DML</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../../flink/operations/dml/insert-into/">INSERT INTO</a>
+      </div>
+    </details>
+      </div>
+    </details>
+  </div>
+    </aside>
+
+    <div class="ld-article-col">
+      <div class="ld-crumbs">
+        <span>Docs</span>
+        <span>/</span><span>Integrations</span>
+        <span>/</span><span>Lance Context</span>
+        <span>/</span><span>Design</span>
+        <span>/</span><b>SQL stage cache</b>
+      </div>
+
+      <article class="ld-article">
+        <h1 id="sql-stage-cache">SQL stage cache<a class="headerlink" href="#sql-stage-cache" title="Permanent link">&para;</a></h1>
+<p>Status: implemented for staged (<code>scales</code>) queries; disabled by default
+(<code>SQL_SCALES_STAGE_CACHE_BYTES=0</code>). The user-facing summary is in the SQL guide's
+<a href="../../guide/sql/#stage-cache">Stage cache</a> section.</p>
+<h2 id="what-is-cached">What is cached<a class="headerlink" href="#what-is-cached" title="Permanent link">&para;</a></h2>
+<p>The committed outputs of stages of staged queries, for later queries that run an
+equal stage. A node caches the stages of the queries it owns. There is no
+cross-node cache. The pool's workers write and read cached objects exactly as
+they write and read any committed stage output: a cache entry is a committed
+stage manifest whose objects live in the entry's own directory of the
+intermediate storage.</p>
+<p>A stage is cached only when all of these hold:</p>
+<ul>
+<li>it is reproducible, as exchange reuse decides: a determinate plan whose
+  inputs are reproducible too. A stage with volatile functions, limits, windows
+  or order-dependent aggregates in it or below it may write other rows each
+  time it runs, so it is never cached;</li>
+<li>it runs as planned. A stage that adaptive execution changed runs without the
+  cache: coalesced or split tasks, swapped joins, or skipped as empty. Its
+  tasks depend on what its inputs held in that query, which the key does not
+  name. The stages it reads can still be cached;</li>
+<li>it fits: at most <code>SQL_SCALES_STAGE_CACHE_ENTRY_BYTES</code> of committed objects,
+  within the cache's bytes once unread entries are evicted.</li>
+</ul>
+<p>The head stage, which the owner runs over the committed outputs and streams to
+the client, is never cached.</p>
+<h2 id="keys">Keys<a class="headerlink" href="#keys" title="Permanent link">&para;</a></h2>
+<p>A key is a pair of SHA-256 digests.</p>
+<p><strong>Stage digest.</strong> This is the content address that exchange reuse computes. It
+digests:</p>
+<ul>
+<li>the stage's exchange kind and planned tasks;</li>
+<li>its plan, encoded with the codecs that encode its tasks. The encoding names
+  each table's URI and bound version, the projected columns, pushed filters,
+  every expression with its bound parameter values, the fragments each task
+  scans, and the partitioning of the stage's output;</li>
+<li>for each stage it reads, that stage's digest in place of the boundary.</li>
+</ul>
+<p>So equal stages have equal digests in any query, whatever their stage numbers.
+A query that binds a newer table version computes other digests. Nothing has
+to be invalidated when a table changes: old entries are no longer read, and
+they expire or are evicted.</p>
+<p><strong>Scope digest.</strong> This digests everything else that decides a stage's rows or
+the layout of its outputs:</p>
+<ul>
+<li>every option of the query's session, which includes the time zone and the
+  runtime filter settings;</li>
+<li>the name and signature, with volatility, of every scalar, aggregate and
+  window function the session can call;</li>
+<li>the staged execution settings that shape outputs: the intermediate storage
+  URI, object compression, shuffle settings and adaptive rules;</li>
+<li>the request's authorization scope.</li>
+</ul>
+<p>The SQL service does not authenticate callers itself. The HTTP API sets a
+request's authorization scope to a digest of its <code>Authorization</code> headers (no
+header: the anonymous scope). Callers with different credentials, as an
+authenticating proxy forwards them, therefore never share entries, and the
+credentials are not kept. A transport that embeds the engine sets
+<code>QueryRequest::authorization_scope</code> to its own principal label.</p>
+<p>Each scope digest is computed from the session the engine built for the
+query, before the distributed planner adds per-query options (the query's ID),
+so equal requests share one scope.</p>
+<h2 id="lookup-builds-and-waits">Lookup, builds and waits<a class="headerlink" href="#lookup-builds-and-waits" title="Permanent link">&para;</a></h2>
+<p>Stages run bottom-up. Each stage is first adapted. If adaptive execution left
+it as planned, its owner looks it up before it first runs:</p>
+<ul>
+<li><strong>Hit.</strong> A published entry younger than the TTL exists. The query leases it
+  and commits the stage from the entry's manifest, without running a task.</li>
+<li><strong>Wait.</strong> Another query is building the entry. The query waits until that
+  build is published or abandoned, then looks up again; it is bounded by its
+  own deadline and cancellation. A query waits without holding task slots. A
+  build waits for nothing: its inputs have committed in its own query, and a
+  query never looks up two stages with one key (exchange reuse merged them).
+  So waits cannot form a cycle.</li>
+<li><strong>Build.</strong> No entry exists. The query creates the entry with a new
+  directory, named by a fresh query ID of this process, and the stage's
+  attempts write into it. The entry's name is registered as an alias of the
+  query's output budget, so workers charge those writes to the building query
+  (and refuse them once it ends). When the stage commits, the entry is
+  published if it fits. Otherwise it is not cached: it leaves the index, and
+  its directory goes once the building query ends.</li>
+<li><strong>Uncached.</strong> 1,024 entries are being built or are published and none can
+  be evicted. The stage runs without the cache.</li>
+</ul>
+<p>Single flight: a key has at most one build in the index at a time. An abandoned
+build (its query failed or was cancelled before the stage committed) leaves
+the index when its query drops it. Its waiters wake, and the first to look up
+again builds it.</p>
+<h2 id="leases-eviction-and-expiry">Leases, eviction and expiry<a class="headerlink" href="#leases-eviction-and-expiry" title="Permanent link">&para;</a></h2>
+<p>Every query that reads or builds an entry leases it until the query's head
+stops reading the committed outputs. A leased entry's directory is never
+removed. Eviction, expiry, invalidation and clearing take an entry out of the
+index at once, so no later query reads it. Its directory is removed when its
+last lease ends. Entries out of the index that queries still read count
+toward the cache's bytes until then.</p>
+<ul>
+<li><strong>Quotas.</strong> <code>SQL_SCALES_STAGE_CACHE_BYTES</code> bounds the committed bytes of all
+  entries, published or still read after leaving the index.
+  <code>SQL_SCALES_STAGE_CACHE_ENTRY_BYTES</code> (a quarter of the cache by default)
+  bounds one entry, and at most 1,024 entries exist. An object shared by
+  several partitions of an entry (one data file, one index) counts once.</li>
+<li><strong>Eviction.</strong> Publishing an entry evicts the least recently used published
+  entries that no query leases until the new entry fits. A leased entry is
+  never evicted. If the entry still does not fit, it is not cached.</li>
+<li><strong>Expiry.</strong> An entry older than <code>SQL_SCALES_STAGE_CACHE_TTL_SECONDS</code> is not
+  read: a lookup or a periodic tick (every quarter of the TTL, between 1 and
+  60 seconds) takes it out of the index.</li>
+</ul>
+<h2 id="lifetime-of-entry-directories">Lifetime of entry directories<a class="headerlink" href="#lifetime-of-entry-directories" title="Permanent link">&para;</a></h2>
+<p>An entry directory is named like a query's, <code>=v1=&lt;retention&gt;=&lt;query-id&gt;</code>, with
+the owner's <code>SQL_SCALES_RETENTION_SECONDS</code>. The owner's retention sweep treats
+the directories of entries in its cache (built, published, or still read) as
+live, as it treats running queries.</p>
+<p>Other members cannot know that an entry is live. They remove a directory once
+the retention passed since they first saw it. An entry is created by a query
+that runs at most <code>SQL_MAX_TIMEOUT_MS</code>, is read for at most the TTL, and is
+then still read by queries that started before it expired, for at most
+<code>SQL_MAX_TIMEOUT_MS</code> more. So the server requires the TTL plus twice the
+longest query deadline to be less than the retention. With the defaults (6 h
+deadlines, 24 h retention) the TTL can be up to almost 12 h.</p>
+<p>A node that stops removes the directories of its entries as its cache goes:
+no query reads them then, since a query holds the cache while it reads or
+builds an entry. This is best effort. When the owner restarts, its in-memory
+cache is empty, and the directories its old process did not remove are
+orphans: every member's sweep, the owner's included, removes them after the
+retention, like the outputs of a stopped owner's queries.</p>
+<h2 id="loss-rebuild-and-invalidation">Loss, rebuild and invalidation<a class="headerlink" href="#loss-rebuild-and-invalidation" title="Permanent link">&para;</a></h2>
+<p>A query that reads an entry verifies and repairs it like any committed stage.
+Suppose it finds an object of the stage lost, or damaged as a task failure
+reports. It then:</p>
+<ol>
+<li>invalidates the entry, so later queries do not read it;</li>
+<li>recomputes the lost tasks with its own stage plan, which binds the same
+   table versions the entry was built from (they are part of the key). The
+   new attempts write into the query's own directory, and the next manifest
+   generation is committed there;</li>
+<li>fails explicitly, as any staged query does, if those versions cannot be
+   read any more.</li>
+</ol>
+<p>Lost objects are never deleted from an entry's directory by a query that read
+it. Only the attempts a query wrote itself are removed when replaced. The
+builder of an entry invalidates it the same way when it finds one of the
+entry's objects lost.</p>
+<p><code>DELETE /api/v1/sql/cache</code> invalidates every published entry of the node; each
+goes once no query reads it.</p>
+<h2 id="observability">Observability<a class="headerlink" href="#observability" title="Permanent link">&para;</a></h2>
+<ul>
+<li><code>stats.cached_stages</code> of a query lists each stage the cache may keep,
+  with <code>stage</code>, <code>outcome</code> (<code>hit</code>, <code>built</code>, <code>not_cached</code>, <code>adapted</code>,
+  <code>uncached</code>) and <code>waited</code>.</li>
+<li>The <code>ScalesExec</code> line of <code>EXPLAIN ANALYZE</code> shows
+  <code>cached stage &lt;stage&gt;=[&lt;outcome&gt;]</code>, with <code>, waited</code> when the query waited.</li>
+<li><code>GET /api/v1/sql/cache</code>, and <code>stage_cache</code> in <code>GET /api/v1/sql/pool</code>, report
+  the node's cache:</li>
+<li>its bounds: <code>max_bytes</code>, <code>max_entry_bytes</code> and <code>ttl_seconds</code>;</li>
+<li>its entries: <code>entries</code>, <code>building</code> and <code>bytes</code>, and the entries out of the
+    index that queries still read (<code>retired</code>, <code>retired_bytes</code>);</li>
+<li>its counters: <code>hits</code>, <code>builds</code>, <code>waits</code>, <code>published</code>, <code>rejected</code>,
+    <code>evicted</code>, <code>expired</code> and <code>invalidated</code>.</li>
+</ul>
+<h2 id="tests">Tests<a class="headerlink" href="#tests" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Unit tests of the cache index:</li>
+<li>publication and expiry;</li>
+<li>single flight, waits and abandoned builds;</li>
+<li>eviction, which spares entries in use;</li>
+<li>invalidation and clearing;</li>
+<li>the entry limit;</li>
+<li>shared-object accounting and configuration checks.</li>
+<li>Unit tests of stage keys: equal stages in different queries have equal
+  digests.</li>
+<li>A unit test of output budget aliases.</li>
+<li>Pool tests (<code>stage_cache::*</code> in <code>tests/pool.rs</code>):</li>
+<li>hits per owner, with every stage committed from the cache and no task;</li>
+<li>entry directories that outlive their builders and go when cleared;</li>
+<li>misses for other table versions and other authorization scopes;</li>
+<li>concurrent queries that build each stage once;</li>
+<li>lost objects that are recomputed and invalidate their entries;</li>
+<li>expiry, oversized stages and adapted stages.</li>
+</ul>
+      </article>
+
+      <div class="ld-pagenav">
+        <a href="../sql-owner-recovery/">
+          <div class="ld-pagenav__k">← Previous</div>
+          <div class="ld-pagenav__t">SQL query owner recovery</div>
+        </a>
+        <a class="next" href="../using-datagen-store/">
+          <div class="ld-pagenav__k">Next →</div>
+          <div class="ld-pagenav__t">Using the datagen store</div>
+        </a>
+      </div>
+    </div>
+
+    <aside class="ld-toc" aria-label="On this page">
+      <div class="ld-toc__label">On this page</div>
+      <a class="ld-toc__h2" href="#what-is-cached">What is cached</a>
+      <a class="ld-toc__h2" href="#keys">Keys</a>
+      <a class="ld-toc__h2" href="#lookup-builds-and-waits">Lookup, builds and waits</a>
+      <a class="ld-toc__h2" href="#leases-eviction-and-expiry">Leases, eviction and expiry</a>
+      <a class="ld-toc__h2" href="#lifetime-of-entry-directories">Lifetime of entry directories</a>
+      <a class="ld-toc__h2" href="#loss-rebuild-and-invalidation">Loss, rebuild and invalidation</a>
+      <a class="ld-toc__h2" href="#observability">Observability</a>
+      <a class="ld-toc__h2" href="#tests">Tests</a>
+    </aside>
+  </main>
+
+
+  <footer class="ld-footer">
+    <div class="ld-footer__brand">
+      <img src="../../../../logo/wide.png" alt="Lance">
+      <p>Lance is an open-source columnar format for multimodal AI. Apache-2.0. © 2025 Lance Format. All rights reserved.</p>
+    </div>
+    <div class="ld-footer__cols">
+      <div class="ld-footer__col">
+        <h5>Format</h5>
+        <a href="../../../../format/">Specification</a>
+        <a href="../../../../format/file/">File format</a>
+        <a href="../../../../format/table/">Table format</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Develop</h5>
+        <a href="../../../../quickstart/">Getting started</a>
+        <a href="../../../../guide/read_and_write/">User guide</a>
+        <a href="../../../../sdk_docs/">SDK docs</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Community</h5>
+        <a href="https://github.com/lance-format/lance" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://discord.gg/lance" target="_blank" rel="noopener">Discord</a>
+        <a href="https://groups.google.com/a/lance.org/g/dev" target="_blank" rel="noopener">Mailing list</a>
+        <a href="../../../../community/contributing/">Contributing</a>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Search overlay -->
+<div class="ld-search" id="search-overlay" hidden>
+  <div class="ld-search__scrim" data-search-close></div>
+  <div class="ld-search__panel" role="dialog" aria-label="Search documentation">
+    <div class="ld-search__bar">
+      <input class="ld-search__input" id="search-input" type="search" placeholder="Search documentation…" autocomplete="off" spellcheck="false">
+      <button class="ld-search__close" type="button" data-search-close aria-label="Close search">Esc</button>
+    </div>
+    <div class="ld-search__results" id="search-results"></div>
+  </div>
+</div>
+
+<script>window.LD_BASE = "../../../..";</script>
+<script src="../../../../assets/site.js" defer></script>
+</body>
+</html>
