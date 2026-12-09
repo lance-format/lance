@@ -2447,6 +2447,11 @@ impl Scanner {
 
     /// Which query shapes preserve the index's tie order -- and which do not.
     ///
+    /// This is cut 4 of the four a bounded FTS query passes through, and the
+    /// one whose key the other three have to agree with; see "Ordering and
+    /// cutoffs in a bounded search" in the `lance_index::scalar::inverted`
+    /// module docs for what each of them ranks on today.
+    ///
     /// The inverted index cuts its top-k on `(score DESC, segment ASC,
     /// partition ASC, doc id ASC)`, a total order, so a bounded search returns a
     /// prefix of the order it emits in and `limit`/`offset` paging through a tie
@@ -2472,14 +2477,15 @@ impl Scanner {
     ///   and the order they emit in, both vary run to run.
     /// * `MultiMatch`. Its arms are bounded by the page's own `limit + offset`
     ///   and each selects by the index's doc-identity order, while this sort
-    ///   re-cuts the union on `(score, row_id)`. Widening the page admits arm
-    ///   hits whose row ids interleave with the ones already returned, so a page
+    ///   re-cuts the union on `(score, _rowaddr)`. Widening the page admits arm
+    ///   hits whose addresses interleave with the ones already returned, so a page
     ///   can repeat a row and drop another -- deterministically, which makes it
     ///   harder to notice than a race.
     ///
     /// `CombinedFields` is **not** affected: `combined_fields_search` selects on
-    /// `(score DESC, row_id ASC)`, the same key this sort applies, and its flat
-    /// child is unbounded, so the re-cut sees every candidate.
+    /// `(score DESC, stored identifier ASC)` -- the row address for an
+    /// address-domain segment, which is the key this sort applies -- and its
+    /// flat child is unbounded, so the re-cut sees every candidate.
     ///
     /// Closing either gap needs more than a tiebreak key. Lucene and
     /// Elasticsearch pair the `(score, shard, doc)` order with cursor

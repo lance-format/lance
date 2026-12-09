@@ -2,6 +2,13 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Top-k result collection with reusable (term, frequency) slots.
+//!
+//! This is cut 1 of the four a bounded FTS query passes through. What it does
+//! with a tie -- the posting doc id normally, the resolved `_rowaddr` under
+//! search-after -- is the key every level above it has to agree with; see
+//! "Ordering and cutoffs in a bounded search" in the
+//! [`inverted`](crate::scalar::inverted) module docs before changing what it
+//! keeps or discards.
 
 #[cfg(test)]
 use std::cell::Cell;
