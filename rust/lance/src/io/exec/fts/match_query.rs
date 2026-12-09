@@ -1015,7 +1015,7 @@ mod tests {
             use crate::io::exec::fts::fts_doc_location;
             use arrow_array::{UInt64Array, cast::AsArray, types::UInt64Type};
             use futures::TryStreamExt;
-            use lance_core::ROW_ID;
+            use lance_core::ROW_ADDR;
             use lance_index::scalar::{IndexStore, lance_format::LanceIndexStore};
 
             assert!(
@@ -1031,10 +1031,10 @@ mod tests {
                 .try_collect()
                 .await
                 .unwrap();
-            let mut row_ids = Vec::new();
+            let mut addresses = Vec::new();
             for batch in batches {
-                let rows: &UInt64Array = batch[ROW_ID].as_primitive::<UInt64Type>();
-                for (i, row) in rows.values().iter().enumerate() {
+                let rows: &UInt64Array = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+                for (i, &address) in rows.values().iter().enumerate() {
                     let (uuid, part, ordinal) = fts_doc_location(&batch, i).unwrap().unwrap();
                     let segment = segments.iter().find(|s| s.uuid == uuid).unwrap();
                     let store = LanceIndexStore::from_dataset_for_existing(&dataset, segment)
@@ -1046,15 +1046,18 @@ mod tests {
                         .unwrap();
                     let ordinal = ordinal as usize;
                     let backref = file
-                        .read_range(ordinal..ordinal + 1, Some(&[ROW_ID]))
+                        .read_range(ordinal..ordinal + 1, Some(&[ROW_ADDR]))
                         .await
                         .unwrap();
-                    assert_eq!(backref[ROW_ID].as_primitive::<UInt64Type>().value(0), *row);
-                    row_ids.push(*row);
+                    assert_eq!(
+                        backref[ROW_ADDR].as_primitive::<UInt64Type>().value(0),
+                        address
+                    );
+                    addresses.push(address);
                 }
             }
-            row_ids.sort_unstable();
-            assert_eq!(row_ids, expected_row_ids(&fragment_ids));
+            addresses.sort_unstable();
+            assert_eq!(addresses, expected_row_ids(&fragment_ids));
         }
 
         let mismatched_granularity = MatchQueryExec::new_with_segments_and_document_granularity(
