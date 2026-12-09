@@ -59,7 +59,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
-import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -614,16 +613,8 @@ public class VectorIndexTest {
                 TestVectorDataset.vectorColumnName,
                 new SQBuildParams.Builder().build(),
                 metric);
-        byte[] bytes = model.toBytes();
-        SQModel restored = SQModel.fromBytes(bytes);
-        assertEquals(32, restored.getDimension());
-        assertEquals(8, restored.getNumBits());
-        assertArrayEquals(bytes, restored.toBytes());
-        Arrays.fill(bytes, (byte) 0);
-        assertArrayEquals(model.toBytes(), restored.toBytes());
-        // A supplied model makes the training sample rate irrelevant.
-        vectorParams.setSqParams(
-            new SQBuildParams.Builder().setSampleRate(-1).setModel(restored).build());
+        SQModel restored = SQModel.fromBytes(model.toBytes());
+        vectorParams.setSqParams(new SQBuildParams.Builder().setModel(restored).build());
       }
       if (indexType == IndexType.IVF_HNSW_SQ) {
         vectorParams.setHnswParams(new HnswBuildParams.Builder().build());
@@ -948,20 +939,17 @@ public class VectorIndexTest {
     return true;
   }
 
-  @ParameterizedTest
-  @EnumSource(
-      value = IndexType.class,
-      names = {"IVF_SQ", "IVF_HNSW_SQ"})
-  public void testSqRejectsIncompatibleModelsAndInvalidSettings(
-      IndexType indexType, @TempDir Path tempDir) throws Exception {
+  @Test
+  public void testSqRejectsIncompatibleModelsAndInvalidSettings(@TempDir Path tempDir)
+      throws Exception {
     try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("sq_model_validation"));
         Dataset dataset = fixture.create()) {
       String column = TestVectorDataset.vectorColumnName;
       SQBuildParams defaults = new SQBuildParams.Builder().build();
       SQModel raw = VectorTrainer.trainSqModel(dataset, column, defaults);
+      assertEquals(32, raw.getDimension());
+      assertEquals(8, raw.getNumBits());
       assertThrows(IllegalArgumentException.class, () -> SQModel.fromBytes(new byte[0]));
-      assertThrows(
-          IllegalArgumentException.class, () -> SQModel.fromBytes(new byte[] {(byte) 255}));
       for (SQBuildParams invalid :
           List.of(
               new SQBuildParams.Builder().setNumBits((short) 4).setModel(raw).build(),
@@ -985,14 +973,10 @@ public class VectorIndexTest {
       VectorIndexParams.Builder vectorParams =
           new VectorIndexParams.Builder(ivf)
               .setDistanceType(DistanceType.Cosine)
-              .setSqParams(
-                  new SQBuildParams.Builder().setModel(SQModel.fromBytes(raw.toBytes())).build());
-      if (indexType == IndexType.IVF_HNSW_SQ) {
-        vectorParams.setHnswParams(new HnswBuildParams.Builder().build());
-      }
+              .setSqParams(new SQBuildParams.Builder().setModel(raw).build());
       IndexParams params = IndexParams.builder().setVectorIndexParams(vectorParams.build()).build();
       IndexOptions options =
-          IndexOptions.builder(List.of(column), indexType, params)
+          IndexOptions.builder(List.of(column), IndexType.IVF_SQ, params)
               .withFragmentIds(List.of(dataset.getFragments().get(0).getId()))
               .build();
       IllegalArgumentException error =

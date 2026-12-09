@@ -1172,13 +1172,6 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
-            let quantizer = sq::pretrained_sq_model(
-                filtered_dataset.schema(),
-                column,
-                params.metric_type,
-                sq_params,
-            )?
-            .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
@@ -1198,7 +1191,7 @@ pub(crate) async fn build_distributed_vector_index(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer,
+                    quantizer: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1338,13 +1331,6 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
-            let quantizer = sq::pretrained_sq_model(
-                filtered_dataset.schema(),
-                column,
-                params.metric_type,
-                sq_params,
-            )?
-            .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
@@ -1364,7 +1350,7 @@ pub(crate) async fn build_distributed_vector_index(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer,
+                    quantizer: None,
                     vectors: VectorInput::Dataset,
                 },
                 Vec::new(),
@@ -1748,9 +1734,6 @@ async fn build_vector_index_impl(
                 )));
             };
 
-            let quantizer =
-                sq::pretrained_sq_model(dataset.schema(), column, params.metric_type, sq_params)?
-                    .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<FlatIndex, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
@@ -1770,7 +1753,7 @@ async fn build_vector_index_impl(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer,
+                    quantizer: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,
@@ -1963,9 +1946,6 @@ async fn build_vector_index_impl(
                     stages
                 )));
             };
-            let quantizer =
-                sq::pretrained_sq_model(dataset.schema(), column, params.metric_type, sq_params)?
-                    .map(sq::SqModel::quantizer);
             let summary = build_ivf_index(
                 &BuildOptions::<HNSW, ScalarQuantizer> {
                     fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
@@ -1985,7 +1965,7 @@ async fn build_vector_index_impl(
                 &mut BuildInput {
                     update: None,
                     ivf: None,
-                    quantizer,
+                    quantizer: None,
                     vectors: if train_only {
                         VectorInput::Prepared(Arc::new(
                             lance_index::vector::v3::shuffler::EmptyReader,

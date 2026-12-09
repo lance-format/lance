@@ -181,6 +181,14 @@ impl Quantization for ScalarQuantizer {
         Ok(quantizer)
     }
 
+    fn build_precomputed(
+        data: &dyn Array,
+        input_distance_type: DistanceType,
+        params: &Self::BuildParams,
+    ) -> Result<Self> {
+        Self::build(data, input_distance_type, params)
+    }
+
     fn retrain(&mut self, data: &dyn Array) -> Result<()> {
         let fsl = data.as_fixed_size_list_opt().ok_or(Error::index(format!(
             "SQ retrain: input is not a FixedSizeList: {}",

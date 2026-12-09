@@ -7,7 +7,7 @@ use super::utils::{
 };
 use crate::Dataset;
 use arrow_array::Array;
-use lance_core::{Error, Result, datatypes::Schema};
+use lance_core::{Error, Result};
 use lance_index::vector::{
     quantizer::{Quantization, QuantizerBuildParams},
     sq::{ScalarQuantizer, builder::SQBuildParams},
@@ -40,7 +40,14 @@ pub async fn build_sq_model(
     distance_type: DistanceType,
     params: &SQBuildParams,
 ) -> Result<SqModel> {
-    if let Some(model) = pretrained_sq_model(dataset.schema(), column, distance_type, params)? {
+    if let Some(model) = &params.model {
+        let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+        model.validate_for_build(
+            infer_vector_dim(&vector_type)?,
+            &element_type,
+            distance_type,
+            params.num_bits,
+        )?;
         return Ok(model.clone());
     }
 
@@ -65,25 +72,6 @@ pub async fn build_sq_model(
     }
     let quantizer = ScalarQuantizer::build(&data, DistanceType::L2, params)?;
     SqModel::try_new(quantizer.metadata(None), input_space)
-}
-
-pub(super) fn pretrained_sq_model<'a>(
-    schema: &Schema,
-    column: &str,
-    distance_type: DistanceType,
-    params: &'a SQBuildParams,
-) -> Result<Option<&'a SqModel>> {
-    let Some(model) = &params.model else {
-        return Ok(None);
-    };
-    let (vector_type, element_type) = get_vector_type(schema, column)?;
-    model.validate_for_build(
-        infer_vector_dim(&vector_type)?,
-        &element_type,
-        distance_type,
-        params.num_bits,
-    )?;
-    Ok(Some(model))
 }
 
 #[cfg(test)]

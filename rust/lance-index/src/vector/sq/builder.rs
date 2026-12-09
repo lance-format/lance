@@ -177,6 +177,10 @@ impl QuantizerBuildParams for SQBuildParams {
         self.sample_rate * 2usize.pow(self.num_bits as u32)
     }
 
+    fn is_precomputed(&self) -> bool {
+        self.model.is_some()
+    }
+
     fn try_sample_size(&self) -> Result<usize> {
         1usize
             .checked_shl(u32::from(self.num_bits))
