@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+mod decoded_width;
 mod v1;
 mod v2;
 
@@ -14,13 +15,13 @@ use std::sync::{Arc, OnceLock};
 use arrow_array::{RecordBatch, new_null_array};
 use arrow_schema::{DataType, Schema as ArrowSchema};
 use futures::future::{BoxFuture, try_join_all};
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, KeyBuilder};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result, datatypes::Schema};
 use lance_encoding::decoder::DecoderPlugins;
 use lance_file::reader::{
-    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate,
+    CachedFileMetadata, FileMetadataIndex, ProjectedFileReader, ReadEstimate, ReadEstimates,
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
@@ -81,6 +82,23 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
         futures::future::ready(Ok(ReadEstimate::default())).boxed()
     }
+
+    /// Estimate a read for a budget that learns from decoding. Readers with
+    /// per-file widths supply them alongside their metadata estimate.
+    #[doc(hidden)]
+    fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimates>> {
+        self.estimate_read(ranges, projection)
+            .map_ok(ReadEstimates::from)
+            .boxed()
+    }
+
+    /// Track contiguous decode units belonging to a planned whole-file read.
+    #[doc(hidden)]
+    fn observe_widths_across_units(&mut self) {}
 
     /// Return the number of rows in the file
     fn len(&self) -> u32;
@@ -573,7 +591,7 @@ impl FileFragment {
         } else {
             (reader, file_scheduler)
         };
-        Ok(Some(Box::new(v2::Reader::new(
+        let mut reader = v2::Reader::new(
             Arc::new(reader),
             schema_per_file,
             field_id_to_column_idx,
@@ -581,7 +599,16 @@ impl FileFragment {
             physical.legacy_blobs,
             reader_priority,
             file_scheduler,
-        ))))
+        );
+        // The session read budget consumes physical widths. Overlay value
+        // reads select indices and cannot produce a full-column observation.
+        if standard_metadata_layout
+            && !is_overlay
+            && self.table.state.session.read_budget().is_some()
+        {
+            reader.enable_decoded_widths(metadata_cache);
+        }
+        Ok(Some(Box::new(reader)))
     }
 
     pub(super) async fn open_readers(
