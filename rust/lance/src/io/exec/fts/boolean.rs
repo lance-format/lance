@@ -259,6 +259,7 @@ fn unwrap_union_for_ordered_should(mut plan: &Arc<dyn ExecutionPlan>) -> Option<
             return Some(union);
         }
         if (plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>())
+            && plan.fetch().is_none()
             && plan.children().len() == 1
         {
             plan = plan.children()[0];

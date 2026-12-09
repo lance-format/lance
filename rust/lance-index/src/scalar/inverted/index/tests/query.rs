@@ -3001,6 +3001,227 @@ async fn test_bm25_search_prepared_after_selective_reverse_lookup_and_pinning_me
 }
 
 #[tokio::test]
+async fn test_bm25_search_prepared_after_cancellation_holds_reverse_lookup_reservation() {
+    // Gate 2 R3 Finding 3: cancelling a selective OR query while
+    // `AddressDocIdLookup::build` is running inside `spawn_cpu` must keep the
+    // memory reservation charged until the blocking worker actually exits.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+    let lookup_bytes = N * std::mem::size_of::<u32>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let directory = object_store::path::Path::from("cancel_reverse_lookup_pool_index");
+    let store = Arc::new(LanceIndexStore::new(
+        object_store,
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64)
+        .map(|r| ("alpha", "beta", N as u64 - r))
+        .collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = Arc::new(
+        InvertedIndex::load(store, None, &LanceCache::no_cache())
+            .await
+            .unwrap(),
+    );
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([5u64, 17, 64, 100]));
+    let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(allowed));
+
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+    let started_tx = std::sync::Mutex::new(Some(started_tx));
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = std::sync::Mutex::new(release_rx);
+    index.partitions[0]
+        .docs
+        .modern()
+        .unwrap()
+        .set_reverse_lookup_pause_hook(Some(Arc::new(move || {
+            if let Some(tx) = started_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            let _ = release_rx.lock().unwrap().recv();
+        })));
+
+    let total_budget = addr_bytes + lookup_bytes;
+    let pool = Arc::new(GreedyMemoryPool::new(total_budget));
+    let index_task = index.clone();
+    let prepared_task = prepared.clone();
+    let params_task = params.clone();
+    let filter_task = filter.clone();
+    let pool_task = pool.clone();
+    let handle = tokio::spawn(async move {
+        index_task
+            .bm25_search_prepared_after(
+                prepared_task,
+                params_task,
+                Operator::Or,
+                filter_task,
+                Arc::new(NoOpMetricsCollector),
+                None,
+                None,
+                Some(pool_task),
+            )
+            .await
+    });
+
+    // Wait asynchronously until the blocking `spawn_cpu` worker is paused inside
+    // `AddressDocIdLookup::build`.
+    tokio::time::timeout(std::time::Duration::from_secs(10), started_rx)
+        .await
+        .expect("reverse-lookup worker did not start")
+        .expect("reverse-lookup worker dropped started_tx");
+    assert_eq!(pool.reserved(), total_budget);
+
+    // Abort/cancel the query future and wait for the tokio task to terminate.
+    handle.abort();
+    let _ = handle.await;
+
+    // The blocking worker still owns its `Arc<MemoryReservation>` clone, so the
+    // bytes stay charged and an immediate retry cannot double-admit!
+    assert_eq!(
+        pool.reserved(),
+        total_budget,
+        "cancellation must not release memory while AddressDocIdLookup::build worker is alive"
+    );
+    let retry_err = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            filter,
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool.clone()),
+        )
+        .await
+        .unwrap_err();
+    let msg = retry_err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "retry during paused worker must hit memory limit, got: {retry_err}"
+    );
+
+    // Release the blocking worker and confirm the reservation drops to 0 on exit.
+    release_tx.send(()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pool.reserved() != 0 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        pool.reserved(),
+        0,
+        "reservation must release once the paused worker finishes"
+    );
+}
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cold_batch_remapping_memory_admission() {
+    // Gate 2 R3 Finding 4: cold batch remapping allocates raw `8N`, remapped
+    // `8N`, `live_docs` RoaringBitmap, AND `remap_row_ids_async` chunk scratch
+    // (`Vec<Option<u64>>` buffers). A pool sized only to `16N` must reject
+    // before decoding, while a pool sized to `address_projection_decode_bytes()`
+    // must succeed and release back to 0.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let object_store = Arc::new(ObjectStore::memory());
+    let directory = object_store::path::Path::from("cold_batch_remap_pool_index");
+    let store = Arc::new(LanceIndexStore::new(
+        object_store,
+        directory,
+        Arc::new(LanceCache::no_cache()),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let remapper: Arc<dyn BatchRowIdRemapper> = Arc::new(OffsetBatchRemapper::default());
+    let index = InvertedIndex::load_with_remapping(store, Some(remapper), &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let docs = index.partitions[0].docs.modern().unwrap();
+    let bytes_16n = N * std::mem::size_of::<u64>() * 2;
+    let required_bytes = docs.address_projection_decode_bytes();
+    assert!(
+        required_bytes > bytes_16n,
+        "batch remapping decode estimate ({required_bytes}) must exceed bare 16N ({bytes_16n})"
+    );
+
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // A pool sized to `16N` must reject before decoding `ROW_ID`.
+    let pool_16n: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes_16n));
+    let err = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool_16n),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "expected memory exhaustion for 16N pool on batch remapping, got: {err}"
+    );
+    assert!(docs.resident_address_projection().is_none());
+
+    // A pool sized to `address_projection_decode_bytes()` succeeds and frees to 0.
+    let ok_pool = Arc::new(GreedyMemoryPool::new(required_bytes));
+    let hits = index
+        .bm25_search_prepared_after(
+            prepared,
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(ok_pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 4);
+    assert_eq!(ok_pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn test_bm25_search_prepared_after_grouped_fuzzy_and_bounded_exact() {
     // Gate 2 R1 Finding 6: grouped fuzzy AND must execute with bounded O(limit)
     // TopKCollector admission rather than falling back to `with_limit(None)`,

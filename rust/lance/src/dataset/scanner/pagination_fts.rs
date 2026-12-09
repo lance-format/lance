@@ -1861,6 +1861,118 @@ mod tests {
             );
             assert_eq!(child.schema(), FTS_SCHEMA.clone());
         }
+
+        // Gate 2 R3 Finding 2: public `BooleanQueryExec::new` with a `should`
+        // child wrapped in `CoalescePartitionsExec(UnionExec(A, B)).with_fetch(Some(1))`
+        // must preserve the child's fetch limit (1 row, not 2).
+        #[derive(Debug)]
+        struct SingleRowScoreExec {
+            row_id: u64,
+            score: f32,
+            props: Arc<PlanProperties>,
+        }
+        impl SingleRowScoreExec {
+            fn arc(row_id: u64, score: f32) -> Arc<dyn ExecutionPlan> {
+                let props = Arc::new(PlanProperties::new(
+                    EquivalenceProperties::new(FTS_SCHEMA.clone()),
+                    Partitioning::UnknownPartitioning(1),
+                    datafusion::physical_plan::execution_plan::EmissionType::Final,
+                    datafusion::physical_plan::execution_plan::Boundedness::Bounded,
+                ));
+                Arc::new(Self {
+                    row_id,
+                    score,
+                    props,
+                })
+            }
+        }
+        impl DisplayAs for SingleRowScoreExec {
+            fn fmt_as(
+                &self,
+                _t: DisplayFormatType,
+                f: &mut std::fmt::Formatter,
+            ) -> std::fmt::Result {
+                write!(f, "SingleRowScoreExec({}, {})", self.row_id, self.score)
+            }
+        }
+        impl ExecutionPlan for SingleRowScoreExec {
+            fn name(&self) -> &str {
+                "SingleRowScoreExec"
+            }
+            fn properties(&self) -> &Arc<PlanProperties> {
+                &self.props
+            }
+            fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+                vec![]
+            }
+            fn apply_expressions(
+                &self,
+                _f: &mut dyn FnMut(
+                    &Arc<dyn datafusion_physical_expr::PhysicalExpr>,
+                ) -> datafusion::error::Result<
+                    datafusion::common::tree_node::TreeNodeRecursion,
+                >,
+            ) -> datafusion::error::Result<datafusion::common::tree_node::TreeNodeRecursion>
+            {
+                Ok(datafusion::common::tree_node::TreeNodeRecursion::Continue)
+            }
+            fn with_new_children(
+                self: Arc<Self>,
+                _children: Vec<Arc<dyn ExecutionPlan>>,
+            ) -> datafusion::error::Result<Arc<dyn ExecutionPlan>> {
+                Ok(self)
+            }
+            fn execute(
+                &self,
+                _partition: usize,
+                _context: Arc<TaskContext>,
+            ) -> datafusion::error::Result<SendableRecordBatchStream> {
+                let batch = RecordBatch::try_new(
+                    FTS_SCHEMA.clone(),
+                    vec![
+                        Arc::new(UInt64Array::from(vec![self.row_id])),
+                        Arc::new(Float32Array::from(vec![self.score])),
+                    ],
+                )?;
+                Ok(Box::pin(RecordBatchStreamAdapter::new(
+                    FTS_SCHEMA.clone(),
+                    futures::stream::once(async move { Ok(batch) }),
+                )))
+            }
+        }
+
+        let fetched_union = datafusion::physical_plan::union::UnionExec::try_new(vec![
+            SingleRowScoreExec::arc(10, 1.0),
+            SingleRowScoreExec::arc(20, 0.5),
+        ])
+        .unwrap();
+        let fetched_should: Arc<dyn ExecutionPlan> = Arc::new(
+            datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec::new(
+                fetched_union,
+            )
+            .with_fetch(Some(1)),
+        );
+        let empty_must_not = build_boolean_query_children(BoolSlot::MustNot, vec![])
+            .unwrap()
+            .unwrap();
+        let fetched_exec = BooleanQueryExec::new(
+            BooleanQuery::new([]),
+            FtsSearchParams::new(),
+            fetched_should,
+            None,
+            empty_must_not,
+        );
+        let fetched_batches: Vec<RecordBatch> = fetched_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let fetched_rows: usize = fetched_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(
+            fetched_rows, 1,
+            "BooleanQueryExec must honor fetch limit on CoalescePartitionsExec should child"
+        );
     }
 
     #[tokio::test]
@@ -2119,5 +2231,42 @@ mod tests {
         assert!(schema_frag.field_with_name(SCORE_COL).is_ok());
         assert!(schema_frag.field_with_name(ROW_ADDR).is_ok());
         assert!(schema_frag.field_with_name(&frag_col).is_ok());
+
+        // Gate 2 R3 Finding 1: computed score projection `CAST(_score AS DOUBLE) AS s`
+        // with score autoprojection enabled and budget = 136 bytes.
+        // Row 0 actual bytes: payload (108) + s (8, Float64) + _score (4, Float32) = 120.
+        // Row 1 known bytes:  payload (8)   + s (8, Float64) + _score (4, Float32) = 20.
+        // With budget = 136:
+        //   - Skipping computed `s` (12 bytes for row 1): 120 + 12 <= 136 -> opens deleted row 1 and FAILS!
+        //   - Evaluating `CAST(_score AS DOUBLE)` (20 bytes for row 1): 120 + 20 = 140 > 136 -> stops BEFORE row 1!
+        let mut scan_cast = ds.scan();
+        scan_cast
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick".to_owned()).with_column(Some("text".to_owned())),
+            )))
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .project_with_transform(&[("payload", "payload"), ("s", "CAST(_score AS DOUBLE)")])
+            .unwrap()
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_max_page_bytes(136));
+        let res_cast = scan_cast
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let meta_cast = res_cast.metadata_handle();
+        let batches_cast: Vec<RecordBatch> = res_cast.try_collect().await.unwrap();
+        let total_rows_cast: usize = batches_cast.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows_cast, 1);
+        let schema_cast = batches_cast[0].schema();
+        assert_eq!(
+            schema_cast.field_with_name("s").unwrap().data_type(),
+            &DataType::Float64
+        );
+        assert!(schema_cast.field_with_name(SCORE_COL).is_ok());
+        let final_meta_cast = meta_cast.metadata().unwrap();
+        assert!(
+            final_meta_cast.next_page_token.is_some(),
+            "Page 1 truncated at budget 136 must emit a continuation token"
+        );
     }
 }

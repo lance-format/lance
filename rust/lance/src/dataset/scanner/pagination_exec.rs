@@ -28,6 +28,7 @@ use datafusion::common::{DataFusionError, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, Volatility};
+use datafusion::physical_expr::utils::collect_columns;
 use datafusion::physical_expr::{
     EquivalenceProperties, LexOrdering, Partitioning, PhysicalExpr, PhysicalSortExpr,
 };
@@ -834,6 +835,34 @@ fn eval_single_row_with_budget(
 /// Estimate the hydrated byte size of a single row `row` from a batch taken with
 /// `BlobHandling::AllDescriptions`, paired with the original Lance schema field.
 /// Returns `(known_bytes, has_unknown_external_blob)`.
+fn field_contains_blob(field: &LanceField) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(field_contains_blob)
+}
+
+fn fixed_type_min_bytes(dt: &DataType) -> usize {
+    if let Some(w) = dt.primitive_width() {
+        w
+    } else {
+        match dt {
+            DataType::Boolean => 1,
+            DataType::Utf8 | DataType::Binary | DataType::List(_) => std::mem::size_of::<i32>(),
+            DataType::LargeUtf8 | DataType::LargeBinary | DataType::LargeList(_) => {
+                std::mem::size_of::<i64>()
+            }
+            DataType::Utf8View | DataType::BinaryView => 16,
+            DataType::FixedSizeBinary(n) => (*n).max(0) as usize,
+            DataType::FixedSizeList(f, n) => {
+                fixed_type_min_bytes(f.data_type()).saturating_mul((*n).max(0) as usize)
+            }
+            DataType::Struct(fields) => fields
+                .iter()
+                .map(|f| fixed_type_min_bytes(f.data_type()))
+                .fold(0usize, usize::saturating_add),
+            _ => 0,
+        }
+    }
+}
+
 fn estimate_described_value_bytes(
     col: &dyn Array,
     row: usize,
@@ -2423,66 +2452,108 @@ impl Scanner {
             .clone()
             .with_blob_handling(BlobHandling::AllDescriptions);
 
-        // Track output-column multiplicity (e.g. `("a", "payload"), ("b", "payload")`)
-        // and custom expressions (`concat(payload, payload)`) so expanded final outputs
-        // never underestimate row bytes or touch Row 1 prematurely.
-        let mut col_multiplicity: HashMap<&str, usize> = HashMap::new();
+        let addr_batch = build_addr_source_batch(addrs, scores)?;
+        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
+        let mut desc_plan = self.take(source.clone(), desc_proj)?;
+        if self.projection_plan.must_add_row_offset {
+            desc_plan = Arc::new(AddRowOffsetExec::try_new(desc_plan, self.dataset.clone()).await?);
+        }
+        let desc_schema = desc_plan.schema();
+
+        // Build the exact post-take hydrated schema (without running I/O) in
+        // `desc_schema`'s column order so `calculate_final_projection` compiles
+        // every output expression (including `scoring_exprs`, casts, auto-projected
+        // `_score`, `fragment_id_column`, and `_rowoffset`) against the real
+        // hydrated types while keeping column indices aligned with `desc_batches`.
+        let mut hydrated_plan = self.take(source, orig_proj.clone())?;
+        if self.projection_plan.must_add_row_offset {
+            hydrated_plan =
+                Arc::new(AddRowOffsetExec::try_new(hydrated_plan, self.dataset.clone()).await?);
+        }
+        let hydrated_plan_schema = hydrated_plan.schema();
+        let hydrated_fields: Vec<Arc<arrow_schema::Field>> = desc_schema
+            .fields()
+            .iter()
+            .map(|f| {
+                hydrated_plan_schema
+                    .field_with_name(f.name())
+                    .map(|hf| Arc::new(hf.clone()))
+                    .unwrap_or_else(|_| Arc::clone(f))
+            })
+            .collect();
+        let hydrated_schema = Arc::new(ArrowSchema::new_with_metadata(
+            hydrated_fields,
+            desc_schema.metadata().clone(),
+        ));
+        let final_projection = self.calculate_final_projection(hydrated_schema.as_ref())?;
+
+        enum OutExprPlan<'a> {
+            DescribedField {
+                col_idx: usize,
+                field: &'a LanceField,
+            },
+            DirectCol {
+                col_idx: usize,
+            },
+            EvalNonBlob {
+                expr: Arc<dyn PhysicalExpr>,
+                min_bytes: usize,
+            },
+            OpaqueBlobExpr {
+                min_bytes: usize,
+            },
+        }
+
+        let mut col_counts: HashMap<usize, usize> = HashMap::new();
         let mut has_custom_output_exprs = false;
-        for out_col in &self.projection_plan.requested_output_expr {
-            if let Expr::Column(c) = &out_col.expr {
-                let count = col_multiplicity.entry(c.name.as_str()).or_insert(0);
+        let mut out_plans: Vec<OutExprPlan<'_>> = Vec::with_capacity(final_projection.len());
+        for (phys_expr, _) in &final_projection {
+            let direct_col = phys_expr.downcast_ref::<expressions::Column>().or_else(|| {
+                phys_expr
+                    .downcast_ref::<expressions::CastExpr>()
+                    .and_then(|cast| cast.expr().downcast_ref::<expressions::Column>())
+                    .filter(|col| {
+                        bare_schema
+                            .field(col.name())
+                            .is_some_and(field_contains_blob)
+                    })
+            });
+            if let Some(col) = direct_col {
+                let count = col_counts.entry(col.index()).or_insert(0);
                 *count += 1;
                 if *count > 1 {
                     has_custom_output_exprs = true;
                 }
+                if let Some(lance_field) = bare_schema.field(col.name()) {
+                    out_plans.push(OutExprPlan::DescribedField {
+                        col_idx: col.index(),
+                        field: lance_field,
+                    });
+                } else {
+                    out_plans.push(OutExprPlan::DirectCol {
+                        col_idx: col.index(),
+                    });
+                }
             } else {
                 has_custom_output_exprs = true;
+                let min_bytes = phys_expr
+                    .data_type(hydrated_schema.as_ref())
+                    .map(|dt| fixed_type_min_bytes(&dt))
+                    .unwrap_or(0);
+                let refs_blob = collect_columns(phys_expr)
+                    .iter()
+                    .any(|c| bare_schema.field(c.name()).is_some_and(field_contains_blob));
+                if refs_blob {
+                    out_plans.push(OutExprPlan::OpaqueBlobExpr { min_bytes });
+                } else {
+                    out_plans.push(OutExprPlan::EvalNonBlob {
+                        expr: Arc::clone(phys_expr),
+                        min_bytes,
+                    });
+                }
             }
         }
-        // Mirror `calculate_final_projection` (`plan.rs:222`): when scoring
-        // autoprojection is enabled and no output column is named `_score`
-        // (including when `_score` was aliased as `s`), an extra `_score`
-        // output column is appended to the final batch.
-        if scores.is_some()
-            && self.autoproject_scoring_columns
-            && self.full_text_query.is_some()
-            && self
-                .projection_plan
-                .requested_output_expr
-                .iter()
-                .all(|out_col| out_col.name != SCORE_COL)
-        {
-            let count = col_multiplicity.entry(SCORE_COL).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                has_custom_output_exprs = true;
-            }
-        }
-        // Mirror `calculate_final_projection` (`plan.rs:282`): when
-        // `fragment_id_column` is requested, an extra UInt64 fragment-ID column
-        // derived from `_rowaddr` is appended to the final batch.
-        if self.fragment_id_column.is_some() {
-            let count = col_multiplicity.entry(ROW_ADDR).or_insert(0);
-            *count += 1;
-            if *count > 1 {
-                has_custom_output_exprs = true;
-            }
-        }
-        // `AddRowOffsetExec` runs after `take`, so `_rowoffset` is absent from
-        // `desc_batches`; account for its 8-byte UInt64 values when projected.
-        let row_offset_extra_bytes = if self.projection_plan.must_add_row_offset {
-            col_multiplicity
-                .get(lance_core::ROW_OFFSET)
-                .copied()
-                .unwrap_or(0)
-                .saturating_mul(std::mem::size_of::<u64>())
-        } else {
-            0
-        };
 
-        let addr_batch = build_addr_source_batch(addrs, scores)?;
-        let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
-        let desc_plan = self.take(source, desc_proj)?;
         let desc_stream = execute_plan_with_context(desc_plan, options, context)?;
         let desc_batches: Vec<RecordBatch> = desc_stream.try_collect().await?;
 
@@ -2491,39 +2562,42 @@ impl Scanner {
         let mut row_known_bytes: Vec<usize> = Vec::with_capacity(addrs.len());
         let mut incremental_hydration = has_custom_output_exprs;
         for batch in &desc_batches {
-            let batch_schema = batch.schema();
             for row in 0..batch.num_rows() {
-                let mut row_bytes: usize = row_offset_extra_bytes;
+                let mut row_bytes: usize = 0;
                 let mut row_has_unknown_ext = false;
-                for (col_idx, col) in batch.columns().iter().enumerate() {
-                    let col_name = batch_schema.field(col_idx).name();
-                    let mult = col_multiplicity
-                        .get(col_name.as_str())
-                        .copied()
-                        .unwrap_or(1);
-                    if let Some(lance_field) = bare_schema.field(col_name) {
-                        let (b, u) = estimate_described_value_bytes(
-                            col.as_ref(),
-                            row,
-                            lance_field,
-                            &orig_proj.blob_handling,
-                        );
-                        row_bytes = row_bytes.saturating_add(b.saturating_mul(mult));
-                        row_has_unknown_ext |= u;
-                    } else if (col_name == ROW_ADDR && orig_proj.with_row_addr)
-                        || (col_name == lance_core::ROW_ID && orig_proj.with_row_id)
-                        || (col_name == lance_core::ROW_LAST_UPDATED_AT_VERSION
-                            && orig_proj.with_row_last_updated_at_version)
-                        || (col_name == lance_core::ROW_CREATED_AT_VERSION
-                            && orig_proj.with_row_created_at_version)
-                        || (col_name == SCORE_COL
-                            && (col_multiplicity.contains_key(SCORE_COL)
-                                || (self.autoproject_scoring_columns
-                                    && self.full_text_query.is_some())))
-                    {
-                        row_bytes = row_bytes.saturating_add(
-                            approx_array_value_bytes(col.as_ref(), row).saturating_mul(mult),
-                        );
+                let mut single_row_batch: Option<RecordBatch> = None;
+                for plan in &out_plans {
+                    match plan {
+                        OutExprPlan::DescribedField { col_idx, field } => {
+                            let (b, u) = estimate_described_value_bytes(
+                                batch.column(*col_idx).as_ref(),
+                                row,
+                                field,
+                                &orig_proj.blob_handling,
+                            );
+                            row_bytes = row_bytes.saturating_add(b);
+                            row_has_unknown_ext |= u;
+                        }
+                        OutExprPlan::DirectCol { col_idx } => {
+                            row_bytes = row_bytes.saturating_add(approx_array_value_bytes(
+                                batch.column(*col_idx).as_ref(),
+                                row,
+                            ));
+                        }
+                        OutExprPlan::EvalNonBlob { expr, min_bytes } => {
+                            let single =
+                                single_row_batch.get_or_insert_with(|| batch.slice(row, 1));
+                            let b = match expr.evaluate(single).and_then(|v| v.into_array(1)) {
+                                Ok(arr) => approx_array_value_bytes(arr.as_ref(), 0),
+                                // Never let a Page 2 runtime evaluation error (e.g. CAST)
+                                // abort Page 1 lookahead; fall back to fixed output width.
+                                Err(_) => *min_bytes,
+                            };
+                            row_bytes = row_bytes.saturating_add(b);
+                        }
+                        OutExprPlan::OpaqueBlobExpr { min_bytes } => {
+                            row_bytes = row_bytes.saturating_add(*min_bytes);
+                        }
                     }
                 }
                 if keep_count > 0 && cumulative.saturating_add(row_bytes) > budget {

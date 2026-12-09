@@ -811,6 +811,8 @@ impl DeepSizeOf for VersionAddressProjection {
     }
 }
 
+const BATCH_REMAP_CHUNK_SIZE: usize = 64 * 1024;
+
 impl VersionAddressProjection {
     /// Additive sibling of [`Self::try_new`] for mappings that require
     /// asynchronous batch row-ID translation.
@@ -823,7 +825,7 @@ impl VersionAddressProjection {
         let mut projection = Self::try_new(raw, num_docs, None, path)?;
         let mut addresses = Vec::with_capacity(raw.len());
         let mut live_docs = RoaringBitmap::new();
-        for ids in raw.values().chunks(64 * 1024) {
+        for ids in raw.values().chunks(BATCH_REMAP_CHUNK_SIZE) {
             for address in remap_row_ids_async(remapping, ids).await? {
                 let doc_id = addresses.len() as u32;
                 if let Some(address) = address {
@@ -1098,13 +1100,33 @@ impl ResidentAddressProjection {
     }
 
     async fn doc_ids_by_address(&self) -> Result<Arc<AddressDocIdLookup>> {
+        self.doc_ids_by_address_with_guard(
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn doc_ids_by_address_with_guard(
+        &self,
+        guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        #[cfg(test)] pause_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<Arc<AddressDocIdLookup>> {
         self.projection
             .doc_ids_by_address
             .get_or_try_init(|| {
                 let projection = self.clone();
                 async move {
-                    spawn_cpu(move || Result::Ok(Arc::new(AddressDocIdLookup::build(&projection))))
-                        .await
+                    spawn_cpu(move || {
+                        let _guard = guard;
+                        #[cfg(test)]
+                        if let Some(hook) = pause_hook {
+                            hook();
+                        }
+                        Result::Ok(Arc::new(AddressDocIdLookup::build(&projection)))
+                    })
+                    .await
                 }
             })
             .await
@@ -1154,9 +1176,34 @@ impl ResidentAddressProjection {
     }
 
     async fn materialize_visibility(self, mask: Arc<RowAddrMask>) -> Result<DocVisibility> {
-        let lookup = self.doc_ids_by_address().await?;
+        self.materialize_visibility_with_guard(
+            mask,
+            None,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn materialize_visibility_with_guard(
+        self,
+        mask: Arc<RowAddrMask>,
+        guard: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+        #[cfg(test)] pause_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Result<DocVisibility> {
+        let lookup = self
+            .doc_ids_by_address_with_guard(
+                guard.clone(),
+                #[cfg(test)]
+                pause_hook,
+            )
+            .await?;
         let projection = self;
-        spawn_cpu(move || Result::Ok(lookup.visibility(&projection, &mask))).await
+        spawn_cpu(move || {
+            let _guard = guard;
+            Result::Ok(lookup.visibility(&projection, &mask))
+        })
+        .await
     }
 }
 
@@ -1280,6 +1327,19 @@ pub(super) struct PartitionDocuments {
     projection: Arc<OnceCell<Arc<VersionAddressProjection>>>,
     shared_addresses: Arc<ArcSwapWeak<UInt64Array>>,
     prewarm_complete: Arc<OnceCell<()>>,
+    #[cfg(test)]
+    reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ReverseLookupPauseHook(std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for ReverseLookupPauseHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReverseLookupPauseHook")
+    }
 }
 
 /// Load-boundary discriminator between the read-only legacy representation and
@@ -1638,6 +1698,8 @@ impl PartitionDocuments {
             projection: Arc::new(OnceCell::new()),
             shared_addresses: Arc::new(ArcSwapWeak::from(Weak::new())),
             prewarm_complete: Arc::new(OnceCell::new()),
+            #[cfg(test)]
+            reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
         })
     }
 
@@ -1710,18 +1772,50 @@ impl PartitionDocuments {
             projection: self.projection.clone(),
             shared_addresses: self.shared_addresses.clone(),
             prewarm_complete: self.prewarm_complete.clone(),
+            #[cfg(test)]
+            reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_reverse_lookup_pause_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.reverse_lookup_pause_hook.0.lock().unwrap() = hook;
     }
 
     pub(crate) fn len(&self) -> usize {
         self.num_docs
     }
 
-    /// Approximate bytes decoded when materializing a cold address projection.
+    /// Upper-bound peak bytes allocated when materializing a cold address
+    /// projection, including raw `ROW_ID`, remapped `Vec<u64>`, `live_docs`
+    /// `RoaringBitmap`, and `remap_row_ids_async` chunk scratch buffers.
     pub(crate) fn address_projection_decode_bytes(&self) -> usize {
         let raw = self.num_docs.saturating_mul(std::mem::size_of::<u64>());
         if self.batch_remapper.is_some() || self.remapper.is_some() {
+            // Peak live allocations for remapping:
+            // 1. Raw `UInt64Array` (`8N`) + remapped `Vec<u64>` (`8N`).
+            // 2. `RoaringBitmap` over `0..N`: at most 8 KiB + 64 B header per
+            //    65,536-doc container (and <= 2 B/doc for tiny partitions).
+            let containers = self.num_docs.div_ceil(65_536);
+            let live_docs_upper = self
+                .num_docs
+                .saturating_mul(std::mem::size_of::<u16>())
+                .min(containers.saturating_mul(8 * 1024))
+                .saturating_add(containers.saturating_mul(64));
+            // 3. Batch remapping allocates `result: Vec<Option<u64>>` AND
+            //    `mapped: Vec<Option<u64>>` simultaneously per chunk inside
+            //    `remap_row_ids_async`.
+            let batch_scratch = if self.batch_remapper.is_some() {
+                self.num_docs
+                    .min(BATCH_REMAP_CHUNK_SIZE)
+                    .saturating_mul(std::mem::size_of::<Option<u64>>())
+                    .saturating_mul(2)
+            } else {
+                0
+            };
             raw.saturating_mul(2)
+                .saturating_add(live_docs_upper)
+                .saturating_add(batch_scratch)
         } else {
             raw
         }
@@ -1992,12 +2086,15 @@ impl PartitionDocuments {
 
     /// Resolve visibility using an already-pinned [`ResidentAddressProjection`]
     /// so cache eviction cannot trigger a second unreserved decode between
-    /// admission check and scoring.
+    /// admission check and scoring. Shares `reservation` with any spawned
+    /// blocking worker so cancelling the query cannot release memory while
+    /// `AddressDocIdLookup::build` still holds its buffers.
     pub(super) async fn visibility_with_projection(
         &self,
         projection: ResidentAddressProjection,
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
+        reservation: Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     ) -> Result<DocVisibility> {
         if mask.max_len() == Some(0) {
             return Ok(DocVisibility::Selected(RoaringBitmap::new()));
@@ -2010,7 +2107,16 @@ impl PartitionDocuments {
             };
         }
         if materialize_selected {
-            projection.materialize_visibility(mask).await
+            #[cfg(test)]
+            let pause_hook = self.reverse_lookup_pause_hook.0.lock().unwrap().clone();
+            projection
+                .materialize_visibility_with_guard(
+                    mask,
+                    reservation,
+                    #[cfg(test)]
+                    pause_hook,
+                )
+                .await
         } else {
             Ok(DocVisibility::Filtered { projection, mask })
         }

@@ -1154,7 +1154,7 @@ impl InvertedIndex {
                                     )
                                     .register(pool);
                                 reservation.try_grow(reserve_bytes)?;
-                                Some(reservation)
+                                Some(Arc::new(reservation))
                             } else {
                                 None
                             };
@@ -1167,6 +1167,7 @@ impl InvertedIndex {
                                     address_projection.clone(),
                                     mask.clone(),
                                     materialize_selected,
+                                    addr_reservation.clone(),
                                 )
                                 .await?;
                             if !visibility.may_match().await? {
