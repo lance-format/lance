@@ -1192,13 +1192,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
 }
 
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
-}
-
 /// Build the complete tagged history a rewrite on this snapshot proposes.
 /// Existing records retain their original bytes. The commit binds the added
 /// transitions to the rewrite groups and assembles them against the landing

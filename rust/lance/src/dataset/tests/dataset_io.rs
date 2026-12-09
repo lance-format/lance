@@ -1133,6 +1133,7 @@ async fn test_shallow_clone_reuses_base_object_store() {
 
     let fresh = DatasetBuilder::from_uri(&clone_uri)
         .with_session(Arc::new(Session::default()))
+        .with_base_store_params(&source_uri, Default::default())
         .load()
         .await
         .unwrap();
@@ -1146,8 +1147,8 @@ async fn test_shallow_clone_reuses_base_object_store() {
     );
     assert_eq!(
         registry_attempts(&fresh) - attempts_before,
-        1,
-        "concurrent resolutions must resolve the store exactly once"
+        0,
+        "rooted local stores are scoped to the opened table"
     );
 
     // A caller can derive wrapper-scoped datasets by applying the same shared
@@ -1251,7 +1252,7 @@ async fn test_base_files_share_one_scheduler_per_scan() {
 }
 
 #[rstest]
-#[case::dataset_defaults(false)]
+#[case::legacy_opt_in(false)]
 #[case::source_bindings(true)]
 #[tokio::test]
 async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: bool) {
@@ -1263,12 +1264,13 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
 
     let mut source = write_multi_fragment_source(&source_uri).await;
     let cloned = tag_and_shallow_clone(&mut source, &clone_uri).await;
-    // Reopening without runtime source bindings exercises dataset-level fallback params.
+    // Compatibility reads without an explicit source binding use independent options.
     let mut cloned = if has_source_bindings {
         cloned
     } else {
         DatasetBuilder::from_uri(&clone_uri)
             .with_session(cloned.session.clone())
+            .with_allow_external_blob_outside_bases(true)
             .load()
             .await
             .unwrap()
@@ -1283,26 +1285,9 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
             ..Default::default()
         }),
     );
-    let attempts_before = registry_attempts(&rebound);
     let rebound_store = rebound.object_store(Some(base_id)).await.unwrap();
-    assert_eq!(
-        registry_attempts(&rebound) - attempts_before,
-        1,
-        "changed store params must invalidate the dataset's base store cache"
-    );
-    assert_eq!(
-        Arc::ptr_eq(&store, &rebound_store),
-        has_source_bindings,
-        "explicit source bindings must take precedence over changed dataset defaults"
-    );
-    assert_eq!(
-        rebound_store.block_size(),
-        if has_source_bindings {
-            store.block_size()
-        } else {
-            32 * 1024
-        }
-    );
+    assert!(!Arc::ptr_eq(&store, &rebound_store));
+    assert_eq!(rebound_store.block_size(), store.block_size());
 
     cloned.delete("id = 0").await.unwrap();
     let attempts_before = registry_attempts(&cloned);
@@ -1329,12 +1314,10 @@ async fn test_base_object_store_cache_invalidation(#[case] has_source_bindings: 
         )
         .await
         .unwrap();
-    let attempts_before = registry_attempts(&with_extra);
-    with_extra.object_store(Some(base_id)).await.unwrap();
-    assert_eq!(
-        registry_attempts(&with_extra) - attempts_before,
-        1,
-        "base_paths changes must reset the cache and re-resolve the store"
+    let resolved = with_extra.object_store(Some(base_id)).await.unwrap();
+    assert!(
+        !Arc::ptr_eq(&retained, &resolved),
+        "base changes invalidate the existing store cache"
     );
 }
 
@@ -1383,7 +1366,7 @@ async fn test_object_store_uses_runtime_base_store_params() {
     };
 
     let dataset = DatasetBuilder::from_uri(uri)
-        .with_store_params(default_store_params)
+        .with_base_store_params(&base_b.path, default_store_params)
         .with_base_store_params(&base_a.path, base_a_store_params)
         .load()
         .await
@@ -3624,7 +3607,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Reusable dataset writer with configurable mode
     async fn write_dataset(
-        uri: &str,
+        dest: impl Into<WriteDestination<'_>>,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -3636,7 +3619,7 @@ async fn test_shallow_clone_with_hybrid_paths(
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, uri, Some(params))
+        Dataset::write(data_reader, dest, Some(params))
             .await
             .unwrap()
     }
@@ -3685,7 +3668,7 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Append data to cloned dataset
     let updated_cloned = write_dataset(
-        cloned_uri,
+        &cloned_dataset,
         generate_data("cloned_new", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -3713,7 +3696,11 @@ async fn test_shallow_clone_with_hybrid_paths(
 
     // Final validations
     // Verify cloned dataset isolation
-    let final_cloned = Dataset::open(cloned_uri).await.unwrap();
+    let final_cloned = DatasetBuilder::from_uri(cloned_uri)
+        .with_base_store_params(test_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
     let (final_cloned_rows, _) = collect_rows(&final_cloned).await;
 
     // Data integrity check

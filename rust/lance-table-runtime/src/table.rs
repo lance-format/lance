@@ -29,7 +29,7 @@ use roaring::RoaringBitmap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::OnceCell;
 
-use crate::base::{has_any_entry, log_unregistered_base_scoped_options};
+use crate::base::has_any_entry;
 use crate::branch_location::BranchLocation;
 use crate::caches::DSMetadataCache;
 use crate::manifest::TaggedManifest;
@@ -97,6 +97,8 @@ pub struct TableState {
     pub file_reader_options: Option<Arc<FileReaderOptions>>,
     pub store_params: Option<Box<ObjectStoreParams>>,
     pub base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    /// Allow this handle to follow storage references from trusted legacy tables.
+    pub allow_external_blob_outside_bases: bool,
     pub(crate) base_object_stores: BaseObjectStores,
 }
 
@@ -149,6 +151,7 @@ impl TableState {
             file_reader_options: file_reader_options.map(Arc::new),
             store_params: store_params.map(Box::new),
             base_store_params,
+            allow_external_blob_outside_bases: false,
             base_object_stores: Default::default(),
         }
     }
@@ -158,6 +161,7 @@ impl TableState {
         self.index_cache = session.index_cache().with_key_prefix(&self.uri);
         self.metadata_cache = Arc::new(session.metadata_cache().for_dataset(&self.uri));
         self.session = session;
+        self.clear_base_object_stores();
         self.clear_loaded_index_metadata();
     }
 
@@ -340,6 +344,18 @@ impl<'a> TableView<'a> {
         Table::from_parts(state, manifest, self.refs.clone())
     }
 
+    /// Check the snapshot's storage bindings against its manifest.
+    #[doc(hidden)]
+    pub fn validate_bases(&self) -> Result<()> {
+        self.state.validate_base_paths(self.refs, self.manifest)
+    }
+
+    /// Validate the new manifest's bases before constructing a file-reading view.
+    pub fn try_with_manifest_view(&self, manifest: Arc<Manifest>) -> Result<Table> {
+        self.state.validate_base_paths(self.refs, &manifest)?;
+        Ok(self.with_manifest_view(manifest))
+    }
+
     fn already_checked_out(&self, location: &ManifestLocation, branch_name: Option<&str>) -> bool {
         // The ETag is an opaque object-generation token, not a content hash.
         // Comparing the token still prevents reusing this Dataset's manifest
@@ -429,6 +445,7 @@ impl<'a> TableView<'a> {
         let matches_location =
             self.already_checked_out(&manifest_location, standardized_branch.as_deref());
         if !tagged_branch && matches_location {
+            self.state.validate_base_paths(self.refs, self.manifest)?;
             self.ensure_branch_exists().await?;
             return Ok(None);
         }
@@ -480,10 +497,11 @@ impl<'a> TableView<'a> {
         }
 
         let mut table = if matches_location && Arc::ptr_eq(self.manifest, &manifest) {
+            self.state.validate_base_paths(self.refs, &manifest)?;
             self.ensure_branch_exists().await?;
             self.to_table()
         } else {
-            Table::checkout_manifest(
+            Table::checkout_manifest_with_read_options(
                 self.state.object_store.clone(),
                 new_location.path,
                 new_location.uri,
@@ -494,6 +512,7 @@ impl<'a> TableView<'a> {
                 self.state.file_reader_options.as_deref().cloned(),
                 self.state.store_params.as_deref().cloned(),
                 self.state.base_store_params.clone(),
+                self.state.allow_external_blob_outside_bases,
             )
             .await?
         };
@@ -557,6 +576,7 @@ impl<'a> TableView<'a> {
 
         if self.already_checked_out(&location, self.manifest.branch.as_deref()) {
             ensure_can_read_manifest(self.manifest)?;
+            self.state.validate_base_paths(self.refs, self.manifest)?;
             self.ensure_branch_exists().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
@@ -567,6 +587,7 @@ impl<'a> TableView<'a> {
             &self.state.session,
         )
         .await?;
+        self.state.validate_base_paths(self.refs, &manifest)?;
         self.ensure_branch_exists().await?;
         Ok((manifest, location))
     }
@@ -1087,27 +1108,60 @@ impl Table {
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
     ) -> Result<Self> {
-        let refs = Refs::new(
-            object_store.clone(),
-            commit_handler.clone(),
-            BranchLocation {
-                path: base_path.clone(),
-                uri: uri.clone(),
-                branch: manifest.branch.clone(),
-            },
-        );
+        Self::checkout_manifest_with_read_options(
+            object_store,
+            base_path,
+            uri,
+            manifest,
+            manifest_location,
+            session,
+            commit_handler,
+            file_reader_options,
+            store_params,
+            base_store_params,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn checkout_manifest_with_read_options(
+        object_store: Arc<ObjectStore>,
+        base_path: Path,
+        uri: String,
+        manifest: Arc<Manifest>,
+        manifest_location: ManifestLocation,
+        session: Arc<TableSession>,
+        commit_handler: Arc<dyn CommitHandler>,
+        file_reader_options: Option<FileReaderOptions>,
+        store_params: Option<ObjectStoreParams>,
+        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
+    ) -> Result<Self> {
+        let location = BranchLocation {
+            path: base_path.clone(),
+            uri: uri.clone(),
+            branch: manifest.branch.clone(),
+        };
+        let root = location.find_main()?;
+        // A manifest's branch can locate its refs inside an existing caller grant.
+        if !root
+            .path
+            .prefix_matches(object_store.table_root().unwrap_or(&base_path))
+        {
+            return Err(Error::invalid_input(
+                "Open a branch using the main table URI and a branch or tag reference",
+            ));
+        }
+        let object_store = object_store.scoped_to(&root.path)?;
+        let refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
         let branch_identifier = Arc::new(
             refs.branches()
                 .get_identifier(manifest.branch.as_deref())
                 .await?,
         );
-        log_unregistered_base_scoped_options(
-            store_params.as_ref(),
-            &manifest.base_paths,
-            log::Level::Debug,
-        );
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
-        let state = TableState::new(
+        let mut state = TableState::new(
             object_store,
             base_path,
             uri,
@@ -1121,6 +1175,8 @@ impl Table {
             store_params,
             base_store_params,
         );
+        state.allow_external_blob_outside_bases = allow_external_blob_outside_bases;
+        state.validate_base_paths(&refs, &manifest)?;
         Ok(Self::from_parts(state, manifest, refs))
     }
 

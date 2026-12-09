@@ -279,7 +279,7 @@ async fn load_proposed_history(
     proposed_manifest: &Manifest,
     entry: &IndexMetadata,
 ) -> Result<Arc<FragReuseIndexDetails>> {
-    let proposed = base.with_manifest_view(Arc::new(proposed_manifest.clone()));
+    let proposed = base.try_with_manifest_view(Arc::new(proposed_manifest.clone()))?;
     load_frag_reuse_index_details(&proposed, entry)
         .await
         .map_err(|error| match error {

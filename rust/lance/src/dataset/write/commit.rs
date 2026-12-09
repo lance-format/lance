@@ -124,6 +124,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_clone_source(mut self, source: &Dataset) -> Self {
+        self.inner = self.inner.with_clone_source(source.table_view().to_table());
+        self
+    }
+
     /// Pass the object store of the dataset being cloned from.
     ///
     /// The source dataset's commit handler is not used.

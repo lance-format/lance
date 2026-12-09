@@ -45,8 +45,9 @@ pub struct TableBuilder {
     file_reader_options: Option<FileReaderOptions>,
     /// Storage options that override user-provided options (e.g., from namespace client)
     storage_options_override: Option<HashMap<String, String>>,
-    /// Runtime-only exact object store bindings keyed by base path URI.
+    /// Runtime-only object store bindings keyed by authorized URI prefixes.
     base_store_params: HashMap<String, ObjectStoreParams>,
+    allow_external_blob_outside_bases: bool,
     /// Namespace-managed table info `(client, table_id)`, set by `from_namespace`
     /// when the table uses managed versioning. The commit handler is built in
     /// `build_object_store`, rooted at the resolved table path; the branch a
@@ -87,6 +88,7 @@ impl TableBuilder {
             file_reader_options: None,
             storage_options_override: None,
             base_store_params: HashMap::new(),
+            allow_external_blob_outside_bases: false,
             namespace_managed: None,
         }
     }
@@ -240,13 +242,8 @@ impl TableBuilder {
     /// scheduler error and cancel the remaining physical reads in the same
     /// logical request. The default is `best_effort`.
     ///
-    /// For datasets with additional registered base paths, a key of the form
-    /// `base_<id>.<key>` applies `<key>` only to the base path with that
-    /// manifest id, overriding the unscoped options that every base inherits.
-    /// For example `base_1.account_key = abc` makes base 1 use
-    /// `account_key = abc` while all other options are shared. Exact per-base
-    /// bindings set via [`Self::with_base_store_params`] take precedence over
-    /// base-scoped keys.
+    /// A table's own storage options apply to its root and same-table branches.
+    /// Configure other read locations with [`Self::with_base_store_params`].
     pub fn with_storage_options(mut self, storage_options: HashMap<String, String>) -> Self {
         // Merge with existing options if accessor exists, otherwise create new static accessor
         if let Some(existing) = self.options.storage_options_accessor.take() {
@@ -355,13 +352,11 @@ impl TableBuilder {
         self
     }
 
-    /// Set runtime-only object store params for a specific registered base path.
+    /// Authorize registered bases below a storage URI prefix.
     ///
-    /// These params are not persisted in the manifest. They are used as-is
-    /// whenever the dataset resolves an object store for the given
-    /// `BasePath.path`, taking precedence over `base_<id>.<key>` storage
-    /// options (see [`Self::with_storage_options`]). Table-level store params
-    /// remain the fallback for bases without an explicit binding.
+    /// The most specific matching prefix supplies the base's independent store
+    /// configuration. Matching uses whole path components and the storage
+    /// authority, including the revision for `hf://` locations.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
@@ -369,6 +364,13 @@ impl TableBuilder {
     ) -> Self {
         self.base_store_params
             .insert(base_path.as_ref().to_string(), store_params);
+        self
+    }
+
+    /// Allow legacy storage references from a trusted table.
+    /// Prefer [`Self::with_base_store_params`] for specific registered bases.
+    pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.allow_external_blob_outside_bases = allow;
         self
     }
 
@@ -433,10 +435,16 @@ impl TableBuilder {
                 Path::from(store.1.path()),
             ),
             None => {
-                ObjectStore::from_uri_and_params(store_registry, &self.table_uri, &self.options)
-                    .await?
+                ObjectStore::from_uri_and_params_for_table(
+                    store_registry,
+                    &self.table_uri,
+                    &self.options,
+                )
+                .await?
             }
         };
+
+        let object_store = object_store.scoped_to(&base_path)?;
 
         // Resolve the commit handler: an explicitly set one wins; otherwise a
         // namespace-managed table builds a manifest store rooted at the resolved
@@ -568,17 +576,17 @@ impl TableBuilder {
         base_path: Path,
         commit_handler: Arc<dyn CommitHandler>,
     ) -> Result<Table> {
-        let mut attachment = BranchLocation {
+        let attachment = BranchLocation {
             path: base_path,
             uri: self.table_uri,
             branch: None,
         };
-        let mut refs = Refs::new(
+        let refs = Refs::new(
             object_store.clone(),
             commit_handler.clone(),
             attachment.clone(),
         );
-        let mut target = refs.tags().get(name).await;
+        let target = refs.tags().get(name).await;
         let load = async |base: &BranchLocation, version: u64| {
             let mut location = commit_handler
                 .resolve_version_location(&base.path, version, &object_store.inner)
@@ -648,13 +656,9 @@ impl TableBuilder {
                     ));
                 }
                 if header.branch.is_some() {
-                    attachment.branch = header.branch;
-                    refs = Refs::new(
-                        object_store.clone(),
-                        commit_handler.clone(),
-                        attachment.clone(),
-                    );
-                    target = refs.tags().get(name).await;
+                    return Err(Error::invalid_input(
+                        "Open a branch using the main table URI and a branch or tag reference",
+                    ));
                 }
             }
         }
@@ -675,7 +679,7 @@ impl TableBuilder {
             Some(selected) => selected,
             None => load(&base, target.version).await?,
         };
-        let mut table = Table::checkout_manifest(
+        let mut table = Table::checkout_manifest_with_read_options(
             object_store,
             base.path,
             base.uri,
@@ -686,6 +690,7 @@ impl TableBuilder {
             self.file_reader_options,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
         table.verify_branch_checkout(&identifier)?;
@@ -718,7 +723,6 @@ impl TableBuilder {
             Some(Ref::VersionNumber(version)) => (None, Some(version)),
             None => (None, None),
         };
-        let need_delay_checkout = branch.is_some() && !managed_store_active;
         let manifest = self.manifest.take();
         let table_uri = self.table_uri;
 
@@ -730,48 +734,39 @@ impl TableBuilder {
             check_valid_branch(branch_name)?;
         }
 
-        // For a managed table the branch is known before loading; point the base
-        // path and uri at the branch chain so the loaded dataset is rooted there
-        // (data placement, refs and the path-derived store branch all follow the
-        // base path).
-        let (base_path, table_uri) = if managed_store_active && branch.is_some() {
-            let branch_location = BranchLocation {
+        // A branch selected by the caller lives under the already bound root.
+        // Resolve that branch directly, even when the main head cannot be read.
+        let (base_path, table_uri, expected_branch) = if let Some(branch) = branch.as_deref() {
+            let root = BranchLocation {
                 path: base_path,
                 uri: table_uri,
                 branch: None,
-            }
-            .find_branch(branch.as_deref())?;
-            (branch_location.path, branch_location.uri)
+            };
+            let refs = Refs::new(object_store.clone(), commit_handler.clone(), root.clone());
+            let identifier = refs.branches().get_identifier(Some(branch)).await?;
+            let location = root.find_branch(Some(branch))?;
+            (location.path, location.uri, Some(identifier))
         } else {
-            (base_path, table_uri)
+            (base_path, table_uri, None)
         };
 
-        // A delayed checkout resolves (branch, version) against the right chain
-        // afterwards, so the uri's chain only needs its latest version here: the
-        // requested version number may not exist on that chain at all.
-        let load_version = if need_delay_checkout {
-            None
-        } else {
-            version_number
-        };
-        let table = Self::load_by_uri(
+        let table = Self::load_by_uri_with_read_options(
             session,
             manifest,
             self.file_reader_options,
             table_uri,
-            load_version,
+            version_number,
             object_store,
             base_path,
             commit_handler,
             Some(self.options),
             (!self.base_store_params.is_empty()).then(|| Arc::new(self.base_store_params)),
+            self.allow_external_blob_outside_bases,
         )
         .await?;
 
-        if managed_store_active {
-            // The base path was qualified above, so the loaded manifest must
-            // already be on the requested branch; a mismatch means the namespace
-            // resolved another chain.
+        if managed_store_active || branch.is_some() {
+            // A qualified path must resolve a manifest on that same branch.
             let requested_branch = branch.as_deref().and_then(standardize_branch);
             if table.manifest.branch.as_deref() != requested_branch.as_deref() {
                 return Err(Error::internal(format!(
@@ -782,15 +777,8 @@ impl TableBuilder {
             }
         }
 
-        if need_delay_checkout {
-            let branch_differs = branch.as_deref() != table.manifest.branch.as_deref();
-            let version_differs =
-                version_number.is_some() && version_number != Some(table.manifest.version);
-            if branch_differs || version_differs {
-                return table
-                    .checkout_version((branch.as_deref(), version_number))
-                    .await;
-            }
+        if let Some(identifier) = expected_branch {
+            table.verify_branch_checkout(&identifier)?;
         }
         if let Some(version_number) = version_number
             && version_number != table.manifest.version
@@ -816,6 +804,37 @@ impl TableBuilder {
         commit_handler: Arc<dyn CommitHandler>,
         store_params: Option<ObjectStoreParams>,
         base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+    ) -> Result<Table> {
+        let object_store = object_store.scoped_to(&base_path)?;
+        Self::load_by_uri_with_read_options(
+            session,
+            manifest,
+            file_reader_options,
+            table_uri,
+            version_number,
+            object_store,
+            base_path,
+            commit_handler,
+            store_params,
+            base_store_params,
+            false,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn load_by_uri_with_read_options(
+        session: Arc<TableSession>,
+        manifest: Option<Manifest>,
+        file_reader_options: Option<FileReaderOptions>,
+        table_uri: String,
+        version_number: Option<u64>,
+        object_store: Arc<ObjectStore>,
+        base_path: Path,
+        commit_handler: Arc<dyn CommitHandler>,
+        store_params: Option<ObjectStoreParams>,
+        base_store_params: Option<Arc<HashMap<String, ObjectStoreParams>>>,
+        allow_external_blob_outside_bases: bool,
     ) -> Result<Table> {
         let pre_open_index_cache_epoch = session.index_cache().clear_epoch();
         let (manifest, location, prefetched_indices) = if let Some(mut manifest) = manifest {
@@ -890,7 +909,7 @@ impl TableBuilder {
             (manifest, manifest_location, prefetched_indices)
         };
 
-        let table = Table::checkout_manifest(
+        let table = Table::checkout_manifest_with_read_options(
             object_store,
             base_path,
             table_uri,
@@ -901,6 +920,7 @@ impl TableBuilder {
             file_reader_options,
             store_params,
             base_store_params,
+            allow_external_blob_outside_bases,
         )
         .await?;
         if let Some(indices) = prefetched_indices {

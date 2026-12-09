@@ -1627,8 +1627,10 @@ impl<'a> CleanupTask<'a> {
         } else {
             RoaringBitmap::new()
         };
-        let same_bases = manifest.base_paths == self.dataset.manifest.base_paths;
-        let mut snapshot = None;
+        let snapshot = self
+            .dataset
+            .table_view()
+            .try_with_manifest_view(Arc::clone(manifest))?;
         let mut external_local_dirs = HashMap::new();
         for (&id, base) in &manifest.base_paths {
             if local_owner && !used_bases.contains(id) {
@@ -1660,18 +1662,8 @@ impl<'a> CleanupTask<'a> {
                     references.skip_local_data_gc |= retained;
                     continue;
                 };
-                // Use the read path's binding, including primary-store reuse. An older
-                // or branch manifest can assign this ID to a different directory.
-                let base_store = if same_bases {
-                    self.dataset.object_store(Some(id)).await?
-                } else {
-                    let snapshot = snapshot.get_or_insert_with(|| {
-                        self.dataset
-                            .table_view()
-                            .with_manifest_view(Arc::clone(manifest))
-                    });
-                    snapshot.object_store(Some(id)).await?
-                };
+                // An older or branch manifest can assign this ID to a different directory.
+                let base_store = snapshot.object_store(Some(id)).await?;
                 let Some(directory) = base_store.canonicalize_local_path(&data_dir).await? else {
                     references.skip_local_data_gc |= retained;
                     continue;
@@ -2797,7 +2789,7 @@ impl<'a> CleanupTask<'a> {
     async fn branch_frag_reuse_parent_map_ids(
         &self,
         branch_root: &Path,
-        manifest: &Manifest,
+        snapshot: &Dataset,
         parent_base_ids: &BTreeSet<Option<u32>>,
         entry: &IndexMetadata,
     ) -> Result<Vec<String>> {
@@ -2813,47 +2805,15 @@ impl<'a> CleanupTask<'a> {
                 let end = file.offset.checked_add(file.size).ok_or_else(|| {
                     Error::corrupt_file_named("FRI details", "external FRI range overflow")
                 })?;
-                let (store, indices_dir) = match entry.base_id {
-                    None => (None, branch_root.clone().join(crate::dataset::INDICES_DIR)),
-                    Some(id) => {
-                        let base_path = manifest.base_paths.get(&id).ok_or_else(|| {
-                            Error::invalid_input(format!(
-                                "base_path id {} not found for index {}",
-                                id, entry.uuid
-                            ))
-                        })?;
-                        let path = base_path.extract_path(self.dataset.session.store_registry())?;
-                        let dir = if base_path.is_dataset_root {
-                            path.join(crate::dataset::INDICES_DIR)
-                        } else {
-                            path
-                        };
-                        let store = if parent_base_ids.contains(&Some(id)) {
-                            None
-                        } else {
-                            // Foreign bases are opened with default store
-                            // params; per-base credentials are not plumbed
-                            // through cleanup (see
-                            // <https://github.com/lance-format/lance/issues/6093>).
-                            Some(
-                                lance_io::object_store::ObjectStore::from_uri_and_params(
-                                    self.dataset.session.store_registry(),
-                                    &base_path.path,
-                                    &Default::default(),
-                                )
-                                .await?
-                                .0,
-                            )
-                        };
-                        (store, dir)
-                    }
+                let directory = if entry.base_id.is_some() {
+                    snapshot.indice_files_dir(entry)?
+                } else {
+                    branch_root.clone().join(crate::dataset::INDICES_DIR)
                 };
-                let path = indices_dir
+                let store = snapshot.object_store(entry.base_id).await?;
+                let path = directory
                     .join(entry.uuid.to_string())
                     .join(file.path.as_str());
-                let store = store
-                    .as_deref()
-                    .unwrap_or(&self.dataset.table_state.object_store);
                 store
                     .open(&path)
                     .await?
@@ -2925,6 +2885,7 @@ impl<'a> CleanupTask<'a> {
         } else {
             false
         };
+        let snapshot = self.dataset.with_manifest_view(manifest.clone())?;
         let parent_base_ids = self.parent_base_ids(&manifest);
 
         // Resolve tagged FRI references into the parent before taking the
@@ -2940,7 +2901,7 @@ impl<'a> CleanupTask<'a> {
                 match self
                     .branch_frag_reuse_parent_map_ids(
                         branch_root,
-                        &manifest,
+                        &snapshot,
                         &parent_base_ids,
                         index,
                     )

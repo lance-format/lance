@@ -331,19 +331,30 @@ impl DatasetBuilder {
         self
     }
 
-    /// Set runtime-only object store params for a specific registered base path.
+    /// Authorize registered bases below a storage URI prefix.
     ///
-    /// These params are not persisted in the manifest. They are used as-is
-    /// whenever the dataset resolves an object store for the given
-    /// `BasePath.path`, taking precedence over `base_<id>.<key>` storage
-    /// options (see [`Self::with_storage_options`]). Dataset-level store params
-    /// remain the fallback for bases without an explicit binding.
+    /// The most specific matching prefix supplies the base's independent store
+    /// configuration. Matching uses whole path components and the storage
+    /// authority, including the revision for `hf://` locations.
     pub fn with_base_store_params(
         mut self,
         base_path: impl AsRef<str>,
         store_params: ObjectStoreParams,
     ) -> Self {
         self.table = self.table.with_base_store_params(base_path, store_params);
+        self
+    }
+
+    /// Allow legacy storage references from a trusted table.
+    /// Prefer [`Self::with_base_store_params`] for specific registered bases.
+    ///
+    /// ```
+    /// use lance::dataset::builder::DatasetBuilder;
+    /// let builder = DatasetBuilder::from_uri("./legacy.lance")
+    ///     .with_allow_external_blob_outside_bases(true);
+    /// ```
+    pub fn with_allow_external_blob_outside_bases(mut self, allow: bool) -> Self {
+        self.table = self.table.with_allow_external_blob_outside_bases(allow);
         self
     }
 
@@ -365,7 +376,7 @@ impl DatasetBuilder {
         if let Some(file_reader_options) = read_params.file_reader_options {
             self.table = self.table.with_file_reader_options(file_reader_options);
         }
-        self
+        self.with_allow_external_blob_outside_bases(read_params.allow_external_blob_outside_bases)
     }
 
     /// Set options based on [WriteParams].
@@ -375,6 +386,9 @@ impl DatasetBuilder {
         }
         if let Some(commit_handler) = write_params.commit_handler {
             self.table = self.table.with_commit_handler(commit_handler);
+        }
+        for (prefix, params) in write_params.base_store_params.into_iter().flatten() {
+            self.table = self.table.with_base_store_params(prefix, params);
         }
         self
     }

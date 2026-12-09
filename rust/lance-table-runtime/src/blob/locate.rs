@@ -327,14 +327,17 @@ impl<'a> BlobLocator<'a> {
         let mut pending = Vec::new();
         for idx in 0..descriptions.len() {
             let Some(StoredBlob::External {
-                base_id,
-                uri,
-                size: 0,
-                ..
+                base_id, uri, size, ..
             }) = StoredBlob::parse(descriptions, idx)?
             else {
                 continue;
             };
+            if base_id == 0 {
+                self.ensure_unregistered_external_allowed()?;
+            }
+            if size != 0 {
+                continue;
+            }
             let key = (base_id, uri.to_string());
             if self.external_sizes.contains_key(&key) || !seen.insert(key.clone()) {
                 continue;
@@ -356,29 +359,30 @@ impl<'a> BlobLocator<'a> {
         Ok(())
     }
 
+    fn ensure_unregistered_external_allowed(&self) -> Result<()> {
+        if self.table.state.session.unregistered_external_blob_policy()
+            == UnregisteredExternalBlobPolicy::Deny
+        {
+            return Err(Error::invalid_input(
+                "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
+            ));
+        }
+        if !self.table.state.allow_external_blob_outside_bases {
+            return Err(Error::invalid_input(
+                "External blob with base_id=0 is not allowed; register the storage base and authorize its prefix with base_store_params. For trusted legacy tables, set allow_external_blob_outside_bases in the read parameters.",
+            ));
+        }
+        Ok(())
+    }
+
     async fn external_target(
         &mut self,
         base_id: u32,
         uri: &str,
     ) -> Result<(Arc<ObjectStore>, Path)> {
         if base_id == 0 {
-            if self.table.state.session.unregistered_external_blob_policy()
-                == UnregisteredExternalBlobPolicy::Deny
-            {
-                return Err(Error::invalid_input(
-                    "External blob with base_id=0 is not allowed by this session; external blobs must reference a registered storage base",
-                ));
-            }
-            let registry = self.table.state.session.store_registry();
-            let params = self
-                .table
-                .state
-                .store_params
-                .as_deref()
-                .cloned()
-                .unwrap_or_default();
-            let (store, path) = ObjectStore::from_uri_and_params(registry, uri, &params).await?;
-            return Ok((store.for_external_blobs(), path));
+            self.ensure_unregistered_external_allowed()?;
+            return self.table.view().unregistered_blob_target(uri).await;
         }
         let root = self.base_root(Some(base_id))?;
         let store = self.external_store(base_id).await?;

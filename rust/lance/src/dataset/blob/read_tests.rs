@@ -12,7 +12,7 @@ use arrow_schema::{DataType, Field, Schema};
 use lance_arrow::{
     BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY, BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY,
 };
-use lance_core::datatypes::BlobKind;
+use lance_core::datatypes::{BlobHandling, BlobKind};
 use lance_core::utils::tempfile::TempStrDir;
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::ObjectStore;
@@ -21,6 +21,65 @@ use object_store::path::Path;
 use rstest::rstest;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+#[rstest]
+#[case::sidecars(false)]
+#[case::managed(true)]
+#[tokio::test]
+async fn all_binary_reads_own_root_blobs_in_a_branch(#[case] managed: bool) {
+    let uri = TempStrDir::default();
+    let payloads = [b"in".as_slice(), b"packed!!", b"dedicated payload"];
+    let mut builder = BlobArrayBuilder::new(payloads.len());
+    for payload in payloads {
+        builder.push_bytes(payload).unwrap();
+    }
+    let field = blob_field("blob", false);
+    let mut metadata = field.metadata().clone();
+    metadata.insert(
+        BLOB_INLINE_SIZE_THRESHOLD_META_KEY.to_owned(),
+        if managed { "0" } else { "4" }.to_owned(),
+    );
+    metadata.insert(
+        BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY.to_owned(),
+        "12".to_owned(),
+    );
+    let fields = vec![field.with_metadata(metadata)];
+    let schema = Arc::new(if managed {
+        managed_blob_schema(fields)
+    } else {
+        Schema::new(fields)
+    });
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(builder.finish().unwrap())]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &uri,
+        Some(WriteParams {
+            data_storage_version: Some(LanceFileVersion::V2_2),
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    dataset.create_branch("review", 1, None).await.unwrap();
+    let branch = dataset.checkout_branch("review").await.unwrap();
+    assert!(Arc::ptr_eq(
+        &dataset.object_store(None).await.unwrap(),
+        &branch.object_store(None).await.unwrap()
+    ));
+    let result = branch
+        .scan()
+        .blob_handling(BlobHandling::AllBinary)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let bytes = result["blob"]
+        .as_any()
+        .downcast_ref::<LargeBinaryArray>()
+        .unwrap();
+    assert_eq!(bytes.iter().collect::<Vec<_>>(), payloads.map(Some));
+}
 
 #[rstest]
 #[tokio::test]

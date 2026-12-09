@@ -2528,8 +2528,8 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     .unwrap();
     let error = Dataset::open(root.uri()).await.unwrap_err();
     assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    let exact = DatasetBuilder::from_uri(branch.uri())
-        .with_version(2)
+    let exact = DatasetBuilder::from_uri(root.uri())
+        .with_branch("team/dev", Some(2))
         .load()
         .await
         .unwrap();
@@ -2556,13 +2556,13 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         )
         .await
         .unwrap();
-    let from_branch = DatasetBuilder::from_uri(branch.uri())
+    let error = DatasetBuilder::from_uri(branch.uri())
         .with_tag("snapshot")
         .load()
         .await
-        .unwrap();
-    assert_eq!(from_branch.version().version, 2);
-    assert_eq!(from_branch.count_rows(None).await.unwrap(), 3);
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("main table URI"), "{error}");
 
     shadow.branch = None;
     shadow.version = 999;
@@ -2576,7 +2576,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .await
         .unwrap();
     assert_eq!(
-        DatasetBuilder::from_uri(branch.uri())
+        DatasetBuilder::from_uri(root.uri())
             .with_tag("snapshot")
             .load()
             .await
