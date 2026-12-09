@@ -1,553 +1,434 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use super::{MergeInsertJob, MergeInsertParams};
+//! The write strategy for a partial-schema merge insert in
+//! [`MergeInsertWriteMode::Auto`](super::MergeInsertWriteMode::Auto).
+//!
+//! The source omits some table columns, so the matched rows can be written two
+//! ways, and one is chosen for the whole merge:
+//!
+//! - **Patch** attaches a data file holding only the supplied columns to every
+//!   matched fragment. It writes the supplied columns of the whole fragment,
+//!   however few rows matched.
+//! - **Move** gathers the omitted columns of the matched rows, writes whole rows
+//!   into new fragments, and deletes the old rows. It writes only the matched
+//!   rows, but every column of them.
+//!
+//! Each matched fragment is priced both ways from its stored column sizes, and
+//! the merge moves only if that is cheaper in total. A tie patches.
+
+use super::{MergeInsertJob, PatchedFragments};
 use crate::Dataset;
-use crate::dataset::ProjectionRequest;
-use crate::dataset::blob::BlobV2BatchRewritePlan;
-use crate::dataset::fragment::{FileFragment, FragReadConfig};
-use crate::dataset::utils::make_rowid_capture_stream;
+use crate::dataset::fragment::FragReadConfig;
+use crate::dataset::transaction::UpdatedFragmentOffsets;
 use crate::dataset::write::{
-    TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal_impl,
+    TargetBaseInfo, WriteParams, cleanup_data_fragments, write_fragments_internal,
 };
-use crate::index::{frag_reuse::resolve_query_segment_coverages, loading::load_all_indices};
-use arrow_array::RecordBatch;
-use arrow_schema::{DataType, Schema, SchemaRef};
+use arrow_array::{RecordBatch, UInt64Array};
+use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema, SchemaRef};
+use datafusion::common::DataFusionError;
+use datafusion::physical_plan::SendableRecordBatchStream;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::scalar::ScalarValue;
 use futures::{StreamExt, TryStreamExt, stream};
-use lance_arrow::{DataTypeExt, RecordBatchExt};
-use lance_core::datatypes::{OnMissing, OnTypeMismatch};
+use lance_arrow::json::convert_lance_json_to_arrow;
+use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::address::RowAddress;
-use lance_core::{Error, ROW_ADDR, ROW_CREATED_AT_VERSION, ROW_ID, Result};
-use lance_datafusion::projection::ProjectionPlan;
-use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
-use lance_io::stream::RecordBatchStreamAdapter;
-use lance_table::format::{Fragment, index_details_use_ranked_text_postings, is_detached_version};
-use lance_table_runtime::write::StagedWriteInventory;
-use roaring::{RoaringBitmap, RoaringTreemap};
-use std::collections::HashSet;
-use std::sync::Arc;
-use tokio::sync::mpsc;
+use lance_core::{Error, ROW_ADDR, Result};
+use lance_file::version::ConcreteFileVersion;
+use roaring::RoaringTreemap;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
-struct PostingFragments {
-    translated: RoaringBitmap,
-    allocated_through: Option<u64>,
-}
-
-impl PostingFragments {
-    async fn for_update(dataset: &Dataset, fields: &HashSet<u32>) -> Result<Self> {
-        if dataset.manifest.uses_stable_row_ids() || dataset.manifest.index_section.is_none() {
-            return Ok(Self::default());
-        }
-        let depends_on_update = |index: &lance_table::format::IndexMetadata| {
-            index
-                .index_details
-                .as_deref()
-                .is_some_and(index_details_use_ranked_text_postings)
-                && index
-                    .dependency_fields()
-                    .iter()
-                    .any(|id| fields.contains(&(*id as u32)))
-        };
-        let stored = load_all_indices(dataset).await?;
-        if !stored.iter().any(depends_on_update) {
-            return Ok(Self::default());
-        }
-        let listing = dataset.derived_index_listing().await?;
-        let affected: Vec<_> = listing
-            .indices
-            .iter()
-            .filter(|index| depends_on_update(index))
-            .collect();
-        let unknown_marker = stored
-            .iter()
-            .any(|index| depends_on_update(index) && listing.unverifiable.contains(&index.name));
-        let unproven_build = affected.iter().any(|index| {
-            index.base_id.is_some()
-                || index.fragment_bitmap.is_none()
-                || index.dataset_version == 0
-                || index.dataset_version > dataset.version_id()
-                || is_detached_version(index.dataset_version)
-        });
-        let all = Self {
-            translated: RoaringBitmap::new(),
-            allocated_through: Some(u64::from(u32::MAX)),
-        };
-        if unknown_marker || unproven_build {
-            return Ok(all);
-        }
-        let Some(built_at) = affected.iter().map(|index| index.dataset_version).max() else {
-            return Ok(Self::default());
-        };
-        if dataset.manifest.branch.is_some() || is_detached_version(dataset.version_id()) {
-            return Ok(all);
-        }
-        // Withdrawing coverage does not erase a posting. Later append reindexing
-        // may expose its address again. The build snapshot's fragment high-water
-        // mark bounds all earlier ordinary builds, including across restores.
-        let build = match dataset.checkout_version(built_at).await {
-            Ok(snapshot) => snapshot,
-            // Vacuum can legitimately remove the training snapshot.
-            Err(Error::DatasetNotFound { .. } | Error::VersionNotFound { .. }) => return Ok(all),
-            Err(error) if error.is_not_found() => return Ok(all),
-            Err(error) => return Err(error),
-        };
-        let mut translated = RoaringBitmap::new();
-        for coverage in resolve_query_segment_coverages(dataset, &affected).await? {
-            translated |= coverage;
-        }
-        Ok(Self {
-            translated,
-            allocated_through: build.manifest().max_fragment_id(),
-        })
-    }
-
-    fn contains(&self, fragment: u32) -> bool {
-        self.allocated_through
-            .is_some_and(|max| u64::from(fragment) <= max)
-            || self.translated.contains(fragment)
-    }
-}
-
-pub(super) struct FragmentWriteCost {
-    scheduler: Arc<ScanScheduler>,
-    live_fields: HashSet<u32>,
-    patch_fields: HashSet<u32>,
-    carries_blob: bool,
-    carried_row_bytes: Option<usize>,
-    postings: PostingFragments,
-    pub(super) whole_columns: bool,
-}
-
-impl FragmentWriteCost {
-    pub(super) async fn new(dataset: &Dataset, source: &Schema, on: &[String]) -> Result<Self> {
-        let schema = dataset.schema();
-        let updates_column =
-            |name: &String| source.column_with_name(name).is_some() && !on.contains(name);
-        let names: Vec<_> = schema
-            .fields
-            .iter()
-            .filter(|field| updates_column(&field.name))
-            .map(|field| field.name.as_str())
-            .collect();
-        let indices = names
-            .iter()
-            .map(|name| source.index_of(name))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let supplied = schema
-            .project_by_schema(
-                &source.project(&indices)?,
-                OnMissing::Error,
-                OnTypeMismatch::Error,
-            )?
-            .field_ids();
-        // Moving a row needs all its unmodified values. An omitted child of a
-        // supplied struct still lives in its original file, alongside the parent.
-        let whole_columns = supplied.len() == schema.project(&names)?.field_ids().len();
-        // Row IDs and creation versions are at most two nullable UInt64 values.
-        let carried_row_bytes = schema
-            .fields
-            .iter()
-            .filter(|field| !updates_column(&field.name))
-            .try_fold(18usize, |sum, field| {
-                sum.checked_add(fixed_row_bytes(&field.data_type())?)
-            });
-        let patch_fields: HashSet<_> = supplied.into_iter().map(|id| id as u32).collect();
-        let postings = PostingFragments::for_update(dataset, &patch_fields).await?;
-        Ok(Self {
-            whole_columns,
-            carried_row_bytes,
-            postings,
-            scheduler: ScanScheduler::new(
-                dataset.table_state.object_store.clone(),
-                SchedulerConfig::max_bandwidth(&dataset.table_state.object_store),
-            ),
-            patch_fields,
-            live_fields: schema.field_ids().into_iter().map(|id| id as u32).collect(),
-            // A descriptor's page size cannot bound the cost of copying its managed payload.
-            carries_blob: schema.fields_pre_order().any(|field| field.is_blob()),
-        })
-    }
-
-    /// Price one fragment under both strategies. The MERGE picks one strategy
-    /// for every fragment, see [`move_plan`].
-    pub(super) async fn fragment_cost(
-        &self,
-        fragment: &FileFragment,
-        matched: usize,
-        batch_bytes: usize,
-    ) -> Result<FragmentCost> {
-        // Disk bytes do not bound the decoded values of the particular rows gathered by a take.
-        let rows_per_take = self.carried_row_bytes.map_or(1, |bytes| {
-            (batch_bytes / bytes).clamp(1, super::INDEXED_JOIN_BATCH_ROWS)
-        });
-        let unpriced = |take, needs_move| FragmentCost {
-            take,
-            needs_move,
-            move_bytes: 0,
-            patch_bytes: 0,
-        };
-        // A posting may outlive its segment's coverage after an incremental reindex.
-        // Move these rows in the existing byte-capped input batches. The bounded
-        // take and blob transformer independently size the omitted values.
-        if self.postings.contains(fragment.id() as u32) {
-            return Ok(unpriced(matched, true));
-        }
-        let Some(rows) = fragment.metadata().physical_rows else {
-            return Ok(unpriced(rows_per_take, false));
-        };
-        if self.carries_blob || !self.whole_columns || matched == 0 {
-            return Ok(unpriced(rows_per_take, false));
-        }
-        let stats = fragment
-            .storage_stats_with(fragment.dataset().schema(), self.scheduler.clone())
-            .await?;
-        let mut total = 0u128;
-        let mut patch = 0u128;
-        for (id, bytes) in stats {
-            if self.live_fields.contains(&id) {
-                total += u128::from(bytes);
-                if self.patch_fields.contains(&id) {
-                    patch += u128::from(bytes);
-                }
-            }
-        }
-        // Each separate take misses the opportunity to coalesce its reads with
-        // the previous take. The I/O scheduler trades one additional request
-        // for gaps up to the store's configured block size. Only a row move
-        // takes the matched rows, so those requests belong to its side.
-        let extra_takes = matched.div_ceil(rows_per_take) - 1;
-        let request_cost =
-            extra_takes as u128 * fragment.dataset().table_state.object_store.block_size() as u128;
-        Ok(FragmentCost {
-            take: rows_per_take,
-            needs_move: false,
-            move_bytes: (matched as u128 * total).div_ceil(rows.max(1) as u128) + request_cost,
-            patch_bytes: patch,
-        })
-    }
-}
-
-/// Whether this MERGE moves its matched rows instead of patching columns.
-///
-/// One strategy covers every fragment, so the commit stays a named
-/// `Update`. Ties patch: it keeps row addresses stable.
-pub(super) fn move_plan<'a>(costs: impl IntoIterator<Item = &'a FragmentCost>) -> MovePlan {
-    let (mut moved, mut patched) = (0u128, 0u128);
-    for cost in costs {
-        // Withdrawing coverage cannot erase a stale posting; only a new address hides it.
-        if cost.needs_move {
-            return MovePlan::Forced;
-        }
-        moved += cost.move_bytes;
-        patched += cost.patch_bytes;
-    }
-    if moved < patched {
-        MovePlan::Move
-    } else {
-        MovePlan::Patch
-    }
-}
-
-/// The strategy one MERGE applies to every matched fragment.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum MovePlan {
-    /// Patch the columns of every matched fragment.
-    Patch,
-    /// Move every matched fragment, in the window its own cost priced.
-    Move,
-    /// A stale posting forces every matched fragment to move.
-    Forced,
-}
-
-/// What one fragment costs under each write strategy.
-pub(super) struct FragmentCost {
-    /// Matched rows to take at once when rows are moved.
-    pub(super) take: usize,
-    /// A stale posting forces a move, whatever the bytes say.
-    pub(super) needs_move: bool,
-    /// Bytes to copy, plus the extra read requests the takes pay for.
-    pub(super) move_bytes: u128,
-    /// Bytes the patched columns occupy in this fragment.
-    pub(super) patch_bytes: u128,
-}
-
-/// Upper bound per decoded value, including a validity byte at each level.
-pub(super) fn fixed_row_bytes(ty: &DataType) -> Option<usize> {
-    let bytes = match ty {
-        DataType::Null | DataType::Boolean => 1,
-        DataType::Struct(fields) => fields.iter().try_fold(0usize, |sum, field| {
-            sum.checked_add(fixed_row_bytes(field.data_type())?)
-        })?,
-        DataType::FixedSizeList(child, size) => {
-            fixed_row_bytes(child.data_type())?.checked_mul(usize::try_from(*size).ok()?)?
-        }
-        other => other.byte_width_opt()?,
-    };
-    bytes.checked_add(1)
-}
-
+/// How many rows the join matched, per target fragment.
 #[derive(Debug, Default)]
-pub(super) struct MovedRows {
-    pub addresses: RoaringTreemap,
-    pub fields_modified: Vec<u32>,
-    pub updated: Vec<Fragment>,
-    pub removed: Vec<u64>,
-    pub new_fragments: Vec<Fragment>,
+pub(super) struct MatchCounts {
+    fragments: BTreeMap<u32, usize>,
+    /// Rows with no target address, which only a new fragment can hold.
+    unmatched: usize,
 }
 
-/// Gather omitted values from one source batch. All addresses are live, sorted,
-/// and belong to one fragment; the producer validates that before sending them.
-struct MovedRowReader {
-    dataset: Arc<Dataset>,
-    projection: ProjectionPlan,
-    output: SchemaRef,
-    blob_rewrite: Option<BlobV2BatchRewritePlan>,
-    batch_bytes: usize,
-    addresses: Arc<std::sync::Mutex<RoaringTreemap>>,
-}
-
-impl MovedRowReader {
-    async fn gather(
-        self: Arc<Self>,
-        patch: RecordBatch,
-    ) -> Result<stream::BoxStream<'static, Result<RecordBatch>>> {
-        let addrs = super::adaptive_groups::row_addresses(&patch)?;
-        self.addresses
-            .lock()
-            .unwrap()
-            .extend(addrs.values().iter().copied());
-        let fragment_id = RowAddress::from(addrs.value(0)).fragment_id() as usize;
-        let fragment = self.dataset.get_fragment(fragment_id).ok_or_else(|| {
-            Error::internal(format!("adaptive MERGE cannot find fragment {fragment_id}"))
-        })?;
-        let offsets: Vec<_> = addrs
-            .values()
-            .iter()
-            .map(|&addr| RowAddress::from(addr).row_offset())
-            .collect();
-        let projection = &self.projection.physical_projection;
-        let config = FragReadConfig::default()
-            .with_row_id(projection.with_row_id)
-            .with_row_address(projection.with_row_addr)
-            .with_row_created_at_version(projection.with_row_created_at_version);
-        let reader = fragment.open(&projection.to_bare_schema(), config).await?;
-        let chunks = reader
-            .take_bounded(&offsets, self.batch_bytes as u64)
-            .await?
-            .buffered(1);
-        let owner = self.clone();
-        let chunks = stream::try_unfold((chunks, 0), move |(mut chunks, start)| {
-            let patch = patch.clone();
-            let owner = owner.clone();
-            async move {
-                let Some(carried) = chunks.try_next().await? else {
-                    if start != patch.num_rows() {
-                        return Err(Error::internal(
-                            "adaptive MERGE could not read every matched row at its pinned address",
-                        ));
-                    }
-                    return Ok(None);
-                };
-                let len = carried.num_rows();
-                if start + len > patch.num_rows() {
-                    return Err(Error::internal(
-                        "adaptive MERGE read more rows than requested",
-                    ));
-                }
-                let patch = patch.slice(start, len);
-                let carried = lance_arrow::json::convert_lance_json_to_arrow(
-                    &owner.projection.project_batch(carried).await?,
-                )?;
-                Ok(Some(((patch, carried), (chunks, start + len))))
+impl MatchCounts {
+    pub(super) fn observe(&mut self, batch: &RecordBatch) -> Result<()> {
+        for addr in row_addrs(batch)?.iter() {
+            match addr {
+                Some(addr) => *self.fragments.entry((addr >> 32) as u32).or_default() += 1,
+                None => self.unmatched += 1,
             }
-        });
-        Ok(chunks
-            .map_ok(move |(patch, carried)| {
-                let owner = self.clone();
-                // File pages bound descriptor bytes; use payload lengths to group the
-                // separate blob reads without materializing an oversized neighbour.
-                let ranges = owner.blob_rewrite.as_ref().map_or_else(
-                    || std::iter::once(0..carried.num_rows()).collect(),
-                    |plan| plan.payload_ranges(&carried, owner.batch_bytes as u64),
-                );
-                stream::iter(ranges).then(move |range| {
-                    let patch = patch.slice(range.start, range.len());
-                    let carried = carried.slice(range.start, range.len());
-                    let owner = owner.clone();
-                    async move {
-                        let carried = if let Some(rewrite) = &owner.blob_rewrite {
-                            rewrite.transform_batch(&owner.dataset, carried).await?
-                        } else {
-                            carried
-                        };
-                        Ok(patch.merge(&carried)?.project_by_schema(&owner.output)?)
-                    }
-                })
-            })
-            .try_flatten()
-            .boxed())
+        }
+        Ok(())
     }
 }
 
-/// Write all sparse source fragments through one data stream, so a single
-/// matched row in each of many fragments still produces full-sized files.
-pub(super) async fn write_sparse_rows(
-    dataset: Arc<Dataset>,
-    params: &MergeInsertParams,
-    write_params: &WriteParams,
-    target_bases: Option<Vec<TargetBaseInfo>>,
-    inventory: &StagedWriteInventory,
-    batch_bytes: usize,
-    mut receiver: mpsc::Receiver<RecordBatch>,
-) -> Result<MovedRows> {
-    let Some(first) = receiver.recv().await else {
-        return Ok(MovedRows::default());
-    };
-    let source = first.schema();
-    let table_schema = dataset.schema();
-    let source_columns: Vec<_> = table_schema
+fn row_addrs(batch: &RecordBatch) -> Result<&UInt64Array> {
+    batch
+        .column_by_name(ROW_ADDR)
+        .and_then(|column| column.as_any().downcast_ref::<UInt64Array>())
+        .ok_or_else(|| {
+            Error::internal(format!(
+                "Merge insert update batch has no UInt64 {ROW_ADDR} column"
+            ))
+        })
+}
+
+/// The top-level table fields the source supplies, other than the join keys.
+fn supplied_fields<'a>(table: &'a Schema, source: &ArrowSchema, on: &[String]) -> Vec<&'a Field> {
+    table
         .fields
         .iter()
-        .filter_map(|f| source.index_of(&f.name).ok())
-        .collect();
-    let supplied = table_schema.project_by_schema(
-        &source.project(&source_columns)?,
-        OnMissing::Error,
-        OnTypeMismatch::Error,
-    )?;
-    let fields_modified = supplied
-        .field_ids()
-        .into_iter()
-        .map(|id| id as u32)
-        .collect();
-    let stable = dataset.manifest().uses_stable_row_ids();
-    let spill_budget = params.carried_lineage_spill_budget(&dataset)?;
-    let mut omitted = table_schema.exclude(&supplied)?;
-    let has_blob_v2 = omitted.fields_pre_order().any(|field| field.is_blob_v2());
-    let mut system_columns = vec![ROW_ID];
-    if spill_budget.is_some() {
-        system_columns.push(ROW_CREATED_AT_VERSION);
+        .filter(|field| source.column_with_name(&field.name).is_some() && !on.contains(&field.name))
+        .collect()
+}
+
+/// Whether `source` supplies every nested field of `target`.
+///
+/// A source that names only some fields of a struct is patched in place, which
+/// leaves the other fields stored where they are. Moving the row would have to
+/// merge the struct field by field.
+fn supplies_whole(target: &DataType, source: &DataType) -> bool {
+    match (target, source) {
+        (DataType::Struct(target), DataType::Struct(source)) => {
+            target.len() == source.len()
+                && target.iter().all(|field| {
+                    source.find(field.name()).is_some_and(|(_, supplied)| {
+                        supplies_whole(field.data_type(), supplied.data_type())
+                    })
+                })
+        }
+        (
+            DataType::List(target)
+            | DataType::LargeList(target)
+            | DataType::FixedSizeList(target, _)
+            | DataType::Map(target, _),
+            DataType::List(source)
+            | DataType::LargeList(source)
+            | DataType::FixedSizeList(source, _)
+            | DataType::Map(source, _),
+        ) => supplies_whole(target.data_type(), source.data_type()),
+        (DataType::Struct(_), _) | (_, DataType::Struct(_)) => false,
+        _ => true,
     }
-    if has_blob_v2 {
-        system_columns.push(ROW_ADDR);
+}
+
+fn collect_field_ids(field: &Field, ids: &mut HashSet<i32>) {
+    ids.insert(field.id);
+    for child in &field.children {
+        collect_field_ids(child, ids);
     }
-    omitted.fields.extend(
-        table_schema
-            .project_preserve_system_columns(&system_columns)?
-            .fields,
-    );
-    let mut projection =
-        ProjectionRequest::from_schema(omitted).into_projection_plan(dataset.clone())?;
-    projection.physical_projection = projection
-        .physical_projection
-        .with_blob_handling(super::target_blob_handling(&dataset));
-    let take_schema = projection.output_schema()?;
-    let blob_rewrite = has_blob_v2
-        .then(|| BlobV2BatchRewritePlan::try_new(table_schema, &take_schema, false, false))
-        .transpose()?;
-    let take_schema = blob_rewrite
-        .as_ref()
-        .map_or(&take_schema, |plan| plan.output_schema());
-    let mut output_fields = Vec::new();
-    for field in &table_schema.fields {
-        let provided = source.column_with_name(&field.name);
-        let carried = take_schema.column_with_name(&field.name);
-        let output = match (provided, carried) {
-            // The source supplies some of this struct's children. Restore
-            // their target order when combining them with the omitted siblings.
-            (Some(_), Some(_)) => Arc::new(arrow_schema::Field::from(field)),
-            (Some((i, _)), None) => source.fields()[i].clone(),
-            (None, Some((i, _))) => take_schema.fields()[i].clone(),
-            (None, None) => {
-                return Err(Error::internal(format!(
-                    "adaptive MERGE missing field {}",
-                    field.name
-                )));
-            }
-        };
-        output_fields.push(output);
-    }
-    for name in system_columns.into_iter().filter(|name| *name != ROW_ADDR) {
-        output_fields.push(take_schema.fields()[take_schema.index_of(name)?].clone());
-    }
-    let out_schema: SchemaRef = Arc::new(Schema::new(output_fields));
-    let batches = stream::once(async { first })
-        .chain(stream::unfold(receiver, |mut rx| async move {
-            rx.recv().await.map(|batch| (batch, rx))
-        }));
-    let addresses = Arc::new(std::sync::Mutex::new(RoaringTreemap::new()));
-    let gather = Arc::new(MovedRowReader {
-        dataset: dataset.clone(),
-        projection,
-        output: out_schema.clone(),
-        blob_rewrite,
-        batch_bytes,
-        addresses: addresses.clone(),
+}
+
+/// Whether moving the matched rows writes fewer bytes than patching columns.
+///
+/// For each matched fragment, patching writes the supplied columns of every row
+/// in it, and moving writes every column of the matched rows only. Sizes are the
+/// stored bytes of the fragment, so the comparison ignores encoding.
+///
+/// Anything that cannot be priced or moved stays on patch: rows to insert,
+/// stable row ids, blob columns, a source that names only part of a struct, a
+/// source with no column besides the join keys, and fragments without a
+/// physical row count. V1 files record no column sizes, so they price at zero
+/// and tie.
+pub(super) async fn prefers_moving(
+    dataset: &Dataset,
+    source: &ArrowSchema,
+    on: &[String],
+    counts: &MatchCounts,
+) -> Result<bool> {
+    let table = dataset.schema();
+    let supplied = supplied_fields(table, source, on);
+    let supplies_whole_columns = supplied.iter().all(|field| {
+        source.field_with_name(&field.name).is_ok_and(|from| {
+            supplies_whole(ArrowField::from(*field).data_type(), from.data_type())
+        })
     });
-    let wide = batches
-        .then(move |batch| gather.clone().gather(batch))
-        .try_flatten();
-    let wide = Box::pin(RecordBatchStreamAdapter::new(out_schema, wide));
-    let (stream, lineage) = make_rowid_capture_stream(wide, stable)?;
-    let (mut new_fragments, _) = write_fragments_internal_impl(
-        params.write_version(&dataset),
-        Some(&dataset),
+    if counts.unmatched > 0
+        || counts.fragments.is_empty()
+        || supplied.is_empty()
+        || !supplies_whole_columns
+        || dataset.manifest.uses_stable_row_ids()
+        || table
+            .fields_pre_order()
+            .any(|field| field.is_blob() || field.is_blob_v2())
+    {
+        return Ok(false);
+    }
+
+    let mut patched_ids = HashSet::new();
+    for field in &supplied {
+        collect_field_ids(field, &mut patched_ids);
+    }
+    let patched_ids = &patched_ids;
+
+    let matched: Vec<(u32, usize)> = counts.fragments.iter().map(|(&id, &n)| (id, n)).collect();
+    let prices: Vec<Option<(u128, u128)>> = stream::iter(matched)
+        .map(|(fragment_id, matched)| price_fragment(dataset, fragment_id, matched, patched_ids))
+        .buffer_unordered(dataset.table_state.object_store.io_parallelism())
+        .try_collect()
+        .await?;
+
+    let mut patch_bytes = 0;
+    let mut move_bytes = 0;
+    for price in prices {
+        let Some((patch, moved)) = price else {
+            return Ok(false);
+        };
+        patch_bytes += patch;
+        move_bytes += moved;
+    }
+    Ok(move_bytes < patch_bytes)
+}
+
+/// The bytes patching and moving would write for one fragment, or `None` when
+/// the fragment has no physical row count to scale by.
+async fn price_fragment(
+    dataset: &Dataset,
+    fragment_id: u32,
+    matched: usize,
+    patched_ids: &HashSet<i32>,
+) -> Result<Option<(u128, u128)>> {
+    let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| {
+        Error::internal(format!(
+            "Merge insert matched fragment {fragment_id}, which is not in the dataset"
+        ))
+    })?;
+    let Some(physical_rows) = fragment.metadata().physical_rows.filter(|rows| *rows > 0) else {
+        return Ok(None);
+    };
+    let stored = fragment.storage_stats().await?;
+    let total: u128 = stored.iter().map(|(_, bytes)| *bytes as u128).sum();
+    let patch: u128 = stored
+        .iter()
+        .filter(|(field_id, _)| patched_ids.contains(&(*field_id as i32)))
+        .map(|(_, bytes)| *bytes as u128)
+        .sum();
+    Ok(Some((
+        patch,
+        total * matched as u128 / physical_rows as u128,
+    )))
+}
+
+/// Completes the matched rows with the columns the source omits.
+struct RowCompleter {
+    dataset: Arc<Dataset>,
+    omitted: Schema,
+    output: SchemaRef,
+    /// Physical addresses of the rows read so far, pushed in ascending order.
+    moved: Arc<Mutex<RoaringTreemap>>,
+}
+
+impl RowCompleter {
+    /// Reads the omitted columns of the rows `batch` updates and joins them to
+    /// its supplied columns. `batch` is sorted by `_rowaddr` and lies within one
+    /// fragment.
+    async fn complete(&self, fragment_id: u64, batch: RecordBatch) -> Result<RecordBatch> {
+        let fragment = self
+            .dataset
+            .get_fragment(fragment_id as usize)
+            .ok_or_else(|| {
+                Error::internal(format!(
+                    "Got non-existent fragment id from merge result: {fragment_id}"
+                ))
+            })?;
+        let addrs = row_addrs(&batch)?;
+        let mut offsets = Vec::with_capacity(addrs.len());
+        {
+            let mut moved = self.moved.lock().unwrap();
+            for &addr in addrs.values() {
+                // Rows arrive in ascending address order, so a repeat means two
+                // source rows matched the same target row.
+                if moved.try_push(addr).is_err() {
+                    return Err(Error::invalid_input(
+                        "Ambiguous merge insert: a target row matched multiple source rows",
+                    ));
+                }
+                offsets.push(RowAddress::from(addr).row_offset());
+            }
+        }
+
+        // `take_rows` addresses physical offsets, unlike `FileFragment::take`,
+        // which addresses rows after deletions.
+        let gathered = fragment
+            .take_rows(&offsets, &self.omitted, FragReadConfig::default())
+            .await?;
+        let gathered = convert_lance_json_to_arrow(&gathered).map_err(Error::from)?;
+
+        let columns = self
+            .output
+            .fields()
+            .iter()
+            .map(|field| {
+                batch
+                    .column_by_name(field.name())
+                    .or_else(|| gathered.column_by_name(field.name()))
+                    .cloned()
+                    .ok_or_else(|| {
+                        Error::internal(format!(
+                            "Column {} is neither supplied nor read back",
+                            field.name()
+                        ))
+                    })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(RecordBatch::try_new(self.output.clone(), columns)?)
+    }
+}
+
+/// Writes the matched rows as whole rows into new fragments and deletes them
+/// from the fragments they came from.
+///
+/// `groups` yields the source rows per target fragment in address order. They
+/// are completed one batch at a time and written through a single stream, so
+/// no more than one gathered batch is held at once, however many fragments
+/// match.
+///
+/// Like an explicit [`MergeInsertWriteMode::RewriteRows`](super::MergeInsertWriteMode::RewriteRows),
+/// the new fragments carry no index coverage, so an index over the table no
+/// longer covers the moved rows.
+pub(super) async fn move_rows<S>(
+    dataset: &Arc<Dataset>,
+    source: &ArrowSchema,
+    on: &[String],
+    groups: S,
+    write_version: ConcreteFileVersion,
+    write_params: &WriteParams,
+    target_bases_info: &Option<Vec<TargetBaseInfo>>,
+) -> Result<PatchedFragments>
+where
+    S: futures::Stream<Item = datafusion::error::Result<(Vec<ScalarValue>, Vec<RecordBatch>)>>
+        + Send
+        + 'static,
+{
+    let table = dataset.schema();
+    let supplied: HashSet<&str> = supplied_fields(table, source, on)
+        .into_iter()
+        .map(|field| field.name.as_str())
+        .collect();
+    let omitted = table.project(
+        &table
+            .fields
+            .iter()
+            .filter(|field| !supplied.contains(field.name.as_str()))
+            .map(|field| field.name.as_str())
+            .collect::<Vec<_>>(),
+    )?;
+    // Gathered columns change type when Lance JSON is converted back to Arrow
+    // JSON, so ask an empty batch what the converted schema is.
+    let gathered_schema = convert_lance_json_to_arrow(&RecordBatch::new_empty(Arc::new(
+        ArrowSchema::from(&omitted),
+    )))
+    .map_err(Error::from)?
+    .schema();
+    let output = Arc::new(ArrowSchema::new(
+        table
+            .fields
+            .iter()
+            .map(|field| {
+                let name = field.name.as_str();
+                let from = if supplied.contains(name) {
+                    source.field_with_name(name)
+                } else {
+                    gathered_schema.field_with_name(name)
+                };
+                from.cloned().map_err(Error::from)
+            })
+            .collect::<Result<Vec<_>>>()?,
+    ));
+
+    let moved = Arc::new(Mutex::new(RoaringTreemap::new()));
+    let completer = Arc::new(RowCompleter {
+        dataset: dataset.clone(),
+        omitted,
+        output: output.clone(),
+        moved: moved.clone(),
+    });
+    let rows = groups
+        .map_ok(|(key, batches)| {
+            stream::iter(
+                batches
+                    .into_iter()
+                    .map(move |batch| Ok::<_, DataFusionError>((key.clone(), batch))),
+            )
+        })
+        .try_flatten()
+        .and_then(move |(key, batch)| {
+            let completer = completer.clone();
+            async move {
+                let Some(ScalarValue::UInt64(Some(fragment_id))) = key.first() else {
+                    return Err(Error::internal(format!(
+                        "Got non-fragment id from merge result: {key:?}"
+                    ))
+                    .into());
+                };
+                Ok(completer.complete(*fragment_id, batch).await?)
+            }
+        });
+    let rows: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(output, rows));
+
+    let (new_fragments, _) = write_fragments_internal(
+        write_version,
+        Some(dataset.as_ref()),
         dataset.table_state.object_store.clone(),
         &dataset.table_state.base,
-        dataset.schema().clone(),
-        stream,
-        WriteParams {
-            allow_external_blob_outside_bases: write_params.allow_external_blob_outside_bases
-                || has_blob_v2,
-            ..write_params.clone()
-        },
-        target_bases.clone(),
-        None,
-        None,
-        false,
-        false,
-        Some(inventory.including_new_data_files()),
-        None,
+        table.clone(),
+        rows,
+        write_params.clone(),
+        target_bases_info.clone(),
     )
     .await?;
-    let captured = lineage.try_recv();
-    let result = async {
-        let captured = captured.map_err(|err| {
-            Error::internal(format!("adaptive MERGE row lineage is incomplete: {err}"))
-        })?;
-        if let Some(ids) = captured.row_id_sequence() {
-            super::exec::FullSchemaMergeInsertExec::place_updated_lineage(
-                &dataset,
-                &mut new_fragments,
-                ids,
-                captured.created_at_sequence(),
-                spill_budget,
-            )
-            .await?;
-        }
-        let addresses = Arc::try_unwrap(addresses).unwrap().into_inner().unwrap();
-        let (updated, removed) = MergeInsertJob::apply_deletions(&dataset, &addresses).await?;
-        Ok((addresses, updated, removed))
-    }
-    .await;
-    match result {
-        Ok((addresses, updated, removed)) => Ok(MovedRows {
-            addresses,
-            fields_modified,
-            updated,
-            removed,
+
+    let moved = std::mem::take(&mut *moved.lock().unwrap());
+    match MergeInsertJob::apply_deletions(dataset, &moved).await {
+        Ok((updated_fragments, removed_fragment_ids)) => Ok(PatchedFragments {
+            updated_fragments,
             new_fragments,
+            fields_modified: Vec::new(),
+            matched_offsets: UpdatedFragmentOffsets::default(),
+            removed_fragment_ids,
+            moved_rows: Some(moved),
         }),
-        Err(err) => {
+        Err(error) => {
             cleanup_data_fragments(
                 &dataset.table_state.object_store,
                 &dataset.table_state.base,
-                target_bases.as_deref(),
+                target_bases_info.as_deref(),
                 &new_fragments,
             )
             .await;
-            Err(err)
+            Err(error)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_schema::Fields;
+
+    fn point(fields: &[&str]) -> DataType {
+        DataType::Struct(Fields::from(
+            fields
+                .iter()
+                .map(|name| ArrowField::new(*name, DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        ))
+    }
+
+    fn list_of(item: DataType) -> DataType {
+        DataType::List(Arc::new(ArrowField::new("item", item, true)))
+    }
+
+    #[test]
+    fn test_supplies_whole() {
+        assert!(supplies_whole(&point(&["x", "y"]), &point(&["y", "x"])));
+        assert!(!supplies_whole(&point(&["x", "y"]), &point(&["x"])));
+        assert!(supplies_whole(
+            &list_of(point(&["x", "y"])),
+            &list_of(point(&["x", "y"]))
+        ));
+        assert!(!supplies_whole(
+            &list_of(point(&["x", "y"])),
+            &list_of(point(&["x"]))
+        ));
+        assert!(supplies_whole(&DataType::Utf8, &DataType::Utf8View));
     }
 }

@@ -92,6 +92,7 @@ use lance_select::RowAddrTreeMap;
 use lance_table::format::Fragment;
 use lance_table_runtime::blob::blob_v2_layout;
 use lance_table_runtime::write::representation::TableRepresentation;
+use roaring::RoaringTreemap;
 use snafu::ResultExt;
 use std::{
     collections::HashSet,
@@ -104,6 +105,7 @@ use std::{
 
 use uuid::Uuid;
 
+mod adaptive;
 pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
@@ -298,13 +300,15 @@ pub enum MergeInsertWriteMode {
     /// Let the engine choose.
     ///
     /// Currently always rewrites whole rows, except on the one path that
-    /// predates this enum: a partial-schema update whose join key carries a
-    /// scalar index patches columns, as it has since before there was a way to
-    /// ask for either.
-    // TODO: choose per fragment inside the write sink, where the matched row
-    // count for that fragment is known. That needs a transaction-format change,
-    // because `UpdateMode` is per-commit and the conflict resolver treats
-    // `RewriteColumns` as proof that no row moved.
+    /// predates this enum: a partial-schema update. That path prices both ways
+    /// from the stored column sizes of the matched fragments and uses whichever
+    /// writes fewer bytes in total: patching columns, as it always has, or
+    /// rewriting the matched rows. Ties, merges that insert rows, tables with
+    /// stable row ids or blob columns, partially supplied structs, and V1 files
+    /// patch.
+    ///
+    /// Rewriting the matched rows gives up index coverage of them, as
+    /// [`MergeInsertWriteMode::RewriteRows`] does.
     #[default]
     Auto,
     /// Delete the matched rows and write whole rows into new fragments.
@@ -573,6 +577,11 @@ pub(super) struct PatchedFragments {
     /// got. Empty when the dataset does not use stable row ids, since nothing
     /// reads the metadata then.
     pub matched_offsets: UpdatedFragmentOffsets,
+    /// Ids of the fragments whose rows were all moved to new fragments.
+    pub removed_fragment_ids: Vec<u64>,
+    /// Physical addresses of the rows moved to new fragments, or `None` when
+    /// columns were patched in place.
+    pub moved_rows: Option<RoaringTreemap>,
 }
 
 /// A MergeInsertJob inserts new rows, deletes old rows, and updates existing rows all as
