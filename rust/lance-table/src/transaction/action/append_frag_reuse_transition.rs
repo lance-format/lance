@@ -3,7 +3,7 @@
 
 //! Record a compaction's row moves in the fragment reuse history.
 
-use super::apply::{ApplyResult, ApplyState};
+use super::apply::{ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{Footprint, Ref};
 use crate::format::pb::fragment_reuse_index_details as pb_fri;
@@ -90,7 +90,7 @@ impl AppendFragReuseTransition {
         &self.mapping
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let resolve = |refs: &[Ref]| {
             refs.iter()
                 .map(|fragment| state.resolve_fragment(*fragment))

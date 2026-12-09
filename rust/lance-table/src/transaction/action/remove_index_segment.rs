@@ -4,7 +4,7 @@
 //! Remove an index segment.
 
 use super::Footprint;
-use super::apply::{ApplyResult, ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyResult, WorkingManifest, reject_frag_reuse_history};
 use super::proto::{non_empty, required};
 use crate::format::pb_actions;
 use lance_core::deepsize::{Context, DeepSizeOf};
@@ -73,7 +73,7 @@ impl RemoveIndexSegment {
         &self.name
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         reject_frag_reuse_history("RemoveIndexSegment", &self.name)?;
         state.remove_index_segment(self.uuid, &self.name)
     }
