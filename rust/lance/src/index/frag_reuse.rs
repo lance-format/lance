@@ -172,10 +172,30 @@ pub(crate) enum SegmentRemappingPlan {
         /// resolved row.
         ownership: Option<SegmentOwnership>,
         fingerprint: [u8; 32],
+        /// Set only for a staged source that is not registered in the
+        /// manifest and whose derived coverage lies within its own declared
+        /// live coverage: the addresses its file stores on that coverage are
+        /// then already current, and the remapper reports those fragments as
+        /// unchanged.
+        keeps_live_addresses: bool,
     },
     /// Committed metadata exists but the reader derives no query coverage
     /// for this segment; the reason decides what maintenance may do with it.
     MissingCoverage(MissingCoverageReason),
+}
+
+/// The cache identity of a `Translate` plan. A plan that keeps live addresses
+/// opens an object that answers differently from one that does not, so it
+/// gets its own identity; every other plan keeps the translation fingerprint
+/// as it is.
+fn plan_fingerprint(translation: [u8; 32], keeps_live_addresses: bool) -> [u8; 32] {
+    if !keeps_live_addresses {
+        return translation;
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"fri-translation/keeps-live-addresses");
+    hasher.update(&translation);
+    *hasher.finalize().as_bytes()
 }
 
 /// Why the reader derives no coverage for a registered segment. Queries
@@ -265,6 +285,7 @@ impl DeepSizeOf for FriQueryPlan {
                     excluded_fragments,
                     ownership,
                     fingerprint,
+                    keeps_live_addresses: _,
                 } => {
                     coverage.serialized_size()
                         + excluded_fragments.serialized_size()
@@ -418,6 +439,7 @@ async fn fri_query_plan(
                         excluded_fragments: parts.excluded,
                         ownership,
                         fingerprint,
+                        keeps_live_addresses: false,
                     }
                 } else if unverifiable.contains(&source.name) {
                     // This segment's own logical group lost a segment to an
@@ -730,7 +752,9 @@ pub(crate) type StagedRemappingPlans = HashMap<Uuid, SegmentRemappingPlan>;
 /// provenance is its stored bitmap, its siblings for direct coverage and
 /// exclusions are the other staged segments, and a destination the group only
 /// partly covers is simply absent from its coverage (the caller shrinks what it
-/// claims; nothing is claimed that the group cannot serve). `None` on a table
+/// claims; nothing is claimed that the group cannot serve). A source the
+/// manifest does not list whose derived coverage lies within its declared
+/// live coverage is marked as keeping live addresses. `None` on a table
 /// without a tagged history, where the snapshot lookup applies.
 pub(crate) async fn plan_staged_segments(
     dataset: &Dataset,
@@ -752,10 +776,15 @@ pub(crate) async fn plan_staged_segments(
         .collect::<lance_core::Result<_>>()?;
     let parts = mapping.segment_plans(&provenance);
     let stored = super::loading::load_all_indices(dataset).await?;
-    let manifest_bitmaps: HashMap<Uuid, &RoaringBitmap> = stored
-        .iter()
-        .filter_map(|entry| Some((entry.uuid, entry.fragment_bitmap.as_ref()?)))
-        .collect();
+    // Every listed uuid, with its manifest bitmap if one is listed; the last
+    // listed bitmap wins and an entry without one never clears it.
+    let mut manifest_bitmaps: HashMap<Uuid, Option<&RoaringBitmap>> = HashMap::new();
+    for entry in stored.iter() {
+        let slot = manifest_bitmaps.entry(entry.uuid).or_default();
+        if let Some(bitmap) = entry.fragment_bitmap.as_ref() {
+            *slot = Some(bitmap);
+        }
+    }
     let mut plans = HashMap::with_capacity(segments.len());
     for (segment, parts) in segments.iter().zip(parts) {
         let plan = if !mapping.may_need_translation(segment.fragment_bitmap.as_ref()) {
@@ -766,6 +795,8 @@ pub(crate) async fn plan_staged_segments(
             // resolved row: its admission is not decided here.
             let ownership = manifest_bitmaps
                 .get(&segment.uuid)
+                .copied()
+                .flatten()
                 .map(|stored| mapping.segment_ownership(stored));
             let fingerprint = mapping.translation_fingerprint_with_ownership(
                 &parts.coverage,
@@ -773,11 +804,21 @@ pub(crate) async fn plan_staged_segments(
                 ownership.as_ref(),
                 &parts.path,
             );
+            // The planner can derive a destination from declared sources; a
+            // source that did not itself declare the live fragment is not
+            // vouched for by its file.
+            let keeps_live_addresses = !manifest_bitmaps.contains_key(&segment.uuid)
+                && segment.fragment_bitmap.as_ref().is_some_and(|declared| {
+                    parts
+                        .coverage
+                        .is_subset(&(declared & mapping.live_fragments()))
+                });
             SegmentRemappingPlan::Translate {
                 coverage: parts.coverage,
                 excluded_fragments: parts.excluded,
                 ownership,
-                fingerprint,
+                fingerprint: plan_fingerprint(fingerprint, keeps_live_addresses),
+                keeps_live_addresses,
             }
         };
         plans.insert(segment.uuid, plan);
@@ -1126,6 +1167,7 @@ pub(super) async fn open_row_id_remapping_from_metadata(
                         RoaringBitmap::new(),
                         RoaringBitmap::new(),
                         None,
+                        false,
                     )),
                     fingerprint,
                 },
@@ -1136,6 +1178,7 @@ pub(super) async fn open_row_id_remapping_from_metadata(
             excluded_fragments,
             ownership,
             fingerprint,
+            keeps_live_addresses,
         } => Ok(Some((
             fri.uuid,
             ResolvedRemapping::V1Translate {
@@ -1144,6 +1187,7 @@ pub(super) async fn open_row_id_remapping_from_metadata(
                     coverage.clone(),
                     excluded_fragments.clone(),
                     ownership.clone(),
+                    *keeps_live_addresses,
                 )),
                 fingerprint: *fingerprint,
             },
@@ -1315,6 +1359,13 @@ mod tests {
     use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
+
+    #[test]
+    fn plan_fingerprint_separates_keeps_live_addresses() {
+        let translation = [7u8; 32];
+        assert_eq!(plan_fingerprint(translation, false), translation);
+        assert_ne!(plan_fingerprint(translation, true), translation);
+    }
 
     /// The complete entry a rewrite appending `transitions` carries, built
     /// against `dataset` (the version the rewrite reads).

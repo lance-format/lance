@@ -2548,6 +2548,7 @@ mod tests {
                 excluded_fragments: RoaringBitmap::new(),
                 ownership: None,
                 fingerprint: [0; 32],
+                keeps_live_addresses: false,
             },
         );
         assert!(!single_segment_keeps_row_addresses(
