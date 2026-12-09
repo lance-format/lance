@@ -379,44 +379,79 @@ impl InvertedIndex {
         let (first, filter) = sources.try_next().await?.ok_or_else(|| {
             Error::invalid_input("cannot merge inverted index without at least one source segment")
         })?;
-        let second = sources.try_next().await?;
-        let can_update = match (second.is_none(), first.partitions.as_slice()) {
-            (true, [partition]) if first.deleted_fragments.is_empty() => {
-                match partition.docs.modern() {
-                    Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
-                    None => false,
-                }
-            }
-            _ => false,
-        };
+        // Extract lightweight compatibility metadata up front so `first` does not
+        // stay pinned across the entire merge stream (allowing `Arc::try_unwrap`
+        // to consume its partitions without cloning and release them immediately).
+        let compat = MergeCompatibility::from_index(&first);
+        // Only peek a second segment when `first` could take the single-partition
+        // in-place update shortcut; otherwise avoid opening two segments at once.
+        let (second, can_update) =
+            if first.partitions.len() == 1 && first.deleted_fragments.is_empty() {
+                let second = sources.try_next().await?;
+                let can_update = if second.is_none() {
+                    match first.partitions[0].docs.modern() {
+                        Some(docs) => docs.can_copy_unchanged(filter.as_ref()).await?,
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                (second, can_update)
+            } else {
+                (None, false)
+            };
 
         let mut builder;
         let files = if can_update {
             builder = first.to_builder().with_progress(progress);
             builder.update(new_data, dest_store, None).await?
         } else {
-            builder = InvertedIndexBuilder::new(first.params.clone())
+            builder = InvertedIndexBuilder::new(compat.params.clone())
                 .with_progress(progress)
-                .with_token_set_format(first.token_set_format)
-                .with_format_version(first.format_version())
-                .at_index_version(first.index_version());
-            let following = stream::iter(second.map(Ok)).chain(sources).map(|source| {
-                let (segment, filter) = source?;
-                first.check_merge_compatibility(&segment)?;
-                Ok((segment, filter))
-            });
-            let sources = stream::iter([Ok((first.clone(), filter))])
-                .chain(following)
-                .boxed();
+                .with_token_set_format(compat.token_set_format)
+                .with_format_version(compat.format_version)
+                .at_index_version(compat.index_version);
+            let compat_for_stream = compat.clone();
+            let following = stream::iter(second.map(Ok))
+                .chain(sources)
+                .map(move |source| {
+                    let (segment, filter) = source?;
+                    compat_for_stream.check(&segment)?;
+                    Ok((segment, filter))
+                });
+            let sources = stream::iter([Ok((first, filter))]).chain(following).boxed();
             builder
                 .update_from_source_stream(new_data, dest_store, sources, total_partitions)
                 .await?
         };
 
-        builder.into_created_index(files, first.index_version())
+        builder.into_created_index(files, compat.index_version)
+    }
+}
+
+#[derive(Clone)]
+struct MergeCompatibility {
+    params: InvertedIndexParams,
+    token_set_format: TokenSetFormat,
+    format_version: InvertedListFormatVersion,
+    posting_tail_codec: PostingTailCodec,
+    results_are_row_addresses: bool,
+    index_version: u32,
+}
+
+impl MergeCompatibility {
+    fn from_index(index: &InvertedIndex) -> Self {
+        Self {
+            params: index.params.clone(),
+            token_set_format: index.token_set_format,
+            format_version: index.format_version(),
+            posting_tail_codec: index.posting_tail_codec(),
+            results_are_row_addresses: index.results_are_row_addresses,
+            index_version: index.index_version(),
+        }
     }
 
-    fn check_merge_compatibility(&self, segment: &Self) -> Result<()> {
+    fn check(&self, segment: &InvertedIndex) -> Result<()> {
         if segment.params != self.params {
             return Err(Error::index(
                 "cannot merge inverted index segments with different parameters".to_string(),
@@ -427,12 +462,12 @@ impl InvertedIndex {
                 "cannot merge inverted index segments with different token set formats".to_string(),
             ));
         }
-        if segment.format_version() != self.format_version() {
+        if segment.format_version() != self.format_version {
             return Err(Error::index(
                 "cannot merge inverted index segments with different format versions".to_string(),
             ));
         }
-        if segment.posting_tail_codec() != self.posting_tail_codec() {
+        if segment.posting_tail_codec() != self.posting_tail_codec {
             return Err(Error::index(
                 "cannot merge inverted index segments with different posting tail codecs"
                     .to_string(),
@@ -801,6 +836,15 @@ impl InvertedIndex {
             return Err(Error::invalid_input(
                 "partition-scoped FTS load requires at least one partition ID".to_string(),
             ));
+        }
+        if requested.len() == 1 {
+            let part_id = requested[0];
+            if !available.contains(&part_id) {
+                return Err(Error::invalid_input(format!(
+                    "requested FTS partition {part_id} does not exist in segment metadata"
+                )));
+            }
+            return Ok(vec![part_id]);
         }
         let available_set: HashSet<u64> = available.into_iter().collect();
         let mut selected = requested.to_vec();

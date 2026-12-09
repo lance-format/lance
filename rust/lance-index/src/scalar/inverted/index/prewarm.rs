@@ -7,7 +7,7 @@ use super::*;
 /// Keep this large enough that cloud stores do not spend bulk reads on thousands
 /// of tiny ranges, but still bounded so one large partition is not materialized
 /// all at once.
-pub(super) const POSTING_READ_CHUNK_TARGET_BYTES: u64 = 128 << 20;
+pub(in super::super) const POSTING_READ_CHUNK_TARGET_BYTES: u64 = 128 << 20;
 
 /// Estimated on-disk byte target for one prewarm read chunk. Smaller than the
 /// merge target so prewarm streams compact batches into cache without staging
