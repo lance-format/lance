@@ -2666,6 +2666,26 @@ stages and their rows is in each query's <code>stats</code>, not in labels.</p>
 <td>gauge</td>
 <td>Pool members, this node included, ready to run tasks at the last probe.</td>
 </tr>
+<tr>
+<td><code>sql_worker_queued_requests</code></td>
+<td>gauge</td>
+<td>Capacity requests (pipeline reservations and staged task requests) waiting for this node's worker to free task slots.</td>
+</tr>
+<tr>
+<td><code>sql_worker_queued_task_slots</code></td>
+<td>gauge</td>
+<td>Task slots the waiting capacity requests ask for in all.</td>
+</tr>
+<tr>
+<td><code>sql_worker_queue_wait_seconds</code></td>
+<td>histogram</td>
+<td>How long each capacity request that got task slots waited for them, zero when they were free at once (1 ms to 300 s buckets).</td>
+</tr>
+<tr>
+<td><code>sql_worker_unserved_requests_total{reason}</code></td>
+<td>counter</td>
+<td>Capacity requests that left the queue without task slots: <code>expired</code> (they reached their wait limit), <code>cancelled</code> (their caller left) or <code>closed</code> (the worker began draining).</td>
+</tr>
 </tbody>
 </table>
 <p>Process memory (<code>process_resident_memory_bytes</code>) and CPU are exported as
