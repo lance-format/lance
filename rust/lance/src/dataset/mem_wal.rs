@@ -48,6 +48,9 @@ mod hnsw;
 pub mod index;
 mod manifest;
 pub mod memtable;
+mod nested_btree;
+#[cfg(test)]
+mod nested_btree_tests;
 pub mod observer;
 pub(crate) mod reconcile;
 pub mod scanner;
