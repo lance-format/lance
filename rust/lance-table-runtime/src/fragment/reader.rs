@@ -359,7 +359,11 @@ impl FragmentReader {
         widths: Option<&DecodedColumnWidths>,
     ) -> Result<ReadEstimates> {
         let base = futures::future::try_join_all(self.readers.iter().map(|reader| {
-            reader.estimate_read_for_budget(ranges.clone(), reader.projection().clone(), widths)
+            reader.estimate_read_with_decoded_widths(
+                ranges.clone(),
+                reader.projection().clone(),
+                widths,
+            )
         }));
         let overlays = async {
             let Some(overlay) = &self.overlay else {

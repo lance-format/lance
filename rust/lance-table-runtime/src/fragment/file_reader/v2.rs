@@ -486,12 +486,20 @@ impl GenericFileReader for Reader {
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
-        self.estimate_read_for_budget(ranges, projection, None)
+        self.estimate_read_for_budget(ranges, projection)
             .map_ok(ReadEstimates::initial)
             .boxed()
     }
 
-    fn estimate_read_for_budget<'a>(
+    fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimates>> {
+        self.estimate_read_with_decoded_widths(ranges, projection, None)
+    }
+
+    fn estimate_read_with_decoded_widths<'a>(
         &'a self,
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,

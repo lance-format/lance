@@ -3337,7 +3337,7 @@ impl FilteredReadExec {
         if let Some(plan) = self.plan.get() {
             let _ = read.plan.set(plan.clone());
         }
-        Ok(read)
+        Ok(self.carry_read_estimates(read))
     }
 
     /// Return the pre-computed plan if one exists, without triggering initialization.

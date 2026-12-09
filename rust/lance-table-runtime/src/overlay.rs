@@ -981,7 +981,7 @@ pub(crate) async fn estimate_overlay_reads(
                     return Ok(ReadEstimates::default());
                 };
                 PlannedOverlayFile::reader_with_stats(reader, io_stats.cloned())
-                    .estimate_read_for_budget(
+                    .estimate_read_with_decoded_widths(
                         overlay_ranges.into(),
                         plan.fetch_projection.clone(),
                         widths,
