@@ -352,6 +352,8 @@ def compute_pq_codes(
         batch_size=batch_size,
         with_row_id=False,
         columns=["row_id", "partition"] + field_names,
+        # Every row needs a code, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
@@ -485,6 +487,8 @@ def compute_partitions(
         columns=[column],
         samples=sample_size,
         filter=filt,
+        # Every row needs a partition, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
@@ -679,6 +683,8 @@ def one_pass_assign_ivf_pq_on_accelerator(
         with_row_id=True,
         columns=[column],
         filter=filt,
+        # Every row needs a partition, even when torch.distributed is initialized.
+        auto_detect_rank=False,
     )
     loader = torch.utils.data.DataLoader(
         torch_ds,
