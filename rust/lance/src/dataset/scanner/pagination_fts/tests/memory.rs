@@ -10,10 +10,9 @@ use datafusion::execution::memory_pool::{
     GreedyMemoryPool, MemoryLimit, MemoryPool, MemoryReservation,
 };
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
-use futures::FutureExt;
+use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_file::version::LanceFileVersion;
 use lance_io::object_store::WrappingObjectStore;
-use lance_io::testing::MockObjectStore;
 use object_store::ObjectStore;
 use object_store::list::PaginatedListStore;
 
@@ -88,24 +87,20 @@ impl WrappingObjectStore for ObserveBlobReads {
     ) -> Arc<dyn ObjectStore> {
         let pool = self.pool.clone();
         let observations = self.observations.clone();
-        let mut external = MockObjectStore::default();
-        external.expect_get_opts().returning(move |path, options| {
-            let path = path.clone();
-            let store = store.clone();
-            let pool = pool.clone();
-            let observations = observations.clone();
-            async move {
-                if !options.head {
+        let mut policy = ProxyObjectStorePolicy::new();
+        policy.set_before_policy(
+            "observe_blob_reads",
+            Arc::new(move |method, _| {
+                if matches!(method, "get_opts" | "get_ranges") {
                     observations
                         .lock()
                         .unwrap()
                         .push(pool.fts_bytes.load(Ordering::SeqCst));
                 }
-                store.get_opts(&path, options).await
-            }
-            .boxed()
-        });
-        Arc::new(external)
+                Ok(())
+            }),
+        );
+        Arc::new(ProxyObjectStore::new(store, Arc::new(Mutex::new(policy))))
     }
 
     fn wrap_paginated(

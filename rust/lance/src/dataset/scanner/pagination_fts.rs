@@ -3241,6 +3241,7 @@ mod tests {
     async fn native_fts_query_uses_task_pool_and_preserves_ties_and_cursor_pages(
         #[case] phrase: bool,
     ) {
+        use crate::io::exec::PreFilterSource;
         use crate::io::exec::fts::{MatchQueryExec, PhraseQueryExec};
         use datafusion::error::DataFusionError;
         use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
@@ -3412,10 +3413,7 @@ mod tests {
                 page
             );
             let &(row_addr, score) = hits.last().unwrap();
-            after = Some(FtsSearchAfter {
-                row_addr,
-                score_bits: score.to_bits(),
-            });
+            after = Some(FtsSearchAfter::new(score, row_addr));
             assert!(pool.reserved() > 0);
             drop(hits);
             assert_eq!(pool.reserved(), 0);
