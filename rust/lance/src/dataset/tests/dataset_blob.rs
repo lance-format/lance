@@ -1054,6 +1054,7 @@ async fn managed_clone_preserves_existing_retention_contract(
     )
     .await
     .unwrap();
+    source = crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await;
     source.delete("id IN (1, 3, 5)").await.unwrap();
     source
         .update_schema_metadata([(MANAGED_BLOBS_META_KEY, opt_in)])
@@ -4554,10 +4555,14 @@ async fn test_external_blob_unknown_sizes_are_resolved_once_and_concurrently(#[c
 
     let probe = Arc::new(HeadProbe::default());
     let dataset = DatasetBuilder::from_uri(&dataset_dir)
-        .with_store_params(ObjectStoreParams {
-            object_store_wrapper: Some(probe.clone()),
-            ..Default::default()
-        })
+        .with_allow_external_blob_outside_bases(true)
+        .with_base_store_params(
+            external_dir.path_str(),
+            ObjectStoreParams {
+                object_store_wrapper: Some(probe.clone()),
+                ..Default::default()
+            },
+        )
         .load()
         .await
         .map(Arc::new)
@@ -5446,6 +5451,7 @@ async fn write_blob_dataset(uri: &str, batch: RecordBatch, bases: Vec<BasePath>)
 /// reopened with the source's directory removed, so every value it reads is
 /// its own.
 async fn copy_without_source(source: Arc<Dataset>, target_uri: &str) -> Arc<Dataset> {
+    let source = crate::dataset::blob::test_util::with_legacy_blob_reads(&source).await;
     let stream = source.scan_blobs_as_logical().await.unwrap();
     let schema = stream.schema();
     let batches: Vec<_> = stream.try_collect().await.unwrap();

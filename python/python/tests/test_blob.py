@@ -544,7 +544,8 @@ def test_all_binary_materializes_own_table_and_branch_blobs(tmp_path, managed):
     assert restored.to_table(blob_handling="all_binary")["blob"].to_pylist() == payloads
 
 
-def test_external_blob_read_opt_in_survives_pickle(tmp_path):
+@pytest.mark.parametrize("namespace", [False, True], ids=["uri", "namespace"])
+def test_external_blob_read_opt_in_survives_reopen(tmp_path, namespace):
     source = tmp_path / "sample.bin"
     source.write_bytes(b"shared")
     uri = tmp_path / "dataset.lance"
@@ -554,8 +555,27 @@ def test_external_blob_read_opt_in_survives_pickle(tmp_path):
     )
     with pytest.raises((ValueError, OSError), match="base_store_params"):
         written.to_table(blob_handling="all_binary")
-    opened = lance.dataset(uri, read_params={"allow_external_blob_outside_bases": True})
-    restored = pickle.loads(pickle.dumps(opened.checkout_version(1)))
+    read_params = {"allow_external_blob_outside_bases": True}
+    if namespace:
+        from lance_namespace import DescribeTableResponse, LanceNamespace
+
+        class FixtureNamespace(LanceNamespace):
+            def namespace_id(self):
+                return "blob-read-fixture"
+
+            def describe_table(self, request):
+                return DescribeTableResponse(location=str(uri))
+
+        opened = lance.dataset(
+            namespace_client=FixtureNamespace(),
+            table_id=["sample"],
+            read_params=read_params,
+        )
+        state = opened.checkout_version(1).__getstate__()
+        restored = type(opened).__deserialize__(*state)
+    else:
+        opened = lance.dataset(uri, read_params=read_params)
+        restored = pickle.loads(pickle.dumps(opened.checkout_version(1)))
     assert restored.to_table(blob_handling="all_binary")["blob"].to_pylist() == [
         b"shared"
     ]

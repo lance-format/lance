@@ -4,7 +4,7 @@
 use crate::{
     Dataset,
     blob::{BlobArrayBuilder, blob_field},
-    dataset::WriteParams,
+    dataset::{DatasetRuntimeConfig, WriteParams},
     utils::test::TestDatasetGenerator,
 };
 use arrow::datatypes::UInt64Type;
@@ -27,6 +27,16 @@ use lance_table::feature_flags::MANAGED_BLOBS_META_KEY;
 use lance_table::format::BasePath;
 use std::collections::HashMap;
 use std::sync::Arc;
+
+pub async fn with_legacy_blob_reads(dataset: &Dataset) -> Dataset {
+    dataset
+        .reconfigure(DatasetRuntimeConfig {
+            allow_external_blob_outside_bases: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+}
 
 pub fn managed_blob_schema(fields: Vec<Field>) -> Schema {
     Schema::new_with_metadata(

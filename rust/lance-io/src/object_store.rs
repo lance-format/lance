@@ -5384,7 +5384,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[rstest]
     #[case::pread("file")]
     #[case::object_store("file-object-store")]
@@ -5393,13 +5392,16 @@ mod tests {
     async fn scoped_local_read_uses_root_relative_no_follow_open(#[case] scheme: &str) {
         let directory = tempfile::tempdir().unwrap();
         let table = directory.path().join("table");
-        let fixture = directory.path().join("fixture");
         std::fs::create_dir(&table).unwrap();
-        std::fs::create_dir(&fixture).unwrap();
         std::fs::write(table.join("own"), b"table").unwrap();
-        std::fs::write(fixture.join("sample"), b"sample").unwrap();
-        std::os::unix::fs::symlink(fixture.join("sample"), table.join("linked")).unwrap();
-        std::os::unix::fs::symlink(&fixture, table.join("directory")).unwrap();
+        #[cfg(unix)]
+        {
+            let fixture = directory.path().join("fixture");
+            std::fs::create_dir(&fixture).unwrap();
+            std::fs::write(fixture.join("sample"), b"sample").unwrap();
+            std::os::unix::fs::symlink(fixture.join("sample"), table.join("linked")).unwrap();
+            std::os::unix::fs::symlink(&fixture, table.join("directory")).unwrap();
+        }
         let uri = format!(
             "{scheme}://{}",
             Url::from_directory_path(&table).unwrap().path()
@@ -5417,6 +5419,7 @@ mod tests {
             store.inner.get(&own).await.unwrap().bytes().await.unwrap(),
             b"table".as_slice()
         );
+        #[cfg(unix)]
         for path in [
             base.clone().join("linked"),
             base.clone().join("directory").join("sample"),

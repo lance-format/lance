@@ -2570,6 +2570,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update_options = || UpdateColumnsOptions {
             skip_null: true,
             ..if is_external {
@@ -2715,6 +2716,7 @@ mod tests {
         )
         .await
         .unwrap();
+        let dataset = crate::dataset::blob::test_util::with_legacy_blob_reads(&dataset).await;
         let update = |a: [Blob; 2], b: [Blob; 2]| {
             let batch = RecordBatch::try_new(
                 schema.clone(),
