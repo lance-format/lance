@@ -14,6 +14,7 @@
 package org.lance.namespace;
 
 import org.lance.JniLoader;
+import org.lance.LockManager;
 import org.lance.namespace.model.AlterTableAddColumnsRequest;
 import org.lance.namespace.model.AlterTableAddColumnsResponse;
 import org.lance.namespace.model.AlterTableAlterColumnsRequest;
@@ -112,6 +113,7 @@ import java.lang.reflect.Constructor;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.LongFunction;
 
 /**
  * RestNamespace implementation that provides Lance namespace functionality via REST API endpoints.
@@ -160,6 +162,8 @@ public class RestNamespace implements LanceNamespace, Closeable {
       new ObjectMapper().registerModule(new JavaTimeModule());
 
   private long nativeRestNamespaceHandle;
+  // Native calls hold the read lock so close() cannot free the handle underneath them.
+  private final LockManager lockManager = new LockManager();
   private BufferAllocator allocator;
 
   /** Creates a new RestNamespace. Must call initialize() before use. */
@@ -189,413 +193,389 @@ public class RestNamespace implements LanceNamespace, Closeable {
       Map<String, String> configProperties,
       BufferAllocator allocator,
       DynamicContextProvider contextProvider) {
-    if (this.nativeRestNamespaceHandle != 0) {
-      throw new IllegalStateException("RestNamespace already initialized");
-    }
-    this.allocator = allocator;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (this.nativeRestNamespaceHandle != 0) {
+        throw new IllegalStateException("RestNamespace already initialized");
+      }
+      this.allocator = allocator;
 
-    // If no explicit provider, try to create from properties
-    DynamicContextProvider provider = contextProvider;
-    if (provider == null) {
-      provider = createProviderFromProperties(configProperties).orElse(null);
-    }
+      // If no explicit provider, try to create from properties
+      DynamicContextProvider provider = contextProvider;
+      if (provider == null) {
+        provider = createProviderFromProperties(configProperties).orElse(null);
+      }
 
-    // Filter out provider properties before passing to native layer
-    Map<String, String> filteredProperties = filterProviderProperties(configProperties);
+      // Filter out provider properties before passing to native layer
+      Map<String, String> filteredProperties = filterProviderProperties(configProperties);
 
-    if (provider != null) {
-      this.nativeRestNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
-    } else {
-      this.nativeRestNamespaceHandle = createNative(filteredProperties);
+      if (provider != null) {
+        this.nativeRestNamespaceHandle = createNativeWithProvider(filteredProperties, provider);
+      } else {
+        this.nativeRestNamespaceHandle = createNative(filteredProperties);
+      }
     }
   }
 
   @Override
   public String namespaceId() {
-    ensureInitialized();
-    return namespaceIdNative(nativeRestNamespaceHandle);
+    return withNativeHandle(handle -> namespaceIdNative(handle));
   }
 
   @Override
   public ListNamespacesResponse listNamespaces(ListNamespacesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listNamespacesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listNamespacesNative(handle, requestJson));
     return fromJson(responseJson, ListNamespacesResponse.class);
   }
 
   @Override
   public DescribeNamespaceResponse describeNamespace(DescribeNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> describeNamespaceNative(handle, requestJson));
     return fromJson(responseJson, DescribeNamespaceResponse.class);
   }
 
   @Override
   public CreateNamespaceResponse createNamespace(CreateNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createNamespaceNative(handle, requestJson));
     return fromJson(responseJson, CreateNamespaceResponse.class);
   }
 
   @Override
   public DropNamespaceResponse dropNamespace(DropNamespaceRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropNamespaceNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> dropNamespaceNative(handle, requestJson));
     return fromJson(responseJson, DropNamespaceResponse.class);
   }
 
   @Override
   public NamespaceExistsResponse namespaceExists(NamespaceExistsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    namespaceExistsNative(nativeRestNamespaceHandle, requestJson);
+    withNativeHandle(
+        handle -> {
+          namespaceExistsNative(handle, requestJson);
+          return null;
+        });
     return new NamespaceExistsResponse();
   }
 
   @Override
   public ListTablesResponse listTables(ListTablesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTablesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTablesNative(handle, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
   @Override
   public DescribeTableResponse describeTable(DescribeTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> describeTableNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableResponse.class);
   }
 
   @Override
   public RegisterTableResponse registerTable(RegisterTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = registerTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> registerTableNative(handle, requestJson));
     return fromJson(responseJson, RegisterTableResponse.class);
   }
 
   @Override
   public TableExistsResponse tableExists(TableExistsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    tableExistsNative(nativeRestNamespaceHandle, requestJson);
+    withNativeHandle(
+        handle -> {
+          tableExistsNative(handle, requestJson);
+          return null;
+        });
     return new TableExistsResponse();
   }
 
   @Override
   public DropTableResponse dropTable(DropTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> dropTableNative(handle, requestJson));
     return fromJson(responseJson, DropTableResponse.class);
   }
 
   @Override
   public DeregisterTableResponse deregisterTable(DeregisterTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deregisterTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deregisterTableNative(handle, requestJson));
     return fromJson(responseJson, DeregisterTableResponse.class);
   }
 
   @Override
   public CountTableRowsResponse countTableRows(CountTableRowsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    Long count = countTableRowsNative(nativeRestNamespaceHandle, requestJson);
+    Long count = withNativeHandle(handle -> countTableRowsNative(handle, requestJson));
     return new CountTableRowsResponse().count(count);
   }
 
   @Override
   public CreateTableResponse createTable(CreateTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+    String responseJson =
+        withNativeHandle(handle -> createTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, CreateTableResponse.class);
   }
 
   @Override
   public DeclareTableResponse declareTable(DeclareTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = declareTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> declareTableNative(handle, requestJson));
     return fromJson(responseJson, DeclareTableResponse.class);
   }
 
   @Override
   public RenameTableResponse renameTable(RenameTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = renameTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> renameTableNative(handle, requestJson));
     return fromJson(responseJson, RenameTableResponse.class);
   }
 
   @Override
   public InsertIntoTableResponse insertIntoTable(
       InsertIntoTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        insertIntoTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+        withNativeHandle(handle -> insertIntoTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, InsertIntoTableResponse.class);
   }
 
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(
       MergeInsertIntoTableRequest request, byte[] requestData) {
-    ensureInitialized();
     String requestJson = toJson(request);
     String responseJson =
-        mergeInsertIntoTableNative(nativeRestNamespaceHandle, requestJson, requestData);
+        withNativeHandle(handle -> mergeInsertIntoTableNative(handle, requestJson, requestData));
     return fromJson(responseJson, MergeInsertIntoTableResponse.class);
   }
 
   @Override
   public UpdateTableResponse updateTable(UpdateTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> updateTableNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableResponse.class);
   }
 
   @Override
   public DeleteFromTableResponse deleteFromTable(DeleteFromTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteFromTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deleteFromTableNative(handle, requestJson));
     return fromJson(responseJson, DeleteFromTableResponse.class);
   }
 
   @Override
   public QueryTableResponse queryTable(QueryTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    byte[] data = queryTableNative(nativeRestNamespaceHandle, requestJson);
+    byte[] data = withNativeHandle(handle -> queryTableNative(handle, requestJson));
     return new QueryTableResponse().data(data);
   }
 
   @Override
   public CreateTableIndexResponse createTableIndex(CreateTableIndexRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableIndexNative(handle, requestJson));
     return fromJson(responseJson, CreateTableIndexResponse.class);
   }
 
   @Override
   public ListTableIndicesResponse listTableIndices(ListTableIndicesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableIndicesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableIndicesNative(handle, requestJson));
     return fromJson(responseJson, ListTableIndicesResponse.class);
   }
 
   @Override
   public DescribeTableIndexStatsResponse describeTableIndexStats(
       DescribeTableIndexStatsRequest request, String indexName) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableIndexStatsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> describeTableIndexStatsNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableIndexStatsResponse.class);
   }
 
   @Override
   public DescribeTransactionResponse describeTransaction(DescribeTransactionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTransactionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> describeTransactionNative(handle, requestJson));
     return fromJson(responseJson, DescribeTransactionResponse.class);
   }
 
   @Override
   public AlterTransactionResponse alterTransaction(AlterTransactionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTransactionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> alterTransactionNative(handle, requestJson));
     return fromJson(responseJson, AlterTransactionResponse.class);
   }
 
   @Override
   public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableVersionsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableVersionsNative(handle, requestJson));
     return fromJson(responseJson, ListTableVersionsResponse.class);
   }
 
   @Override
   public CreateTableVersionResponse createTableVersion(CreateTableVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableVersionNative(handle, requestJson));
     return fromJson(responseJson, CreateTableVersionResponse.class);
   }
 
   @Override
   public DescribeTableVersionResponse describeTableVersion(DescribeTableVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = describeTableVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> describeTableVersionNative(handle, requestJson));
     return fromJson(responseJson, DescribeTableVersionResponse.class);
   }
 
   @Override
   public BatchDeleteTableVersionsResponse batchDeleteTableVersions(
       BatchDeleteTableVersionsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = batchDeleteTableVersionsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> batchDeleteTableVersionsNative(handle, requestJson));
     return fromJson(responseJson, BatchDeleteTableVersionsResponse.class);
   }
 
   @Override
   public CreateTableScalarIndexResponse createTableScalarIndex(CreateTableIndexRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableScalarIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> createTableScalarIndexNative(handle, requestJson));
     return fromJson(responseJson, CreateTableScalarIndexResponse.class);
   }
 
   @Override
   public DropTableIndexResponse dropTableIndex(DropTableIndexRequest request, String indexName) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = dropTableIndexNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> dropTableIndexNative(handle, requestJson));
     return fromJson(responseJson, DropTableIndexResponse.class);
   }
 
   @Override
   public ListTablesResponse listAllTables(ListTablesRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listAllTablesNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listAllTablesNative(handle, requestJson));
     return fromJson(responseJson, ListTablesResponse.class);
   }
 
   @Override
   public RestoreTableResponse restoreTable(RestoreTableRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = restoreTableNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> restoreTableNative(handle, requestJson));
     return fromJson(responseJson, RestoreTableResponse.class);
   }
 
   @Override
   public UpdateTableSchemaMetadataResponse updateTableSchemaMetadata(
       UpdateTableSchemaMetadataRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableSchemaMetadataNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> updateTableSchemaMetadataNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableSchemaMetadataResponse.class);
   }
 
   @Override
   public GetTableStatsResponse getTableStats(GetTableStatsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableStatsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> getTableStatsNative(handle, requestJson));
     return fromJson(responseJson, GetTableStatsResponse.class);
   }
 
   @Override
   public String explainTableQueryPlan(ExplainTableQueryPlanRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    return explainTableQueryPlanNative(nativeRestNamespaceHandle, requestJson);
+    return withNativeHandle(handle -> explainTableQueryPlanNative(handle, requestJson));
   }
 
   @Override
   public String analyzeTableQueryPlan(AnalyzeTableQueryPlanRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    return analyzeTableQueryPlanNative(nativeRestNamespaceHandle, requestJson);
+    return withNativeHandle(handle -> analyzeTableQueryPlanNative(handle, requestJson));
   }
 
   @Override
   public AlterTableAddColumnsResponse alterTableAddColumns(AlterTableAddColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAddColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableAddColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableAddColumnsResponse.class);
   }
 
   @Override
   public AlterTableAlterColumnsResponse alterTableAlterColumns(
       AlterTableAlterColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableAlterColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableAlterColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableAlterColumnsResponse.class);
   }
 
   @Override
   public AlterTableDropColumnsResponse alterTableDropColumns(AlterTableDropColumnsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = alterTableDropColumnsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> alterTableDropColumnsNative(handle, requestJson));
     return fromJson(responseJson, AlterTableDropColumnsResponse.class);
   }
 
   @Override
   public ListTableTagsResponse listTableTags(ListTableTagsRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = listTableTagsNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> listTableTagsNative(handle, requestJson));
     return fromJson(responseJson, ListTableTagsResponse.class);
   }
 
   @Override
   public GetTableTagVersionResponse getTableTagVersion(GetTableTagVersionRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = getTableTagVersionNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> getTableTagVersionNative(handle, requestJson));
     return fromJson(responseJson, GetTableTagVersionResponse.class);
   }
 
   @Override
   public CreateTableTagResponse createTableTag(CreateTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> createTableTagNative(handle, requestJson));
     return fromJson(responseJson, CreateTableTagResponse.class);
   }
 
   @Override
   public DeleteTableTagResponse deleteTableTag(DeleteTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = deleteTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> deleteTableTagNative(handle, requestJson));
     return fromJson(responseJson, DeleteTableTagResponse.class);
   }
 
   @Override
   public UpdateTableTagResponse updateTableTag(UpdateTableTagRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = updateTableTagNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson = withNativeHandle(handle -> updateTableTagNative(handle, requestJson));
     return fromJson(responseJson, UpdateTableTagResponse.class);
   }
 
   @Override
   public CreateMaterializedViewResponse createMaterializedView(
       CreateMaterializedViewRequest request) {
-    ensureInitialized();
     String requestJson = toJson(request);
-    String responseJson = createMaterializedViewNative(nativeRestNamespaceHandle, requestJson);
+    String responseJson =
+        withNativeHandle(handle -> createMaterializedViewNative(handle, requestJson));
     return fromJson(responseJson, CreateMaterializedViewResponse.class);
   }
 
   @Override
   public void close() {
-    if (nativeRestNamespaceHandle != 0) {
-      releaseNative(nativeRestNamespaceHandle);
-      nativeRestNamespaceHandle = 0;
+    try (LockManager.WriteLock writeLock = lockManager.acquireWriteLock()) {
+      if (nativeRestNamespaceHandle != 0) {
+        releaseNative(nativeRestNamespaceHandle);
+        nativeRestNamespaceHandle = 0;
+      }
     }
   }
 
@@ -604,8 +584,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * namespace commit handler support.
    */
   public long getNativeHandle() {
-    ensureInitialized();
-    return nativeRestNamespaceHandle;
+    return withNativeHandle(handle -> handle);
   }
 
   // Operation metrics methods
@@ -621,8 +600,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * @return operation name to call count mapping
    */
   public Map<String, Long> retrieveOpsMetrics() {
-    ensureInitialized();
-    return retrieveOpsMetricsNative(nativeRestNamespaceHandle);
+    return withNativeHandle(handle -> retrieveOpsMetricsNative(handle));
   }
 
   /**
@@ -631,13 +609,23 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * <p>Does nothing if {@code ops_metrics_enabled} was false when creating the namespace.
    */
   public void resetOpsMetrics() {
-    ensureInitialized();
-    resetOpsMetricsNative(nativeRestNamespaceHandle);
+    withNativeHandle(
+        handle -> {
+          resetOpsMetricsNative(handle);
+          return null;
+        });
   }
 
-  private void ensureInitialized() {
-    if (nativeRestNamespaceHandle == 0) {
-      throw new IllegalStateException("RestNamespace not initialized. Call initialize() first.");
+  /**
+   * Runs a native call with the namespace handle while holding the read lock, so a concurrent
+   * {@link #close()} waits for the call to finish instead of freeing the handle underneath it.
+   */
+  private <T> T withNativeHandle(LongFunction<T> nativeCall) {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      if (nativeRestNamespaceHandle == 0) {
+        throw new IllegalStateException("RestNamespace not initialized. Call initialize() first.");
+      }
+      return nativeCall.apply(nativeRestNamespaceHandle);
     }
   }
 

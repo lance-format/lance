@@ -51,9 +51,16 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -360,5 +367,51 @@ public class RestNamespaceTest {
     TableExistsRequest existsReq =
         new TableExistsRequest().id(Arrays.asList("workspace", "test_table_renamed"));
     assertDoesNotThrow(() -> namespace.tableExists(existsReq));
+  }
+
+  @Test
+  void testConcurrentCloseAndUse() throws Exception {
+    // Racing close() against in-flight native calls used to free the native namespace underneath
+    // them and abort the JVM. Callers must either finish or see a closed namespace.
+    Map<String, String> clientConfig = new HashMap<>();
+    clientConfig.put("uri", "http://127.0.0.1:" + port);
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      for (int round = 0; round < 20; round++) {
+        RestNamespace client = new RestNamespace();
+        client.initialize(clientConfig, allocator);
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  try {
+                    for (int i = 0; i < 20; i++) {
+                      assertNotNull(client.listNamespaces(new ListNamespacesRequest()));
+                    }
+                  } catch (IllegalStateException e) {
+                    assertTrue(e.getMessage().contains("RestNamespace not initialized"));
+                  }
+                  return null;
+                }));
+        for (int closer = 0; closer < 2; closer++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    client.close();
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+          future.get(30, TimeUnit.SECONDS);
+        }
+        assertThrows(IllegalStateException.class, client::namespaceId);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 }

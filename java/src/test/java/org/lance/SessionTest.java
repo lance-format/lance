@@ -26,9 +26,16 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -218,6 +225,65 @@ public class SessionTest {
     // Calling close again should be safe
     session.close();
     assertTrue(session.isClosed());
+  }
+
+  @Test
+  void testSessionConcurrentCloseAndUse() throws Exception {
+    // Racing close() against in-flight native calls used to free the native session underneath
+    // them and abort the JVM. Readers must either finish or see a closed session.
+    ExecutorService pool = Executors.newFixedThreadPool(4);
+    try {
+      for (int round = 0; round < 50; round++) {
+        Session session = Session.builder().build();
+        Session other = Session.builder().build();
+        CountDownLatch start = new CountDownLatch(1);
+        List<Future<?>> futures = new ArrayList<>();
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  try {
+                    for (int i = 0; i < 200; i++) {
+                      session.metadataCacheStats();
+                      session.getIndexCacheStats();
+                      session.sizeBytes();
+                      session.getCacheDiagnostics();
+                    }
+                  } catch (IllegalArgumentException e) {
+                    assertEquals("Session is closed", e.getMessage());
+                  }
+                  return null;
+                }));
+        futures.add(
+            pool.submit(
+                () -> {
+                  start.await();
+                  for (int i = 0; i < 200; i++) {
+                    assertFalse(session.isSameAs(other));
+                    assertFalse(other.isSameAs(session));
+                    assertNotNull(session.toString());
+                  }
+                  return null;
+                }));
+        for (int closer = 0; closer < 2; closer++) {
+          futures.add(
+              pool.submit(
+                  () -> {
+                    start.await();
+                    session.close();
+                    return null;
+                  }));
+        }
+        start.countDown();
+        for (Future<?> future : futures) {
+          future.get(30, TimeUnit.SECONDS);
+        }
+        assertTrue(session.isClosed());
+        other.close();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
   }
 
   @Test
