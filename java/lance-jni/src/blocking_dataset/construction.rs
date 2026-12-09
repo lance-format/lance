@@ -6,7 +6,7 @@ use super::refs::transform_jref_to_ref;
 use super::{BlockingDataset, NATIVE_DATASET};
 use crate::arrow_compat::reject_java_narrow_decimals;
 use crate::block_on;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, catch_panic};
 use crate::ffi::JNIEnvExt;
 use crate::session::session_from_handle;
 use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec_to_rust};
@@ -447,8 +447,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
     table_id_obj: JObject,                         // List<String> (can be null)
     namespace_client_managed_versioning: jboolean, // Whether namespace manages versioning
 ) -> JObject<'local> {
-    ok_or_throw!(
-        env,
+    // Schema inference resumes worker panics here; unwinding across JNI would abort the JVM.
+    let result = catch_panic("creating a dataset from an Arrow FFI stream", || {
         inner_create_with_ffi_stream(
             &mut env,
             arrow_array_stream_addr,
@@ -471,7 +471,8 @@ pub extern "system" fn Java_org_lance_Dataset_createWithFfiStream<'local>(
             table_id_obj,
             namespace_client_managed_versioning != 0,
         )
-    )
+    });
+    ok_or_throw!(env, result)
 }
 
 #[allow(clippy::too_many_arguments)]
