@@ -2529,4 +2529,55 @@ async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() 
         sched_delta_cross,
         "cross_column_compound_search must attribute cold document reads 1:1"
     );
+
+    // 6. `combined_fields_search` with prewarmed postings and cold document
+    //    columns must attribute cold `address_keyed` reads 1:1 to the recorder.
+    let combined_cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let combined_index = InvertedIndex::load(store.clone(), None, &combined_cache)
+        .await
+        .unwrap();
+    combined_index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    let sched_before_combined = store.scheduler_stats();
+    let rec_combined = Arc::new(LifecycleRecorder::default());
+    let metrics_combined = IoMetricsCollector::with_recorder(rec_combined.clone());
+    let combined_cols = vec![crate::scalar::inverted::CombinedFieldColumn {
+        column: "col_a".to_string(),
+        indices: vec![combined_index.clone()],
+        weight: 1.0,
+        stale_rows: None,
+    }];
+    let combined_tokens = Tokens::new(vec!["alpha".to_string()], DocType::Text);
+    let (total_tokens, num_rows, row_freqs) = combined_index
+        .bm25_row_stats_for_terms(&["alpha".to_string()], None, Some(&metrics_combined))
+        .await
+        .unwrap();
+    let combined_scorer = crate::scalar::inverted::CombinedFieldsBM25Scorer::new(
+        num_rows,
+        total_tokens as f32 / num_rows as f32,
+        HashMap::from([("alpha".to_string(), row_freqs[0])]),
+    );
+    let (combined_ids, _) = crate::scalar::inverted::combined_fields_search(
+        &combined_cols,
+        &combined_tokens,
+        &FtsSearchParams::new().with_limit(Some(16)),
+        Operator::Or,
+        &combined_scorer,
+        Arc::new(NoFilter),
+        &metrics_combined,
+    )
+    .await
+    .unwrap();
+    let sched_delta_combined =
+        store.scheduler_stats().bytes_read - sched_before_combined.bytes_read;
+    assert_eq!(combined_ids.len(), 16);
+    assert!(sched_delta_combined > 0);
+    assert_eq!(
+        rec_combined.bytes_read.load(Ordering::Relaxed),
+        sched_delta_combined,
+        "combined_fields_search must attribute cold address_keyed reads 1:1"
+    );
 }

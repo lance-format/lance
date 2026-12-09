@@ -1620,10 +1620,18 @@ impl PartitionDocumentStore {
 
     /// This partition's documents keyed by row address; see
     /// [`AddressKeyedDocuments`].
+    #[cfg(test)]
     pub(crate) async fn address_keyed(&self) -> Result<AddressKeyedDocuments> {
+        self.address_keyed_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_keyed_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<AddressKeyedDocuments> {
         match self {
             Self::Legacy(docs) => Ok(AddressKeyedDocuments::from_docset(docs.clone())),
-            Self::Modern(docs) => docs.address_keyed().await,
+            Self::Modern(docs) => docs.address_keyed_with_io_stats(io_stats).await,
         }
     }
 }
@@ -2990,8 +2998,19 @@ impl PartitionDocuments {
     /// four `Arc` clones and no IO, CPU-pool work or per-query allocation. A cold
     /// partition reads the two columns concurrently, since it needs both whatever
     /// the outcome.
+    #[cfg(test)]
     pub(crate) async fn address_keyed(&self) -> Result<AddressKeyedDocuments> {
-        let (lengths, projection) = futures::try_join!(self.lengths(), self.address_projection())?;
+        self.address_keyed_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_keyed_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<AddressKeyedDocuments> {
+        let (lengths, projection) = futures::try_join!(
+            self.lengths_with_io_stats(io_stats.clone()),
+            self.address_projection_with_io_stats(io_stats)
+        )?;
         let doc_ids_by_address = projection.doc_ids_by_address().await?;
         let strictly_ascending = self.strictly_ascending_addresses(&projection).await?;
         Ok(AddressKeyedDocuments(AddressKeyedSource::Modern {

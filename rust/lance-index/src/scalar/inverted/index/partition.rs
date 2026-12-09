@@ -777,7 +777,8 @@ impl InvertedPartition {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(usize, Vec<usize>)> {
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let num_rows = docs.num_distinct_rows();
         let one_document_per_row = num_rows == docs.len();
         let is_legacy = self.is_legacy();
@@ -833,7 +834,8 @@ impl InvertedPartition {
                     .to_string(),
             ));
         };
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let mut total_tokens = 0u64;
         let mut stale = RoaringTreemap::new();
         for address in addresses {
