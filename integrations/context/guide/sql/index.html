@@ -802,9 +802,20 @@ value under <code>EXPLAIN ANALYZE</code>, with <code>runtime_filtered_rows</code
 removed after Lance returned them, <code>runtime_filter_time</code>, the CPU time
 spent removing them, <code>runtime_filters_suspended</code>, the times scan partitions
 suspended a filter, and <code>runtime_filter_skipped_rows</code>, the scan's rows while
-one was, summed over the filters).
-Distributed queries do not use them yet: the tasks their workers run are
-encoded without them.</p>
+one was, summed over the filters).</p>
+<p>Distributed (<code>streaming</code> and <code>scales</code>) queries use them within each task. A
+task's plan travels to the worker that runs it without filters; when the
+member that planned the query has <code>SQL_RUNTIME_FILTERS</code> on (the setting
+travels with its tasks), the worker lets the task's joins and top-k sorts
+hand filters of their own to the scans of the same task. A filter thus only
+removes rows of the task attempt that built it, read at the versions its
+query bound, and a retried or recomputed task builds its filters again. A
+filter does not cross a network boundary or a stage's committed outputs: a
+join whose build input is broadcast to its tasks filters the scans of its
+other input in each task, but a join whose inputs are both shuffled filters
+no scan.
+<code>EXPLAIN ANALYZE</code> of a <code>streaming</code> query shows the workers' joins with their
+<code>input_rows</code> and <code>probe_hit_rate</code>, the rows that reached them.</p>
 <h2 id="query-pools">Query pools<a class="headerlink" href="#query-pools" title="Permanent link">&para;</a></h2>
 <p>Several servers that read the same storage (the same <code>--data-dir</code>, so the same
 stores and registries) can form a query pool. Members run the same build.
