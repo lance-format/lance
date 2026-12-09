@@ -218,12 +218,12 @@ impl std::error::Error for OrderedIndexDecline {}
 pub enum OrderedIndexMode {
     /// Always sort.
     Off,
-    /// Read the index in key order when it can serve the ordering, and sort
-    /// otherwise.
+    /// Read the index in key order when it can serve the ordering. Sort instead
+    /// when the ordered path is ineligible or a filter selects only a few rows.
     #[default]
     Auto,
-    /// Read the index in key order as [`Self::Auto`] does, and fail planning
-    /// with [`Error::InvalidInput`] when the scan cannot.
+    /// Force the ordered index path and fail planning with
+    /// [`Error::InvalidInput`] when the scan cannot use it.
     Required,
 }
 
@@ -267,12 +267,13 @@ impl Scanner {
     /// With [`OrderedIndexMode::Auto`], the default, a scan with a limit that
     /// orders by one column with a B-tree index reads that index in key order
     /// and stops after `offset + limit` live rows, instead of sorting every
-    /// row. Ordinary top-k scans can apply exact scalar index filters and merge
-    /// sorted rows from fragments outside the index coverage. An index named in
-    /// [`Self::with_ignored_scalar_indices`] never serves the read.
+    /// row. When an exact scalar index filter selects only a few rows, `Auto`
+    /// can take and sort those rows without scanning the ordering index. Ordinary
+    /// top-k scans can merge sorted rows from fragments outside the index coverage.
+    /// An index named in [`Self::with_ignored_scalar_indices`] never serves the read.
     /// [`OrderedIndexMode::Off`] always sorts. [`OrderedIndexMode::Required`]
-    /// plans as `Auto` does, but when the scan cannot serve `order_by` from an
-    /// index, planning fails with [`Error::InvalidInput`] instead of sorting.
+    /// skips the sparse take path and fails planning with [`Error::InvalidInput`]
+    /// when the scan cannot serve `order_by` from an index.
     /// The error's source is the [`OrderedIndexDecline`] that says why. Under
     /// `Auto` and `Off`, [`Self::explain_plan`] with `verbose` prints the same
     /// reason after the plan. Under `Required`, `explain_plan` fails with the
@@ -602,7 +603,8 @@ impl Scanner {
                 }
             };
             if let Some(rem_filter) = rem_filter_expr {
-                exec = exec.with_filter_expr(rem_filter);
+                exec =
+                    exec.with_filter_expr(rem_filter, self.ordered_index == OrderedIndexMode::Auto);
             }
 
             let is_better = best_candidate.as_ref().is_none_or(|prev| {
@@ -2038,6 +2040,124 @@ mod tests {
             expect,
         )
         .await;
+    }
+
+    #[tokio::test]
+    async fn sparse_cross_column_top_k_skips_ordering_index_pages() {
+        use lance_datafusion::exec::{
+            ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
+        };
+
+        async fn check(dataset: &Dataset, predicate: &str, expected: &[Option<i32>], taken: usize) {
+            let mut scan = dataset.scan();
+            scan.project(&["ts"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                .unwrap()
+                .limit(Some(10), None)
+                .unwrap();
+            let report = analyze_plan_report(
+                scan.create_plan().await.unwrap(),
+                LanceExecutionOptions::default(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.outcome, ExecutionOutcome::Complete, "{report:?}");
+            let ordered = report
+                .operators
+                .iter()
+                .find(|operator| operator.name == "OrderedIndexScanExec")
+                .unwrap_or_else(|| panic!("{predicate}: {}", report.plan));
+            let count = |name: &str| {
+                ordered
+                    .metrics
+                    .iter()
+                    .filter(|metric| metric.name == name)
+                    .map(|metric| match metric.value {
+                        ExecutionMetricValue::Count(value) => value,
+                        _ => panic!("expected a counter for {name}"),
+                    })
+                    .sum::<usize>()
+            };
+            assert_eq!(count("pages_loaded"), 0, "{}", report.plan);
+            assert_eq!(count("rows_scanned"), 0, "{}", report.plan);
+            assert_eq!(count("sparse_take_rows"), taken, "{}", report.plan);
+            let actual = scan.try_into_batch().await.unwrap();
+            let baseline = scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, baseline, "{predicate}");
+            assert_eq!(
+                actual["ts"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+
+        let batch = arrow_array::record_batch!(
+            ("ts", Int32, (0..256).map(Some).collect::<Vec<_>>()),
+            (
+                "cat",
+                Int32,
+                (0..256).map(|i| i32::from(i == 0)).collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let index_params = btree().with_params(&BTreeParameters {
+            zone_size: Some(32),
+            range_id: None,
+        });
+        dataset
+            .create_index(&["ts"], IndexType::BTree, None, &index_params, false)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["cat"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        check(&dataset, "cat = 2", &[], 0).await;
+        check(&dataset, "cat = 1", &[Some(0)], 1).await;
+        check(&dataset, "cat = 1 AND ts > 0", &[], 1).await;
+
+        let extra = arrow_array::record_batch!(
+            ("ts", Int32, [Some(300), None, Some(400)]),
+            ("cat", Int32, [1, 1, 2])
+        )
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        check(&dataset, "cat = 1", &[Some(300), Some(0), None], 1).await;
+        check(&dataset, "cat = 2", &[Some(400)], 0).await;
+        dataset.delete("ts = 0").await.unwrap();
+        check(&dataset, "cat = 1", &[Some(300), None], 1).await;
     }
 
     #[tokio::test]
