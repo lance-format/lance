@@ -5839,6 +5839,57 @@ def test_merge_insert_subcols_in_place(tmp_path: Path, base_version, patch_versi
     assert dataset.to_table().sort_by("a") == expected
 
 
+def _noisy_value(id: int, tag: str) -> str:
+    state = (id + 1) * 0x9E3779B97F4A7C15
+    chars = []
+    for _ in range(96):
+        state = (state ^ (state << 13)) & 0xFFFFFFFFFFFFFFFF
+        state ^= state >> 7
+        state ^= state << 17
+        state &= 0xFFFFFFFFFFFFFFFF
+        chars.append(chr(97 + state % 26))
+    return f"{tag}{id:03}" + "".join(chars)
+
+
+@pytest.mark.parametrize(
+    "updated,expected_mode",
+    [([2], "rewrite_rows"), (list(range(10)), "rewrite_columns")],
+)
+def test_merge_insert_auto_partial(tmp_path: Path, updated, expected_mode):
+    """The default `auto` mode prices one strategy for the whole merge."""
+    ids = list(range(10))
+    initial = pa.table(
+        {
+            "id": ids,
+            "payload": [_noisy_value(i, "old") for i in ids],
+            "untouched": [_noisy_value(i + 100, "keep") for i in ids],
+        }
+    )
+    dataset = lance.write_dataset(initial, tmp_path / "dataset", max_rows_per_file=5)
+    dataset.create_scalar_index("id", "BTREE", name="id_idx")
+    new_values = pa.table(
+        {"id": updated, "payload": [_noisy_value(i, "new") for i in updated]}
+    )
+
+    transaction, stats = (
+        dataset.merge_insert("id")
+        .when_matched_update_all()
+        .execute_uncommitted(new_values)
+    )
+    assert stats["num_updated_rows"] == len(updated)
+    assert transaction.operation.update_mode == expected_mode
+
+    dataset = lance.LanceDataset.commit(dataset, transaction)
+    expected = pa.table(
+        {
+            "id": ids,
+            "payload": [_noisy_value(i, "new" if i in updated else "old") for i in ids],
+            "untouched": [_noisy_value(i + 100, "keep") for i in ids],
+        }
+    )
+    assert dataset.to_table().sort_by("id") == expected
+
+
 def test_merge_insert_full_fragment_rewrite_json_e2e(tmp_path: Path):
     """End-to-end test: merge_insert with JSON columns where ALL rows are updated.
 
@@ -6898,7 +6949,9 @@ def test_merge_analysis_spills_and_subplans(indexed, streaming, tmp_path):
     assert report["outcome"] == "complete", report["error"]
     assert report["index_used"] == indexed
     assert report["join_index_segments"] == int(indexed)
-    assert report["write_mode"] == ("rewrite_columns" if indexed else "rewrite_rows")
+    # One of three rows in each fragment matches, so Auto moves whole rows on the
+    # indexed partial-schema path too; the unindexed fast path rewrites rows.
+    assert report["write_mode"] == "rewrite_rows"
     assert report["stats"]["num_updated_rows"] == 2
     assert report["stats"]["bytes_written"] > 0
     assert report["join_duration_ns"] is not None

@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
 
@@ -735,6 +737,28 @@ impl InvertedPartition {
         self.store.as_ref()
     }
 
+    pub(in super::super) fn store_arc(&self) -> Arc<dyn IndexStore> {
+        self.store.clone()
+    }
+
+    pub(in super::super) fn token_set_format(&self) -> TokenSetFormat {
+        self.token_set_format
+    }
+
+    pub(in super::super) fn format_version(&self) -> Result<InvertedListFormatVersion> {
+        self.inverted_list.reader.format_version()
+    }
+
+    pub(in super::super) async fn can_copy_unchanged(
+        &self,
+        filter: Option<&crate::scalar::OldIndexDataFilter>,
+    ) -> Result<bool> {
+        match self.docs.modern() {
+            Some(docs) => docs.can_copy_unchanged(filter).await,
+            None => Ok(false),
+        }
+    }
+
     pub fn is_legacy(&self) -> bool {
         self.inverted_list.is_legacy_layout()
     }
@@ -910,10 +934,12 @@ impl InvertedPartition {
     ) -> Result<Self> {
         let docs_path_owned = docs_path.to_string();
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -935,7 +961,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: Arc::new(tokens),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
@@ -956,10 +982,12 @@ impl InvertedPartition {
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(&token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                &token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -981,7 +1009,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: tokens.into(),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
@@ -1777,11 +1805,24 @@ impl InvertedPartition {
         builder
             .posting_lists
             .reserve_exact(self.inverted_list.len());
+        let effective_chunk_tokens = chunk_tokens_override.or_else(|| {
+            let target =
+                crate::scalar::inverted::builder::constrained_posting_read_chunk_target_bytes(
+                    lance_core::memory::cgroup_memory_limit_bytes(),
+                );
+            (target < POSTING_READ_CHUNK_TARGET_BYTES).then(|| {
+                posting_read_chunk_tokens_for_target(
+                    self.inverted_list.len(),
+                    self.inverted_list.posting_data_size_bytes(),
+                    target,
+                )
+            })
+        });
         let chunk_count = self
             .inverted_list
             .for_each_posting_list_chunked(
                 self.inverted_list.has_positions(),
-                chunk_tokens_override,
+                effective_chunk_tokens,
                 max_list_children_override,
                 legacy_position_concurrency,
                 |posting_list| {
@@ -1793,6 +1834,173 @@ impl InvertedPartition {
             )
             .await?;
         Ok((builder, chunk_count))
+    }
+
+    /// Stream-rewrite a modern compressed partition directly to `dest_store`
+    /// without materializing all `PostingListBuilder`s in memory simultaneously.
+    ///
+    /// Returns `Ok(None)` if `old_data_filter` removes every document in the
+    /// partition. Peak memory is bounded by `DocSet + TokenSet +
+    /// max(read_chunk, largest_single_token_posting) +
+    /// 2 * largest_single_token_remap + write_batch + write_buffer`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in super::super) async fn stream_filter_rewrite_to(
+        self,
+        dest_store: &dyn IndexStore,
+        partition_id: u64,
+        posting_path: &str,
+        token_path: &str,
+        doc_path: &str,
+        format_version: InvertedListFormatVersion,
+        old_data_filter: Option<&crate::scalar::OldIndexDataFilter>,
+        posting_batch_bytes: usize,
+        posting_batch_rows: usize,
+        read_chunk_target_bytes: u64,
+    ) -> Result<Option<Vec<crate::scalar::IndexFile>>> {
+        if self.is_legacy() {
+            return Err(Error::internal(
+                "stream_filter_rewrite_to requires a modern compressed FTS partition".to_owned(),
+            ));
+        }
+        let block_size = self.inverted_list.block_size();
+        validate_format_version_block_size(format_version, block_size)?;
+        let source_codec = self.inverted_list.posting_tail_codec();
+        let target_codec = format_version.posting_tail_codec();
+        if source_codec != target_codec {
+            return Err(Error::index(format!(
+                "cannot rewrite FTS partition {}: incompatible posting tail codec {source_codec:?}; target format {format_version:?} requires {target_codec:?}",
+                self.id
+            )));
+        }
+
+        let mut docs = self.docs.load_build_docset().await?;
+        let removed = if let Some(filter) = old_data_filter {
+            let mut mapping = HashMap::new();
+            for (row_id, _) in docs.iter() {
+                let keep = match filter {
+                    crate::scalar::OldIndexDataFilter::Fragments { to_keep, .. } => {
+                        to_keep.contains((*row_id >> 32) as u32)
+                    }
+                    crate::scalar::OldIndexDataFilter::RowIds(valid_row_ids) => {
+                        valid_row_ids.contains(*row_id)
+                    }
+                    crate::scalar::OldIndexDataFilter::RowAddresses {
+                        to_keep,
+                        deleted_rows,
+                        ..
+                    } => {
+                        to_keep.contains(
+                            lance_core::utils::address::RowAddress::from(*row_id).fragment_id(),
+                        ) && !deleted_rows.contains(*row_id)
+                    }
+                };
+                if !keep {
+                    mapping.insert(*row_id, None);
+                }
+            }
+            if mapping.is_empty() {
+                Vec::new()
+            } else {
+                docs.remap(&lance_core::utils::row_addr_remap::RowAddrRemap::direct(
+                    mapping,
+                ))
+            }
+        } else {
+            Vec::new()
+        };
+        if docs.is_empty() {
+            return Ok(None);
+        }
+
+        let with_position = self.inverted_list.has_positions();
+        let schema = inverted_list_schema_for_version_with_block_size(
+            with_position,
+            format_version,
+            block_size,
+        );
+        self.inverted_list.ensure_metadata_loaded().await?;
+        let chunk_ranges = self
+            .inverted_list
+            .posting_read_chunk_ranges_with_byte_target(
+                POSTING_READ_MAX_CHUNK_TOKENS,
+                POSTING_READ_MAX_LIST_CHILDREN,
+                with_position,
+                Some(read_chunk_target_bytes),
+            )?;
+        let state = self.inverted_list.chunk_build_state();
+
+        let mut writer = dest_store
+            .new_index_file(posting_path, schema.clone())
+            .await?;
+        let mut batch_builder = PostingListBatchBuilder::new(
+            schema,
+            with_position,
+            format_version,
+            posting_batch_rows.max(1),
+        );
+        let mut removed_token_ids = Vec::new();
+        for (tok_start, tok_end) in chunk_ranges {
+            let chunk_postings = self
+                .inverted_list
+                .build_chunk_postings(
+                    tok_start,
+                    tok_end,
+                    with_position,
+                    &state,
+                    ChunkPostingMode::Merge,
+                )
+                .await?;
+            for (token_id, posting_list) in chunk_postings {
+                let mut pb = posting_list.into_builder(&docs);
+                if !removed.is_empty() {
+                    pb.remap(&removed);
+                }
+                if pb.is_empty() {
+                    removed_token_ids.push(token_id);
+                    continue;
+                }
+                pb.append_to_batch_with_docs(&docs, &mut batch_builder, format_version)?;
+                if batch_builder.len() >= posting_batch_rows.max(1)
+                    || batch_builder.payload_bytes() >= posting_batch_bytes
+                {
+                    let batch = batch_builder.finish()?;
+                    writer.write_record_batch(batch).await?;
+                }
+            }
+        }
+        if !batch_builder.is_empty() {
+            let batch = batch_builder.finish()?;
+            writer.write_record_batch(batch).await?;
+        }
+        let posting_file = writer.finish().await?;
+        drop(writer);
+        drop(batch_builder);
+        drop(self.inverted_list);
+
+        let token_set_format = self.token_set_format;
+        let mut tokens = Arc::unwrap_or_clone(self.tokens);
+        if !removed_token_ids.is_empty() {
+            tokens.remap(&removed_token_ids);
+        }
+        let token_batch =
+            lance_core::utils::tokio::spawn_cpu(move || tokens.to_batch(token_set_format)).await?;
+        let mut token_writer = dest_store
+            .new_index_file(token_path, token_batch.schema())
+            .await?;
+        token_writer.write_record_batch(token_batch).await?;
+        let token_file = token_writer.finish().await?;
+        drop(token_writer);
+
+        let doc_file = InnerBuilder::write_docs_inner(
+            partition_id,
+            docs.identity_column(),
+            dest_store,
+            &docs,
+            doc_path,
+        )
+        .await?;
+
+        Ok(Some(vec![posting_file, token_file, doc_file]))
     }
 
     #[cfg(test)]

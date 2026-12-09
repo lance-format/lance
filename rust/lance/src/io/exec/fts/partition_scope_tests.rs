@@ -35,11 +35,16 @@ use crate::index::scalar::{load_segments, open_inverted_index_partitions};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{CompoundQueryExec, MatchQueryExec, PhraseQueryExec};
 
+/// The `(identity, score)` pairs an FTS exec emits. These tests drive the exec
+/// nodes directly rather than through the scanner, so the identity is the
+/// `_rowaddr` every FTS node now ranks and emits on -- the scanner's
+/// `AddRowIdExec` is what turns it back into a `_rowid` for a caller that
+/// projected one.
 fn extract_scored_rows(batches: &[RecordBatch]) -> Vec<(u64, f32)> {
     let mut rows = Vec::new();
     for batch in batches {
         let row_ids = batch
-            .column_by_name(ROW_ID)
+            .column_by_name(ROW_ADDR)
             .unwrap()
             .as_any()
             .downcast_ref::<UInt64Array>()
@@ -1012,18 +1017,19 @@ async fn test_partition_scope_single_segment_coverage_deletions_and_additive_sta
     assert_eq!(merge_partition_results(multi_combined, None), oracle);
 
     // Also verify deleted/updated rows (id 0, 10, 20, 30, 40, 50) never appear in live hits.
+    // The execs emit `_rowaddr`, so the oracle scan projects the same.
     let live_ids_batch = ds
         .scan()
         .filter("text LIKE '%target_token%'")
         .unwrap()
-        .with_row_id()
+        .with_row_address()
         .project(&["id"])
         .unwrap()
         .try_into_batch()
         .await
         .unwrap();
     let mut expected_rids: Vec<u64> = live_ids_batch
-        .column_by_name(ROW_ID)
+        .column_by_name(ROW_ADDR)
         .unwrap()
         .as_any()
         .downcast_ref::<UInt64Array>()
@@ -1544,19 +1550,21 @@ async fn test_partition_scope_legacy_row_id_segment_and_migration_to_v4() {
         "multi-segment legacy row-id-domain partition-scoped parity failed"
     );
 
-    // Cross-check against current live table scan row IDs (proving deleted + updated rows are excluded).
+    // Cross-check against the live table scan (proving deleted + updated rows are
+    // excluded). A legacy segment stores row ids, but `translate_legacy_row_ids`
+    // converts its hits before they leave the exec, so this compares addresses too.
     let live_legacy_batch = ds_legacy
         .scan()
         .filter("text LIKE '%legacy_hit%'")
         .unwrap()
-        .with_row_id()
+        .with_row_address()
         .project(&["id"])
         .unwrap()
         .try_into_batch()
         .await
         .unwrap();
     let mut expected_legacy_rids: Vec<u64> = live_legacy_batch
-        .column_by_name(ROW_ID)
+        .column_by_name(ROW_ADDR)
         .unwrap()
         .as_any()
         .downcast_ref::<UInt64Array>()
@@ -2128,19 +2136,20 @@ async fn test_partition_scope_stable_row_id_fri_remap() {
     }
     assert_eq!(merge_partition_results(phrase_parts, None), phrase_oracle);
 
-    // Cross-check against live table scan stable row IDs.
+    // Cross-check against the live table scan, in the `_rowaddr` domain the execs
+    // emit (this table uses stable row ids, so the two genuinely differ).
     let scan_batch = ds
         .scan()
         .filter("text LIKE '%srid_fri%'")
         .unwrap()
-        .with_row_id()
+        .with_row_address()
         .project(&["id"])
         .unwrap()
         .try_into_batch()
         .await
         .unwrap();
     let mut live_rids: Vec<u64> = scan_batch
-        .column_by_name(ROW_ID)
+        .column_by_name(ROW_ADDR)
         .unwrap()
         .as_any()
         .downcast_ref::<UInt64Array>()

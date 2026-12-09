@@ -2,11 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::{BlockingDataset, NATIVE_DATASET};
-use crate::error::{Error, Result};
+use crate::error::{Error, JavaExceptionClass, Result};
 use crate::ffi::JNIEnvExt;
-use crate::namespace::{
-    BlockingDirectoryNamespace, BlockingRestNamespace, create_java_lance_namespace,
-};
+use crate::namespace::{BlockingDirectoryNamespace, create_java_lance_namespace};
 use crate::traits::{FromJObjectWithEnv, IntoJava};
 use jni::JNIEnv;
 use jni::objects::{JMap, JObject, JValue};
@@ -233,9 +231,22 @@ pub(crate) fn extract_namespace_info(
             unsafe { &*(native_handle as *const BlockingDirectoryNamespace) };
         dir_namespace_client.inner.clone()
     } else if is_rest_namespace(env, namespace_obj)? {
-        let native_handle = get_native_namespace_handle(env, namespace_obj)?;
-        let rest_namespace_client = unsafe { &*(native_handle as *const BlockingRestNamespace) };
-        rest_namespace_client.inner.clone()
+        // RestNamespace hands over an owned reference taken under its read lock, so a concurrent
+        // close() cannot free the handle before we own the client. A closed namespace returns 0
+        // instead of throwing: a pending Java exception would be cleared when the caller's Arrow
+        // FFI inputs are released on the error path.
+        let client = env
+            .call_method(namespace_obj, "cloneNativeClient", "()J", &[])?
+            .j()?;
+        if client == 0 {
+            return Err(Error::new(
+                "RestNamespace not initialized or already closed".to_string(),
+                JavaExceptionClass::IllegalStateException,
+            ));
+        }
+        // Safety: cloneClientNative returns a pointer from Box::into_raw of this exact type, and
+        // ownership is transferred to us.
+        *unsafe { Box::from_raw(client as *mut Arc<dyn LanceNamespace>) }
     } else {
         create_java_lance_namespace(env, namespace_obj)?
     };

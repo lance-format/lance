@@ -5,6 +5,7 @@
 
 mod recovery;
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ use crate::Dataset;
 use crate::dataset::blob::prepared_sidecar_bytes;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::scanner::SsTableWarmer;
 use crate::dataset::mem_wal::scanner::exec::{compute_pk_hash, validate_pk_types};
 use crate::dataset::mem_wal::util::{derived_store_params, generate_random_hash, sstable_path};
@@ -364,6 +366,7 @@ impl MemTableFlusher {
                 memtable,
                 preassigned_data_file_name.as_deref(),
                 epoch,
+                false,
             )
             .await?;
         write_stage.complete();
@@ -428,6 +431,7 @@ impl MemTableFlusher {
         memtable: &MemTable,
         preassigned_data_file_name: Option<&str>,
         epoch: u64,
+        has_nested_btree: bool,
     ) -> Result<(usize, RoaringBitmap, Dataset)> {
         use arrow_array::RecordBatchIterator;
 
@@ -438,6 +442,12 @@ impl MemTableFlusher {
             .map_or_else(lance_file::version::stable_file_version, |base| {
                 base.manifest().data_storage_format.lance_file_format()
             });
+        if has_nested_btree && !NestedBTree::supports_file_version(storage_version) {
+            let generation = memtable.generation();
+            return Err(Error::invalid_input(format!(
+                "nested BTree flush of generation {generation} requires data file version 2.1 or later; found {storage_version:?}",
+            )));
+        }
         let pk_columns: Vec<String> = memtable
             .lance_schema()
             .unenforced_primary_key()
@@ -732,6 +742,9 @@ impl MemTableFlusher {
             memtable.batch_count()
         );
 
+        let has_nested_btree = index_specs
+            .iter()
+            .any(|spec| (spec.params.as_ref() as &dyn Any).is::<NestedBTree>());
         let write_stage = stages.start("write_fragments");
         let (total_rows, deleted, dataset) = self
             .write_data_file(
@@ -739,6 +752,7 @@ impl MemTableFlusher {
                 memtable,
                 preassigned_data_file_name.as_deref(),
                 epoch,
+                has_nested_btree,
             )
             .await?;
         write_stage.complete();
@@ -748,6 +762,9 @@ impl MemTableFlusher {
         // one manifest below.
         if memtable.target().is_some() {
             self.manifest_store.check_fenced(epoch).await?;
+        }
+        if has_nested_btree {
+            NestedBTree::check_generation(&dataset, generation, total_rows)?;
         }
         let mut index_input = recovery::index_build_view(&dataset);
         let all_indexes = self
@@ -1085,7 +1102,24 @@ async fn build_scalar_index(
             spec.plugin.name()
         )));
     }
-    let columns: Vec<&str> = spec.columns.iter().map(String::as_str).collect();
+    // Replay uses the current schema, but an unpublished generation can
+    // already have its data file under the names it had before a rename.
+    let stored_nested =
+        if let Some(nested) = (spec.params.as_ref() as &dyn Any).downcast_ref::<NestedBTree>() {
+            Some(nested.in_schema(dataset.schema()).ok_or_else(|| {
+                Error::internal(format!(
+                    "nested BTree '{}' could not resolve field id {} in its flush generation",
+                    spec.name,
+                    nested.field_id(),
+                ))
+            })?)
+        } else {
+            None
+        };
+    let columns: Vec<&str> = match &stored_nested {
+        Some(nested) => vec![nested.path()],
+        None => spec.columns.iter().map(String::as_str).collect(),
+    };
     let params = spec.plugin.flush_params(spec)?;
     let mut builder = CreateIndexBuilder::new(dataset, &columns, index_type, &params)
         .name(spec.name.clone())
@@ -1101,9 +1135,14 @@ async fn build_scalar_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dataset::WriteParams;
+    use crate::dataset::mem_wal::MemTableDataTarget;
     use crate::dataset::mem_wal::index::test_plugin::{Deviation, wrapped};
+    use crate::dataset::mem_wal::nested_btree_tests::rows;
+    use crate::index::DatasetIndexExt;
     use arrow_array::{
-        DictionaryArray, Int8Array, Int32Array, RecordBatch, StringArray, types::Int8Type,
+        DictionaryArray, Int8Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray,
+        types::Int8Type,
     };
     use arrow_schema::{DataType, Field, Schema as ArrowSchema};
     use lance_index::scalar::inverted::INVERTED_INDEX_VERSION_V2;
@@ -1177,6 +1216,90 @@ mod tests {
                 .find(|sstable| sstable.generation == result.sstable.generation)
                 .expect("the flush recorded its generation")
         }
+    }
+
+    #[rstest]
+    #[case::legacy_file(lance_file::version::LanceFileVersion::Legacy, 0)]
+    #[case::wrong_fragment(lance_file::version::LanceFileVersion::V2_1, 1)]
+    #[tokio::test]
+    async fn test_nested_btree_flush_rejects_invalid_retry_before_publication(
+        #[case] file_version: lance_file::version::LanceFileVersion,
+        #[case] fragment_id: u64,
+    ) {
+        let fixture = FlushFixture::new().await;
+        let flusher = &fixture.flusher;
+        let before = fixture.manifest_store.latest().await.unwrap().unwrap();
+        let generation = before.current_generation;
+        let target = MemTableDataTarget::new(generation, fixture.epoch, 8);
+        let uri = flusher.path_to_uri(&target.generation_path(
+            &flusher.base_path,
+            &flusher.dir_id,
+            &flusher.shard_id,
+        ));
+        let batch = rows(&[(1, false, Some(7), 99)]);
+        let write_params = WriteParams {
+            data_storage_version: Some(file_version),
+            ..Default::default()
+        };
+        let dataset = InsertBuilder::new(uri.as_str())
+            .with_params(&write_params)
+            .with_preassigned_data_file_name(&target.data_file_name)
+            .execute_stream(RecordBatchIterator::new(
+                [Ok(batch.clone())],
+                batch.schema(),
+            ))
+            .await
+            .unwrap();
+        if fragment_id != 0 {
+            let mut manifest = dataset.manifest().clone();
+            Arc::make_mut(&mut manifest.fragments)[0].id = fragment_id;
+            manifest.transaction_section = None;
+            write_manifest_file_to_path(
+                &flusher.object_store,
+                &mut manifest,
+                None,
+                &dataset.manifest_location().path,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+
+        let mut memtable = MemTable::with_capacity_at_target(
+            batch.schema(),
+            generation,
+            vec![0],
+            Default::default(),
+            8,
+            0,
+            Some(target),
+        )
+        .unwrap();
+        let position = memtable.insert(batch).await.unwrap();
+        let schema = lance_core::datatypes::Schema::try_from(memtable.schema().as_ref()).unwrap();
+        let id = schema.field("attrs.code").unwrap().id;
+        let mut spec = MemIndexSpec::btree("nested", id, "attrs.code");
+        spec.params = Arc::new(NestedBTree::resolve(&spec.name, &schema, id).unwrap());
+
+        let error = flusher
+            .flush_with_indexes(&memtable, fixture.epoch, &[spec], 1, position + 1)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("Struct-valid fragment 0"),
+            "{error}"
+        );
+        assert_eq!(
+            fixture
+                .manifest_store
+                .refresh_latest()
+                .await
+                .unwrap()
+                .unwrap(),
+            before
+        );
+        let generation = flusher.open_generation(&uri).await.unwrap();
+        assert!(generation.load_indices().await.unwrap().is_empty());
     }
 
     /// The shard schema these tests build their memtables against.
@@ -2646,7 +2769,7 @@ mod tests {
         crate::utils::test::assert_plan_node_equals(
             plan,
             "ProjectionExec: expr=[id@2 as id, text@3 as text, _score@1 as _score]
-  LanceRead: ..., source=stream(_rowid)
+  LanceRead: ..., source=stream(_rowaddr)
     MatchQuery: column=text, query=[hello]",
         )
         .await
