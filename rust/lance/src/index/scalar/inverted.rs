@@ -1890,6 +1890,7 @@ mod tests {
     #[case::multiple(2)]
     #[tokio::test]
     async fn staged_fts_attempts_preserve_shared_files(#[case] input_count: usize) {
+        use crate::index::provenance::STAGED_COVERAGE_FILE;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_index::progress::noop_progress;
         use lance_index::scalar::FullTextSearchQuery;
@@ -1922,7 +1923,13 @@ mod tests {
                 .await
                 .unwrap();
             let files = index_file_contents(&dataset, segment.uuid).await;
-            assert!(!files.is_empty() && files.keys().all(|path| path.starts_with("staging/")));
+            assert!(files.contains_key(STAGED_COVERAGE_FILE));
+            assert!(files.keys().any(|path| path.starts_with("staging/")));
+            assert!(
+                files
+                    .keys()
+                    .all(|path| { path == STAGED_COVERAGE_FILE || path.starts_with("staging/") })
+            );
             originals.push((segment.uuid, files));
             sources.push(segment);
         }
@@ -1971,7 +1978,9 @@ mod tests {
             .flat_map(|(_, files)| {
                 files
                     .iter()
-                    .filter(|(path, _)| !path.ends_with("metadata.lance"))
+                    .filter(|(path, _)| {
+                        path.starts_with("staging/") && !path.ends_with("metadata.lance")
+                    })
                     .map(|(_, data)| data.len() as u64)
             })
             .collect();
@@ -2109,10 +2118,11 @@ mod tests {
                 .all(|meta| !meta.location.as_ref().contains("/staging/")),
             "staging is cleared after the root metadata is published"
         );
-        let listed = final_paths
+        let mut listed = final_paths
             .iter()
             .map(|meta| meta.location.filename().unwrap().to_string())
             .collect::<std::collections::BTreeSet<_>>();
+        assert!(listed.remove(crate::index::provenance::STAGED_COVERAGE_FILE));
         let reported = merged
             .files
             .as_ref()

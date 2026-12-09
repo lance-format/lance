@@ -460,6 +460,14 @@ async fn test_publish_staged_btree_from_latest_after_config_cleanup() {
     assert_eq!(indices.len(), 1);
     assert_eq!(indices[0].uuid, segment_uuid);
     assert_eq!(indices[0].fragment_bitmap.as_ref(), Some(&expected));
+    assert!(
+        indices[0]
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|file| file.path != STAGED_COVERAGE_FILE)
+    );
     assert_eq!(latest.count_rows(Some("id = 3".into())).await.unwrap(), 1);
 }
 

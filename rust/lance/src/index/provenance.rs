@@ -995,12 +995,29 @@ async fn staged_index_file_identities(
     Ok(files)
 }
 
-fn index_file_details(segment: &IndexMetadata) -> Option<String> {
+fn hash_index_details(details: &prost_types::Any) -> String {
     use prost::Message;
-    segment
-        .index_details
-        .as_ref()
-        .map(|details| blake3::hash(&details.encode_to_vec()).to_hex().to_string())
+    blake3::hash(&details.encode_to_vec()).to_hex().to_string()
+}
+
+fn index_file_details(segment: &IndexMetadata) -> Option<String> {
+    let details = segment.index_details.as_deref()?;
+    let Some(name) =
+        super::scalar::SCALAR_INDEX_PLUGIN_REGISTRY.canonical_details_type_name(&details.type_url)
+    else {
+        return Some(hash_index_details(details));
+    };
+    let type_url = format!("/{name}");
+    // Registered aliases describe the same type. Keep the parameter bytes exact.
+    let hash = if type_url == details.type_url {
+        hash_index_details(details)
+    } else {
+        hash_index_details(&prost_types::Any {
+            type_url,
+            value: details.value.clone(),
+        })
+    };
+    Some(hash)
 }
 
 /// Bind a merge's output to the snapshot against which its inputs were
@@ -1128,7 +1145,8 @@ async fn check_staged_coverage_record(
         || record.fields != segment.fields
         || record.covering_fields != segment.covering_fields
         || record.index_version != segment.index_version
-        || record.index_details != index_file_details(segment)
+        || (record.index_details != index_file_details(segment)
+            && record.index_details != segment.index_details.as_deref().map(hash_index_details))
         || record.snapshot_version > dataset.manifest.version
         || record.files.is_empty()
     {

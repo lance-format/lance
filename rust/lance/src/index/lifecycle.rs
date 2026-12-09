@@ -251,6 +251,7 @@ pub(super) async fn build_index_metadata_from_segments(
                 list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
             }
         };
+        files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
         for file in &mut files {
             if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
                 && file.size_bytes == expected_size
