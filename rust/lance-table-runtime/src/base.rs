@@ -97,7 +97,7 @@ pub(crate) fn read_params_for_registered_write_base(
 
 impl TableState {
     fn base_binding(&self, refs: &Refs, uri: &str) -> Result<BaseBinding<'_>> {
-        let root = refs.root()?;
+        let root = refs.storage_root();
         if !is_local_storage_uri(&root.uri) && is_local_storage_uri(uri) {
             return Err(Error::invalid_input(format!(
                 "Remote dataset {} cannot read local storage at {uri}",
@@ -111,7 +111,7 @@ impl TableState {
             && authority == base_authority
             && let Some(suffix) = path.prefix_match(&prefix)
         {
-            let path = suffix.fold(root.path, Path::join);
+            let path = suffix.fold(root.path.clone(), Path::join);
             return Ok(BaseBinding::Primary(path));
         }
         if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
@@ -456,10 +456,9 @@ impl TableView<'_> {
             object_store.apply_wrapper(wrapper.as_ref());
         }
         cloned.state.object_store = Arc::new(object_store);
-        cloned.refs = Refs::new(
+        cloned.refs.rebind(
             cloned.state.object_store.clone(),
             cloned.state.commit_handler.clone(),
-            cloned.branch_location(),
         );
 
         let store_params = self

@@ -45,6 +45,10 @@ impl std::fmt::Debug for DatasetBuilder {
 
 impl DatasetBuilder {
     /// Build an opener for a Lance dataset URI or local path.
+    ///
+    /// A physical branch URI limits primary reads to that prefix. To open a
+    /// branch with access to inherited files and table refs, supply the table
+    /// root URI and select the branch with [`Self::with_branch`].
     pub fn from_uri<T: AsRef<str>>(table_uri: T) -> Self {
         Self::from_table_builder(TableBuilder::from_uri(table_uri))
     }
@@ -206,7 +210,9 @@ impl DatasetBuilder {
 
     /// Use a serialized manifest instead of loading it from the object store.
     ///
-    /// This is common when transferring a dataset across IPC boundaries.
+    /// This is common when transferring a dataset across IPC boundaries. To
+    /// restore table-wide access for a branch, supply the table root URI and
+    /// select the branch with [`Self::with_branch`].
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         self.table = self.table.with_serialized_manifest(manifest)?;
         Ok(self)

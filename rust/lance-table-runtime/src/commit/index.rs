@@ -165,7 +165,7 @@ impl Table {
                 return Ok(cached);
             }
             if self.manifest.branch.is_some() {
-                self.view().ensure_branch_exists().await?;
+                self.view().ensure_branch_exists_for_read().await?;
             }
             return Ok(indices);
         }
@@ -177,7 +177,7 @@ impl Table {
                     .state
                     .read_index_metadata_generation_verified(&self.manifest)
                     .await?;
-                self.view().ensure_branch_exists().await?;
+                self.view().ensure_branch_exists_for_read().await?;
                 self.state
                     .session
                     .observe_index_metadata(&self.manifest, &indices);
@@ -195,7 +195,7 @@ impl Table {
                 // The section is read from the manifest path, which a recreated
                 // branch reuses at the same version. Check after the read so a
                 // listing from another incarnation is never published or cached.
-                self.view().ensure_branch_exists().await?;
+                self.view().ensure_branch_exists_for_read().await?;
                 self.state
                     .session
                     .observe_index_metadata(&self.manifest, &indices);
@@ -204,7 +204,7 @@ impl Table {
             cache.get_or_insert_with_key(key, load).await
         } else {
             let indices = self.state.read_index_metadata(&self.manifest).await?;
-            self.view().ensure_branch_exists().await?;
+            self.view().ensure_branch_exists_for_read().await?;
             self.state
                 .session
                 .observe_index_metadata(&self.manifest, &indices);

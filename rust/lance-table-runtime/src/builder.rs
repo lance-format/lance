@@ -222,7 +222,9 @@ impl TableBuilder {
 
     /// Use a serialized manifest instead of loading it from the object store.
     ///
-    /// This is common when transferring a dataset across IPC boundaries.
+    /// This is common when transferring a dataset across IPC boundaries. To
+    /// restore table-wide access for a branch, supply the table root URI and
+    /// select the branch with [`Self::with_branch`].
     pub fn with_serialized_manifest(mut self, manifest: &[u8]) -> Result<Self> {
         let manifest = Manifest::try_from(lance_table::format::pb::Manifest::decode(manifest)?)?;
         self.manifest = Some(manifest);
@@ -570,7 +572,6 @@ impl TableBuilder {
     async fn load_tag(
         self,
         name: &str,
-        managed: bool,
         session: Arc<TableSession>,
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -586,99 +587,42 @@ impl TableBuilder {
             commit_handler.clone(),
             attachment.clone(),
         );
-        let target = refs.tags().get(name).await;
-        let load = async |base: &BranchLocation, version: u64| {
-            let mut location = commit_handler
-                .resolve_version_location(&base.path, version, &object_store.inner)
-                .await?;
-            let (manifest, transaction) = if base.branch.is_some() {
-                Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session)
-                    .await?
-            } else {
-                (
-                    Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
-                    None,
-                )
-            };
-            if manifest.branch != base.branch
-                || manifest.version != version
-                || location.version != version
-            {
-                return Err(Error::corrupt_file(
-                    location.path.clone(),
-                    format!(
-                        "tag '{name}' requested {}@{}, resolved {}@{} with manifest version {}",
-                        normalize_branch(base.branch.as_deref()),
-                        version,
-                        normalize_branch(manifest.branch.as_deref()),
-                        location.version,
-                        manifest.version
-                    ),
-                ));
-            }
-            Ok((location, manifest, transaction))
-        };
-        let mut selected = None;
-        if !managed {
-            // A tag stored at a branch URI can shadow the real tag at its root.
-            // A main manifest at the requested version proves this is the root
-            // and lets the common main-tag open complete in one manifest read.
-            if let Ok(tag) = &target
-                && tag.branch.is_none()
-            {
-                selected = load(&attachment, tag.version).await.ok();
-            }
-            if selected.is_none() {
-                let head = commit_handler
-                    .resolve_latest_location(&attachment.path, &object_store)
-                    .await
-                    .map_err(|error| match error {
-                        Error::NotFound { .. } => {
-                            Error::dataset_not_found(attachment.path.to_string(), Box::new(error))
-                        }
-                        error => error,
-                    })?;
-                // The attached head supplies only the branch name. Its reader
-                // feature flags do not govern opening the tagged version.
-                let header = lance_table::io::manifest::read_manifest_proto(
-                    &object_store,
-                    &head.path,
-                    head.size,
-                )
-                .await?;
-                if header.version == 0 || header.version != head.version {
-                    return Err(Error::corrupt_file(
-                        head.path,
-                        format!(
-                            "expected attachment version {}, found {}",
-                            head.version, header.version
-                        ),
-                    ));
-                }
-                if header.branch.is_some() {
-                    return Err(Error::invalid_input(
-                        "Open a branch using the main table URI and a branch or tag reference",
-                    ));
-                }
-            }
-        }
-        let target = target?;
-        let source_identifier = refs
+        // Resolve the tag from the supplied root independently of its latest
+        // manifest. The tag supplies the exact version and branch to read.
+        let target = refs.tags().get(name).await?;
+        let identifier = refs
             .branches()
-            .get_identifier(attachment.branch.as_deref())
+            .get_identifier(target.branch.as_deref())
             .await?;
-        let identifier = if target.branch == attachment.branch {
-            source_identifier
-        } else {
-            refs.branches()
-                .get_identifier(target.branch.as_deref())
-                .await?
-        };
         let base = attachment.find_branch(target.branch.as_deref())?;
-        let (location, manifest, sections) = match selected {
-            Some(selected) => selected,
-            None => load(&base, target.version).await?,
+        let version = target.version;
+        let mut location = commit_handler
+            .resolve_version_location(&base.path, version, &object_store.inner)
+            .await?;
+        let (manifest, transaction) = if base.branch.is_some() {
+            Table::load_tagged_manifest(&object_store, &mut location, &base.uri, &session).await?
+        } else {
+            (
+                Table::get_manifest(&object_store, &location, &base.uri, &session).await?,
+                None,
+            )
         };
+        if manifest.branch != base.branch
+            || manifest.version != version
+            || location.version != version
+        {
+            return Err(Error::corrupt_file(
+                location.path,
+                format!(
+                    "tag '{name}' requested {}@{}, resolved {}@{} with manifest version {}",
+                    normalize_branch(base.branch.as_deref()),
+                    version,
+                    normalize_branch(manifest.branch.as_deref()),
+                    location.version,
+                    manifest.version
+                ),
+            ));
+        }
         let mut table = Table::checkout_manifest_with_read_options(
             object_store,
             base.path,
@@ -697,7 +641,7 @@ impl TableBuilder {
         if target.branch.is_some() {
             refs.tags().confirm_checkout(name, &target).await?;
         }
-        table.state.tagged_manifest = sections.map(Arc::new);
+        table.state.tagged_manifest = transaction.map(Arc::new);
         Ok(table)
     }
 
@@ -706,17 +650,11 @@ impl TableBuilder {
         let managed_store_active =
             self.namespace_managed.is_some() && self.commit_handler.is_none();
         let (object_store, base_path, commit_handler) = self.resolve_object_store().await?;
+        let has_branch_selector = matches!(self.version, Some(Ref::Version(..)));
         let (branch, version_number) = match self.version.take() {
             Some(Ref::Tag(name)) => {
                 return self
-                    .load_tag(
-                        &name,
-                        managed_store_active,
-                        session,
-                        object_store,
-                        base_path,
-                        commit_handler,
-                    )
+                    .load_tag(&name, session, object_store, base_path, commit_handler)
                     .await;
             }
             Some(Ref::Version(branch, version)) => (branch, version),
@@ -765,7 +703,7 @@ impl TableBuilder {
         )
         .await?;
 
-        if managed_store_active || branch.is_some() {
+        if managed_store_active || has_branch_selector {
             // A qualified path must resolve a manifest on that same branch.
             let requested_branch = branch.as_deref().and_then(standardize_branch);
             if table.manifest.branch.as_deref() != requested_branch.as_deref() {

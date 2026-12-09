@@ -388,13 +388,16 @@ impl<'a> TableView<'a> {
         {
             refs::check_valid_branch(branch_name)?;
         }
+        let new_location = self
+            .refs
+            .location_for_branch(standardized_branch.as_deref())?;
         let tagged = pinned_branch.is_some();
         let tagged_branch = tagged && standardized_branch.is_some();
         let branch_identifier = match pinned_branch {
             Some(identifier) => identifier,
             None => {
-                self.branches()
-                    .get_identifier(standardized_branch.as_deref())
+                self.refs
+                    .identifier_for_read(standardized_branch.as_deref())
                     .await?
             }
         };
@@ -408,10 +411,6 @@ impl<'a> TableView<'a> {
                 ),
             });
         }
-
-        let new_location = self
-            .branch_location()
-            .find_branch(standardized_branch.as_deref())?;
 
         let mut manifest_location = if let Some(version_number) = version_number {
             self.state
@@ -446,7 +445,7 @@ impl<'a> TableView<'a> {
             self.already_checked_out(&manifest_location, standardized_branch.as_deref());
         if !tagged_branch && matches_location {
             self.state.validate_base_paths(self.refs, self.manifest)?;
-            self.ensure_branch_exists().await?;
+            self.ensure_branch_exists_for_read().await?;
             return Ok(None);
         }
 
@@ -498,7 +497,7 @@ impl<'a> TableView<'a> {
 
         let mut table = if matches_location && Arc::ptr_eq(self.manifest, &manifest) {
             self.state.validate_base_paths(self.refs, &manifest)?;
-            self.ensure_branch_exists().await?;
+            self.ensure_branch_exists_for_read().await?;
             self.to_table()
         } else {
             Table::checkout_manifest_with_read_options(
@@ -567,7 +566,7 @@ impl<'a> TableView<'a> {
     }
 
     pub async fn latest_manifest(&self) -> Result<(Arc<Manifest>, ManifestLocation)> {
-        self.ensure_branch_exists().await?;
+        self.ensure_branch_exists_for_read().await?;
         let location = self
             .state
             .commit_handler
@@ -577,7 +576,7 @@ impl<'a> TableView<'a> {
         if self.already_checked_out(&location, self.manifest.branch.as_deref()) {
             ensure_can_read_manifest(self.manifest)?;
             self.state.validate_base_paths(self.refs, self.manifest)?;
-            self.ensure_branch_exists().await?;
+            self.ensure_branch_exists_for_read().await?;
             return Ok((self.manifest.clone(), self.state.manifest_location.clone()));
         }
         let manifest = Table::get_manifest(
@@ -588,7 +587,7 @@ impl<'a> TableView<'a> {
         )
         .await?;
         self.state.validate_base_paths(self.refs, &manifest)?;
-        self.ensure_branch_exists().await?;
+        self.ensure_branch_exists_for_read().await?;
         Ok((manifest, location))
     }
 
@@ -605,8 +604,17 @@ impl<'a> TableView<'a> {
         Ok(self.state.branch_identifier.as_ref().clone())
     }
 
+    /// Check the registered branch generation when the handle can read its registration.
+    #[doc(hidden)]
+    pub async fn ensure_branch_exists_for_read(&self) -> Result<()> {
+        if self.refs.is_branch_local() {
+            return Ok(());
+        }
+        self.ensure_branch_exists().await
+    }
+
     pub async fn ensure_branch_exists(&self) -> Result<()> {
-        if let Some(branch) = self.manifest.branch.as_deref() {
+        if let Some(branch) = self.refs.location().branch.as_deref() {
             let current = self.branches().get(branch).await?;
             if &current.identifier != self.state.branch_identifier.as_ref() {
                 return Err(Error::RefNotFound {
@@ -708,8 +716,9 @@ impl<'a> TableView<'a> {
         let (source_branch, version_number) = self.resolve_reference(version.into()).await?;
         // Before the reservation is written, so a rejected source leaves no ref behind.
         refs::ensure_clone_source_attached(version_number)?;
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
-        let branch_file = refs::branch_contents_path(&self.refs.root()?.path, branch);
+        let root = self.refs.root()?;
+        let branch_location = root.find_branch(Some(branch))?;
+        let branch_file = refs::branch_contents_path(&root.path, branch);
         if self.state.object_store.exists(&branch_file).await? {
             return Err(Error::RefConflict {
                 message: format!("branch {branch} already exists"),
@@ -744,7 +753,7 @@ impl<'a> TableView<'a> {
                 if let Some(version_number) = version_number {
                     Ok((branch, version_number))
                 } else {
-                    let branch_location = self.branch_location().find_branch(branch.as_deref())?;
+                    let branch_location = self.refs.location_for_branch(branch.as_deref())?;
                     let version_number = self
                         .state
                         .commit_handler
@@ -1143,23 +1152,16 @@ impl Table {
             uri: uri.clone(),
             branch: manifest.branch.clone(),
         };
-        let root = location.find_main()?;
-        // A manifest's branch can locate its refs inside an existing caller grant.
-        if !root
-            .path
-            .prefix_matches(object_store.table_root().unwrap_or(&base_path))
-        {
-            return Err(Error::invalid_input(
-                "Open a branch using the main table URI and a branch or tag reference",
-            ));
-        }
-        let object_store = object_store.scoped_to(&root.path)?;
-        let refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
-        let branch_identifier = Arc::new(
-            refs.branches()
-                .get_identifier(manifest.branch.as_deref())
-                .await?,
-        );
+        let object_store = if object_store.table_root().is_none() {
+            object_store.scoped_to(&base_path)?
+        } else {
+            object_store
+        };
+        let mut refs = Refs::new(object_store.clone(), commit_handler.clone(), location);
+        let object_store = object_store.scoped_to(&refs.storage_root().path)?;
+        refs.rebind(object_store.clone(), commit_handler.clone());
+        let branch_identifier =
+            Arc::new(refs.identifier_for_read(manifest.branch.as_deref()).await?);
         let metadata_cache = Arc::new(session.metadata_cache().for_dataset(&uri));
         let mut state = TableState::new(
             object_store,

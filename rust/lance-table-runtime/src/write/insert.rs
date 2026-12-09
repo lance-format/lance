@@ -524,6 +524,12 @@ impl<'a> InsertBuilder<'a> {
             _ => {}
         }
 
+        if let Some(dataset) = context.dest.table() {
+            // Commits require the registered branch generation. Do this before
+            // producing fragments for a handle opened at a physical branch URI.
+            dataset.refs.root()?;
+        }
+
         // Validate schema
         if matches!(context.params.mode, WriteMode::Append)
             && let CommitDestination::Table(dataset) = &context.dest

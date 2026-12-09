@@ -96,6 +96,8 @@ pub struct Refs {
     object_store: Arc<ObjectStore>,
     commit_handler: Arc<dyn CommitHandler>,
     base_location: BranchLocation,
+    // Physical branch opens use the base location for reads and lack this binding.
+    table_root: Option<BranchLocation>,
 }
 
 impl Refs {
@@ -104,11 +106,30 @@ impl Refs {
         commit_handler: Arc<dyn CommitHandler>,
         base_location: BranchLocation,
     ) -> Self {
+        // A physical branch open already has its own store scope. Its branch
+        // name describes the snapshot without granting access to ancestor refs.
+        let table_root = base_location.find_main().ok().filter(|root| {
+            object_store
+                .table_root()
+                .is_none_or(|scope| root.path.prefix_matches(scope))
+        });
         Self {
             object_store,
             commit_handler,
             base_location,
+            table_root,
         }
+    }
+
+    /// Replace the store and handler without changing the bound locations.
+    #[doc(hidden)]
+    pub fn rebind(
+        &mut self,
+        object_store: Arc<ObjectStore>,
+        commit_handler: Arc<dyn CommitHandler>,
+    ) {
+        self.object_store = object_store;
+        self.commit_handler = commit_handler;
     }
 
     pub fn tags(&self) -> Tags<'_> {
@@ -123,8 +144,46 @@ impl Refs {
         &self.base_location.path
     }
 
+    /// Return the bound root for branch and tag operations.
     pub fn root(&self) -> Result<BranchLocation> {
-        self.base_location.find_main()
+        self.table_root.clone().ok_or_else(|| {
+            Error::invalid_input(
+                "Open a branch using the main table URI and a branch or tag reference",
+            )
+        })
+    }
+
+    /// The location that bounds primary reads, including for a physical branch open.
+    #[doc(hidden)]
+    pub fn storage_root(&self) -> &BranchLocation {
+        self.table_root.as_ref().unwrap_or(&self.base_location)
+    }
+
+    pub(crate) fn location(&self) -> &BranchLocation {
+        &self.base_location
+    }
+
+    pub(crate) fn is_branch_local(&self) -> bool {
+        self.table_root.is_none()
+    }
+
+    pub(crate) fn location_for_branch(&self, branch: Option<&str>) -> Result<BranchLocation> {
+        if branch == self.base_location.branch.as_deref() {
+            return Ok(self.base_location.clone());
+        }
+        self.root()?.find_branch(branch)
+    }
+
+    pub(crate) async fn identifier_for_read(
+        &self,
+        branch: Option<&str>,
+    ) -> Result<BranchIdentifier> {
+        if self.is_branch_local() {
+            // Branch-local reads have no accessible registration. Ref and
+            // commit operations still require the registered branch identity.
+            return Ok(BranchIdentifier::main());
+        }
+        self.branches().get_identifier(branch).await
     }
 }
 

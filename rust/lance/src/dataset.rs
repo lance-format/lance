@@ -761,7 +761,7 @@ impl Dataset {
         let branch = reservation.branch();
         let source_branch = reservation.source_branch();
         let source_version = reservation.source_version();
-        let branch_location = self.branch_location().find_branch(Some(branch))?;
+        let branch_location = self.refs.root()?.find_branch(Some(branch))?;
         let source = self
             .checkout_version((source_branch, Some(source_version)))
             .await?;
@@ -2214,7 +2214,7 @@ impl Dataset {
             // (possibly expiring) credentials. Rebuild at the same table root,
             // including when this handle is checked out to a branch.
             let params = store_params.clone().unwrap_or_default();
-            let root = ds.refs.root()?;
+            let root = ds.refs.storage_root();
             let (object_store, _) = ObjectStore::from_uri_and_params_for_table(
                 ds.session.store_registry(),
                 &root.uri,
@@ -2238,11 +2238,9 @@ impl Dataset {
             ds.table_state.clear_loaded_index_metadata();
         }
         if accessor_replaced || config.block_size.is_some() || commit_handler_replaced {
-            // Refs binds the primary store and commit handler when it is built.
-            ds.refs = Refs::new(
+            ds.refs.rebind(
                 ds.table_state.object_store.clone(),
                 ds.table_state.commit_handler.clone(),
-                ds.branch_location(),
             );
         }
 

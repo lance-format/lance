@@ -889,10 +889,16 @@ impl Dataset {
         self.ds.base_storage_options()
     }
 
-    fn _serialized_branch_root(&self) -> PyResult<Option<(String, String)>> {
-        let location = self.ds.branch_location();
-        let root = location.find_main().infer_error()?;
-        Ok(location.branch.map(|branch| (root.uri, branch)))
+    fn _serialized_branch_root(&self) -> Option<(String, String)> {
+        let root = self.ds.refs.storage_root();
+        if root.branch.is_some() {
+            return None;
+        }
+        self.ds
+            .manifest()
+            .branch
+            .as_ref()
+            .map(|branch| (root.uri.clone(), branch.clone()))
     }
 
     /// Internal: apply constructor-only configuration to this native handle.
@@ -945,7 +951,7 @@ impl Dataset {
             }
 
             if namespace_client_managed_versioning {
-                let root = self.ds.branch_location().find_main().infer_error()?;
+                let root = self.ds.refs.storage_root();
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),

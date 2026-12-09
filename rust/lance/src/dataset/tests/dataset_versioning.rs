@@ -2427,7 +2427,11 @@ async fn test_deleted_branch_rejects_stale_writes(
     assert_eq!(root.get_fragments().len(), 2);
     let mut stale = root.create_branch("exp", 1, None).await.unwrap();
     if reopen {
-        stale = Dataset::open(stale.uri()).await.unwrap();
+        stale = DatasetBuilder::from_uri(root.uri())
+            .with_branch("exp", None)
+            .load()
+            .await
+            .unwrap();
     }
     let identifier = stale.branch_identifier().await.unwrap();
     root.delete_branch("exp").await.unwrap();
@@ -2501,7 +2505,8 @@ async fn test_deleted_branch_rejects_stale_writes(
 #[tokio::test]
 async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     let dir = TempStrDir::default();
-    let uri = format!("{dir}/{suffix}");
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{dir}/{suffix}");
     let mut root = Dataset::write(id_rows(0, 2), uri.as_str(), None)
         .await
         .unwrap();
@@ -2510,32 +2515,54 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     branch.tags().create("snapshot", 2).await.unwrap();
     branch.append(id_rows(20, 1), None).await.unwrap();
 
-    let mut future = root.manifest().clone();
-    future.version += 1;
-    future.reader_feature_flags |= lance_table::feature_flags::FLAG_UNKNOWN;
-    let path = root
-        .manifest_location()
-        .naming_scheme
-        .manifest_path(&root.table_state.base, future.version);
-    lance_table::io::commit::write_manifest_file_to_path(
-        &root.table_state.object_store,
-        &mut future,
-        None,
-        &path,
-        None,
-    )
-    .await
-    .unwrap();
-    let error = Dataset::open(root.uri()).await.unwrap_err();
-    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
-    let exact = DatasetBuilder::from_uri(root.uri())
+    root.tags().create("main_snapshot", 1).await.unwrap();
+    root.append(id_rows(30, 1), None).await.unwrap();
+    let head_path = root.manifest_location().path.clone();
+    let head_attempts = Arc::new(AtomicUsize::new(0));
+    let mut policy = ProxyObjectStorePolicy::new();
+    let attempts = head_attempts.clone();
+    policy.set_before_policy(
+        "unreadable_main_head",
+        Arc::new(move |_, path| {
+            if path == &head_path {
+                attempts.fetch_add(1, AtomicOrdering::Relaxed);
+                return Err(Error::io("latest main manifest is unreadable"));
+            }
+            Ok(())
+        }),
+    );
+    let reader = DatasetBuilder::from_uri(root.uri()).with_store_params(ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+        ..Default::default()
+    });
+    let error = reader.clone().load().await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("latest main manifest is unreadable"),
+        "{error}"
+    );
+    let blocked_reads = head_attempts.load(AtomicOrdering::Relaxed);
+    assert!(blocked_reads > 0);
+
+    let main_snapshot = reader
+        .clone()
+        .with_tag("main_snapshot")
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(main_snapshot.version_id(), 1);
+    assert_eq!(main_snapshot.count_rows(None).await.unwrap(), 2);
+    let exact = reader
+        .clone()
         .with_branch("team/dev", Some(2))
         .load()
         .await
         .unwrap();
     assert_eq!(exact.count_rows(None).await.unwrap(), 3);
 
-    let snapshot = DatasetBuilder::from_uri(root.uri())
+    let snapshot = reader
+        .clone()
         .with_tag("snapshot")
         .load()
         .await
@@ -2544,46 +2571,7 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
     assert_eq!(snapshot.version().version, 2);
     assert_eq!(snapshot.count_rows(None).await.unwrap(), 3);
 
-    // A branch-local tag object is not authoritative, even when its name matches.
-    let mut shadow = root.tags().get("snapshot").await.unwrap();
-    shadow.version = 3;
-    branch
-        .table_state
-        .object_store
-        .put(
-            &tag_path(&branch.table_state.base, "snapshot"),
-            &serde_json::to_vec(&shadow).unwrap(),
-        )
-        .await
-        .unwrap();
-    let error = DatasetBuilder::from_uri(branch.uri())
-        .with_tag("snapshot")
-        .load()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-    assert!(error.to_string().contains("main table URI"), "{error}");
-
-    shadow.branch = None;
-    shadow.version = 999;
-    branch
-        .table_state
-        .object_store
-        .put(
-            &tag_path(&branch.table_state.base, "snapshot"),
-            &serde_json::to_vec(&shadow).unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        DatasetBuilder::from_uri(root.uri())
-            .with_tag("snapshot")
-            .load()
-            .await
-            .unwrap()
-            .version_id(),
-        2
-    );
+    assert_eq!(head_attempts.load(AtomicOrdering::Relaxed), blocked_reads);
 
     let target = exact.manifest_location().path.clone();
     let mut unreadable = exact.manifest().clone();
@@ -2634,6 +2622,120 @@ async fn test_cold_open_branch_tag(#[case] suffix: &str) {
         .await
         .unwrap_err();
     assert!(matches!(error, Error::DatasetNotFound { .. }), "{error}");
+}
+
+#[tokio::test]
+async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
+    let dir = TempStrDir::default();
+    let prefix = if cfg!(windows) { "/" } else { "" };
+    let uri = format!("file-object-store://{prefix}{dir}");
+    let mut main = Dataset::write(id_rows(0, 2), uri.as_str(), None)
+        .await
+        .unwrap();
+    let branch = main.create_branch("work", 1, None).await.unwrap();
+    main.create_branch("sibling", 1, None).await.unwrap();
+    main.tags().create("main_snapshot", 1).await.unwrap();
+    let inherited_snapshot = main.checkout_branch("work").await.unwrap();
+    assert!(Arc::ptr_eq(
+        &main.table_state.object_store,
+        &inherited_snapshot.table_state.object_store,
+    ));
+    assert_eq!(inherited_snapshot.count_rows(None).await.unwrap(), 2);
+
+    let leaf_path = branch.table_state.base.clone();
+    let outside_reads = Arc::new(AtomicUsize::new(0));
+    let reads = outside_reads.clone();
+    let mut policy = ProxyObjectStorePolicy::new();
+    policy.set_before_policy(
+        "count_outside_branch",
+        Arc::new(move |_, path| {
+            if !path.prefix_matches(&leaf_path) {
+                reads.fetch_add(1, AtomicOrdering::Relaxed);
+                return Err(Error::io("read outside the branch prefix"));
+            }
+            Ok(())
+        }),
+    );
+    let leaf_reader = DatasetBuilder::from_uri(branch.uri()).with_store_params(ObjectStoreParams {
+        object_store_wrapper: Some(Arc::new(BranchTagReadPolicy(Arc::new(Mutex::new(policy))))),
+        ..Default::default()
+    });
+    let error = leaf_reader.clone().load().await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("base_store_params"), "{error}");
+    let inherited =
+        lance_table::format::pb::Manifest::from(branch.manifest.as_ref()).encode_to_vec();
+    let error = leaf_reader
+        .clone()
+        .with_serialized_manifest(&inherited)
+        .unwrap()
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("base_store_params"), "{error}");
+
+    let branch = Dataset::write(
+        id_rows(10, 2),
+        Arc::new(branch),
+        Some(WriteParams {
+            mode: WriteMode::Overwrite,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let expected = branch.scan().try_into_batch().await.unwrap();
+    let transaction = branch.read_transaction().await.unwrap();
+    let mut local_manifest = branch.manifest().clone();
+    // The overwrite is branch-local. Remove its unused inherited base from the
+    // fixture so that every registered base stays within the supplied prefix.
+    local_manifest.base_paths.clear();
+    lance_table::io::commit::write_manifest_file_to_path(
+        &branch.table_state.object_store,
+        &mut local_manifest,
+        None,
+        &branch.manifest_location().path,
+        transaction,
+    )
+    .await
+    .unwrap();
+
+    let mut opened = leaf_reader.clone().load().await.unwrap();
+    assert_eq!(opened.scan().try_into_batch().await.unwrap(), expected);
+    opened.checkout_latest().await.unwrap();
+    assert_eq!(opened.checkout_version(2).await.unwrap().version_id(), 2);
+    let error = opened.checkout_version(1).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("base_store_params"), "{error}");
+    let saved = lance_table::format::pb::Manifest::from(opened.manifest.as_ref()).encode_to_vec();
+    let restored = leaf_reader
+        .clone()
+        .with_serialized_manifest(&saved)
+        .unwrap()
+        .load()
+        .await
+        .unwrap();
+    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+    for other in ["main", "sibling"] {
+        let error = restored.checkout_branch(other).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("main table URI"), "{error}");
+    }
+    let error = restored
+        .checkout_version("main_snapshot")
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("main table URI"), "{error}");
+    let error = leaf_reader
+        .with_tag("main_snapshot")
+        .load()
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(error.to_string().contains("tag main_snapshot"), "{error}");
+    assert_eq!(outside_reads.load(AtomicOrdering::Relaxed), 0);
 }
 
 #[derive(Debug)]
@@ -3399,7 +3501,8 @@ async fn test_tag_checkout_branch_replacement_after_deserialization(#[case] warm
     new.append(id_rows(20, 3), None).await.unwrap();
     new.tags().create("pin", 2).await.unwrap();
 
-    let reader = DatasetBuilder::from_uri(new.uri())
+    let reader = DatasetBuilder::from_uri(root.uri())
+        .with_branch("dev", Some(2))
         .with_serialized_manifest(&saved)
         .unwrap();
     let selected = if warm {
@@ -3452,12 +3555,6 @@ async fn test_deleted_branch_cannot_checkout_retained_manifests() {
     let error = DatasetBuilder::from_uri(root.uri())
         .with_session(root.session())
         .with_branch("exp", None)
-        .load()
-        .await
-        .unwrap_err();
-    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
-    let error = DatasetBuilder::from_uri(stale.uri())
-        .with_session(root.session())
         .load()
         .await
         .unwrap_err();
@@ -5957,8 +6054,8 @@ async fn test_branch() {
     };
 
     // Reusable dataset writer with configurable mode
-    async fn write_dataset(
-        uri: &str,
+    async fn write_dataset<'a>(
+        dest: impl Into<crate::dataset::write::WriteDestination<'a>>,
         data_reader: impl RecordBatchReader + Send + 'static,
         mode: WriteMode,
         version: LanceFileVersion,
@@ -5970,7 +6067,7 @@ async fn test_branch() {
             mode,
             ..Default::default()
         };
-        Dataset::write(data_reader, uri, Some(params))
+        Dataset::write(data_reader, dest, Some(params))
             .await
             .unwrap()
     }
@@ -5990,7 +6087,7 @@ async fn test_branch() {
 
     // Phase 1: Create empty dataset, write data batch 1, create branch1 based on version_number, write data batch 2
     let mut dataset = write_dataset(
-        &test_uri,
+        test_uri.as_str(),
         generate_data("batch1", 0, 50),
         WriteMode::Create,
         data_storage_version,
@@ -6011,7 +6108,7 @@ async fn test_branch() {
     );
 
     branch1_dataset = write_dataset(
-        branch1_dataset.uri(),
+        Arc::new(branch1_dataset),
         generate_data("batch2", 50, 30),
         WriteMode::Append,
         data_storage_version,
@@ -6033,7 +6130,7 @@ async fn test_branch() {
     );
 
     branch2_dataset = write_dataset(
-        branch2_dataset.uri(),
+        Arc::new(branch2_dataset),
         generate_data("batch3", 80, 20),
         WriteMode::Append,
         data_storage_version,
@@ -6048,7 +6145,7 @@ async fn test_branch() {
         .await
         .unwrap();
 
-    let mut branch3_dataset = branch2_dataset
+    let branch3_dataset = branch2_dataset
         .create_branch("feature/nathan/branch3", "tag1", None)
         .await
         .unwrap();
@@ -6057,8 +6154,8 @@ async fn test_branch() {
         format!("{}/tree/feature/nathan/branch3", test_uri)
     );
 
-    branch3_dataset = write_dataset(
-        branch3_dataset.uri(),
+    write_dataset(
+        Arc::new(branch3_dataset),
         generate_data("batch4", 100, 25),
         WriteMode::Append,
         data_storage_version,
@@ -6085,7 +6182,11 @@ async fn test_branch() {
     );
 
     // branch1 has data 1 + 2 (80 rows)
-    let updated_branch1 = Dataset::open(branch1_dataset.uri()).await.unwrap();
+    let updated_branch1 = DatasetBuilder::from_uri(&test_uri)
+        .with_branch("branch1", None)
+        .load()
+        .await
+        .unwrap();
     let (branch1_rows, _) = collect_rows(&updated_branch1).await;
     assert_eq!(branch1_rows, 80); // batch1+batch2
     assert_eq!(updated_branch1.version().version, 2);
@@ -6114,13 +6215,21 @@ async fn test_branch() {
     );
 
     // branch2 has data 1 + 2 + 3 (100 rows)
-    let updated_branch2 = Dataset::open(branch2_dataset.uri()).await.unwrap();
+    let updated_branch2 = DatasetBuilder::from_uri(&test_uri)
+        .with_branch("dev/branch2", None)
+        .load()
+        .await
+        .unwrap();
     let (branch2_rows, _) = collect_rows(&updated_branch2).await;
     assert_eq!(branch2_rows, 100); // batch1+batch2+batch3
     assert_eq!(updated_branch2.version().version, 3);
 
     // branch3 has data 1 + 2 + 3 + 4 (125 rows)
-    let updated_branch3 = Dataset::open(branch3_dataset.uri()).await.unwrap();
+    let updated_branch3 = DatasetBuilder::from_uri(&test_uri)
+        .with_branch("feature/nathan/branch3", None)
+        .load()
+        .await
+        .unwrap();
     let (branch3_rows, _) = collect_rows(&updated_branch3).await;
     assert_eq!(branch3_rows, 125); // batch1+batch2+batch3+batch4
     assert_eq!(updated_branch3.version().version, 4);
@@ -6237,15 +6346,14 @@ async fn test_branch() {
     assert!(matches!(err, Error::DatasetNotFound { .. }), "{err}");
     assert!(err.to_string().contains("feature/nathan/branch3"), "{err}");
 
-    // From the branch's own directory, an older version of that branch is checked out on it.
-    let branch_dir_open = DatasetBuilder::from_uri(branch1_dataset.uri())
+    let branch1_v1 = DatasetBuilder::from_uri(&test_uri)
         .with_branch("branch1", Some(1))
         .load()
         .await
         .unwrap();
-    assert_eq!(branch_dir_open.manifest.branch.as_deref(), Some("branch1"));
-    assert_eq!(branch_dir_open.version().version, 1);
-    assert_eq!(branch_dir_open.count_rows(None).await.unwrap(), 50);
+    assert_eq!(branch1_v1.manifest.branch.as_deref(), Some("branch1"));
+    assert_eq!(branch1_v1.version().version, 1);
+    assert_eq!(branch1_v1.count_rows(None).await.unwrap(), 50);
 
     // Opening at a branch-pointing tag through the builder must check out the
     // tag's branch chain, not main's chain at the tag's version number.
@@ -6258,13 +6366,13 @@ async fn test_branch() {
     assert_eq!(tag_open.version().version, 3);
     assert_eq!(tag_open.count_rows(None).await.unwrap(), 100);
 
-    // Opening a branch URI with a tag pointing to a non-latest version on that same branch must check out the tag's version.
+    // A tag can also select a historical version on the branch chain.
     main_dataset
         .tags()
         .create("tag_branch1_v1", ("branch1", 1))
         .await
         .unwrap();
-    let branch_tag_open = DatasetBuilder::from_uri(branch1_dataset.uri())
+    let branch_tag_open = DatasetBuilder::from_uri(&test_uri)
         .with_tag("tag_branch1_v1")
         .load()
         .await

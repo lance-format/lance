@@ -107,7 +107,7 @@ impl PyWriteDest {
     /// its main location). Used to root the namespace manifest store.
     pub fn table_root_uri(&self) -> PyResult<String> {
         match self {
-            Self::Dataset(ds) => Ok(ds.ds.branch_location().find_main().infer_error()?.uri),
+            Self::Dataset(ds) => Ok(ds.ds.refs.root().infer_error()?.uri),
             Self::Uri(uri) => Ok(uri.to_string()),
         }
     }

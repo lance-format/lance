@@ -12729,8 +12729,8 @@ def test_commit_message_and_get_properties(tmp_path):
 def test_get_transactions_on_branch(tmp_path):
     table = pa.table({"a": [1]})
     dataset = lance.write_dataset(table, tmp_path)
-    branch = dataset.create_branch("dev")
-
+    dataset.create_branch("dev")
+    branch = lance.dataset(tmp_path).checkout_version(("dev", None))
     branch = lance.write_dataset(table, branch, mode="append")
     transactions = branch.get_transactions(2)
 
@@ -13281,7 +13281,8 @@ def test_shallow_clone(tmp_path: Path):
     )
 
     table_v3 = pa.table({"a": [7, 8, 9], "b": [40, 50, 60]})
-    branch = ds.create_branch("branch", 2)
+    ds.create_branch("branch", 2)
+    branch = lance.dataset(src_dir).checkout_version(("branch", 2))
     branch = lance.write_dataset(table_v3, branch, mode="overwrite")
     clone_branch_v3 = tmp_path / "clone_branch_v3"
     cloned_by_branch = branch.shallow_clone(clone_branch_v3, 3)
@@ -13674,6 +13675,20 @@ def test_branch_storage_options_survive_pickle(
     assert restored.to_table() == table
     parent_mode = (parent.initial_storage_options or {}).get("scheduler_error_mode")
     assert parent_mode == "best_effort"
+
+
+def test_restore_branch_pickle_without_table_root(tmp_path):
+    table = pa.table({"id": [1, 2]})
+    parent = lance.write_dataset(table, tmp_path)
+    branch = parent.create_branch("dev")
+    state = branch.__getstate__()
+    assert state[-1] == (parent.uri, "dev")
+    restored = pickle.loads(pickle.dumps(branch))
+    assert restored.to_table() == table
+    assert restored.checkout_version(("main", 1)).uri == parent.uri
+
+    with pytest.raises(ValueError, match="base_store_params"):
+        type(branch).__deserialize__(*state[:7])
 
 
 @pytest.mark.parametrize(

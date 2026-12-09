@@ -1210,7 +1210,7 @@ async fn test_read_version_transaction_on_branch() {
     // Commit on the branch.
     let branch_ds = Dataset::write(
         gen_rows(),
-        branch_ds.uri(),
+        Arc::new(branch_ds),
         Some(WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
@@ -1248,11 +1248,13 @@ async fn test_read_version_transaction_on_branch() {
     ));
 
     let first = branch_ds.checkout_version(1).await.unwrap();
-    let uncached = DatasetBuilder::from_uri(branch_ds.uri()).with_session(Arc::new(Session::new(
-        0,
-        0,
-        main_ds.session.store_registry(),
-    )));
+    let uncached = DatasetBuilder::from_uri(main_ds.uri())
+        .with_branch("dev", None)
+        .with_session(Arc::new(Session::new(
+            0,
+            0,
+            main_ds.session.store_registry(),
+        )));
     let retained = uncached.clone().load().await.unwrap();
     assert_eq!(
         retained.get_transactions(1).await.unwrap(),

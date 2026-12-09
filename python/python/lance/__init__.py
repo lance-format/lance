@@ -194,6 +194,9 @@ def dataset(
         Address to the Lance dataset. It can be a local file path `/tmp/data.lance`,
         or a cloud object store URI, i.e., `s3://bucket/data.lance`.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
+        A physical branch URI grants access within that prefix. To open a
+        branch with access to its inherited data, use
+        ``lance.dataset(table_uri).checkout_version((branch, None))``.
     version : optional, int | str
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
@@ -229,12 +232,9 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        For datasets with additional registered base paths, a key of the form
-        ``base_<id>.<key>`` applies ``<key>`` only to the base path with that
-        manifest id, overriding the unscoped options that every base inherits.
-        For example ``{"account_key": "shared", "base_1.account_key": "abc"}``
-        makes base 1 use ``account_key = abc`` while all other options are
-        shared.
+        These options apply within the supplied table root. Use
+        ``base_store_params`` to authorize registered bases outside that root
+        and configure their connections.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The
