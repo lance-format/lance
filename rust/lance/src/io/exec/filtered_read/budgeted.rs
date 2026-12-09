@@ -214,11 +214,11 @@ impl FilteredReadStream {
                 .buffered(readahead)
                 .try_collect()
                 .await?;
-            let (mut rows, mut estimate) = (0, ReadEstimate::default());
+            let (mut rows, mut estimate) = (0, ReadEstimates::default());
             for fragment in &fragments {
                 let (fragment_rows, fragment_estimate) = fragment.estimate_all().await?;
                 rows += fragment_rows;
-                estimate = estimate + fragment_estimate;
+                estimate = estimate.try_add(fragment_estimate)?;
             }
             let unit_reservation = admission.reserve(rows, estimate).await;
             let reads = futures::future::try_join_all(
@@ -238,7 +238,7 @@ impl FilteredReadStream {
     pub(super) fn budgeted_prepared_whole_read_stream(
         fragments: Vec<Arc<OpenedFragmentRead>>,
         rows: u64,
-        estimate: ReadEstimate,
+        estimate: ReadEstimates,
         admission: UnitAdmission,
         probe: Option<GateProbe>,
     ) -> BoxStream<'static, Result<MaterializedReadBatchesFut>> {
@@ -269,7 +269,7 @@ pub(super) struct PreparedRowBatch {
     pub(super) output_schema: SchemaRef,
     pub(super) fragments: Vec<Arc<OpenedFragmentRead>>,
     pub(super) rows: u64,
-    pub(super) estimate: ReadEstimate,
+    pub(super) estimate: ReadEstimates,
     pub(super) max_multiplicity: u64,
     pub(super) probe: Option<GateProbe>,
     #[cfg(test)]
@@ -280,7 +280,7 @@ struct PreparedBatchRead {
     output_schema: SchemaRef,
     fragments: Vec<Arc<OpenedFragmentRead>>,
     rows: u64,
-    estimate: ReadEstimate,
+    estimate: ReadEstimates,
     max_multiplicity: u64,
     #[cfg(test)]
     decode_probe: Option<Arc<row_stream::DecodeProbe>>,
@@ -292,7 +292,7 @@ struct BudgetedRowBatchState {
     input_exhausted: bool,
     pending_input: VecDeque<RecordBatch>,
     pending_rows: usize,
-    initial_estimate: Option<Option<(u64, ReadEstimate)>>,
+    initial_estimate: Option<Option<(u64, ReadEstimates)>>,
     batch_target_rows: usize,
     scan_budget: ScanBudget,
     next_batch_index: u32,
@@ -351,15 +351,16 @@ impl BudgetedRowBatchState {
 
     fn compute_target_rows(
         &self,
-        initial_estimate: Option<(u64, ReadEstimate)>,
+        initial_estimate: Option<(u64, ReadEstimates)>,
         is_probe: bool,
     ) -> usize {
         let max_rows = self.batch_target_rows.max(1);
         let unit_bytes = self.scan_budget.unit_bytes() as f64;
         if self.scan_budget.is_measured() {
             let decoded_per_row = self.scan_budget.decoded_per_row().unwrap_or(0.0);
-            let initial_raw_per_row =
-                initial_estimate.map_or(0.0, |(rows, est)| est.bytes as f64 / (rows.max(1)) as f64);
+            let initial_raw_per_row = initial_estimate.map_or(0.0, |(rows, est)| {
+                est.baseline.bytes as f64 / rows.max(1) as f64
+            });
             let raw_per_row = self
                 .scan_budget
                 .requested_per_row()
@@ -384,9 +385,9 @@ impl BudgetedRowBatchState {
 }
 
 impl RowStreamRead {
-    /// Estimates a whole contiguous fragment (`0..physical_rows`) from metadata
-    /// alone (zero storage I/O) for initial row-stream batch sizing.
-    async fn initial_fragment_estimate(&self) -> Option<(u64, ReadEstimate)> {
+    /// Estimate a whole contiguous fragment for initial row-stream batch
+    /// sizing without decoding sample rows.
+    async fn initial_fragment_estimate(&self) -> Option<(u64, ReadEstimates)> {
         let (fragment, physical_rows) =
             self.dataset
                 .get_fragments()
@@ -405,7 +406,10 @@ impl RowStreamRead {
                 return None;
             }
         };
-        let estimate = match reader.estimate_read(vec![0..physical_rows].into()).await {
+        let estimate = match reader
+            .estimate_read_for_budget(vec![0..physical_rows].into())
+            .await
+        {
             Ok(estimate) => estimate,
             Err(err) => {
                 log::debug!("Row-stream initial estimate skipped: {err}");
@@ -416,7 +420,7 @@ impl RowStreamRead {
     }
 
     /// Resolves `slice`'s physical ranges, opens the touched fragments, and
-    /// computes the exact `ReadEstimate` and per-key maximum multiplicity.
+    /// computes the read estimates and per-key maximum multiplicity.
     async fn prepare_batch_read(
         &self,
         slice: &RecordBatch,
@@ -482,11 +486,11 @@ impl RowStreamRead {
             .buffered(fragment_readahead)
             .try_collect()
             .await?;
-        let (mut rows, mut estimate) = (0u64, ReadEstimate::default());
+        let (mut rows, mut estimate) = (0u64, ReadEstimates::default());
         for fragment in &fragments {
             let (fragment_rows, fragment_estimate) = fragment.estimate_all().await?;
             rows += fragment_rows;
-            estimate = estimate + fragment_estimate;
+            estimate = estimate.try_add(fragment_estimate)?;
         }
         let max_multiplicity =
             if keys.null_count() == 0 && keys.values().windows(2).all(|pair| pair[0] < pair[1]) {
@@ -543,7 +547,8 @@ impl RowStreamRead {
                     est
                 }
             };
-            let needs_probe = initial_estimate.is_some_and(|(_, est)| est.unknown_bytes > 0)
+            let needs_probe = initial_estimate
+                .is_some_and(|(_, est)| est.baseline.unknown_bytes > 0)
                 && !state.scan_budget.is_measured();
             let mut probe = if needs_probe {
                 state.scan_budget.probe_or_wait().await
@@ -583,9 +588,9 @@ impl RowStreamRead {
                         state,
                     )));
                 }
-                if prepared.estimate.unknown_bytes == 0 {
-                    // Uncompressed batch cannot measure compressed ratios; release
-                    // any speculative probe held from fragment 0's hint.
+                if prepared.estimate.baseline.unknown_bytes == 0 {
+                    // The metadata sizes this batch, so it cannot teach the
+                    // scan how unknown bytes decode.
                     drop(probe.take());
                 } else if !state.scan_budget.is_measured() {
                     if probe.is_none() {
@@ -612,7 +617,7 @@ impl RowStreamRead {
                 let decoded_unique = state
                     .scan_budget
                     .decoded_expected(prepared.estimate, prepared.rows);
-                let effective_mem = prepared.estimate.bytes as f64
+                let effective_mem = prepared.estimate.baseline.bytes as f64
                     + decoded_unique * (prepared.max_multiplicity.max(1) as f64);
                 let unit_bytes = state.scan_budget.unit_bytes() as f64;
                 let threshold = if probe.is_some() {

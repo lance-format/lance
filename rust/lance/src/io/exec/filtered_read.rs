@@ -68,7 +68,7 @@ use lance_datafusion::utils::{
     RANGES_SCANNED_METRIC, READ_BUDGET_WAIT_TIME_METRIC, ROWS_SCANNED_METRIC,
     TASK_WAIT_TIME_METRIC,
 };
-use lance_file::reader::{FileReaderOptions, ReadEstimate};
+use lance_file::reader::{FileReaderOptions, ReadEstimates};
 use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,

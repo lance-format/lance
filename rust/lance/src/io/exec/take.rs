@@ -38,7 +38,7 @@ use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::utils::{ExecutionPlanMetricsSetExt, READ_BUDGET_WAIT_TIME_METRIC};
-use lance_file::reader::ReadEstimate;
+use lance_file::reader::ReadEstimates;
 use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_select::bitmap_to_ranges;
@@ -374,17 +374,15 @@ impl TakeStream {
         // the read budget.
         let unit_reservation = match admission {
             Some(admission) => {
-                let mut estimate = ReadEstimate::default();
+                let mut estimate = ReadEstimates::default();
                 for ((_, offsets), reader) in groups.iter().zip(&readers) {
-                    estimate = estimate
-                        + reader
-                            .estimate_read(
-                                bitmap_to_ranges(
-                                    &offsets.iter().copied().collect::<RoaringBitmap>(),
-                                )
+                    let fragment_estimate = reader
+                        .estimate_read_for_budget(
+                            bitmap_to_ranges(&offsets.iter().copied().collect::<RoaringBitmap>())
                                 .into(),
-                            )
-                            .await?;
+                        )
+                        .await?;
+                    estimate = estimate.try_add(fragment_estimate)?;
                 }
                 let rows = unique_addrs.len() as u64;
                 Some(admission.reserve(rows, estimate).await)
