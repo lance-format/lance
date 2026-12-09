@@ -286,7 +286,7 @@ fn test_compressed_impact_block_max_score_memoizes_current_block() {
     let baked = scored.load(Ordering::Relaxed);
     assert!(baked >= 2);
     {
-        let compressed = unsafe { &mut *posting.compressed_state_ptr() };
+        let compressed = posting.compressed.as_mut().unwrap().get_mut();
         assert_eq!(
             compressed.level0_cache,
             Some((0, BLOCK_SIZE as u32 - 1, first_score))
