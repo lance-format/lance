@@ -257,6 +257,10 @@ pub struct CacheBackendDiagnostics {
     pub disabled_bypasses: Option<u64>,
     /// Loader submissions whose Quick placeholder was superseded.
     pub lost_placeholder_rejections: Option<u64>,
+    /// Submissions too large for their Quick shard or the priority tier.
+    /// A successful source load still returns its value to demand readers.
+    /// Disabled caches have a separate rejection counter.
+    pub oversized_write_rejections: Option<u64>,
     /// Submitted sizes exceeding the backend's weight representation.
     pub weight_saturations: Option<u64>,
     /// Whether every rejected submission has a positively identified reason.

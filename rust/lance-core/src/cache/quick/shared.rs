@@ -124,11 +124,15 @@ impl Stores {
         // synthetic declared size can exceed what its u64 accumulator can
         // represent even though the returned payload is small.
         if resident.checked_add(weight).is_none() {
+            if weight > shares.iter().sum::<u64>() {
+                // Quick rejects this before adding its weight. The guard can
+                // still deliver the value to readers waiting on this load.
+                return publish(item, guard);
+            }
             return Ok(RemovalSummary {
                 count: 1,
                 bytes: u128::from(weight),
-                first: None,
-                retained: Vec::new(),
+                ..Default::default()
             });
         }
         if weight > available {

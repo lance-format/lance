@@ -58,6 +58,7 @@ struct RemovalSummary {
     count: u64,
     bytes: u128,
     first: Option<(InternalCacheKey, u64, u64)>,
+    oversized_submission: Option<u64>,
     retained: Vec<QuickEntry>,
 }
 
@@ -90,6 +91,19 @@ impl quick_cache::Lifecycle<InternalCacheKey, QuickEntry> for EntryLifecycle {
 
     fn begin_request(&self) -> RemovalSummary {
         RemovalSummary::default()
+    }
+
+    fn before_evict(
+        &self,
+        state: &mut RemovalSummary,
+        _key: &InternalCacheKey,
+        item: &mut QuickEntry,
+    ) {
+        // Quick calls this for an overweight insertion before it checks the
+        // weight again. We leave the weight intact. Match the submission ID
+        // before reporting a rejection, since resident evictions can also
+        // invoke lifecycle hooks.
+        state.oversized_submission = Some(item.submission_id);
     }
 
     fn on_evict(&self, state: &mut RemovalSummary, key: InternalCacheKey, value: QuickEntry) {
@@ -164,8 +178,8 @@ impl std::fmt::Debug for QuickCacheBackend {
     }
 }
 
-/// Minimum weight budget (4 GiB) per shard: shards don't borrow capacity, and
-/// an entry heavier than ~its shard's budget is silently refused admission.
+/// Minimum weight budget (4 GiB) per fixed shard. Entries heavier than the
+/// shard's admission weight limit are returned to readers without being cached.
 const MIN_SHARD_SHARE: u64 = 4 << 30;
 
 /// Recommended shard count: `min(cpus / 2, capacity / 4 GiB)`, power of two
@@ -338,16 +352,16 @@ impl QuickCacheBackend {
         priority: u8,
         generation: u64,
         guarded: bool,
-    ) -> Vec<QuickEntry> {
+    ) -> (Vec<QuickEntry>, bool) {
         let mut resized = Vec::new();
-        let (dropped, replaced, previous) = {
+        let (dropped, replaced, previous, oversized) = {
             let mut entries = self.priority.lock().unwrap_or_else(|e| e.into_inner());
             if self.generation.load(Ordering::Acquire) != generation
                 || entries
                     .peek(&key)
                     .is_some_and(|entry| entry.submission_id > item.submission_id)
             {
-                return vec![item];
+                return (vec![item], false);
             }
             let previous = if guarded {
                 self.cache
@@ -396,7 +410,7 @@ impl QuickCacheBackend {
                 if priority == 0 { 3 } else { priority },
                 capacity,
             ));
-            (dropped, replaced, previous)
+            (dropped, replaced, previous, capacity > 0 && size > capacity)
         };
         if !dropped.is_empty() {
             self.record_explicit_removals(&dropped);
@@ -404,7 +418,7 @@ impl QuickCacheBackend {
         resized.extend(dropped);
         resized.extend(replaced);
         resized.extend(previous.map(|(_, entry)| entry));
-        resized
+        (resized, oversized)
     }
 
     /// Whether an insertion carries a size the cache can charge for.
@@ -501,8 +515,10 @@ impl QuickCacheBackend {
         let mut displaced = Vec::new();
         let mut removals = None;
         let mut charge_removals = false;
+        let mut rejected_as_oversized = false;
         if !guarded && (priority > 0 || self.priority_active.load(Ordering::Acquire)) {
-            displaced = self.admit_priority(*key, item.clone(), priority, generation, false);
+            (displaced, rejected_as_oversized) =
+                self.admit_priority(*key, item.clone(), priority, generation, false);
         } else {
             match self.cache.admit(key, item.clone(), guard) {
                 Ok(summary) => {
@@ -516,7 +532,7 @@ impl QuickCacheBackend {
                         resume.wait();
                     }
                     if priority > 0 || self.priority_active.load(Ordering::Acquire) {
-                        displaced =
+                        (displaced, rejected_as_oversized) =
                             self.admit_priority(*key, item.clone(), priority, generation, guarded);
                     } else {
                         charge_removals = true;
@@ -525,9 +541,17 @@ impl QuickCacheBackend {
                 Err(_) => self.metrics.lost_placeholder(),
             }
         }
+        if charge_removals && self.capacity.load(Ordering::Acquire) > 0 {
+            rejected_as_oversized = removals
+                .as_ref()
+                .is_some_and(|summary| summary.oversized_submission == Some(submission_id));
+        }
         drop(lock);
         drop(admission);
         drop(wakes);
+        if rejected_as_oversized {
+            self.metrics.oversized_rejection();
+        }
         if charge_removals && let Some(removals) = removals {
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
@@ -923,7 +947,7 @@ impl CacheBackend for QuickCacheBackend {
             index_file: self.registered_index_file(context),
         };
         let (displaced, removals) = if use_priority {
-            let displaced = self.admit_priority(
+            let (displaced, _) = self.admit_priority(
                 *key,
                 item,
                 memory_priority,
@@ -945,6 +969,9 @@ impl CacheBackend for QuickCacheBackend {
         drop(admission);
         drop(wakes);
         if let Some(Ok(removals)) = removals {
+            if removals.oversized_submission == Some(submission_id) {
+                self.metrics.oversized_rejection();
+            }
             removals.finish(&self.metrics, Some((*key, submission_id)));
         }
         drop((dropped, displaced));
@@ -1936,7 +1963,64 @@ mod tests {
             }
             assert_eq!(cache.num_entries().await, expected_entries);
             assert!(cache.size_bytes().await <= TEST_CAPACITY);
+            assert_eq!(cache.diagnostics().oversized_write_rejections, Some(0));
         }
+    }
+
+    #[rstest::rstest]
+    #[case::fixed_shard(false, false, 500, true)]
+    #[case::fixed_shard_hot_limit(false, false, 484, true)]
+    #[case::shared_borrow(true, false, 500, false)]
+    #[case::shared_total_limit(true, false, 1_000, true)]
+    #[case::priority_handoff(false, true, 500, false)]
+    #[case::priority_total_limit(false, true, 1_000, true)]
+    #[tokio::test]
+    async fn oversized_submissions_report_admission_rejection(
+        #[case] shared: bool,
+        #[case] priority: bool,
+        #[case] size_bytes: usize,
+        #[case] rejected: bool,
+    ) {
+        let cache = QuickCacheBackend::build(1_000, 2, shared);
+        let key = InternalCacheKey::from_bytes([1; 16]);
+        let codec = priority.then(|| {
+            CacheCodec::new("test.priority", 1, |_, _| Ok(()), |_| Ok(Arc::new(())))
+                .with_memory_priority(1)
+        });
+        let (release, wait) = tokio::sync::oneshot::channel();
+        let mut load = std::pin::pin!(cache.get_or_insert(
+            &key,
+            Box::pin(async {
+                wait.await.unwrap();
+                Ok((Arc::new(42u64) as CacheEntry, size_bytes))
+            }),
+            codec,
+        ));
+        assert!(futures::poll!(load.as_mut()).is_pending());
+        let mut coalesced = std::pin::pin!(cache.get_or_insert(
+            &key,
+            Box::pin(async { panic!("the second caller must share the load") }),
+            codec,
+        ));
+        assert!(futures::poll!(coalesced.as_mut()).is_pending());
+        release.send(()).unwrap();
+        let (value, skipped_loader) = load.await.unwrap();
+        let (shared_value, waiter_skipped_loader) = coalesced.await.unwrap();
+        assert!(!skipped_loader);
+        assert!(waiter_skipped_loader);
+        assert!(Arc::ptr_eq(&value, &shared_value));
+        assert_eq!(value.downcast_ref::<u64>(), Some(&42));
+        assert_eq!(cache.peek_resident(&key).await, !rejected);
+        assert_eq!(
+            cache.diagnostics().oversized_write_rejections,
+            Some(u64::from(rejected))
+        );
+
+        cache.insert(&key, value, size_bytes, codec).await;
+        assert_eq!(
+            cache.diagnostics().oversized_write_rejections,
+            Some(2 * u64::from(rejected))
+        );
     }
 
     #[tokio::test]
@@ -2349,6 +2433,7 @@ mod tests {
         assert!(backend.peek_resident(&donor).await);
         assert_eq!(backend.peek_resident(&target).await, !clear);
         assert_eq!(backend.diagnostics().lost_placeholder_rejections, Some(1));
+        assert_eq!(backend.diagnostics().oversized_write_rejections, Some(0));
         assert_eq!(backend.diagnostics().size_removals, Some(0));
     }
 
@@ -2384,6 +2469,7 @@ mod tests {
         backend.insert(&key, Arc::new(()), usize::MAX, None).await;
         let snapshot = backend.diagnostics();
         assert_eq!(snapshot.weight_saturations, Some(1));
+        assert_eq!(snapshot.oversized_write_rejections, Some(1));
         assert_eq!(snapshot.write_bytes, Some(u64::MAX));
         assert_eq!(snapshot.size_removed_bytes, Some(u64::MAX));
         backend.insert(&key, Arc::new(()), 8, None).await;
