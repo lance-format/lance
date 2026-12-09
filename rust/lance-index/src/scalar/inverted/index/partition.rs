@@ -934,10 +934,12 @@ impl InvertedPartition {
     ) -> Result<Self> {
         let docs_path_owned = docs_path.to_string();
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -959,7 +961,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: Arc::new(tokens),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
@@ -980,10 +982,12 @@ impl InvertedPartition {
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(&token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                &token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -1005,7 +1009,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: tokens.into(),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
