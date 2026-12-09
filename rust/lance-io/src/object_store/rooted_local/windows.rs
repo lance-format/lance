@@ -16,24 +16,25 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_DIRECTORY_FILE, FILE_OPEN, FILE_SYNCHRONOUS_IO_NONALERT, NtCreateFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, GENERIC_READ, INVALID_HANDLE_VALUE, OBJ_CASE_INSENSITIVE,
-    OBJ_DONT_REPARSE, RtlNtStatusToDosError, STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
+    ERROR_NO_MORE_FILES, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError,
+    STATUS_REPARSE_POINT_ENCOUNTERED, UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileFullDirectoryInfo, GetFileInformationByHandleEx,
-    ReOpenFile,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_FULL_DIR_INFO, FILE_GENERIC_READ, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FileFullDirectoryInfo, FileFullDirectoryRestartInfo, GetFileInformationByHandleEx, SYNCHRONIZE,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::EntryKind;
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const DIRECTORY_ACCESS: u32 = FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
 
 pub(super) fn open_root(path: &Path) -> io::Result<File> {
     let file = OpenOptions::new()
-        .read(true)
+        .access_mode(DIRECTORY_ACCESS)
         .share_mode(SHARE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
@@ -54,21 +55,9 @@ pub(super) fn open_relative(
     _direct: bool,
 ) -> io::Result<File> {
     if path == Path::new(".") {
-        // A fresh handle keeps concurrent directory cursors independent.
-        // SAFETY: root is a live directory handle owned by the caller.
-        let reopened = unsafe {
-            ReOpenFile(
-                root.as_raw_handle(),
-                GENERIC_READ,
-                SHARE,
-                FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if reopened == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: ReOpenFile returned a fresh handle and transfers its ownership.
-        return Ok(unsafe { File::from_raw_handle(reopened) });
+        // Keep the bound directory object. A root listing resets and serializes
+        // the enumeration cursor shared by duplicates of this handle.
+        return root.try_clone();
     }
     let mut name: Vec<u16> = path
         .as_os_str()
@@ -97,21 +86,25 @@ pub(super) fn open_relative(
     };
     let mut status_block = IO_STATUS_BLOCK::default();
     let mut file = null_mut();
-    let options = FILE_SYNCHRONOUS_IO_NONALERT | if directory { FILE_DIRECTORY_FILE } else { 0 };
+    let (access, options) = if directory {
+        (DIRECTORY_ACCESS, FILE_DIRECTORY_FILE)
+    } else {
+        (FILE_GENERIC_READ, 0)
+    };
     // SAFETY: the name and attribute buffers remain valid during this
     // synchronous call. The kernel resolves every component from root and
     // refuses reparse points because OBJ_DONT_REPARSE is set.
     let status = unsafe {
         NtCreateFile(
             &mut file,
-            FILE_GENERIC_READ,
+            access,
             &attributes,
             &mut status_block,
             null(),
             0,
             SHARE,
             FILE_OPEN,
-            options,
+            options | FILE_SYNCHRONOUS_IO_NONALERT,
             null(),
             0,
         )
@@ -138,12 +131,13 @@ pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>>
     let mut buffer = [0u64; 4096];
     let size = size_of_val(&buffer);
     let record = buffer.as_mut_ptr().cast::<u8>();
+    let mut info_class = FileFullDirectoryRestartInfo;
     loop {
         // SAFETY: directory is a live handle and buffer is writable for size bytes.
         let read = unsafe {
             GetFileInformationByHandleEx(
                 directory.as_raw_handle(),
-                FileFullDirectoryInfo,
+                info_class,
                 record.cast(),
                 size as u32,
             )
@@ -155,6 +149,7 @@ pub(super) fn entries(directory: File) -> io::Result<Vec<(OsString, EntryKind)>>
             }
             return Err(error);
         }
+        info_class = FileFullDirectoryInfo;
         let mut offset = 0;
         loop {
             if offset + size_of::<FILE_FULL_DIR_INFO>() > size {

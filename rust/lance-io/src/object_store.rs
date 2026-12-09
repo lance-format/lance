@@ -5440,8 +5440,10 @@ mod tests {
     async fn scoped_local_read_uses_root_relative_no_follow_open(#[case] scheme: &str) {
         let directory = tempfile::tempdir().unwrap();
         let table = directory.path().join("table");
-        std::fs::create_dir(&table).unwrap();
+        let nested = table.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
         std::fs::write(table.join("own"), b"table").unwrap();
+        std::fs::write(nested.join("sample"), b"inside").unwrap();
         #[cfg(unix)]
         {
             let fixture = directory.path().join("fixture");
@@ -5484,7 +5486,14 @@ mod tests {
                 );
             }
         }
-        assert_eq!(store.read_dir(base).await.unwrap(), ["own"]);
+        let (first, second) =
+            tokio::try_join!(store.read_dir(base.clone()), store.read_dir(base.clone())).unwrap();
+        assert_eq!(first, ["nested", "own"]);
+        assert_eq!(second, first);
+        assert_eq!(
+            store.read_dir(base.join("nested")).await.unwrap(),
+            ["sample"]
+        );
     }
 
     #[tokio::test]

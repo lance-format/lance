@@ -7,6 +7,8 @@ use std::ops::Range;
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 use std::path::{Path as FsPath, PathBuf};
+#[cfg(windows)]
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock};
 
 use bytes::Bytes;
@@ -29,13 +31,16 @@ mod windows;
 use windows as platform;
 
 #[derive(Debug)]
-pub(crate) struct RootedLocal {
+pub struct RootedLocal {
     prefix: Path,
     directory: PathBuf,
     parent: Option<Arc<Self>>,
     // Opening and listing a table that has not been created yet must report
     // NotFound. The first successful read pins its directory for this binding.
     root: OnceLock<File>,
+    // Duplicates of the Windows root handle share a directory enumeration cursor.
+    #[cfg(windows)]
+    root_listing: Mutex<()>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -54,6 +59,8 @@ impl RootedLocal {
             directory,
             parent,
             root: OnceLock::new(),
+            #[cfg(windows)]
+            root_listing: Mutex::new(()),
         }
     }
 
@@ -215,9 +222,16 @@ impl RootedLocal {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(result),
                 Err(error) => return Err(local_error(&path, error)),
             };
-            for (name, kind) in
+            let entries = {
+                #[cfg(windows)]
+                let _root_listing = (path == root.prefix).then(|| {
+                    root.root_listing
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                });
                 platform::entries(directory).map_err(|error| local_error(&path, error))?
-            {
+            };
+            for (name, kind) in entries {
                 let Some(name) = name.to_str() else { continue };
                 if matches!(name, "." | "..") || kind == EntryKind::Other {
                     continue;
