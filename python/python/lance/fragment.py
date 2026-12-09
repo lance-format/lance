@@ -849,13 +849,21 @@ class LanceFragment(pa.dataset.Fragment):
         order_by: Optional[List[ColumnOrdering]] = None,
         *,
         batch_size_bytes: Optional[int] = None,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+        io_buffer_size: Optional[int] = None,
+        late_materialization: Optional[bool | List[str]] = None,
+        include_deleted_rows: Optional[bool] = None,
+        strict_batch_size: Optional[bool] = None,
         **kwargs: Any,
     ) -> Any:
         """Read this fragment into a :py:class:`pandas.DataFrame`.
 
         Parameters are the same as :meth:`to_table`, except pandas export uses
         ``blob_mode`` instead of Arrow-facing ``blob_handling`` and accepts
-        ``batch_size`` for scan batching.
+        ``batch_size`` for scan batching. To include deleted rows, pass
+        ``include_deleted_rows=True`` and ``with_row_id=True``. For blob
+        columns on those rows, use ``blob_mode="bytes"`` or ``"descriptions"``.
 
         Parameters
         ----------
@@ -882,6 +890,12 @@ class LanceFragment(pa.dataset.Fragment):
             with_row_id=with_row_id,
             with_row_address=with_row_address,
             order_by=order_by,
+            use_scalar_index=use_scalar_index,
+            ignored_scalar_indices=ignored_scalar_indices,
+            io_buffer_size=io_buffer_size,
+            late_materialization=late_materialization,
+            include_deleted_rows=include_deleted_rows,
+            strict_batch_size=strict_batch_size,
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     def merge(
