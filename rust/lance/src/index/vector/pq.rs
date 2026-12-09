@@ -1195,8 +1195,8 @@ mod tests {
         codes
     }
 
-    /// Queries every 37th row with its own vector and expects the row in its
-    /// top 10.
+    /// Queries every 37th row through the index and expects the row in its
+    /// own top 10.
     async fn assert_legacy_4bit_rows_find_themselves(dataset: &Dataset) {
         let rows = dataset
             .scan()
@@ -1214,6 +1214,7 @@ mod tests {
                 .unwrap()
                 .nearest("vector", vectors.value(row).as_ref(), 10)
                 .unwrap()
+                .fast_search()
                 .try_into_batch()
                 .await
                 .unwrap();
