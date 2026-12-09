@@ -431,11 +431,7 @@ async fn decoded_width_follows_physical_children_across_a_rename() {
         .try_into_batch()
         .await
         .unwrap();
-    let values = read["s"]
-        .as_struct()
-        .column_by_name("a")
-        .unwrap()
-        .as_string::<i32>();
+    let values = read["s.a"].as_string::<i32>();
     assert_eq!(values, batch["s"].as_struct().column(1).as_string::<i32>());
     let learned = estimate(&reopened).await.with_widths.unwrap();
     assert!(learned.decoded_bytes >= (4 * wide.len()) as u64);
