@@ -266,7 +266,8 @@ def train_ivf_centroids_on_accelerator(
     k = int(k)
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        # Quote the name: it may contain spaces, hyphens or other SQL syntax.
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
@@ -474,7 +475,7 @@ def compute_partitions(
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
@@ -669,7 +670,7 @@ def one_pass_assign_ivf_pq_on_accelerator(
     num_rows = dataset.count_rows()
 
     if dataset.schema.field(column).nullable and filter_nan:
-        filt = f"{column} is not null"
+        filt = f"`{column}` is not null"
     else:
         filt = None
 
