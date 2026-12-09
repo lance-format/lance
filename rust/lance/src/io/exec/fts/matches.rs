@@ -124,10 +124,10 @@ pub(super) fn native_scored_documents_batch(
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
 ) -> Result<RecordBatch> {
-    let (documents, _document_memory) = documents.into_parts();
     let Some(memory) = memory else {
-        return scored_documents_batch(schema, documents, rerank, limit);
+        return scored_documents_batch(schema, documents.rows, rerank, limit);
     };
+    let documents = &documents.rows;
     let batch = if rerank {
         // Sort indices with the input ordinal as the final key to preserve
         // stable output order and let the task pool account for sort scratch.

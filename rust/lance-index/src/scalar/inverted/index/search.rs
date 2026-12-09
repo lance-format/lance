@@ -1880,7 +1880,7 @@ impl InvertedIndex {
         let by_partition = group_candidate_reads(&ranked, memory)?;
         drop(ranked);
         let (mut resolved_documents, result_memory) = resolved_documents.into_parts();
-        let coordinate_memory = result_memory.as_ref();
+        let coordinate_memory = result_memory.reservation();
         let mut address_reads = Vec::with_capacity(by_partition.len());
         let mut largest_read_bytes = 0;
         for (partition_ordinal, entries) in by_partition {
@@ -1924,7 +1924,7 @@ impl InvertedIndex {
                 }
             }
         }
-        Ok(FtsSearchResults::from_reserved(
+        Ok(FtsSearchResults::from_parts(
             resolved_documents,
             result_memory,
         ))

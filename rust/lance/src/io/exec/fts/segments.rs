@@ -21,7 +21,7 @@ use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
 use lance_index::scalar::inverted::{
     CombinedFieldColumn, FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer,
-    reserve_bytes, reserve_heap,
+    reserve_heap,
 };
 use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
@@ -601,12 +601,13 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
 /// Both ordinals are stored reversed so the derived order ranks a later
 /// segment and a later rank lower: the heap's smallest element is then the
 /// candidate a full heap should evict.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct RankedSegmentDoc {
     score: OrderedFloat,
     segment_ordinal: std::cmp::Reverse<usize>,
     rank: std::cmp::Reverse<usize>,
     document: ScoredDoc,
+    coordinate_charge: Option<MemoryReservation>,
 }
 
 impl RankedSegmentDoc {
@@ -616,6 +617,7 @@ impl RankedSegmentDoc {
             segment_ordinal: std::cmp::Reverse(segment_ordinal),
             rank: std::cmp::Reverse(rank),
             document,
+            coordinate_charge: None,
         }
     }
 
@@ -629,6 +631,14 @@ impl RankedSegmentDoc {
         (self.score, self.segment_ordinal, self.rank)
     }
 }
+
+impl PartialEq for RankedSegmentDoc {
+    fn eq(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+}
+
+impl Eq for RankedSegmentDoc {}
 
 impl Ord for RankedSegmentDoc {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
@@ -655,30 +665,29 @@ fn merge_segment_hits(
     documents: FtsSearchResults<ScoredDoc>,
     memory: Option<&MemoryReservation>,
 ) -> Result<()> {
-    let (documents, _segment_memory) = documents.into_parts();
+    let (documents, segment_memory) = documents.into_parts();
     for (rank, document) in documents.into_iter().enumerate() {
-        let document = RankedSegmentDoc::new(segment_ordinal, rank, document);
+        let mut document = RankedSegmentDoc::new(segment_ordinal, rank, document);
+        let coordinate_bytes = document.document.doc_index.capacity() * size_of::<u32>();
+        let coordinate_memory = segment_memory
+            .reservation()
+            .filter(|_| coordinate_bytes > 0);
         if candidates.len() < limit {
             reserve_heap(candidates, memory)?;
-            reserve_bytes(
-                memory,
-                document.document.doc_index.capacity() * size_of::<u32>(),
-            )?;
-            candidates.push(std::cmp::Reverse(document));
         } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
-            if let Some(evicted) = candidates.pop() {
-                let bytes = evicted.0.document.doc_index.capacity() * size_of::<u32>();
-                drop(evicted);
-                if let Some(memory) = memory {
-                    memory.shrink(bytes);
-                }
+            candidates.pop();
+        } else {
+            drop(document);
+            if let Some(reservation) = coordinate_memory {
+                reservation.shrink(coordinate_bytes);
             }
-            reserve_bytes(
-                memory,
-                document.document.doc_index.capacity() * size_of::<u32>(),
-            )?;
-            candidates.push(std::cmp::Reverse(document));
+            continue;
         }
+        // The coordinate Vec moves into the heap. Its existing reservation
+        // follows it, while the segment's Vec still owns its own capacity.
+        document.coordinate_charge =
+            coordinate_memory.map(|reservation| reservation.split(coordinate_bytes));
+        candidates.push(std::cmp::Reverse(document));
     }
     Ok(())
 }
@@ -787,7 +796,9 @@ async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<Scored
     }
     let mut results = FtsSearchResults::with_capacity(documents.len(), memory)?;
     for std::cmp::Reverse(document) in documents {
-        results.retain_bytes(document.document.doc_index.capacity() * size_of::<u32>())?;
+        if let Some(charge) = document.coordinate_charge {
+            results.retain_allocation(charge)?;
+        }
         results.rows.push(document.document);
     }
     Ok(results)
@@ -795,6 +806,68 @@ async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<Scored
 
 #[cfg(test)]
 mod tests {
+    #[rstest::rstest]
+    #[case::all(4)]
+    #[case::cutoff_tie(3)]
+    #[tokio::test]
+    async fn multisegment_list_element_moves_coordinate_reservations(#[case] limit: usize) {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use lance_index::scalar::inverted::reserve_bytes;
+
+        const COORDINATE_CAPACITY: usize = 256;
+        let coordinate_bytes = COORDINATE_CAPACITY * size_of::<u32>();
+        let input_bytes = 4 * size_of::<ScoredDoc>();
+        let heap_bytes = 4 * size_of::<RankedSegmentDoc>();
+        let output_bytes = limit * size_of::<ScoredDoc>() + 4 * size_of::<MemoryReservation>();
+        // Both segments can be live when the heap first allocates. Only the
+        // output Vec and its reservation Vec are allocated during the final
+        // handoff. Charging any one coordinate Vec twice exceeds this pool.
+        let budget = 4 * coordinate_bytes + heap_bytes + input_bytes.max(output_bytes);
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(budget));
+        let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+        let make_segment = |rows: [(u64, u32, f32); 2]| {
+            let mut docs = Vec::with_capacity(rows.len());
+            for (row_id, coordinate, score) in rows {
+                let mut doc_index = Vec::with_capacity(COORDINATE_CAPACITY);
+                doc_index.push(coordinate);
+                docs.push(ScoredDoc::with_doc_index(row_id, doc_index, score));
+            }
+            let reservation = memory.reservation();
+            reserve_bytes(
+                Some(&reservation),
+                docs.capacity() * size_of::<ScoredDoc>()
+                    + docs
+                        .iter()
+                        .map(|doc| doc.doc_index.capacity() * size_of::<u32>())
+                        .sum::<usize>(),
+            )
+            .unwrap();
+            std::future::ready(Ok(FtsSearchResults::from_reserved(docs, Some(reservation))))
+        };
+        let segments = [
+            make_segment([(40, 7, 4.0), (40, 8, 2.0)]),
+            make_segment([(10, 3, 4.0), (10, 4, 2.0)]),
+        ];
+        let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
+        let results = merge_segment_results(2, segments.into_iter(), limit, false, Some(&memory))
+            .await
+            .unwrap();
+        assert_eq!(results.len(), limit);
+        let physical_rows = results.rows.capacity() * size_of::<ScoredDoc>();
+        for (hit, &(row_id, coordinate, score)) in results.iter().zip(&expected[..limit]) {
+            assert_eq!(
+                (hit.row_id, hit.doc_index.as_slice(), hit.score.0.to_bits()),
+                (row_id, &[coordinate][..], score.to_bits())
+            );
+        }
+        assert_eq!(
+            pool.reserved(),
+            physical_rows + limit * coordinate_bytes + 4 * size_of::<MemoryReservation>()
+        );
+        drop(results);
+        assert_eq!(pool.reserved(), 0);
+    }
+
     /// The cheap gate never hides a tie the full check would have found: for
     /// every shape of (count, requested, searched), `cutoff_tie_unresolved`
     /// implies `cutoff_may_be_tied`. Callers skip materializing scores on the

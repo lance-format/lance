@@ -158,33 +158,52 @@ impl PostingAllocations {
 #[doc(hidden)]
 pub struct FtsSearchResults<T> {
     pub rows: Vec<T>,
+    memory: FtsSearchResultMemory,
+}
+
+/// Charges retained by a result while its vector is consumed.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct FtsSearchResultMemory {
     reservation: Option<MemoryReservation>,
+    transferred: Vec<MemoryReservation>,
+}
+
+impl FtsSearchResultMemory {
+    /// The charge for the vector and any allocations first attached to it.
+    pub fn reservation(&self) -> Option<&MemoryReservation> {
+        self.reservation.as_ref()
+    }
 }
 
 impl<T> FtsSearchResults<T> {
     pub(super) fn new(memory: Option<&FtsSearchMemory>) -> Self {
-        Self {
-            rows: Vec::new(),
-            reservation: memory.map(FtsSearchMemory::reservation),
-        }
+        Self::from_reserved(Vec::new(), memory.map(FtsSearchMemory::reservation))
     }
 
     /// Wrap output from a search that did not use the task pool.
     pub fn unaccounted(rows: Vec<T>) -> Self {
-        Self {
-            rows,
-            reservation: None,
-        }
+        Self::from_reserved(rows, None)
     }
 
     /// Keep the reservation while consuming the vector into the next stage.
-    pub fn into_parts(self) -> (Vec<T>, Option<MemoryReservation>) {
-        (self.rows, self.reservation)
+    pub fn into_parts(self) -> (Vec<T>, FtsSearchResultMemory) {
+        (self.rows, self.memory)
+    }
+
+    pub(super) fn from_parts(rows: Vec<T>, memory: FtsSearchResultMemory) -> Self {
+        Self { rows, memory }
     }
 
     /// Attach the reservation for an allocation transferred from an earlier stage.
     pub fn from_reserved(rows: Vec<T>, reservation: Option<MemoryReservation>) -> Self {
-        Self { rows, reservation }
+        Self::from_parts(
+            rows,
+            FtsSearchResultMemory {
+                reservation,
+                transferred: Vec::new(),
+            },
+        )
     }
 
     /// Collect fixed-size output while the input's owner is still live.
@@ -222,24 +241,40 @@ impl<T> FtsSearchResults<T> {
             reservation.as_ref(),
             rows.capacity().saturating_mul(size_of::<T>()),
         )?;
-        Ok(Self { rows, reservation })
+        Ok(Self::from_reserved(rows, reservation))
     }
 
     pub(super) fn append(&mut self, other: Self) -> Result<()> {
-        reserve_vec(&mut self.rows, other.len(), self.reservation.as_ref())?;
-        let (rows, _reservation) = other.into_parts();
+        reserve_vec(
+            &mut self.rows,
+            other.len(),
+            self.memory.reservation.as_ref(),
+        )?;
+        let (rows, mut memory) = other.into_parts();
+        reserve_vec(
+            &mut self.memory.transferred,
+            memory.transferred.len(),
+            self.memory.reservation.as_ref(),
+        )?;
+        self.memory.transferred.append(&mut memory.transferred);
         self.rows.extend(rows);
         Ok(())
     }
 
-    /// Charge an owned allocation referenced by an element of the result vector.
-    pub fn retain_bytes(&self, bytes: usize) -> Result<()> {
-        reserve_bytes(self.reservation.as_ref(), bytes)
+    /// Transfer the existing reservation of a row's backing allocation.
+    pub fn retain_allocation(&mut self, reservation: MemoryReservation) -> Result<()> {
+        reserve_vec(
+            &mut self.memory.transferred,
+            1,
+            self.memory.reservation.as_ref(),
+        )?;
+        self.memory.transferred.push(reservation);
+        Ok(())
     }
 
     /// Grow only as hits are produced, including for searches without a limit.
     pub fn push(&mut self, row: T) -> Result<()> {
-        reserve_vec(&mut self.rows, 1, self.reservation.as_ref())?;
+        reserve_vec(&mut self.rows, 1, self.memory.reservation.as_ref())?;
         self.rows.push(row);
         Ok(())
     }

@@ -232,7 +232,7 @@ impl Scanner {
         hits.rows.truncate(page_limit);
         let (hits, hit_memory) = hits.into_parts();
         let winner_memory = hit_memory
-            .as_ref()
+            .reservation()
             .map(|reservation| reservation.new_empty());
         reserve_bytes(
             winner_memory.as_ref(),
@@ -597,7 +597,7 @@ impl Scanner {
         }
 
         let merged_memory = indexed_memory
-            .as_ref()
+            .reservation()
             .map(|reservation| reservation.new_empty());
         drop(indexed_memory);
         let mut merged: Vec<(u64, f32)> = heap
