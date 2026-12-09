@@ -250,7 +250,41 @@
 .lc-actions .ld-btn--primary { border: 0; }
 .lc-actions .ld-btn--outline { background: var(--surface-card); }
 
-.lc-changes { width: min(760px, 100%); margin-top: 80px; scroll-margin-top: 40px; }
+/* stats under the card: counts, the contribution wall, the release bars */
+.lc-stats { width: min(760px, 100%); margin-top: 72px; }
+.lc-stats[hidden] { display: none; }
+.lc-tiles { display: flex; gap: 56px; padding-bottom: 28px; border-bottom: 1px solid var(--line-2); }
+.lc-tiles div { display: flex; flex-direction: column; gap: 4px; }
+.lc-tiles b { font: 600 30px var(--font-mono); letter-spacing: -0.02em; color: var(--fg-1); }
+.lc-tiles span, .lc-block h4 {
+  font: 500 12px var(--font-mono);
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+.lc-block { margin-top: 40px; }
+.lc-block__head { display: flex; align-items: baseline; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-bottom: 14px; }
+.lc-block h4 { margin: 0; }
+.lc-block h4::before { content: ""; display: inline-block; width: 14px; height: 3px; background: var(--beam-500); vertical-align: middle; margin-right: 10px; }
+.lc-block p { margin: 0; font-size: 13px; color: var(--text-muted); }
+.lc-wall { display: grid; gap: 2px; align-items: center; overflow-x: auto; padding-bottom: 2px; }
+.lc-wall__label { font: 400 11.5px var(--font-mono); color: var(--text-muted); white-space: nowrap; padding-right: 10px; }
+.lc-wall__year { font: 400 11px var(--font-mono); color: var(--text-muted); white-space: nowrap; padding-top: 4px; }
+.lc-wall i, .lc-wall__key i { display: block; aspect-ratio: 1; min-width: 6px; border-radius: 2px; background: var(--beam-dim); }
+.lc-wall i[data-l="1"], .lc-wall__key i[data-l="1"] { background: rgba(98, 94, 255, 0.32); }
+.lc-wall i[data-l="2"], .lc-wall__key i[data-l="2"] { background: rgba(98, 94, 255, 0.55); }
+.lc-wall i[data-l="3"], .lc-wall__key i[data-l="3"] { background: rgba(98, 94, 255, 0.8); }
+.lc-wall i[data-l="4"], .lc-wall__key i[data-l="4"] { background: var(--beam-300); }
+.lc-wall__key { display: flex; gap: 4px; align-items: center; justify-content: flex-end; margin-top: 10px; font: 400 11px var(--font-mono); color: var(--text-muted); }
+.lc-wall__key i { width: 11px; }
+.lc-wall__key span { padding: 0 4px; }
+.lc-rel { display: flex; gap: 1px; height: 44px; align-items: stretch; }
+.lc-rel i { flex: 1; min-width: 1px; background: var(--beam-dim); border-radius: 1px; }
+.lc-rel i.on { background: var(--beam-500); }
+.lc-rel__axis { display: flex; justify-content: space-between; margin-top: 8px; font: 400 11.5px var(--font-mono); color: var(--text-muted); }
+.lc-rel__axis b { font-weight: 500; color: var(--beam-600); }
+
+.lc-changes { width: min(760px, 100%); margin-top: 64px; scroll-margin-top: 40px; }
 .lc-changes h3 {
   font-family: var(--font-display);
   font-size: 24px;

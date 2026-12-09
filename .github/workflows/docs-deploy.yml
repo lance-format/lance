@@ -101,7 +101,8 @@ jobs:
           LANCE_FLINK_REPO: ${{ github.workspace }}/lance-flink
         run: |
           docs/make-full-website.sh
-      - name: Cache contributor GitHub logins
+      # GitHub logins and the drawn card link previews (docs/.cache/contributor-og)
+      - name: Cache contributor data
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: docs/.cache
@@ -112,6 +113,12 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: uv run python scripts/contributor_cards.py
+      - name: Install Chromium for the contributor card previews
+        working-directory: docs
+        run: uv run playwright install --with-deps chromium
       - name: Deploy
         working-directory: docs
+        env:
+          # draw the card link previews (docs/hooks/contributor_pages.py); fail if they can't be
+          LANCE_DOCS_CARD_PREVIEWS: "1"
         run: uv run mkdocs gh-deploy --force

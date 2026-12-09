@@ -35,7 +35,7 @@
 {#- A page with `sidenav: feature` in its front matter leaves its group and
     stands alone above the groups, as a card link rather than a label. -#}
 {%- macro sidenav_feature(item) -%}
-  <a class="ld-sidenav__feature{% if item == page %} active{% endif %}" href="{{ item.url | url }}">
+  <a class="ld-sidenav__feature{% if item == page or (page.meta.lc_card and item.url == 'community/contributors/') %} active{% endif %}" href="{{ item.url | url }}">
     <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="16" rx="2"/><path d="M8 3h11a2 2 0 0 1 2 2v13"/><circle cx="9.5" cy="11" r="2.2"/><path d="M6.5 17.5c.6-1.6 1.7-2.4 3-2.4s2.4.8 3 2.4"/></svg>
     <span>{{ item.title | e }}</span>
     <span class="ld-sidenav__feature-arrow" aria-hidden="true">→</span>
