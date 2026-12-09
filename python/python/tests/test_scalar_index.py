@@ -980,6 +980,91 @@ def test_full_text_search(dataset, with_position, base_tokenizer):
         )
 
 
+@pytest.mark.parametrize(
+    "profile, expected_ids",
+    [
+        pytest.param({}, [0, 1], id="text"),
+        pytest.param({"analyzer": "code"}, [1], id="code"),
+        pytest.param({"base_tokenizer": "ngram"}, [0, 1], id="ngram"),
+    ],
+)
+def test_fts_none_options_use_profile_defaults(tmp_path, profile, expected_ids):
+    values = ["running", "run", "getUserName", None, "", "walk"]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "omitted": values, "provided": values}),
+        tmp_path,
+        max_rows_per_file=3,
+    )
+    assert len(ds.get_fragments()) == 2
+    options = (
+        dict.fromkeys(
+            [
+                "analyzer",
+                "base_tokenizer",
+                "language",
+                "lower_case",
+                "stem",
+                "remove_stop_words",
+                "ascii_folding",
+                "min_ngram_length",
+                "max_ngram_length",
+                "prefix_only",
+                "split_identifiers",
+                "split_on_numerics",
+                "preserve_original",
+                "index_operators",
+            ]
+        )
+        | profile
+    )
+    expected_tokens = [
+        (token.text, token.position) for token in lance.tokenize("RUN", **profile)
+    ]
+    assert [
+        (token.text, token.position) for token in lance.tokenize("RUN", **options)
+    ] == expected_tokens
+
+    ds.create_scalar_index("omitted", "INVERTED", **profile)
+    ds.create_scalar_index("provided", "INVERTED", **options)
+    expected_params = ds.stats.index_stats("omitted_idx")["indices"][0]["params"]
+    actual_params = ds.stats.index_stats("provided_idx")["indices"][0]["params"]
+    assert actual_params == expected_params
+    for column in ["omitted", "provided"]:
+        result = ds.to_table(
+            columns=["id"],
+            full_text_query=MatchQuery("RUN", column, fuzziness=0),
+        )
+        assert sorted(result["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize("stem, expected_stem", [(None, True), (False, False)])
+@pytest.mark.parametrize(
+    "options, query, expected_ids",
+    [
+        pytest.param({"max_token_length": None}, "x" * 41, [0], id="unlimited"),
+        pytest.param({"custom_stop_words": None}, "the", [], id="default-stop-words"),
+        pytest.param({"custom_stop_words": []}, "the", [1], id="empty-stop-words"),
+    ],
+)
+def test_fts_none_options_preserve_nullable_settings(
+    tmp_path, stem, expected_stem, options, query, expected_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "text": ["x" * 41, "the", None, ""]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    assert len(ds.get_fragments()) == 2
+    ds.create_scalar_index("text", "INVERTED", stem=stem, **options)
+    params = ds.stats.index_stats("text_idx")["indices"][0]["params"]
+    assert params["stem"] is expected_stem
+    result = ds.to_table(
+        columns=["id"],
+        full_text_query=MatchQuery(query, "text", fuzziness=0),
+    )
+    assert sorted(result["id"].to_pylist()) == expected_ids
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})
