@@ -811,11 +811,26 @@ ordering of the data will be preserved.
 
 === "Python"
 
-    ```python
-    import lance
+    Compact after small fragments accumulate so each rewrite can combine several fragments.
+    The example uses a target of six rows.
 
-    dataset = lance.dataset("./alice_and_bob.lance")
-    dataset.optimize.compact_files(target_rows_per_fragment=1024 * 1024)
+    ```python
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import lance
+    import pyarrow as pa
+
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "events.lance"
+        dataset = lance.write_dataset(pa.table({"id": [0, 1]}), path)
+        dataset.insert(pa.table({"id": [2, 3]}))
+        dataset.insert(pa.table({"id": [4, 5]}))
+
+        print(len(dataset.get_fragments()))  # 3
+        dataset.optimize.compact_files(target_rows_per_fragment=6)
+        print(len(dataset.get_fragments()))  # 1
+        print(dataset.to_table(columns=["id"])["id"].to_pylist())  # [0, 1, 2, 3, 4, 5]
     ```
 
 === "Rust"
