@@ -15,6 +15,8 @@ package org.lance.namespace;
 
 import org.lance.Dataset;
 import org.lance.Fragment;
+import org.lance.FragmentMetadata;
+import org.lance.LockManager;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -55,6 +57,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CountDownLatch;
@@ -63,6 +66,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -237,6 +241,72 @@ public class RestNamespaceTest {
     } finally {
       executor.shutdownNow();
       assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void testNativeHandleHandoffPinsNamespace() throws Exception {
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch finishHandoff = new CountDownLatch(1);
+    AtomicBoolean firstRead = new AtomicBoolean(true);
+    RestNamespace client =
+        new RestNamespace() {
+          @Override
+          public LockManager.ReadLock acquireReadLock() {
+            LockManager.ReadLock readLock = super.acquireReadLock();
+            if (firstRead.compareAndSet(true, false)) {
+              entered.countDown();
+              try {
+                if (!finishHandoff.await(5, TimeUnit.SECONDS)) {
+                  throw new IllegalStateException("Timed out waiting to finish native handoff");
+                }
+              } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                readLock.close();
+                throw new IllegalStateException(e);
+              } catch (RuntimeException e) {
+                readLock.close();
+                throw e;
+              }
+            }
+            return readLock;
+          }
+        };
+    client.initialize(Map.of("uri", "http://127.0.0.1:" + port), allocator);
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (IntVector values = new IntVector("id", allocator);
+        VectorSchemaRoot root = VectorSchemaRoot.of(values)) {
+      values.allocateNew(1);
+      values.set(0, 1);
+      root.setRowCount(1);
+      Future<List<FragmentMetadata>> write =
+          executor.submit(
+              () ->
+                  Fragment.write()
+                      .datasetUri(tempDir.resolve("namespace_handoff").toString())
+                      .allocator(allocator)
+                      .data(root)
+                      .namespaceClient(client)
+                      .tableId(Arrays.asList("table"))
+                      .execute());
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      CountDownLatch closing = new CountDownLatch(1);
+      Future<?> close =
+          executor.submit(
+              () -> {
+                closing.countDown();
+                client.close();
+              });
+      assertTrue(closing.await(5, TimeUnit.SECONDS));
+      assertThrows(TimeoutException.class, () -> close.get(50, TimeUnit.MILLISECONDS));
+      finishHandoff.countDown();
+      assertEquals(1, write.get(5, TimeUnit.SECONDS).size());
+      close.get(5, TimeUnit.SECONDS);
+    } finally {
+      finishHandoff.countDown();
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+      client.close();
     }
   }
 
