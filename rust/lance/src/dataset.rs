@@ -5,7 +5,7 @@
 //!
 
 use arrow_array::{RecordBatch, RecordBatchReader};
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::{FutureExt, Stream};
@@ -2703,6 +2703,40 @@ impl Dataset {
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
         self.table_state.versions().await
+    }
+
+    /// Return the highest retained version ID on the current branch whose commit
+    /// timestamp is strictly earlier than `cutoff`.
+    ///
+    /// Detached versions and manifests removed during the lookup are skipped.
+    /// Returns `None` if no retained version qualifies. Concurrent cleanup can
+    /// also remove the returned version before it is checked out.
+    ///
+    /// ```
+    /// # use chrono::{DateTime, Utc};
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, cutoff: DateTime<Utc>) -> Result<()> {
+    /// if let Some(version) = dataset.version_as_of(cutoff).await? {
+    ///     let snapshot = dataset.checkout_version(version).await?;
+    ///     assert_eq!(snapshot.version_id(), version);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn version_as_of(&self, cutoff: DateTime<Utc>) -> Result<Option<u64>> {
+        self.version_as_of_matching(|timestamp| Ok(timestamp < cutoff))
+            .await?
+    }
+
+    /// Resolve a version using an embedder's timestamp comparison.
+    #[doc(hidden)]
+    pub async fn version_as_of_matching<E>(
+        &self,
+        matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<u64>, E>> {
+        self.table_state
+            .version_as_of_matching(matches_timestamp)
+            .await
     }
 
     /// Get one page of versions in the current version history.

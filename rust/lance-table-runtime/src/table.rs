@@ -801,6 +801,63 @@ impl TableState {
         self.versions_with_options(0, None, false).await
     }
 
+    /// Find the highest retained version whose timestamp satisfies the predicate.
+    /// Predicate errors are returned separately from storage errors for embedders.
+    #[doc(hidden)]
+    pub async fn version_as_of_matching<E>(
+        &self,
+        mut matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<u64>, E>> {
+        // Keep the cost of recent lookups within the existing 16-version fast path.
+        const RECENT_VERSIONS: usize = 16;
+        let mut locations = self
+            .commit_handler
+            .list_manifest_locations(&self.base, &self.object_store, true)
+            .fuse();
+        let recent: Vec<ManifestLocation> = locations
+            .by_ref()
+            .take(RECENT_VERSIONS)
+            .try_collect()
+            .await?;
+
+        let read = |location: Result<ManifestLocation>| async move {
+            let location = location?;
+            match read_manifest(&self.object_store, &location.path, location.size).await {
+                Ok(manifest) if manifest.version == location.version => {
+                    Ok(Some((location.version, manifest.timestamp())))
+                }
+                Ok(manifest) => Err(Error::corrupt_file(
+                    location.path,
+                    format!(
+                        "expected manifest version {}, found {}",
+                        location.version, manifest.version
+                    ),
+                )),
+                // Cleanup can remove a manifest after listing yields its location.
+                Err(error) if matches!(error.find_root(), Error::NotFound { .. }) => Ok(None),
+                Err(error) => Err(error),
+            }
+        };
+        let window = self.object_store.io_parallelism();
+        // Keep the original listing cursor even if cleanup removes versions from the recent page.
+        let mut candidates = stream::iter(recent.into_iter().map(Ok))
+            .map(read)
+            .buffered(window.min(RECENT_VERSIONS))
+            .chain(locations.map(read).buffered(window));
+
+        while let Some(candidate) = candidates.try_next().await? {
+            let Some((version, timestamp)) = candidate else {
+                continue;
+            };
+            match matches_timestamp(timestamp) {
+                Ok(true) => return Ok(Ok(Some(version))),
+                Ok(false) => (),
+                Err(error) => return Ok(Err(error)),
+            }
+        }
+        Ok(Ok(None))
+    }
+
     /// Get one page of versions in the current version history.
     ///
     /// Versions are ordered ascending by version, or descending when `descending`
