@@ -1994,6 +1994,7 @@ impl InvertedPartition {
             &docs,
             doc_path,
             None,
+            None,
         )
         .await?;
 

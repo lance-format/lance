@@ -31,6 +31,7 @@ use crate::scalar::inverted::index::COMPRESSED_POSITION_COL;
 
 const RETAINED: &str = "retained_bytes";
 const SCRATCH: &str = "scratch_bytes";
+const MAX_COVERING_ROW_BYTES: &str = "max_covering_row_bytes";
 const MAX_FAN_IN: usize = 4;
 const METADATA_ROWS: usize = 128;
 // Merge scans are sequential and do not share query-time read amplification
@@ -179,6 +180,7 @@ struct Run {
     docs: usize,
     rank: usize,
     dictionary_bytes: u64,
+    max_covering_row_bytes: u64,
 }
 
 fn header(reader: &dyn IndexReader, key: &str) -> Result<u64> {
@@ -486,6 +488,7 @@ impl FinalMerge {
                 docs,
                 rank,
                 dictionary_bytes,
+                max_covering_row_bytes: header(manifest.as_ref(), MAX_COVERING_ROW_BYTES)?,
             });
         }
         Ok(runs)
@@ -859,7 +862,7 @@ impl FinalMerge {
         files.push(writer.finish().await?);
         drop(writer);
         let schema = Arc::new(Schema::from(doc_readers[0].schema()));
-        let doc_batch_rows = if schema.metadata.contains_key("covering_field_ids") {
+        let fallback_rows = if schema.metadata.contains_key("covering_field_ids") {
             doc_batch_rows.min(super::super::memory::covering_batch_rows(
                 &schema,
                 Some(self.budget / 32),
@@ -872,6 +875,16 @@ impl FinalMerge {
             .new_index_file(&self.target.doc_path(id), schema)
             .await?;
         for (reader, run) in doc_readers.iter().zip(runs) {
+            // Zero marks a run without gathered covering values. For a
+            // covered run the producer measured the decoded rows before encoding.
+            let doc_batch_rows = if run.max_covering_row_bytes == 0 {
+                fallback_rows
+            } else {
+                doc_batch_rows.min(super::super::memory::covering_rows_for_width(
+                    run.max_covering_row_bytes,
+                    Some(self.budget / 32),
+                ))
+            };
             for start in (0..run.docs).step_by(doc_batch_rows) {
                 check_running(&self.stop)?;
                 let batch = reader
@@ -984,6 +997,7 @@ pub(super) async fn write_run(
                     builder.tokens.memory_size().to_string(),
                 ),
                 ("docs".into(), builder.docs.len().to_string()),
+                (MAX_COVERING_ROW_BYTES.into(), "0".into()),
                 (
                     "coordinate_rank".into(),
                     builder.docs.coordinate_rank().to_string(),
@@ -1006,7 +1020,14 @@ pub(super) async fn write_run(
         .new_index_file(&manifest_path(target, id), manifest.schema())
         .await?;
     writer.write_record_batch(manifest).await?;
-    writer.finish().await?;
+    // Send the per-term bounds to the writer before encoding the partition.
+    // Only a covered run needs to add a width to the manifest footer later.
+    let covering_manifest = if super::super::document_columns(store).is_some() {
+        Some(writer)
+    } else {
+        writer.finish().await?;
+        None
+    };
     check_running(stop)?;
     let schema = posting_schema(
         builder.with_position,
@@ -1014,7 +1035,26 @@ pub(super) async fn write_run(
         builder.block_size,
         chunk_positions,
     );
-    let files = builder.write_to_with_schema(store, target, schema).await?;
+    let mut max_covering_row_bytes = 0;
+    let files = builder
+        .write_to_with_schema_and_options(
+            store,
+            target,
+            schema,
+            Default::default(),
+            None,
+            Some(&mut max_covering_row_bytes),
+        )
+        .await?;
+    if let Some(mut writer) = covering_manifest {
+        check_running(stop)?;
+        writer
+            .finish_with_metadata(HashMap::from([(
+                MAX_COVERING_ROW_BYTES.into(),
+                max_covering_row_bytes.to_string(),
+            )]))
+            .await?;
+    }
     Ok((id, files))
 }
 

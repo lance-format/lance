@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use arrow_array::{RecordBatch, cast::AsArray};
 use arrow_schema::{DataType, Schema};
 use lance_arrow::DataTypeExt;
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
@@ -257,20 +258,58 @@ pub(in super::super) fn constrained_posting_read_chunk_target_bytes(
 /// Bound a gather before it allocates the Arrow payload. With a constrained
 /// budget, an unknown-width value can only be requested one row at a time.
 pub(super) fn covering_batch_rows(schema: &Schema, budget: Option<u64>) -> usize {
+    let width = covering_row_bytes(schema, |_| budget.is_none().then_some(8));
+    covering_rows_for_width(width.unwrap_or(u64::MAX), budget)
+}
+
+// A sliced Arrow array may share a much larger buffer. Offset differences
+// measure the actual values, including empty or null entries, without copying.
+fn max_offset_bytes<T: Copy + Into<i64>>(offsets: &[T]) -> u64 {
+    let max = offsets
+        .windows(2)
+        .map(|p| p[1].into() - p[0].into())
+        .max()
+        .unwrap_or(0);
+    max as u64 + 2 * size_of::<T>() as u64
+}
+
+/// Sum per-column maxima from the decoded run. This bounds even a short
+/// range containing an outlier, independently of encoding or compression.
+pub(super) fn max_covering_row_bytes(batch: &RecordBatch) -> u64 {
+    covering_row_bytes(batch.schema_ref(), |i| {
+        let column = batch.column(i);
+        Some(match column.data_type() {
+            DataType::Utf8 => max_offset_bytes(column.as_string::<i32>().value_offsets()),
+            DataType::LargeUtf8 => max_offset_bytes(column.as_string::<i64>().value_offsets()),
+            DataType::Binary => max_offset_bytes(column.as_binary::<i32>().value_offsets()),
+            DataType::LargeBinary => max_offset_bytes(column.as_binary::<i64>().value_offsets()),
+            _ => return None,
+        })
+    })
+    .unwrap_or(u64::MAX)
+}
+
+fn covering_row_bytes(
+    schema: &Schema,
+    variable_bytes: impl Fn(usize) -> Option<u64>,
+) -> Option<u64> {
     let mut row_bytes = 0u64;
-    for field in &schema.fields {
+    for (i, field) in schema.fields.iter().enumerate() {
         let width = match field.data_type() {
             DataType::Boolean => 1,
-            dt => match dt.byte_width_opt() {
-                Some(width) => width as u64,
-                None if budget.is_some() => return 1,
-                None => 8, // Offset estimate for an unconstrained writer.
-            },
+            dt => dt
+                .byte_width_opt()
+                .map(|w| w as u64)
+                .or_else(|| variable_bytes(i))?,
         };
         row_bytes = row_bytes
             .saturating_add(width)
             .saturating_add(u64::from(field.is_nullable()));
     }
+    Some(row_bytes)
+}
+
+pub(super) fn covering_rows_for_width(row_bytes: u64, budget: Option<u64>) -> usize {
     let bytes = budget.unwrap_or(u64::MAX).min(POSTING_BATCH_BYTES as u64);
     (bytes / row_bytes.max(1)).clamp(1, 8192) as usize
 }

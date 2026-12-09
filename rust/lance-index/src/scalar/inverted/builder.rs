@@ -1192,6 +1192,7 @@ impl InvertedIndexBuilder {
                             &docs,
                             &doc_dst,
                             carried,
+                            None,
                         ),
                     )?;
                     files.extend([posting_file, token_file, doc_file]);
@@ -1229,6 +1230,7 @@ impl InvertedIndexBuilder {
                         schema,
                         PartitionWriteOptions::default(),
                         carried,
+                        None,
                     )
                     .await?,
             );
@@ -2064,24 +2066,8 @@ impl InnerBuilder {
             self.format_version,
             self.block_size,
         );
-        self.write_to_with_schema_and_options(store, target, schema, write_options, None)
+        self.write_to_with_schema_and_options(store, target, schema, write_options, None, None)
             .await
-    }
-
-    async fn write_to_with_schema(
-        &mut self,
-        store: &dyn IndexStore,
-        target: PartitionWriteTarget,
-        schema: SchemaRef,
-    ) -> Result<Vec<IndexFile>> {
-        self.write_to_with_schema_and_options(
-            store,
-            target,
-            schema,
-            PartitionWriteOptions::default(),
-            None,
-        )
-        .await
     }
 
     async fn write_to_with_schema_and_options(
@@ -2091,6 +2077,7 @@ impl InnerBuilder {
         schema: SchemaRef,
         write_options: PartitionWriteOptions,
         carried: Option<RemappedColumns<'_>>,
+        max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<Vec<IndexFile>> {
         let id = self.id;
         let with_position = self.with_position;
@@ -2115,8 +2102,15 @@ impl InnerBuilder {
             write_options,
         );
         let tokens = Self::write_tokens_inner(id, token_set_format, tokens, store, &token_path);
-        let documents =
-            Self::write_docs_inner(id, identity_column, store, &docs, &doc_path, carried);
+        let documents = Self::write_docs_inner(
+            id,
+            identity_column,
+            store,
+            &docs,
+            &doc_path,
+            carried,
+            max_covering_row_bytes,
+        );
         if write_options.sequential_writes {
             return Ok(vec![postings.await?, tokens.await?, documents.await?]);
         }
@@ -2297,6 +2291,7 @@ impl InnerBuilder {
         docs: &DocSet,
         path: &str,
         carried: Option<RemappedColumns<'_>>,
+        mut max_covering_row_bytes: Option<&mut u64>,
     ) -> Result<IndexFile> {
         log::info!("writing docs of partition {}", id);
         let batch = docs.to_batch(identity_column)?;
@@ -2315,6 +2310,9 @@ impl InnerBuilder {
                 let enriched = columns
                     .append(batch.slice(offset, rows), schema.clone())
                     .await?;
+                if let Some(bound) = max_covering_row_bytes.as_deref_mut() {
+                    *bound = (*bound).max(memory::max_covering_row_bytes(&enriched));
+                }
                 writer.write_record_batch(enriched).await?;
             }
         } else {
