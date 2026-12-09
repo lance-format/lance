@@ -1727,6 +1727,21 @@ impl PartitionDocuments {
         }
     }
 
+    /// Upper-bound bytes allocated if `AddressDocIdLookup` must be built for
+    /// materialized selective visibility (`4N` for the `Box<[u32]>` permutation;
+    /// `0` once already initialized).
+    pub(crate) fn reverse_lookup_build_bytes(&self) -> usize {
+        if self
+            .projection
+            .get()
+            .is_some_and(|projection| projection.doc_ids_by_address.initialized())
+        {
+            0
+        } else {
+            self.num_docs.saturating_mul(std::mem::size_of::<u32>())
+        }
+    }
+
     pub(crate) fn identity_column(&self) -> &'static str {
         self.identity_column
     }
@@ -1967,6 +1982,32 @@ impl PartitionDocuments {
         let projection = self.address_projection().await?;
         if mask.is_select_all() {
             return Ok(DocVisibility::Selected(projection.live_doc_ids()));
+        }
+        if materialize_selected {
+            projection.materialize_visibility(mask).await
+        } else {
+            Ok(DocVisibility::Filtered { projection, mask })
+        }
+    }
+
+    /// Resolve visibility using an already-pinned [`ResidentAddressProjection`]
+    /// so cache eviction cannot trigger a second unreserved decode between
+    /// admission check and scoring.
+    pub(super) async fn visibility_with_projection(
+        &self,
+        projection: ResidentAddressProjection,
+        mask: Arc<RowAddrMask>,
+        materialize_selected: bool,
+    ) -> Result<DocVisibility> {
+        if mask.max_len() == Some(0) {
+            return Ok(DocVisibility::Selected(RoaringBitmap::new()));
+        }
+        if mask.is_select_all() {
+            return if self.remapper.is_none() && self.batch_remapper.is_none() {
+                Ok(DocVisibility::All)
+            } else {
+                Ok(DocVisibility::Selected(projection.live_doc_ids()))
+            };
         }
         if materialize_selected {
             projection.materialize_visibility(mask).await

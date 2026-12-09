@@ -531,9 +531,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                             .into_iter()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
-                                    if self
-                                        .floor_mode
-                                        .accepts_score(canonical_score, self.threshold)
+                                    if self.threshold <= 0.0
+                                        || self
+                                            .floor_mode
+                                            .accepts_score(canonical_score, self.threshold)
                                     {
                                         let doc_length =
                                             self.documents.scoring_num_tokens(doc as u32);

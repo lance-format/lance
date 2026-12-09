@@ -2822,6 +2822,185 @@ async fn test_bm25_search_prepared_after_cold_address_projection_memory_admissio
 }
 
 #[tokio::test]
+async fn test_bm25_search_prepared_after_selective_reverse_lookup_and_pinning_memory_admission() {
+    // Gate 2 R2 Finding 2:
+    // (a) Selective OR on an unordered, unremapped partition needs `8N` for
+    //     the cold address column PLUS `4N` for `AddressDocIdLookup::Sorted`
+    //     (`12N` total); an `8N` pool must reject before decoding either.
+    // (b) When cached/resident, the projection is pinned for the whole query
+    //     (succeeds with 0-byte pool); after cache eviction, cold reload is
+    //     again gated by the memory pool.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>(); // 1024 (8N)
+    let lookup_bytes = N * std::mem::size_of::<u32>(); // 512 (4N)
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let directory = object_store::path::Path::from("selective_reverse_lookup_pool_index");
+    let store = Arc::new(LanceIndexStore::new(
+        object_store.clone(),
+        directory.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    // Unordered (descending) addresses force `AddressDocIdLookup::Sorted`.
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64)
+        .map(|r| ("alpha", "beta", N as u64 - r))
+        .collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = InvertedIndex::load(store.clone(), None, &LanceCache::no_cache())
+        .await
+        .unwrap();
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&index),
+            tokens.clone(),
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    // Select 4 out of 128 rows (3.1% <= 10% -> materialize_selected = true).
+    let allowed = RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([5u64, 17, 64, 100]));
+    let filter: Arc<dyn PreFilter> = Arc::new(MaskFilter(allowed));
+
+    // (a1) A pool sized only for `8N` (addresses alone, not `12N`) must reject!
+    let pool_8n: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let err = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool_8n),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "expected memory exhaustion for 8N pool on 12N selective OR, got: {err}"
+    );
+    let docs = index.partitions[0].docs.modern().unwrap();
+    assert!(docs.resident_address_projection().is_none());
+    assert!(!docs.prewarm_status().reverse_lookup_ready);
+
+    // (a2) A pool sized to `12N` admits both buffers, succeeds, and frees to 0.
+    let pool_12n = Arc::new(GreedyMemoryPool::new(addr_bytes + lookup_bytes));
+    let hits = index
+        .bm25_search_prepared_after(
+            prepared,
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(pool_12n.clone()),
+        )
+        .await
+        .unwrap();
+    let hit_addrs: Vec<u64> = hits.into_iter().map(|(addr, _)| addr).collect();
+    assert_eq!(hit_addrs, vec![5, 17, 64, 100]);
+    assert_eq!(pool_12n.reserved(), 0);
+
+    // (b) Cached index: once resident + reverse lookup initialized, a 0-byte
+    // pool succeeds because the projection is pinned; after cache eviction,
+    // cold reload is gated by the pool again.
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+    let cached_store = Arc::new(LanceIndexStore::new(object_store, directory, cache.clone()));
+    let cached_index = InvertedIndex::load(cached_store, None, &cache)
+        .await
+        .unwrap();
+    let cached_prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(&cached_index),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let warm_pool = Arc::new(GreedyMemoryPool::new(addr_bytes + lookup_bytes));
+    let warm_hits = cached_index
+        .bm25_search_prepared_after(
+            cached_prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(warm_pool.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(warm_hits.len(), 4);
+    assert_eq!(warm_pool.reserved(), 0);
+
+    // Resident + reverse lookup warm -> 0-byte pool succeeds via pinned handle.
+    let zero_pool = Arc::new(GreedyMemoryPool::new(0));
+    let resident_hits = cached_index
+        .bm25_search_prepared_after(
+            cached_prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            filter.clone(),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(zero_pool),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resident_hits.len(), 4);
+
+    // Evict cache -> address column is cold again -> tiny pool must reject!
+    cache.clear().await;
+    assert!(
+        cached_index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .resident_address_projection()
+            .is_none()
+    );
+    let tiny_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128));
+    let err = cached_index
+        .bm25_search_prepared_after(
+            cached_prepared,
+            params,
+            Operator::Or,
+            filter,
+            Arc::new(NoOpMetricsCollector),
+            None,
+            None,
+            Some(tiny_pool),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string().to_lowercase();
+    assert!(
+        msg.contains("resources exhausted") || msg.contains("memory"),
+        "expected memory exhaustion after cache eviction, got: {err}"
+    );
+}
+
+#[tokio::test]
 async fn test_bm25_search_prepared_after_grouped_fuzzy_and_bounded_exact() {
     // Gate 2 R1 Finding 6: grouped fuzzy AND must execute with bounded O(limit)
     // TopKCollector admission rather than falling back to `with_limit(None)`,

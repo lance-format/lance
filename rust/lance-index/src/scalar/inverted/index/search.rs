@@ -1114,10 +1114,38 @@ impl InvertedIndex {
                             let documents = part.docs.modern().ok_or_else(|| {
                                 Error::internal("modern index contains legacy partition documents")
                             })?;
-                            let addr_bytes = documents.address_projection_decode_bytes();
-                            let is_cold_addr = documents.resident_address_projection().is_none();
-                            let addr_reservation = if is_cold_addr
-                                && addr_bytes > 0
+                            if mask.max_len() == Some(0) {
+                                return Result::Ok(None);
+                            }
+                            let materialize_selected = operator == Operator::Or
+                                && mask.max_len().is_some_and(|selected| {
+                                    u128::from(selected).saturating_mul(100)
+                                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
+                                            .saturating_mul(documents.len() as u128)
+                                });
+                            // Pin any already-resident address projection ONCE so
+                            // cache eviction cannot turn a warm check into an
+                            // unreserved cold decode before scoring. Also admit
+                            // the worst-case `4N` reverse-lookup buffer when
+                            // selective visibility may materialize `AddressDocIdLookup`.
+                            let resident_proj = documents.resident_address_projection();
+                            let cold_addr_bytes = if resident_proj.is_none() {
+                                documents.address_projection_decode_bytes()
+                            } else {
+                                0
+                            };
+                            let cold_reverse_lookup_bytes =
+                                if materialize_selected && !mask.is_select_all() {
+                                    documents.reverse_lookup_build_bytes()
+                                } else {
+                                    0
+                                };
+                            let reserve_bytes =
+                                cold_addr_bytes.saturating_add(cold_reverse_lookup_bytes);
+                            let addr_bytes = documents
+                                .address_projection_decode_bytes()
+                                .saturating_add(cold_reverse_lookup_bytes);
+                            let addr_reservation = if reserve_bytes > 0
                                 && let Some(pool) = &memory_pool
                             {
                                 let reservation =
@@ -1125,31 +1153,26 @@ impl InvertedIndex {
                                         "FtsSearchAfterAddressProjection",
                                     )
                                     .register(pool);
-                                reservation.try_grow(addr_bytes)?;
+                                reservation.try_grow(reserve_bytes)?;
                                 Some(reservation)
                             } else {
                                 None
                             };
-                            let materialize_selected = operator == Operator::Or
-                                && mask.max_len().is_some_and(|selected| {
-                                    u128::from(selected).saturating_mul(100)
-                                        <= u128::from(*FLAT_SEARCH_PERCENT_THRESHOLD)
-                                            .saturating_mul(documents.len() as u128)
-                                });
-                            let visibility = match documents
-                                .immediate_visibility(mask.clone(), materialize_selected)
-                            {
-                                Some(visibility) => visibility,
-                                None => {
-                                    documents
-                                        .visibility(mask.clone(), materialize_selected)
-                                        .await?
-                                }
+                            let address_projection = match resident_proj {
+                                Some(proj) => proj,
+                                None => documents.address_projection().await?,
                             };
+                            let visibility = documents
+                                .visibility_with_projection(
+                                    address_projection.clone(),
+                                    mask.clone(),
+                                    materialize_selected,
+                                )
+                                .await?;
                             if !visibility.may_match().await? {
                                 return Result::Ok(None);
                             }
-                            let (postings, lengths, address_projection) = tokio::try_join!(
+                            let (postings, lengths) = tokio::try_join!(
                                 part.fetch_posting_lists(
                                     tokens.as_ref(),
                                     params.as_ref(),
@@ -1164,12 +1187,6 @@ impl InvertedIndex {
                                         None => documents.lengths().await,
                                     }
                                 },
-                                async {
-                                    match documents.resident_address_projection() {
-                                        Some(proj) => Ok(proj),
-                                        None => documents.address_projection().await,
-                                    }
-                                }
                             )?;
                             let Some(postings) = postings else {
                                 return Result::Ok(None);

@@ -327,6 +327,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    // Test-only override for comparing MaxScore and classic disjunction WAND
+    // without mutating the process-wide environment.
+    use_maxscore_override: Option<bool>,
     #[cfg(test)]
     portable_merge_kernels: bool,
     #[cfg(test)]
@@ -452,6 +455,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            use_maxscore_override: None,
             #[cfg(test)]
             portable_merge_kernels: false,
             #[cfg(test)]
@@ -481,6 +485,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     #[cfg(test)]
     fn with_bulk_and_mode(mut self, mode: BulkAndMode) -> Self {
         self.bulk_and_mode_override = Some(mode);
+        self
+    }
+
+    /// Test hook: force MaxScore on or off so parity tests can compare MaxScore
+    /// and classic WAND disjunctions within one process.
+    #[cfg(test)]
+    fn with_use_maxscore(mut self, enabled: bool) -> Self {
+        self.use_maxscore_override = Some(enabled);
         self
     }
 
@@ -643,7 +655,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // MAXSCORE path (Lucene MaxScoreBulkScorer style): it streams whole
         // blocks of the essential clauses into a window accumulator instead of
         // advancing doc-at-a-time through a heap.
-        if *USE_MAXSCORE_SEARCH
+        if self.use_maxscore_override.unwrap_or(*USE_MAXSCORE_SEARCH)
             && self.operator == Operator::Or
             && params.phrase_slop.is_none()
             && !self.head.is_empty()

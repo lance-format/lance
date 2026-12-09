@@ -2458,6 +2458,27 @@ impl Scanner {
                 has_custom_output_exprs = true;
             }
         }
+        // Mirror `calculate_final_projection` (`plan.rs:282`): when
+        // `fragment_id_column` is requested, an extra UInt64 fragment-ID column
+        // derived from `_rowaddr` is appended to the final batch.
+        if self.fragment_id_column.is_some() {
+            let count = col_multiplicity.entry(ROW_ADDR).or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                has_custom_output_exprs = true;
+            }
+        }
+        // `AddRowOffsetExec` runs after `take`, so `_rowoffset` is absent from
+        // `desc_batches`; account for its 8-byte UInt64 values when projected.
+        let row_offset_extra_bytes = if self.projection_plan.must_add_row_offset {
+            col_multiplicity
+                .get(lance_core::ROW_OFFSET)
+                .copied()
+                .unwrap_or(0)
+                .saturating_mul(std::mem::size_of::<u64>())
+        } else {
+            0
+        };
 
         let addr_batch = build_addr_source_batch(addrs, scores)?;
         let source = Arc::new(RecordBatchExec::new(addr_batch)) as Arc<dyn ExecutionPlan>;
@@ -2472,7 +2493,7 @@ impl Scanner {
         for batch in &desc_batches {
             let batch_schema = batch.schema();
             for row in 0..batch.num_rows() {
-                let mut row_bytes: usize = 0;
+                let mut row_bytes: usize = row_offset_extra_bytes;
                 let mut row_has_unknown_ext = false;
                 for (col_idx, col) in batch.columns().iter().enumerate() {
                     let col_name = batch_schema.field(col_idx).name();

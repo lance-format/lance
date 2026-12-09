@@ -1831,6 +1831,36 @@ mod tests {
         let bits_reordered_arrival = run([15, 45, 0]).await;
         assert_eq!(bits_forward_arrival, forward_bits);
         assert_eq!(bits_reordered_arrival, forward_bits);
+
+        // Gate 2 R2 Finding 4: verify multi-child `BoolSlot::Should` preserves the
+        // ordinary `RepartitionExec -> UnionExec -> direct children` plan shape
+        // (no `ProjectionExec` wrapper, exact `FTS_SCHEMA`) so downstream compound
+        // FTS optimizers (`RemoteCompoundFtsExec::supports_fallback_compound`) keep
+        // accepting two-column multi-`should` plans.
+        let plan_should = build_boolean_query_children(
+            BoolSlot::Should,
+            vec![
+                DelayedScoreExec::arc(0.1_f32, 0),
+                DelayedScoreExec::arc(0.2_f32, 0),
+            ],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(plan_should.schema(), FTS_SCHEMA.clone());
+        let repart = plan_should
+            .downcast_ref::<datafusion::physical_plan::repartition::RepartitionExec>()
+            .expect("multi-should must keep top-level RepartitionExec");
+        let union = repart.children()[0]
+            .downcast_ref::<datafusion::physical_plan::union::UnionExec>()
+            .expect("RepartitionExec must directly wrap UnionExec");
+        assert_eq!(union.children().len(), 2);
+        for child in union.children() {
+            assert!(
+                !child.is::<datafusion::physical_plan::projection::ProjectionExec>(),
+                "multi-should must not inject ProjectionExec around clause children"
+            );
+            assert_eq!(child.schema(), FTS_SCHEMA.clone());
+        }
     }
 
     #[tokio::test]
@@ -2056,5 +2086,38 @@ mod tests {
         assert_eq!(total_rows, 1);
         assert!(batches[0].schema().field_with_name("s").is_ok());
         assert!(batches[0].schema().field_with_name(SCORE_COL).is_ok());
+
+        // Gate 2 R2 Finding 3: extend the same fixture with `with_row_address()`
+        // and `with_fragment_id()`.
+        // Row 0 actual bytes: payload (108) + s (4) + _score (4) + _rowaddr (8) + frag_id (8) = 132.
+        // Row 1 known bytes:  payload (8)   + s (4) + _score (4) + _rowaddr (8) + frag_id (8) = 32.
+        // With budget = 156:
+        //   - Undercounting frag_id (24 bytes for row 1): 132 + 24 <= 156 -> opens deleted row 1 and FAILS!
+        //   - Counting both _rowaddr and frag_id (32 bytes for row 1): 132 + 32 = 164 > 156 -> stops BEFORE row 1!
+        let mut scan_frag = ds.scan();
+        scan_frag
+            .full_text_search(FullTextSearchQuery::new_query(FtsQuery::Match(
+                MatchQuery::new("quick".to_owned()).with_column(Some("text".to_owned())),
+            )))
+            .unwrap()
+            .blob_handling(BlobHandling::AllBinary)
+            .project_with_transform(&[("payload", "payload"), ("s", "_score")])
+            .unwrap()
+            .with_row_address();
+        let frag_col = scan_frag.with_fragment_id().unwrap();
+        scan_frag
+            .paginate(PageRequest::new(NonZeroUsize::new(2).unwrap()).with_max_page_bytes(156));
+        let res_frag = scan_frag
+            .try_into_stream_with_metadata(MetadataRequest::new())
+            .await
+            .unwrap();
+        let batches_frag: Vec<RecordBatch> = res_frag.try_collect().await.unwrap();
+        let total_rows_frag: usize = batches_frag.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows_frag, 1);
+        let schema_frag = batches_frag[0].schema();
+        assert!(schema_frag.field_with_name("s").is_ok());
+        assert!(schema_frag.field_with_name(SCORE_COL).is_ok());
+        assert!(schema_frag.field_with_name(ROW_ADDR).is_ok());
+        assert!(schema_frag.field_with_name(&frag_col).is_ok());
     }
 }

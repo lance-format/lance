@@ -450,8 +450,134 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
         }
     }
 
-    // 1. Ordinary MaxScore with limit = NUM_DOCS must admit every zero-score match.
-    let ordinary_posting = PostingIterator::with_query_weight(
+    let mut expected = row_addrs.clone();
+    expected.sort_unstable();
+
+    // 1 & 2. Verify BOTH MaxScore and Classic WAND (`LANCE_FTS_MAXSCORE=0`)
+    // admit every zero-score match for ordinary search AND paginated search-after.
+    for use_maxscore in [true, false] {
+        let ordinary_posting = PostingIterator::with_query_weight(
+            "common".to_owned(),
+            0,
+            0,
+            zero_idf,
+            list.clone(),
+            NUM_DOCS,
+        );
+        let mut ordinary_wand = Wand::new(
+            Operator::Or,
+            std::iter::once(ordinary_posting),
+            &docs,
+            ZeroIdfScorer,
+        )
+        .with_use_maxscore(use_maxscore);
+        let ordinary_hits = ordinary_wand.search(
+            &FtsSearchParams::new().with_limit(Some(NUM_DOCS)),
+            &NoOpMetricsCollector,
+        )?;
+        assert_eq!(
+            ordinary_hits.len(),
+            NUM_DOCS,
+            "ordinary zero-score search dropped matches with use_maxscore={use_maxscore}"
+        );
+
+        let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+        let mut after: Option<FtsSearchAfter> = None;
+        let mut paged: Vec<u64> = Vec::new();
+        loop {
+            let posting = PostingIterator::with_query_weight(
+                "common".to_owned(),
+                0,
+                0,
+                zero_idf,
+                list.clone(),
+                NUM_DOCS,
+            );
+            let resolver = |key: u64| Ok(Some(key));
+            let mut wand = Wand::new(Operator::Or, std::iter::once(posting), &docs, ZeroIdfScorer)
+                .with_use_maxscore(use_maxscore)
+                .with_search_after(SearchAfterConfig {
+                    after,
+                    resolve_row_addr: &resolver,
+                });
+            let hits = wand.search(&params, &NoOpMetricsCollector)?;
+            if hits.is_empty() {
+                break;
+            }
+            let mut page_addrs: Vec<u64> = hits.into_iter().map(|h| h.document).collect();
+            page_addrs.sort_unstable();
+            paged.extend_from_slice(&page_addrs);
+            if page_addrs.len() < PAGE_SIZE {
+                break;
+            }
+            after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
+        }
+        assert_eq!(
+            paged, expected,
+            "paginated zero-score search diverged with use_maxscore={use_maxscore}"
+        );
+    }
+
+    // 3. Sparse-prefilter OR (`flat_search`, runs before MaxScore selection when
+    // <= 10% of documents are selected) must also admit all selected zero-score docs.
+    struct SparsePrefilterDocs<'a> {
+        inner: &'a DocSet,
+        selected: Vec<(u64, u64)>,
+    }
+    impl WandDocuments for SparsePrefilterDocs<'_> {
+        type Candidate = u64;
+
+        fn len(&self) -> usize {
+            self.inner.len()
+        }
+
+        fn doc_length(&self, doc: &DocInfo) -> u32 {
+            self.inner.doc_length(doc)
+        }
+
+        fn scoring_norms(&self) -> Option<&[u8]> {
+            self.inner.scoring_norms()
+        }
+
+        fn scoring_num_tokens(&self, doc_id: u32) -> u32 {
+            self.inner.scoring_num_tokens(doc_id)
+        }
+
+        fn document_key(&self, doc: &DocInfo) -> Option<u64> {
+            self.inner.document_key(doc)
+        }
+
+        fn document_key_for_doc_id(&self, doc_id: u32) -> Option<u64> {
+            self.inner.document_key_for_doc_id(doc_id)
+        }
+
+        fn candidate_from_key(&self, key: u64) -> Self::Candidate {
+            key
+        }
+
+        fn flat_documents(&self) -> Option<FlatDocuments<'_>> {
+            Some((self.selected.len(), Box::new(self.selected.iter().copied())))
+        }
+
+        fn flat_doc_length(&self, doc_id: u64, document_key: u64, compressed: bool) -> u32 {
+            self.inner.flat_doc_length(doc_id, document_key, compressed)
+        }
+    }
+
+    let selected: Vec<(u64, u64)> = (0..12usize)
+        .map(|i| {
+            let doc_id = (i * 19) as u64;
+            (doc_id, row_addrs[doc_id as usize])
+        })
+        .collect();
+    let sparse_docs = SparsePrefilterDocs {
+        inner: &docs,
+        selected: selected.clone(),
+    };
+    let mut expected_sparse: Vec<u64> = selected.iter().map(|(_, addr)| *addr).collect();
+    expected_sparse.sort_unstable();
+
+    let ordinary_sparse_posting = PostingIterator::with_query_weight(
         "common".to_owned(),
         0,
         0,
@@ -459,22 +585,27 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
         list.clone(),
         NUM_DOCS,
     );
-    let mut ordinary_wand = Wand::new(
+    let mut ordinary_sparse_wand = Wand::new(
         Operator::Or,
-        std::iter::once(ordinary_posting),
-        &docs,
+        std::iter::once(ordinary_sparse_posting),
+        &sparse_docs,
         ZeroIdfScorer,
     );
-    let ordinary_hits = ordinary_wand.search(
-        &FtsSearchParams::new().with_limit(Some(NUM_DOCS)),
+    let ordinary_sparse_hits = ordinary_sparse_wand.search(
+        &FtsSearchParams::new().with_limit(Some(selected.len())),
         &NoOpMetricsCollector,
     )?;
-    assert_eq!(ordinary_hits.len(), NUM_DOCS);
+    let mut ordinary_sparse_addrs: Vec<u64> = ordinary_sparse_hits
+        .into_iter()
+        .map(|h| h.document)
+        .collect();
+    ordinary_sparse_addrs.sort_unstable();
+    assert_eq!(ordinary_sparse_addrs, expected_sparse);
 
-    // 2. Paginated search-after must emit the exact same 256 docs in `_rowaddr ASC` order.
-    let params = FtsSearchParams::new().with_limit(Some(PAGE_SIZE));
+    let sparse_page_size = 5;
+    let sparse_params = FtsSearchParams::new().with_limit(Some(sparse_page_size));
     let mut after: Option<FtsSearchAfter> = None;
-    let mut paged: Vec<u64> = Vec::new();
+    let mut paged_sparse: Vec<u64> = Vec::new();
     loop {
         let posting = PostingIterator::with_query_weight(
             "common".to_owned(),
@@ -485,26 +616,28 @@ fn test_zero_score_single_term_maxscore_parity_between_ordinary_and_search_after
             NUM_DOCS,
         );
         let resolver = |key: u64| Ok(Some(key));
-        let mut wand = Wand::new(Operator::Or, std::iter::once(posting), &docs, ZeroIdfScorer)
-            .with_search_after(SearchAfterConfig {
-                after,
-                resolve_row_addr: &resolver,
-            });
-        let hits = wand.search(&params, &NoOpMetricsCollector)?;
+        let mut wand = Wand::new(
+            Operator::Or,
+            std::iter::once(posting),
+            &sparse_docs,
+            ZeroIdfScorer,
+        )
+        .with_search_after(SearchAfterConfig {
+            after,
+            resolve_row_addr: &resolver,
+        });
+        let hits = wand.search(&sparse_params, &NoOpMetricsCollector)?;
         if hits.is_empty() {
             break;
         }
         let mut page_addrs: Vec<u64> = hits.into_iter().map(|h| h.document).collect();
         page_addrs.sort_unstable();
-        paged.extend_from_slice(&page_addrs);
-        if page_addrs.len() < PAGE_SIZE {
+        paged_sparse.extend_from_slice(&page_addrs);
+        if page_addrs.len() < sparse_page_size {
             break;
         }
         after = Some(FtsSearchAfter::new(0.0, *page_addrs.last().unwrap()));
     }
-
-    let mut expected = row_addrs;
-    expected.sort_unstable();
-    assert_eq!(paged, expected);
+    assert_eq!(paged_sparse, expected_sparse);
     Ok(())
 }
