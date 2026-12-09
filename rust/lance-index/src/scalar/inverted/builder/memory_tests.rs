@@ -583,6 +583,7 @@ async fn test_stream_filter_rewrite_parity_skewed_positional_and_empty() -> Resu
 #[derive(Debug)]
 struct IdentityPayload {
     version: u64,
+    largest_request: AtomicUsize,
 }
 
 #[async_trait]
@@ -590,6 +591,11 @@ impl crate::scalar::lance_format::FtsDocumentColumns for IdentityPayload {
     fn schema(&self, documents: &Schema) -> Arc<Schema> {
         let mut fields = documents.fields.to_vec();
         fields.push(Arc::new(Field::new("payload", DataType::UInt64, false)));
+        fields.push(Arc::new(Field::new(
+            "wide",
+            DataType::FixedSizeBinary(1024),
+            false,
+        )));
         Arc::new(Schema::new_with_metadata(
             fields,
             HashMap::from([(
@@ -605,6 +611,15 @@ impl crate::scalar::lance_format::FtsDocumentColumns for IdentityPayload {
         arrays.push(Arc::new(UInt64Array::from_iter_values(
             ids.values().iter().map(|id| id + self.version),
         )));
+        self.largest_request
+            .fetch_max(documents.num_rows(), Ordering::Relaxed);
+        let mut wide = arrow_array::builder::FixedSizeBinaryBuilder::with_capacity(ids.len(), 1024);
+        for &id in ids.values() {
+            let mut value = [0; 1024];
+            value[..8].copy_from_slice(&(id + self.version).to_le_bytes());
+            wide.append_value(value)?;
+        }
+        arrays.push(Arc::new(wide.finish()));
         Ok(RecordBatch::try_new(schema, arrays)?)
     }
 }
@@ -613,11 +628,14 @@ impl crate::scalar::lance_format::FtsDocumentColumns for IdentityPayload {
 /// copied directly through a non-local streaming store without decoding its
 /// posting lists.
 #[rstest::rstest]
-#[case::plain(false)]
-#[case::covering(true)]
+#[case::plain(false, false, 3)]
+#[case::covering(true, false, 2)]
+#[case::filtered_covering(true, true, 0)]
 #[tokio::test]
 async fn test_merge_existing_segments_copies_oversized_unchanged_partition_streaming_store(
     #[case] covering: bool,
+    #[case] filter_source: bool,
+    #[case] expected_copies: usize,
 ) -> Result<()> {
     let params = InvertedIndexParams::default()
         .with_position(true)
@@ -634,7 +652,10 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
         Arc::new(LanceCache::no_cache()),
     );
     let src0_raw = Arc::new(if covering {
-        src0_raw.with_fts_document_columns(Arc::new(IdentityPayload { version: 1 }))
+        src0_raw.with_fts_document_columns(Arc::new(IdentityPayload {
+            version: 1,
+            largest_request: AtomicUsize::new(0),
+        }))
     } else {
         src0_raw
     });
@@ -692,8 +713,12 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
         dest_dir.obj_path(),
         Arc::new(LanceCache::no_cache()),
     );
+    let payload = Arc::new(IdentityPayload {
+        version: 0,
+        largest_request: AtomicUsize::new(0),
+    });
     let dest_raw = Arc::new(if covering {
-        dest_raw.with_fts_document_columns(Arc::new(IdentityPayload { version: 0 }))
+        dest_raw.with_fts_document_columns(payload.clone())
     } else {
         dest_raw
     });
@@ -714,7 +739,17 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     let mut merge_builder = InvertedIndexBuilder::new(params.clone())
         .with_format_version(InvertedListFormatVersion::V2);
-    let sources = stream::iter([Ok((idx0, None)), Ok((idx1, None))]).boxed();
+    let deleted = u64::from(RowAddress::new_from_parts(0, 37));
+    let filter = filter_source.then(|| {
+        let mut deleted_rows = lance_select::RowAddrTreeMap::new();
+        deleted_rows.insert(deleted);
+        OldIndexDataFilter::RowAddresses {
+            to_keep: RoaringBitmap::from_iter([0]),
+            deleted_rows,
+            to_remove: RoaringBitmap::new(),
+        }
+    });
+    let sources = stream::iter([Ok((idx0, filter)), Ok((idx1, None))]).boxed();
     let empty_batch = make_text_batch(&[]);
     merge_builder
         .update_from_source_stream(
@@ -727,12 +762,19 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
 
     assert_eq!(
         src0_store.copy_count.load(Ordering::SeqCst),
-        if covering { 2 } else { 3 },
-        "only documents with a destination payload provider require a rewrite"
+        expected_copies,
+        "unexpected number of files copied from the oversized source"
     );
 
     let merged = InvertedIndex::load(dest_raw.clone(), None, &LanceCache::no_cache()).await?;
     if covering {
+        // A single gather must fit inside the entire configured 1 MiB worker budget.
+        // Check the request handed to the provider, before the file writer can split it.
+        let max_rows = payload.largest_request.load(Ordering::Relaxed);
+        assert!(
+            max_rows > 1 && max_rows * 1024 <= 1 << 20,
+            "requested {max_rows} wide values"
+        );
         let mut seen = Vec::new();
         for id in merged.partition_ids() {
             let docs = dest_raw.open_index_file(&doc_file_path(id)).await?;
@@ -744,9 +786,18 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
                 Some("0")
             );
             let batch = docs
-                .read_range(0..docs.num_rows(), Some(&[ROW_ADDR, "payload"]))
+                .read_range(0..docs.num_rows(), Some(&[ROW_ADDR, "payload", "wide"]))
                 .await?;
             assert_eq!(batch[ROW_ADDR].as_ref(), batch["payload"].as_ref());
+            let wide = batch["wide"].as_fixed_size_binary();
+            for (ordinal, &id) in batch[ROW_ADDR]
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values()
+                .iter()
+                .enumerate()
+            {
+                assert_eq!(wide.value(ordinal)[..8], id.to_le_bytes());
+            }
             seen.extend_from_slice(
                 batch["payload"]
                     .as_primitive::<arrow_array::types::UInt64Type>()
@@ -760,6 +811,7 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
                 .iter()
                 .chain(&rows1)
                 .map(|row| row.0)
+                .filter(|id| !filter_source || *id != deleted)
                 .collect::<Vec<_>>()
         );
     }
@@ -781,7 +833,10 @@ async fn test_merge_existing_segments_copies_oversized_unchanged_partition_strea
             .collect::<Vec<_>>(),
     );
     let hits_anchor = run_fts_query(&merged, &["oversizedanchor"], Operator::Or, false).await;
-    assert_eq!(hits_anchor.len(), rows0.len() + rows1.len());
+    assert_eq!(
+        hits_anchor.len(),
+        rows0.len() + rows1.len() - usize::from(filter_source)
+    );
     Ok(())
 }
 

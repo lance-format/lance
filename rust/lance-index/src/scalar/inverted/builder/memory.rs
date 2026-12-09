@@ -5,6 +5,8 @@
 
 use std::sync::Arc;
 
+use arrow_schema::{DataType, Schema};
+use lance_arrow::DataTypeExt;
 use lance_core::memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes};
 use lance_core::{Error, Result};
 
@@ -14,6 +16,7 @@ use super::{
 };
 use crate::scalar::IndexStore;
 use crate::scalar::inverted::index::POSTING_READ_CHUNK_TARGET_BYTES;
+use crate::scalar::lance_format::LanceIndexStore;
 
 const MIN_CONSTRAINED_WORKER_SHARE_BYTES: u64 = 32 << 20;
 const MAX_CONSTRAINED_DEFAULT_WORKERS: usize = 2;
@@ -48,6 +51,7 @@ pub(super) struct FtsBuildMemoryPolicy {
     /// whether they arrive first or after a smaller document.
     pub(super) single_doc_memory_limit_bytes: Option<u64>,
     pub(super) write_buffer_bytes: Option<u64>,
+    pub(super) covering_read_bytes: Option<u64>,
     pub(super) write_options: PartitionWriteOptions,
     pub(super) constrained_cgroup_limit: Option<u64>,
 }
@@ -163,8 +167,20 @@ pub(super) fn resolve_build_memory_policy_for_limit(
         )
     };
 
+    // Leave space for postings, the writer and simultaneous workers. An explicit
+    // partition size can exceed the memory available to this process.
+    let covering_read_bytes = (params.memory_limit_mb.is_some()
+        || env_partition_size_mib.is_some()
+        || constrained.is_some())
+    .then(|| {
+        (worker_memory_limit_bytes / 4)
+            .min(constrained.map_or(u64::MAX, |limit| limit / num_workers / 8))
+            .min(write_options.posting_batch_bytes as u64)
+            .max(1)
+    });
     FtsBuildMemoryPolicy {
         worker_memory_limit_bytes,
+        covering_read_bytes,
         single_doc_memory_limit_bytes,
         write_buffer_bytes,
         write_options,
@@ -238,18 +254,60 @@ pub(in super::super) fn constrained_posting_read_chunk_target_bytes(
     }
 }
 
+/// Bound a gather before it allocates the Arrow payload. With a constrained
+/// budget, an unknown-width value can only be requested one row at a time.
+pub(super) fn covering_batch_rows(schema: &Schema, budget: Option<u64>) -> usize {
+    let mut row_bytes = 0u64;
+    for field in &schema.fields {
+        let width = match field.data_type() {
+            DataType::Boolean => 1,
+            dt => match dt.byte_width_opt() {
+                Some(width) => width as u64,
+                None if budget.is_some() => return 1,
+                None => 8, // Offset estimate for an unconstrained writer.
+            },
+        };
+        row_bytes = row_bytes
+            .saturating_add(width)
+            .saturating_add(u64::from(field.is_nullable()));
+    }
+    let bytes = budget.unwrap_or(u64::MAX).min(POSTING_BATCH_BYTES as u64);
+    (bytes / row_bytes.max(1)).clamp(1, 8192) as usize
+}
+
+pub(super) fn with_covering_read_budget(
+    store: Arc<dyn IndexStore>,
+    budget: Option<u64>,
+) -> Arc<dyn IndexStore> {
+    if let Some(bytes) = budget
+        && let Some(lance) = store.as_any().downcast_ref::<LanceIndexStore>()
+        && lance.fts_document_columns().is_some()
+    {
+        let mut bounded = lance.clone();
+        bounded.fts_document_batch_bytes = Some(
+            bounded
+                .fts_document_batch_bytes
+                .map_or(bytes, |current| current.min(bytes)),
+        );
+        return Arc::new(bounded);
+    }
+    store
+}
+
 pub(super) fn bounded_write_store(
     store: &dyn IndexStore,
-    write_buffer_bytes: Option<u64>,
+    policy: &FtsBuildMemoryPolicy,
 ) -> Result<Arc<dyn IndexStore>> {
-    let Some(bytes) = write_buffer_bytes else {
-        return Ok(store.clone_arc());
+    let store = if let Some(bytes) = policy.write_buffer_bytes {
+        match store.with_write_buffer_size(bytes.max(1)) {
+            Ok(bounded) => bounded,
+            Err(Error::NotSupported { .. }) => store.clone_arc(),
+            Err(err) => return Err(err),
+        }
+    } else {
+        store.clone_arc()
     };
-    match store.with_write_buffer_size(bytes.max(1)) {
-        Ok(bounded) => Ok(bounded),
-        Err(Error::NotSupported { .. }) => Ok(store.clone_arc()),
-        Err(err) => Err(err),
-    }
+    Ok(with_covering_read_budget(store, policy.covering_read_bytes))
 }
 
 #[cfg(test)]
@@ -300,6 +358,7 @@ mod tests {
         assert_eq!(uncapped.worker_memory_limit_bytes, 2048 << 20);
         assert_eq!(uncapped.single_doc_memory_limit_bytes, Some(2048 << 20));
         assert_eq!(uncapped.write_buffer_bytes, None);
+        assert_eq!(uncapped.covering_read_bytes, None);
         assert!(!uncapped.write_options.sequential_writes);
         assert_eq!(uncapped.write_options.write_queue_size, 4);
 
@@ -317,6 +376,7 @@ mod tests {
         assert_eq!(constrained.worker_memory_limit_bytes, 16 << 20);
         assert_eq!(constrained.single_doc_memory_limit_bytes, None);
         assert_eq!(constrained.write_buffer_bytes, Some(4 << 20));
+        assert_eq!(constrained.covering_read_bytes, Some(4 << 20));
         assert_eq!(constrained.write_options.posting_batch_bytes, 4 << 20);
         assert_eq!(constrained.write_options.write_queue_size, 1);
         assert!(constrained.write_options.sequential_writes);
@@ -334,6 +394,17 @@ mod tests {
         );
         assert_eq!(policy.worker_memory_limit_bytes, 32 << 20);
         assert_eq!(policy.single_doc_memory_limit_bytes, Some(32 << 20));
+
+        let crowded = resolve_build_memory_policy_for_limit(
+            &InvertedIndexParams::default().memory_limit_mb(4096),
+            128,
+            None,
+            2048,
+            None,
+            4,
+            Some(256 << 20),
+        );
+        assert_eq!(crowded.covering_read_bytes, Some(256 << 10));
 
         // Explicit env LANCE_FTS_PARTITION_SIZE and LANCE_FTS_WRITE_QUEUE_SIZE take precedence.
         let env_override = resolve_build_memory_policy_for_limit(
@@ -380,6 +451,22 @@ mod tests {
             resolve_finalize_budget_bytes_for_limit(&explicit, 16 << 20, None, Some(256 << 20)),
             96 << 20
         );
+    }
+
+    #[test]
+    fn test_covering_batch_rows() {
+        use arrow_schema::Field;
+
+        let wide = Field::new("wide", DataType::FixedSizeBinary(65536), true);
+        let schema = Schema::new(vec![wide.clone(), wide.clone()]);
+        // Both payload columns and their validity bits share the byte target.
+        assert_eq!(covering_batch_rows(&schema, Some(4 << 20)), 31);
+        assert_eq!(covering_batch_rows(&schema, Some(1024)), 1);
+        let mixed = Schema::new(vec![wide, Field::new("text", DataType::Utf8, true)]);
+        assert_eq!(covering_batch_rows(&mixed, Some(4 << 20)), 1);
+        assert!(covering_batch_rows(&mixed, None) <= 128);
+        let narrow = Schema::new(vec![Field::new("flag", DataType::Boolean, false)]);
+        assert_eq!(covering_batch_rows(&narrow, None), 8192);
     }
 
     #[test]

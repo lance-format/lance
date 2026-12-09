@@ -858,7 +858,15 @@ impl FinalMerge {
         writer.write_record_batch(batch).await?;
         files.push(writer.finish().await?);
         drop(writer);
-        let schema = Arc::new(doc_readers[0].schema().into());
+        let schema = Arc::new(Schema::from(doc_readers[0].schema()));
+        let doc_batch_rows = if schema.metadata.contains_key("covering_field_ids") {
+            doc_batch_rows.min(super::super::memory::covering_batch_rows(
+                &schema,
+                Some(self.budget / 32),
+            ))
+        } else {
+            doc_batch_rows
+        };
         let mut writer = self
             .store
             .new_index_file(&self.target.doc_path(id), schema)

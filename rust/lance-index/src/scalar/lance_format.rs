@@ -109,6 +109,8 @@ pub struct LanceIndexStore {
     /// None preserves the normal file-writer default; Some caps its configured column cache.
     write_buffer_size: Option<u64>,
     fts_document_columns: Option<Arc<dyn FtsDocumentColumns>>,
+    /// Target per covering read, independent of the file writer's buffer.
+    pub(crate) fts_document_batch_bytes: Option<u64>,
 }
 
 impl DeepSizeOf for LanceIndexStore {
@@ -140,8 +142,11 @@ impl LanceIndexStore {
         self
     }
 
-    pub(crate) fn fts_document_columns(&self) -> Option<&dyn FtsDocumentColumns> {
-        self.fts_document_columns.as_deref()
+    pub(crate) fn fts_document_columns(&self) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
+        Some((
+            self.fts_document_columns.as_deref()?,
+            self.fts_document_batch_bytes,
+        ))
     }
 
     /// Create a new index store at the given directory
@@ -179,6 +184,7 @@ impl LanceIndexStore {
             io_priority: 0,
             write_buffer_size: None,
             fts_document_columns: None,
+            fts_document_batch_bytes: None,
         }
     }
 

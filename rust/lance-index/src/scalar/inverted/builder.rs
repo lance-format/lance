@@ -15,8 +15,7 @@ use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::json::JsonTextStream;
 use crate::scalar::inverted::tokenizer::LEGACY_BLOCK_SIZE;
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
-#[cfg(test)]
-use crate::scalar::lance_format::LanceIndexStore;
+use crate::scalar::lance_format::{FtsDocumentColumns, LanceIndexStore};
 use crate::scalar::{CreatedIndex, IndexFile, IndexStore, OldIndexDataFilter};
 use crate::vector::graph::OrderedFloat;
 use crate::{pbold, progress::IndexBuildProgress, progress::noop_progress};
@@ -94,7 +93,6 @@ static LANCE_FTS_POSTING_BATCH_ROWS: LazyLock<usize> = LazyLock::new(|| {
         .parse()
         .expect("failed to parse LANCE_FTS_POSTING_BATCH_ROWS")
 });
-const COVERING_DOCUMENT_BATCH_ROWS: usize = 8192;
 const MAX_RETAINED_TOKEN_IDS: usize = 8 * 1024;
 // Bound the payload copied into each v3 write batch. A single posting can
 // exceed this target; it remains indivisible in the current format.
@@ -506,7 +504,7 @@ impl InvertedIndexBuilder {
         } else {
             policy.worker_memory_limit_bytes
         };
-        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+        let dest_store = bounded_write_store(dest_store, &policy)?;
         let read_chunk_target_bytes =
             constrained_posting_read_chunk_target_bytes(policy.constrained_cgroup_limit);
         let write_target = self.partition_write_target();
@@ -871,13 +869,19 @@ impl InvertedIndexBuilder {
         dest_store: &dyn IndexStore,
         pipeline_config: Option<pipeline::Config>,
     ) -> Result<Vec<IndexFile>> {
+        let num_workers = resolve_num_workers(&self.params);
+        let policy = resolve_build_memory_policy(&self.params, num_workers);
         if let Some(config) = pipeline_config {
-            let output = pipeline::build(self, stream, dest_store, config).await?;
+            let budget = (config.run_memory_limit_bytes / 4).max(1).min(
+                policy
+                    .covering_read_bytes
+                    .unwrap_or(POSTING_BATCH_BYTES as u64),
+            );
+            let store = memory::with_covering_read_budget(dest_store.clone_arc(), Some(budget));
+            let output = pipeline::build(self, stream, store.as_ref(), config).await?;
             self.new_partitions.extend(output.partitions);
             return Ok(output.files);
         }
-        let num_workers = resolve_num_workers(&self.params);
-        let policy = resolve_build_memory_policy(&self.params, num_workers);
         let tokenizer = self.params.build()?;
         let with_position = self.params.with_position;
         let worker_memory_limit_bytes = policy.worker_memory_limit_bytes;
@@ -900,7 +904,7 @@ impl InvertedIndexBuilder {
         let id_alloc = self.partition_id_allocator();
         let tokenized_count = Arc::new(AtomicU64::new(0));
         let (sender, receiver) = async_channel::bounded(num_workers);
-        let dest_store = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+        let dest_store = bounded_write_store(dest_store, &policy)?;
         let mut index_tasks = JoinSet::new();
         let stop = pipeline::Stop::default();
         for _ in 0..num_workers {
@@ -1146,6 +1150,12 @@ impl InvertedIndexBuilder {
         );
         let can_copy = target == PartitionWriteTarget::Staged
             || !src_store.is_same_storage_binding(dest_store);
+        let covering_read_bytes = if covered.is_empty() {
+            None
+        } else {
+            resolve_build_memory_policy(&self.params, resolve_num_workers(&self.params))
+                .covering_read_bytes
+        };
         let mut files = Vec::new();
         // A deletion requires a full posting builder. Finish writing each
         // partition before loading the next so only one builder stays resident.
@@ -1155,6 +1165,7 @@ impl InvertedIndexBuilder {
                 reader: reader.clone(),
                 fields: covered,
                 removed: &[],
+                batch_bytes: covering_read_bytes,
             });
             let mut docs = DocSet::load(reader, false, None).await?;
             let resolved = mapping.resolve(docs.row_ids().iter().copied()).await?;
@@ -1642,7 +1653,7 @@ impl InvertedIndexBuilder {
                     }
                 }
             }
-            let destination = bounded_write_store(dest_store, policy.write_buffer_bytes)?;
+            let destination = bounded_write_store(dest_store, &policy)?;
             let consolidate_memory_limit_bytes = if policy.constrained_cgroup_limit.is_some()
                 && self.params.memory_limit_mb.is_none()
             {
@@ -2290,31 +2301,17 @@ impl InnerBuilder {
         log::info!("writing docs of partition {}", id);
         let batch = docs.to_batch(identity_column)?;
         if let Some(carried) = carried {
-            let RemappedColumns {
-                reader,
-                removed,
-                fields,
-            } = carried;
-            return write_remapped_docs(
-                store,
-                path,
-                batch,
-                docs.total_tokens_num(),
-                reader,
-                removed,
-                fields,
-            )
-            .await;
+            return write_remapped_docs(store, path, batch, docs.total_tokens_num(), carried).await;
         }
         let columns = document_columns(store);
         let schema = columns
-            .map(|columns| columns.schema(&batch.schema()))
+            .map(|(columns, _)| columns.schema(&batch.schema()))
             .unwrap_or_else(|| batch.schema());
         let mut writer = store.new_index_file(path, schema.clone()).await?;
-        if let Some(columns) = columns {
-            // Bound the payload read per worker, even for a large partition.
-            for offset in (0..batch.num_rows()).step_by(COVERING_DOCUMENT_BATCH_ROWS) {
-                let rows = (batch.num_rows() - offset).min(COVERING_DOCUMENT_BATCH_ROWS);
+        if let Some((columns, budget)) = columns {
+            let batch_rows = memory::covering_batch_rows(&schema, budget);
+            for offset in (0..batch.num_rows()).step_by(batch_rows) {
+                let rows = (batch.num_rows() - offset).min(batch_rows);
                 let enriched = columns
                     .append(batch.slice(offset, rows), schema.clone())
                     .await?;
@@ -2332,12 +2329,10 @@ impl InnerBuilder {
     }
 }
 
-fn document_columns(
-    store: &dyn IndexStore,
-) -> Option<&dyn crate::scalar::lance_format::FtsDocumentColumns> {
+fn document_columns(store: &dyn IndexStore) -> Option<(&dyn FtsDocumentColumns, Option<u64>)> {
     store
         .as_any()
-        .downcast_ref::<crate::scalar::lance_format::LanceIndexStore>()
+        .downcast_ref::<LanceIndexStore>()
         .and_then(|store| store.fts_document_columns())
 }
 
@@ -2345,7 +2340,7 @@ fn document_columns(
 async fn refresh_covering_documents(
     reader: &dyn crate::scalar::IndexReader,
     identity: &'static str,
-    columns: &dyn crate::scalar::lance_format::FtsDocumentColumns,
+    (columns, budget): (&dyn FtsDocumentColumns, Option<u64>),
     store: &dyn IndexStore,
     path: &str,
 ) -> Result<IndexFile> {
@@ -2359,8 +2354,9 @@ async fn refresh_covering_documents(
     // Start with fresh metadata so a previous snapshot cannot be attributed to new values.
     let schema = columns.schema(&Schema::new(scoring.fields));
     let mut writer = store.new_index_file(path, schema.clone()).await?;
-    for offset in (0..reader.num_rows()).step_by(COVERING_DOCUMENT_BATCH_ROWS) {
-        let end = (offset + COVERING_DOCUMENT_BATCH_ROWS).min(reader.num_rows());
+    let batch_rows = memory::covering_batch_rows(&schema, budget);
+    for offset in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (offset + batch_rows).min(reader.num_rows());
         let batch = reader.read_range(offset..end, Some(&projection)).await?;
         writer
             .write_record_batch(columns.append(batch, schema.clone()).await?)
@@ -2382,6 +2378,7 @@ pub(super) struct RemappedColumns<'a> {
     reader: Arc<dyn crate::scalar::IndexReader>,
     removed: &'a [u32],
     fields: &'a [i32],
+    batch_bytes: Option<u64>,
 }
 
 /// The same removed ordinals that compact the postings compact their values.
@@ -2391,10 +2388,14 @@ async fn write_remapped_docs(
     path: &str,
     docs: RecordBatch,
     total_tokens: u64,
-    reader: Arc<dyn crate::scalar::IndexReader>,
-    removed: &[u32],
-    fields: &[i32],
+    carried: RemappedColumns<'_>,
 ) -> Result<IndexFile> {
+    let RemappedColumns {
+        reader,
+        removed,
+        fields,
+        batch_bytes,
+    } = carried;
     if reader.num_rows() != docs.num_rows() + removed.len() {
         return Err(Error::index(
             "FTS remap document and posting populations differ",
@@ -2422,8 +2423,9 @@ async fn write_remapped_docs(
     let mut writer = store.new_index_file(path, schema.clone()).await?;
     let mut output_offset = 0;
     let mut discarded = removed.iter().copied().peekable();
-    for start in (0..reader.num_rows()).step_by(8192) {
-        let end = (start + 8192).min(reader.num_rows());
+    let batch_rows = memory::covering_batch_rows(&schema, batch_bytes);
+    for start in (0..reader.num_rows()).step_by(batch_rows) {
+        let end = (start + batch_rows).min(reader.num_rows());
         let keep = arrow_array::BooleanArray::from_iter(
             (start..end).map(|ordinal| Some(discarded.next_if_eq(&(ordinal as u32)).is_none())),
         );
@@ -4005,7 +4007,7 @@ async fn finalize_staged_partitions(
     let policy = resolve_build_memory_policy(&staged.params, num_workers);
     let memory_limit_bytes = policy.worker_memory_limit_bytes;
     let total_budget_bytes = finalize_budget_bytes(&staged.params, memory_limit_bytes);
-    let dest_bounded = bounded_write_store(dest.as_ref(), policy.write_buffer_bytes)?;
+    let dest_bounded = bounded_write_store(dest.as_ref(), &policy)?;
     let (candidate_max_stored_bytes, group_max_decoded_bytes) =
         consolidation_limits(memory_limit_bytes, total_budget_bytes);
     let consolidate_memory_limit_bytes =
