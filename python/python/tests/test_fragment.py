@@ -2249,6 +2249,27 @@ def test_fragment_scanner_include_deleted_rows_requires_row_id(tmp_path: Path):
         fragment.scanner(include_deleted_rows=True).to_table()
 
 
+def test_fragment_to_pandas_scan_options(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(8)}), tmp_path, max_rows_per_file=4)
+    dataset.delete("a = 5")
+    fragment = dataset.get_fragments()[1]
+
+    frame = fragment.to_pandas(
+        with_row_id=True,
+        include_deleted_rows=True,
+        use_scalar_index=False,
+        ignored_scalar_indices=["a_idx"],
+        io_buffer_size=8192,
+        late_materialization=False,
+        strict_batch_size=True,
+        types_mapper=pd.ArrowDtype,
+    )
+
+    assert frame["a"].tolist() == [4, 5, 6, 7]
+    assert frame["_rowid"].isna().tolist() == [False, True, False, False]
+    assert frame["_rowid"].dtype == pd.ArrowDtype(pa.uint64())
+
+
 def test_fragment_scanner_include_deleted_rows_matches_dataset_scanner(tmp_path: Path):
     dataset = write_dataset(pa.table({"a": range(20)}), tmp_path, max_rows_per_file=10)
     dataset.delete("a < 3")
