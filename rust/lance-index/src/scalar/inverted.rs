@@ -55,6 +55,7 @@ use documents::DocumentRemapping;
 pub use index::*;
 use lance_core::{ROW_ADDR, ROW_ID, Result, cache::LanceCache};
 pub use lance_tokenizer::Language;
+pub use query::{FtsSearchAfter, RowIdToAddrFn, normalize_fts_score};
 pub use scorer::{CombinedFieldsBM25Scorer, MemBM25Scorer, Scorer};
 pub use tokenizer::*;
 

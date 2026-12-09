@@ -75,7 +75,7 @@ use crate::{Error, Result};
 
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
-enum FtsOverlayPlan {
+pub(super) enum FtsOverlayPlan {
     Unchanged(Option<Vec<IndexMetadata>>),
     RowLevel {
         stale_rows: IndexVisibility,
@@ -166,7 +166,7 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
     }
 }
 
-async fn load_physical_fts_details(
+pub(super) async fn load_physical_fts_details(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
@@ -302,7 +302,7 @@ pub fn zero_candidate_plan(
     Ok(Arc::new(SortExec::new(ordering, single_partition)))
 }
 
-fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
+pub(super) fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
     fn validate_multiplier(name: &str, value: f32) -> Result<()> {
         if value.is_finite() && value >= 0.0 {
             Ok(())
@@ -420,7 +420,7 @@ pub fn apply_dataset_planner_auto_fuzziness_compatibility_gate(query: &mut FtsQu
 }
 
 /// A restricted corpus scan must count every document before selecting output rows.
-enum FlatMatchFilter<'a> {
+pub(super) enum FlatMatchFilter<'a> {
     BeforeScoring(&'a ExprFilterPlan),
     AtEmission(PreFilterSource),
 }
@@ -815,7 +815,10 @@ impl Scanner {
         }
     }
 
-    async fn fragments_covered_by_fts_query(&self, query: &FtsQuery) -> Result<RoaringBitmap> {
+    pub(super) async fn fragments_covered_by_fts_query(
+        &self,
+        query: &FtsQuery,
+    ) -> Result<RoaringBitmap> {
         let all_fragments = self.get_fragments_as_bitmap();
 
         let mut referenced_fragments = RoaringBitmap::new();
@@ -2341,7 +2344,7 @@ impl Scanner {
     }
 
     /// Plan match query on unindexed fragments
-    async fn plan_flat_match_query(
+    pub(super) async fn plan_flat_match_query(
         &self,
         fragments: Vec<Fragment>,
         stale_rows: IndexVisibility,
@@ -2865,7 +2868,7 @@ impl Scanner {
     /// re-evaluated from current values. A legacy segment without fragment coverage falls back
     /// to a full target scan when a relevant overlay exists because its indexed row set is
     /// unknown.
-    async fn fts_overlay_plan(
+    pub(super) async fn fts_overlay_plan(
         &self,
         column: &str,
         document_granularity: DocumentGranularity,

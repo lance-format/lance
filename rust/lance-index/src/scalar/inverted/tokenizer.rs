@@ -651,18 +651,21 @@ where
 fn resolve_creation_format_version(
     explicit: Option<InvertedListFormatVersion>,
     default: InvertedListFormatVersion,
-) -> Result<InvertedListFormatVersion> {
+) -> Result<(InvertedListFormatVersion, Option<String>)> {
     if let Some(format_version) = explicit {
-        return Ok(format_version);
+        return Ok((format_version, None));
     }
 
     match env::var(LANCE_FTS_FORMAT_VERSION_ENV_KEY) {
-        Ok(value) => resolve_fts_format_version(Some(&value)).map_err(|err| {
-            Error::invalid_input(format!(
-                "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: {err}"
-            ))
-        }),
-        Err(env::VarError::NotPresent) => Ok(default),
+        Ok(value) => {
+            let format_version = resolve_fts_format_version(Some(&value)).map_err(|err| {
+                Error::invalid_input(format!(
+                    "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: {err}"
+                ))
+            })?;
+            Ok((format_version, Some(value)))
+        }
+        Err(env::VarError::NotPresent) => Ok((default, None)),
         Err(env::VarError::NotUnicode(value)) => Err(Error::invalid_input(format!(
             "invalid {LANCE_FTS_FORMAT_VERSION_ENV_KEY} value {value:?}: expected UTF-8 value 1, 2, or 3"
         ))),
@@ -1161,11 +1164,21 @@ impl InvertedIndexParams {
 
         let mut params: Self = serde_json::from_value(supplied)?;
         let default_format_version = params.resolved_format_version();
-        params.format_version = Some(resolve_creation_format_version(
-            params.format_version,
-            default_format_version,
-        )?);
-        params.validate_format_version()?;
+        let (format_version, env_value) =
+            resolve_creation_format_version(params.format_version, default_format_version)?;
+        params.format_version = Some(format_version);
+        params.validate_format_version().map_err(|mut err| {
+            if let Some(value) = env_value
+                && let Error::InvalidInput { source, .. } = &mut err
+            {
+                *source = format!(
+                    "{source}; {LANCE_FTS_FORMAT_VERSION_ENV_KEY}={value} selected this version; \
+                     pass format_version=3 or unset {LANCE_FTS_FORMAT_VERSION_ENV_KEY}"
+                )
+                .into();
+            }
+            err
+        })?;
         Ok(params)
     }
 
