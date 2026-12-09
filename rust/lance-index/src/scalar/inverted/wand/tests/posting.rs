@@ -69,6 +69,39 @@ fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
     }
 }
 
+#[rstest]
+#[case::past_end(17)]
+#[case::overflow(usize::MAX)]
+fn find_next_geq_candidates_reject_invalid_positions(#[case] pos: usize) {
+    let docs = [0; 16];
+    for candidate in FIND_NEXT_GEQ
+        .candidates()
+        .iter()
+        .chain(FIND_NEXT_GEQ_IN_BLOCK.candidates())
+    {
+        let Some(kernel) = candidate.kernel() else {
+            continue;
+        };
+        let panic = std::panic::catch_unwind(|| kernel.call(&docs, pos, 0))
+            .expect_err("an invalid posting position must be rejected");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap();
+        assert!(
+            message.contains("posting position"),
+            "{}: {message}",
+            candidate.name()
+        );
+        assert!(
+            message.contains("exceeds document count 16"),
+            "{}: {message}",
+            candidate.name()
+        );
+    }
+}
+
 fn generate_contiguous_impact_posting_list_with_block_size(
     total: usize,
     block_size: usize,
@@ -286,7 +319,7 @@ fn test_compressed_impact_block_max_score_memoizes_current_block() {
     let baked = scored.load(Ordering::Relaxed);
     assert!(baked >= 2);
     {
-        let compressed = unsafe { &mut *posting.compressed_state_ptr() };
+        let compressed = posting.compressed.as_mut().unwrap().get_mut();
         assert_eq!(
             compressed.level0_cache,
             Some((0, BLOCK_SIZE as u32 - 1, first_score))

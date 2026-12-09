@@ -335,9 +335,13 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                 let mut indices = Vec::with_capacity(b.num_rows());
                 let mut new_row_ids = Vec::with_capacity(b.num_rows());
 
-                let row_ids = b.column(0).as_primitive::<UInt64Type>().values();
-                for (i, row_id) in row_ids.iter().enumerate() {
-                    match mapping.get(*row_id) {
+                let row_ids = b.column(0).as_primitive::<UInt64Type>();
+                let has_nulls = row_ids.null_count() > 0;
+                for (i, &row_id) in row_ids.values().iter().enumerate() {
+                    if has_nulls && row_ids.is_null(i) {
+                        continue;
+                    }
+                    match mapping.get(row_id) {
                         Some(Some(new_id)) => {
                             indices.push(i as u32);
                             new_row_ids.push(new_id);
@@ -345,7 +349,7 @@ pub trait QuantizerStorage: Clone + Sized + DeepSizeOf + VectorStore {
                         Some(None) => {}
                         None => {
                             indices.push(i as u32);
-                            new_row_ids.push(*row_id);
+                            new_row_ids.push(row_id);
                         }
                     }
                 }

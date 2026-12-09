@@ -4,7 +4,7 @@
 //! Datafusion user defined functions
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -15,7 +15,7 @@ use std::{
 use arrow_array::ArrayRef;
 #[cfg(not(feature = "geo"))]
 use arrow_schema::DataType;
-use datafusion::logical_expr::ScalarUDF;
+use datafusion::logical_expr::{HigherOrderUDF, ScalarUDF};
 #[cfg(not(feature = "geo"))]
 use datafusion::logical_expr::{Volatility, create_udf};
 use datafusion::prelude::SessionContext;
@@ -136,23 +136,87 @@ pub fn register_functions(ctx: &SessionContext) {
     }
 }
 
+struct BuiltinFunctionRegistry {
+    scalar: HashMap<String, Arc<ScalarUDF>>,
+    higher_order: HashMap<String, Arc<HigherOrderUDF>>,
+}
+
+fn builtin_json_udfs() -> &'static [ScalarUDF] {
+    static JSON_UDFS: OnceLock<Vec<ScalarUDF>> = OnceLock::new();
+    JSON_UDFS.get_or_init(|| {
+        vec![
+            json::json_extract_udf(),
+            json::json_extract_with_type_udf(),
+            json::json_extract_string_udf(),
+            json::json_extract_int_udf(),
+            json::json_extract_float_udf(),
+            json::json_extract_bool_udf(),
+            json::json_exists_udf(),
+            json::json_get_udf(),
+            json::json_get_string_udf(),
+            json::json_get_int_udf(),
+            json::json_get_float_udf(),
+            json::json_get_bool_udf(),
+            json::json_array_contains_udf(),
+            json::json_array_length_udf(),
+        ]
+    })
+}
+
+fn builtin_function_registry() -> &'static BuiltinFunctionRegistry {
+    static REGISTRY: OnceLock<BuiltinFunctionRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let ctx = SessionContext::new();
+        register_builtin_functions(&ctx);
+        let state = ctx.state();
+        let mut scalar: HashMap<String, Arc<ScalarUDF>> = state
+            .scalar_functions()
+            .iter()
+            .map(|(name, udf)| (name.to_ascii_lowercase(), Arc::clone(udf)))
+            .collect();
+        let compare_floats = Arc::clone(&crate::signed_zero::COMPARE_FLOATS_UDF);
+        scalar.insert(compare_floats.name().to_ascii_lowercase(), compare_floats);
+        let cast_list_f16 = Arc::new(ScalarUDF::new_from_impl(
+            crate::planner::CastListF16Udf::new(),
+        ));
+        scalar.insert(cast_list_f16.name().to_ascii_lowercase(), cast_list_f16);
+        let higher_order = state
+            .higher_order_functions()
+            .iter()
+            .map(|(name, udf)| (name.to_ascii_lowercase(), Arc::clone(udf)))
+            .collect();
+        BuiltinFunctionRegistry {
+            scalar,
+            higher_order,
+        }
+    })
+}
+
+/// Returns true iff `func` is a built-in DataFusion or Lance scalar UDF whose
+/// implementation matches the canonical built-in definition (`PartialEq`/`dyn_eq`).
+/// Dynamically registered or ad-hoc custom UDFs return `false`.
+pub fn is_builtin_scalar_udf(func: &ScalarUDF) -> bool {
+    builtin_function_registry()
+        .scalar
+        .get(&func.name().to_ascii_lowercase())
+        .is_some_and(|known| known.as_ref() == func)
+}
+
+/// Returns true iff `func` is a built-in DataFusion higher-order UDF whose
+/// implementation matches the canonical built-in definition (`PartialEq`/`dyn_eq`).
+pub fn is_builtin_higher_order_udf(func: &HigherOrderUDF) -> bool {
+    builtin_function_registry()
+        .higher_order
+        .get(&func.name().to_ascii_lowercase())
+        .is_some_and(|known| known.as_ref() == func)
+}
+
 fn register_builtin_functions(ctx: &SessionContext) {
     ctx.register_udf(CONTAINS_TOKENS_UDF.clone());
-    // JSON functions
-    ctx.register_udf(json::json_extract_udf());
-    ctx.register_udf(json::json_extract_with_type_udf());
-    ctx.register_udf(json::json_extract_string_udf());
-    ctx.register_udf(json::json_extract_int_udf());
-    ctx.register_udf(json::json_extract_float_udf());
-    ctx.register_udf(json::json_extract_bool_udf());
-    ctx.register_udf(json::json_exists_udf());
-    ctx.register_udf(json::json_get_udf());
-    ctx.register_udf(json::json_get_string_udf());
-    ctx.register_udf(json::json_get_int_udf());
-    ctx.register_udf(json::json_get_float_udf());
-    ctx.register_udf(json::json_get_bool_udf());
-    ctx.register_udf(json::json_array_contains_udf());
-    ctx.register_udf(json::json_array_length_udf());
+    // JSON functions (cached once so every SessionContext shares identical UDF instances)
+    for udf in builtin_json_udfs() {
+        ctx.register_udf(udf.clone());
+    }
     // Predicates on the elements of a list<struct> column
     ctx.register_udf(element::any_element_udf());
     // GEO functions

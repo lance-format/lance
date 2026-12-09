@@ -54,6 +54,9 @@ pub(crate) mod dynamic_opendal;
 use copy_diagnostics::{CopyDiagnostics, CopyOperation, CopyOperationObserver};
 pub(crate) mod hf_throttle;
 mod list_retry;
+mod local_mount;
+#[doc(hidden)]
+pub use local_mount::supports_local_manifest_lock;
 #[cfg(unix)]
 mod local_mutation;
 #[cfg(unix)]
@@ -1319,6 +1322,17 @@ impl ObjectStore {
         self.has_absolute_local_mapping() && self.is_local() && !self.has_wrapper()
     }
 
+    /// File durability policy for an unwrapped native store with absolute paths.
+    #[doc(hidden)]
+    pub fn native_initial_manifest_fsync(&self) -> Option<bool> {
+        (self.has_absolute_local_mapping()
+            && matches!(
+                self.selected_mutation_backend(),
+                Some(MutationBackend::Local { .. })
+            ))
+        .then_some(self.local_fsync)
+    }
+
     fn has_absolute_local_mapping(&self) -> bool {
         matches!(
             self.mutation_backend,
@@ -1952,6 +1966,21 @@ impl ObjectStore {
     pub async fn create(&self, path: &Path) -> Result<Box<dyn Writer>> {
         self.create_with_diagnostics(path, &CopyDiagnostics::default())
             .await
+    }
+
+    /// Open a writer for a generated dataset data-file path.
+    ///
+    /// Native S3 uses an atomic create-only PUT for single-request uploads when
+    /// conditional PUT is enabled. Multipart uploads use the existing writer.
+    #[doc(hidden)]
+    pub async fn create_new_data_file(&self, path: &Path) -> Result<Box<dyn Writer>> {
+        if matches!(self.scheme(), "s3" | "s3+ddb")
+            && self.selected_mutation_backend() == Some(MutationBackend::ETag)
+        {
+            let writer = ObjectWriter::new(self, path).await?;
+            return Ok(Box::new(writer.with_single_put_mode(PutMode::Create)));
+        }
+        self.create(path).await
     }
 
     async fn create_with_diagnostics(

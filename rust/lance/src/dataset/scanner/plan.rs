@@ -32,7 +32,10 @@ use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::limit::GlobalLimitExec;
 use datafusion::physical_plan::projection::ProjectionExec as DFProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
-use datafusion::physical_plan::{ExecutionPlan, SendableRecordBatchStream, expressions};
+use datafusion::physical_plan::{
+    ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions, SendableRecordBatchStream,
+    expressions,
+};
 use datafusion_physical_expr::expressions::{BinaryExpr, Column, Literal};
 use datafusion_physical_expr::{Distribution, LexOrdering, PhysicalExpr};
 use futures::future::BoxFuture;
@@ -57,7 +60,7 @@ use tracing::instrument;
 
 use crate::datatypes::Schema;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
-use crate::io::exec::knn::{QUERY_INDEX_COL, query_index_field};
+use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
@@ -78,6 +81,28 @@ const ORDERED_ANN_BLOCK_K: std::ops::RangeInclusive<usize> = 100_001..=1_000_000
 
 static DISTANCE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
 static SCORE_AUTOPROJECTION_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn replace_ann_sort(
+    plan: &Arc<dyn ExecutionPlan>,
+    select: impl FnOnce(&SortExec) -> Option<AnnTopK>,
+) -> Result<Option<Arc<dyn ExecutionPlan>>> {
+    // The cosine score projection sits above the ANN sort. Keep it when the
+    // native selector replaces the sort underneath it.
+    let projection = plan.downcast_ref::<DFProjectionExec>();
+    let input = projection.map_or(plan, DFProjectionExec::input);
+    let Some(selection) = input.downcast_ref::<SortExec>().and_then(select) else {
+        return Ok(None);
+    };
+    let selection = Arc::new(selection) as Arc<dyn ExecutionPlan>;
+    if projection.is_some() {
+        Ok(Some(plan.clone().replace_children(
+            vec![selection],
+            ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+        )?))
+    } else {
+        Ok(Some(selection))
+    }
+}
 
 fn claim_autoprojection_warning(warned: &AtomicBool) -> bool {
     // Leave the warning available if the logger filters out this target.
@@ -106,6 +131,23 @@ impl Scanner {
             let filter_schema = self.filterable_schema()?;
             let derived_columns = inlinable_derived_columns(&self.projection_plan, &filter_schema)?;
             Ok(Some(filter.to_datafusion_with_arrow(
+                self.dataset.schema(),
+                || Ok(filter_schema),
+                &derived_columns,
+            )?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub(super) fn get_raw_expr_filter(&self) -> Result<Option<Expr>> {
+        if let Some(filter) = &self.filter.expr_filter {
+            let filter_schema = self.filterable_schema()?;
+            let derived_columns = lance_datafusion::projection::raw_derived_columns(
+                &self.projection_plan,
+                &filter_schema,
+            );
+            Ok(Some(filter.to_datafusion_with_arrow_unoptimized(
                 self.dataset.schema(),
                 || Ok(filter_schema),
                 &derived_columns,
@@ -328,6 +370,11 @@ impl Scanner {
     ) -> BoxFuture<'_, Result<DatasetRecordBatchStream>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
+            if self.pagination.is_some() {
+                return Err(Error::invalid_input(
+                    "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+                ));
+            }
             let plan = self.create_native_plan().await?;
             // The scanner's optimized plan already owns its offsets and search limits.
             // Cap the merged output so a limit pushed into a source cannot replace them.
@@ -537,7 +584,7 @@ impl Scanner {
             .into_schema()
     }
 
-    fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
+    pub(super) fn sort_key_blob_id(schema: &Schema, column: &str) -> Option<i32> {
         schema
             .resolve(column)?
             .into_iter()
@@ -669,7 +716,7 @@ impl Scanner {
         }
     }
 
-    fn validate_options(&self) -> Result<()> {
+    pub(super) fn validate_options(&self) -> Result<()> {
         if let Some(index_name) = self.fts_index_name()
             && self.full_text_query.is_none()
             && !matches!(self.filter.query_filter, Some(QueryFilter::Fts(_)))
@@ -812,7 +859,7 @@ impl Scanner {
         (early_expr, Some(late_expr))
     }
 
-    async fn create_filter_plan(
+    pub(super) async fn create_filter_plan(
         &self,
         use_scalar_index: bool,
         query_filter: Option<QueryFilter>,
@@ -1098,6 +1145,11 @@ impl Scanner {
         session: Option<&dyn Session>,
         native_execution: bool,
     ) -> Result<PlanWithDecline> {
+        if self.pagination.is_some() {
+            return Err(Error::invalid_input(
+                "paginated scans require try_into_stream_with_metadata to receive next_page_token",
+            ));
+        }
         log::trace!("creating scanner plan");
         self.validate_options()?;
         if let Some(rows) = &self.physical_row_addr_prefilter {
@@ -1263,12 +1315,14 @@ impl Scanner {
                 plan = Arc::new(leaf.with_unordered_results());
                 unordered_ranked_page = true;
             } else if self.nearest.is_some()
-                && let Some(sort) = plan.downcast_ref::<SortExec>()
-                && let Some(k) = sort.fetch()
-                && self.limit.is_none_or(|limit| k <= limit as usize)
-                && let Some(selection) = crate::io::exec::knn::AnnTopK::from_sort(sort, k)
+                && let Some(selection) = replace_ann_sort(&plan, |sort| {
+                    let k = sort
+                        .fetch()
+                        .filter(|&k| self.limit.is_none_or(|limit| k <= limit as usize))?;
+                    AnnTopK::from_sort(sort, k)
+                })?
             {
-                plan = Arc::new(selection);
+                plan = selection;
                 unordered_ranked_page = true;
             }
         }
@@ -1298,14 +1352,14 @@ impl Scanner {
                     && query.refine_factor.is_none()
                     && self.limit.is_none_or(|limit| query.k <= limit as usize)
             })
-            && let Some(sort) = plan.downcast_ref::<SortExec>()
-            && sort
-                .input()
-                .downcast_ref::<crate::io::exec::ANNIvfSubIndexExec>()
-                .is_some_and(crate::io::exec::ANNIvfSubIndexExec::is_filtered_ivf_rq)
-            && let Some(selection) = crate::io::exec::knn::AnnTopK::ordered_from_sort(sort)
+            && let Some(selection) = replace_ann_sort(&plan, |sort| {
+                sort.input()
+                    .downcast_ref::<ANNIvfSubIndexExec>()
+                    .filter(|ann| ann.is_filtered_ivf_rq())?;
+                AnnTopK::ordered_from_sort(sort)
+            })?
         {
-            plan = Arc::new(selection);
+            plan = selection;
         }
 
         // Refine against the descriptor view before fetching content sort keys.

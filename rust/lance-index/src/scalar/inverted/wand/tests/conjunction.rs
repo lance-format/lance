@@ -598,9 +598,9 @@ fn score_first_and_certifies_only_dense_blocks(
     // Empty decoded buffers make any payload access during preparation observable.
     let decoded_doc_ids = wand
         .lead
-        .iter()
+        .iter_mut()
         .map(|posting| {
-            let compressed = unsafe { &mut *posting.compressed.as_ref().unwrap().get() };
+            let compressed = posting.compressed.as_mut().unwrap().get_mut();
             (
                 compressed.block_idx,
                 std::mem::take(&mut compressed.doc_ids),
@@ -623,8 +623,8 @@ fn score_first_and_certifies_only_dense_blocks(
         assert!(wand.score_first_and_suffix_bounds.is_empty());
         assert!(wand.score_first_and_bounds_up_to.is_none());
     }
-    for (posting, (block_idx, doc_ids)) in wand.lead.iter().zip(decoded_doc_ids) {
-        let compressed = unsafe { &mut *posting.compressed.as_ref().unwrap().get() };
+    for (posting, (block_idx, doc_ids)) in wand.lead.iter_mut().zip(decoded_doc_ids) {
+        let compressed = posting.compressed.as_mut().unwrap().get_mut();
         assert_eq!(compressed.block_idx, block_idx);
         assert!(compressed.doc_ids.is_empty());
         compressed.doc_ids = doc_ids;

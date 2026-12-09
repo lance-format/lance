@@ -120,6 +120,22 @@ spark-sql --conf "spark.sql.catalog.lance.storage.scheduler_error_mode=fail_fast
 
 Local tag writers that use an external lock can set `local_tag_external_coordination` to `"true"` to bypass Lance's tag lock. All writers of the same tag must participate in that coordination. See [Tags and branches](tags_and_branches.md).
 
+### Concurrent local dataset creation
+
+On a supported native filesystem, Lance coordinates the first manifest of a
+new dataset across both manifest naming schemes. The first writer to publish
+wins. If two callers submit the same staged transaction, the second caller can
+recover the committed version by reading it back.
+
+Deep clones on these filesystems also hold the publication lock while copying
+data and managed blobs whose destination names are reused. A competing writer
+can proceed after the clone publishes or releases the lock.
+
+This guarantee requires each writer to use the native initial-commit protocol
+through a supported local mount. Older writers, custom commit handlers, and
+remote or unverified mounts may use per-manifest-path publication. For those
+configurations, coordinate initial creation outside Lance.
+
 ### Local filesystem durability
 
 Set `local_fsync` to `"true"` for local datasets when writes must be durable
@@ -322,6 +338,11 @@ The following keys can be used as both environment variables or keys in the
 | `aws_server_side_encryption`                                        | The server-side encryption algorithm to use. Must be one of `"AES256"`, `"aws:kms"`, or `"aws:kms:dsse"`. Default, `None`.                       |
 | `aws_sse_kms_key_id`                                                | The KMS key ID to use for server-side encryption. If set, `aws_server_side_encryption` must be `"aws:kms"` or `"aws:kms:dsse"`.                  |
 | `aws_sse_bucket_key_enabled`                                        | Whether to use bucket keys for server-side encryption.                                                                                           |
+
+With conditional PUT enabled, the native S3 client sends `If-None-Match: *`
+when writing an ordinary V2 dataset data file under a generated name in a
+single PUT. On a store that honors this precondition, the request fails if
+the destination already exists.
 
 For ordinary `s3://` buckets, Lance still discovers the bucket region when neither
 `aws_region` / `region` nor a custom endpoint is set. The profile's region is used

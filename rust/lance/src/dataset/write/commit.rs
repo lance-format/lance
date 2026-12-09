@@ -9,7 +9,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::ClusteringDefinition;
-use lance_table::io::commit::CommitHandler;
+use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
 
@@ -437,21 +437,33 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        let (inner, hook, session) = self.into_runtime();
+        self.execute_with_initial_history_lock(transaction, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_initial_history_lock(
+        self,
+        transaction: Transaction,
+        lock: Option<InitialHistoryLock>,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(lock);
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
         Ok(Dataset::from_committed_table(table, session))
     }
 
-    fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
+    fn into_runtime(
+        self,
+        lock: Option<InitialHistoryLock>,
+    ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
         let destination_session = self.dataset.map(|dataset| dataset.session.clone());
         let session = self
             .session
             .or_else(|| destination_session.clone())
             .unwrap_or_default();
-        let hook = Arc::new(LanceCommitHook::new(
-            destination_session.unwrap_or_else(|| session.clone()),
-        ));
+        let hook = LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+            .with_initial_history_lock(lock);
+        let hook = Arc::new(hook);
         let inner = self
             .inner
             .with_session(session.table_session.clone())
@@ -466,7 +478,7 @@ impl<'a> CommitBuilder<'a> {
     ///   will be supported in the future.
     /// </div>
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
-        let (inner, hook, session) = self.into_runtime();
+        let (inner, hook, session) = self.into_runtime(None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);

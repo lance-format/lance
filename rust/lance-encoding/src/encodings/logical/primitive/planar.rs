@@ -715,4 +715,672 @@ mod tests {
         )
         .await;
     }
+
+    #[tokio::test]
+    async fn planar_fixed_zipped_packed_struct_golden_bytes_and_io_bounds() {
+        use std::ops::Range;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use arrow_array::types::{UInt8Type, UInt64Type};
+        use arrow_array::{ListArray, StructArray, UInt8Array, UInt64Array, make_array};
+        use arrow_schema::Fields;
+        use bytes::Bytes;
+        use futures::FutureExt;
+        use futures::future::BoxFuture;
+
+        use crate::EncodingsIo;
+        use crate::compression::DefaultDecompressionStrategy;
+        use crate::decoder::{
+            ColumnInfo, FilterExpression, PageInfo, SchedulerContext, StructuralFieldScheduler,
+        };
+        use crate::encodings::logical::primitive::StructuralPrimitiveFieldScheduler;
+        use crate::format::{EncodingUtils, metadata, pb23};
+        use crate::repdef::CompositeRepDefUnraveler;
+
+        #[derive(Debug)]
+        struct CountingIo {
+            bytes: Bytes,
+            requests: AtomicUsize,
+            ranges_requested: AtomicUsize,
+        }
+
+        impl CountingIo {
+            fn new(bytes: Vec<u8>) -> Arc<Self> {
+                Arc::new(Self {
+                    bytes: Bytes::from(bytes),
+                    requests: AtomicUsize::new(0),
+                    ranges_requested: AtomicUsize::new(0),
+                })
+            }
+
+            fn requests(&self) -> usize {
+                self.requests.load(Ordering::SeqCst)
+            }
+        }
+
+        impl EncodingsIo for CountingIo {
+            fn submit_request(
+                &self,
+                ranges: Vec<Range<u64>>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Vec<Bytes>>> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                self.ranges_requested
+                    .fetch_add(ranges.len(), Ordering::SeqCst);
+                let out = ranges
+                    .into_iter()
+                    .map(|r| self.bytes.slice(r.start as usize..r.end as usize))
+                    .collect();
+                std::future::ready(Ok(out)).boxed()
+            }
+
+            fn submit_single(
+                &self,
+                range: Range<u64>,
+                _priority: u64,
+            ) -> BoxFuture<'static, Result<Bytes>> {
+                self.requests.fetch_add(1, Ordering::SeqCst);
+                self.ranges_requested.fetch_add(1, Ordering::SeqCst);
+                let out = self.bytes.slice(range.start as usize..range.end as usize);
+                std::future::ready(Ok(out)).boxed()
+            }
+        }
+
+        let blob_fields: Fields = vec![
+            ArrowField::new("kind", DataType::UInt8, false),
+            ArrowField::new("size", DataType::UInt64, false),
+            ArrowField::new("blob_uri", DataType::Utf8, false),
+        ]
+        .into();
+        let packed_meta = HashMap::from([(
+            crate::constants::PACKED_STRUCT_META_KEY.to_string(),
+            "true".to_string(),
+        )]);
+        let struct_field = Field::try_from(
+            &ArrowField::new("blob", DataType::Struct(blob_fields.clone()), true)
+                .with_metadata(packed_meta),
+        )
+        .unwrap();
+
+        let all_const_comp = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![4_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(64_u64.to_le_bytes().to_vec().into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(b"pack_0.blob".to_vec().into())),
+                0,
+            ),
+        ]);
+
+        // Helper to decode a single-page planar column over a range.
+        async fn decode_page(
+            field: &Field,
+            page: PageInfo,
+            io: Arc<CountingIo>,
+            range: Range<u64>,
+            list_mode: bool,
+            cache_rep_index: bool,
+        ) -> Result<ArrayRef> {
+            let col_info = Arc::new(ColumnInfo::new(
+                0,
+                Arc::new([page]),
+                Vec::new(),
+                Default::default(),
+            ));
+            let decompressors: Arc<dyn crate::compression::DecompressionStrategy> =
+                Arc::new(DefaultDecompressionStrategy::default());
+            let mut scheduler = StructuralPrimitiveFieldScheduler::try_new_lazy(
+                col_info,
+                decompressors,
+                cache_rep_index,
+                field,
+            )?;
+            let io_dyn: Arc<dyn EncodingsIo> = io;
+            let cache = Arc::new(lance_core::cache::LanceCache::no_cache());
+            let mut context = SchedulerContext::new(io_dyn, cache);
+            let filter = FilterExpression::no_filter();
+            scheduler
+                .initialize(Some(std::slice::from_ref(&range)), &filter, &context)
+                .await?;
+            let mut job = scheduler.schedule_ranges(std::slice::from_ref(&range), &filter)?;
+            let scan_lines = job.schedule_next(&mut context)?;
+            let unloaded = scan_lines
+                .into_iter()
+                .flat_map(|line| line.decoders)
+                .next()
+                .unwrap()
+                .into_structural();
+            let mut page_dec = unloaded.0.await?.decoder;
+            let decoded = page_dec.drain(range.end - range.start)?.decode()?;
+            let mut unraveler = CompositeRepDefUnraveler::new(vec![decoded.repdef]);
+            if list_mode {
+                let data = decoded.data.into_arrow(field.data_type(), true)?;
+                let array = make_array(data);
+                let (offsets, nulls) = unraveler.unravel_offsets::<i32>()?;
+                Ok(Arc::new(ListArray::new(
+                    Arc::new(ArrowField::new("item", field.data_type(), false)),
+                    offsets,
+                    array,
+                    nulls,
+                )) as ArrayRef)
+            } else {
+                let num_values = (range.end - range.start) as usize;
+                let validity = unraveler.unravel_validity(num_values)?;
+                let data = decoded.data.into_arrow(field.data_type(), true)?;
+                let data = if let Some(validity) = validity {
+                    data.into_builder().nulls(Some(validity)).build()?
+                } else {
+                    data
+                };
+                Ok(make_array(data))
+            }
+        }
+
+        // Case A: Dense all-constant (B == 0, no control words) -> 0-byte Buffer 0, ZERO I/O requests!
+        let dense_const_layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(all_const_comp.clone()),
+                    levels: Some(pb23::DenseZipLevels::default()),
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(0)),
+                    num_items: 4,
+                    num_visible_items: 4,
+                })),
+            }),
+        };
+        let io_zero = CountingIo::new(Vec::new());
+        let page_zero = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 0_u64)]),
+            encoding: PageEncoding::from(dense_const_layout.clone()),
+        };
+        let arr = decode_page(
+            &struct_field,
+            page_zero,
+            io_zero.clone(),
+            1..3,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            io_zero.requests(),
+            0,
+            "B=0 without control words must skip Buffer 0 I/O"
+        );
+        let sa = arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(sa.len(), 2);
+        assert_eq!(
+            sa.column(2).as_any().downcast_ref::<StringArray>().unwrap(),
+            &StringArray::from(vec!["pack_0.blob", "pack_0.blob"])
+        );
+
+        // Non-zero Buffer 0 on B=0 without control words must be rejected.
+        let bad_page_zero = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 4_u64)]),
+            encoding: PageEncoding::from(dense_const_layout),
+        };
+        assert!(
+            decode_page(
+                &struct_field,
+                bad_page_zero,
+                CountingIo::new(vec![0; 4]),
+                0..4,
+                false,
+                false,
+            )
+            .await
+            .is_err()
+        );
+
+        // Case B: Dense all-constant WITH definition control words (B == 0, bits_def = 1 -> 4 bytes of control words).
+        let dense_def_layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(all_const_comp.clone()),
+                    levels: Some(pb23::DenseZipLevels {
+                        bits_repetition: 0,
+                        bits_definition: 1,
+                    }),
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(0)),
+                    num_items: 4,
+                    num_visible_items: 4,
+                })),
+            }),
+        };
+        // Control words: row 0 valid (0), row 1 null (1), row 2 valid (0), row 3 null (1).
+        let def_io = CountingIo::new(vec![0_u8, 1_u8, 0_u8, 1_u8]);
+        let def_page = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 4_u64)]),
+            encoding: PageEncoding::from(dense_def_layout.clone()),
+        };
+        let def_arr = decode_page(&struct_field, def_page, def_io, 0..4, false, false)
+            .await
+            .unwrap();
+        assert_eq!(def_arr.len(), 4);
+        assert!(def_arr.is_valid(0));
+        assert!(def_arr.is_null(1));
+        assert!(def_arr.is_valid(2));
+        assert!(def_arr.is_null(3));
+
+        // All-null slice (visible_items == 0 in decoded slice) must decode cleanly without panicking.
+        let all_null_def_page = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 4_u64)]),
+            encoding: PageEncoding::from(dense_def_layout),
+        };
+        let all_null_arr = decode_page(
+            &struct_field,
+            all_null_def_page,
+            CountingIo::new(vec![1_u8, 1_u8, 1_u8, 1_u8]),
+            0..4,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(all_null_arr.len(), 4);
+        assert_eq!(all_null_arr.null_count(), 4);
+
+        // Case C: Dense all-constant WITH repetition control words (B == 0, bits_rep = 1, bits_def = 0)
+        // + Buffer 1 rep_index, plus corrupt rep_index rejection (both uncached and cached).
+        let dense_rep_layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![
+                        metadata::RepDefLayer::RepdefAllValidList as i32,
+                        metadata::RepDefLayer::RepdefAllValidItem as i32,
+                    ],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(all_const_comp.clone()),
+                    levels: Some(pb23::DenseZipLevels {
+                        bits_repetition: 1,
+                        bits_definition: 0,
+                    }),
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(0)),
+                    num_items: 3,
+                    num_visible_items: 3,
+                })),
+            }),
+        };
+        // 2 list rows: row 0 has 2 items (rep=1, rep=0), row 1 has 1 item (rep=1).
+        // Buffer 0 = [1, 0, 1] (3 bytes); Buffer 1 (rep_index, 1B each) = [0, 2, 3].
+        for cache_rep in [false, true] {
+            let rep_io = CountingIo::new(vec![1_u8, 0_u8, 1_u8, 0_u8, 2_u8, 3_u8]);
+            let rep_page = PageInfo {
+                num_rows: 2,
+                priority: 0,
+                buffer_offsets_and_sizes: Arc::from([(0_u64, 3_u64), (3_u64, 3_u64)]),
+                encoding: PageEncoding::from(dense_rep_layout.clone()),
+            };
+            let rep_arr = decode_page(&struct_field, rep_page, rep_io, 1..2, true, cache_rep)
+                .await
+                .unwrap();
+            let la = rep_arr.as_any().downcast_ref::<ListArray>().unwrap();
+            assert_eq!(la.len(), 1);
+            assert_eq!(la.value(0).len(), 1);
+
+            // Corrupt rep_index (out-of-bounds endpoint 9 > 3) must be rejected.
+            let bad_oob_io = CountingIo::new(vec![1_u8, 0_u8, 1_u8, 0_u8, 2_u8, 9_u8]);
+            let bad_oob_page = PageInfo {
+                num_rows: 2,
+                priority: 0,
+                buffer_offsets_and_sizes: Arc::from([(0_u64, 3_u64), (3_u64, 3_u64)]),
+                encoding: PageEncoding::from(dense_rep_layout.clone()),
+            };
+            assert!(
+                decode_page(
+                    &struct_field,
+                    bad_oob_page,
+                    bad_oob_io,
+                    1..2,
+                    true,
+                    cache_rep
+                )
+                .await
+                .is_err()
+            );
+
+            // Corrupt rep_index (non-monotonic [0, 3, 2]) must be rejected.
+            let bad_mono_io = CountingIo::new(vec![1_u8, 0_u8, 1_u8, 0_u8, 3_u8, 2_u8]);
+            let bad_mono_page = PageInfo {
+                num_rows: 2,
+                priority: 0,
+                buffer_offsets_and_sizes: Arc::from([(0_u64, 3_u64), (3_u64, 3_u64)]),
+                encoding: PageEncoding::from(dense_rep_layout.clone()),
+            };
+            assert!(
+                decode_page(
+                    &struct_field,
+                    bad_mono_page,
+                    bad_mono_io,
+                    1..2,
+                    true,
+                    cache_rep
+                )
+                .await
+                .is_err()
+            );
+        }
+
+        // Case D: Dense fixed-width promoted VariablePackedStruct (Constant + Flat(64) + Variable(Range(32, 0, 16)))
+        // = 24 B/row (192 bits), NO rep_index -> single-row take uses exactly 1 GET of 24 bytes!
+        let fixed_comp = EncodingUtils::packed_struct_variable(vec![
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::constant(Some(vec![4_u8].into())),
+                0,
+            ),
+            EncodingUtils::packed_struct_field_fixed(EncodingUtils::flat(64, None), 64),
+            EncodingUtils::packed_struct_field_fixed(
+                EncodingUtils::variable(EncodingUtils::range(32, 0, 16), None),
+                128,
+            ),
+        ]);
+        let mut fixed_buf = Vec::new();
+        for i in 0_u64..3 {
+            fixed_buf.extend_from_slice(&(100 + i).to_le_bytes());
+            fixed_buf.extend_from_slice(format!("blob_uuid_{i:06}").as_bytes());
+        }
+        assert_eq!(fixed_buf.len(), 72);
+        let fixed_layout = pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                    layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
+                })),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(fixed_comp.clone()),
+                    levels: Some(pb23::DenseZipLevels::default()),
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(192)),
+                    num_items: 3,
+                    num_visible_items: 3,
+                })),
+            }),
+        };
+        let fixed_io = CountingIo::new(fixed_buf.clone());
+        let fixed_page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 72_u64)]),
+            encoding: PageEncoding::from(fixed_layout),
+        };
+        let single = decode_page(
+            &struct_field,
+            fixed_page,
+            fixed_io.clone(),
+            1..2,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fixed_io.requests(),
+            1,
+            "Fixed-width promoted take must be 1 GET"
+        );
+        let single_sa = single.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            single_sa
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap(),
+            &UInt64Array::from(vec![101_u64])
+        );
+        assert_eq!(
+            single_sa
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap(),
+            &StringArray::from(vec!["blob_uuid_000001"])
+        );
+
+        // A visible null struct still occupies a full fixed-width frame.
+        let (fixed_frames, _) = fixed_buf.as_chunks::<24>();
+        let interleaved: Vec<u8> = [0, 1, 0]
+            .into_iter()
+            .zip(fixed_frames)
+            .flat_map(|(definition, frame)| {
+                std::iter::once(definition).chain(frame.iter().copied())
+            })
+            .collect();
+        let dense_page = PageInfo {
+            num_rows: 3,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, interleaved.len() as u64)]),
+            encoding: PageEncoding::from(pb23::PlanarLayout {
+                structure: Some(pb23::StructuralPlane {
+                    codec: Some(pb23::structural_plane::Codec::Dense(pb23::DenseStructure {
+                        layers: vec![metadata::RepDefLayer::RepdefNullableItem as i32],
+                    })),
+                }),
+                values: Some(pb23::ValuePlane {
+                    codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                        compression: Some(fixed_comp.clone()),
+                        levels: Some(pb23::DenseZipLevels {
+                            bits_repetition: 0,
+                            bits_definition: 1,
+                        }),
+                        addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(192)),
+                        num_items: 3,
+                        num_visible_items: 3,
+                    })),
+                }),
+            }),
+        };
+        let dense = decode_page(
+            &struct_field,
+            dense_page,
+            CountingIo::new(interleaved),
+            1..3,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let dense = dense.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(dense.len(), 2);
+        assert!(dense.is_null(0));
+        assert!(dense.is_valid(1));
+        assert_eq!(dense.column(0).as_primitive::<UInt8Type>().value(1), 4);
+        assert_eq!(dense.column(1).as_primitive::<UInt64Type>().value(1), 102);
+        assert_eq!(
+            dense.column(2).as_string::<i32>().value(1),
+            "blob_uuid_000002"
+        );
+
+        // Case E: Sparse ZippedValues all-constant (B == 0) with 2 valid slots out of 4 rows.
+        // Buffer 0 = 0 bytes (skipped I/O); Buffer 1 = SparseStructure valid positions [1, 3] (Flat u64).
+        let mut sparse_pos_buf = Vec::new();
+        sparse_pos_buf.extend_from_slice(&1_u64.to_le_bytes());
+        sparse_pos_buf.extend_from_slice(&3_u64.to_le_bytes());
+        let sparse_structure = pb23::StructuralPlane {
+            codec: Some(pb23::structural_plane::Codec::Sparse(
+                pb23::SparseStructure {
+                    layers: vec![pb23::SparseStructuralLayer {
+                        layer: Some(pb23::sparse_structural_layer::Layer::Validity(
+                            pb23::SparseValiditySet {
+                                meaning:
+                                    pb23::sparse_validity_set::Meaning::SparseValidityValidPositions
+                                        as i32,
+                                positions: Some(EncodingUtils::flat(64, None)),
+                                num_positions: 2,
+                            },
+                        )),
+                    }],
+                },
+            )),
+        };
+        let sparse_const_layout = pb23::PlanarLayout {
+            structure: Some(sparse_structure.clone()),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(all_const_comp),
+                    levels: None,
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(0)),
+                    num_items: 2,
+                    num_visible_items: 2,
+                })),
+            }),
+        };
+        let sparse_io = CountingIo::new(sparse_pos_buf.clone());
+        let sparse_page = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 0_u64), (0_u64, 16_u64)]),
+            encoding: PageEncoding::from(sparse_const_layout.clone()),
+        };
+        let sparse_arr = decode_page(
+            &struct_field,
+            sparse_page,
+            sparse_io.clone(),
+            0..4,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sparse_io.requests(),
+            1,
+            "Sparse B=0 must only read structural Buffer 1 and skip Buffer 0"
+        );
+        assert_eq!(sparse_arr.len(), 4);
+        assert!(sparse_arr.is_null(0));
+        assert!(sparse_arr.is_valid(1));
+        assert!(sparse_arr.is_null(2));
+        assert!(sparse_arr.is_valid(3));
+        let sparse_sa = sparse_arr.as_any().downcast_ref::<StructArray>().unwrap();
+        assert_eq!(
+            sparse_sa
+                .column(0)
+                .as_any()
+                .downcast_ref::<UInt8Array>()
+                .unwrap()
+                .value(1),
+            4
+        );
+        assert_eq!(
+            sparse_sa
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(3),
+            "pack_0.blob"
+        );
+
+        // Sparse B=0 with non-zero Buffer 0 must be rejected.
+        let bad_sparse_page = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 8_u64), (0_u64, 16_u64)]),
+            encoding: PageEncoding::from(sparse_const_layout),
+        };
+        assert!(
+            decode_page(
+                &struct_field,
+                bad_sparse_page,
+                CountingIo::new(sparse_pos_buf.clone()),
+                0..4,
+                false,
+                false,
+            )
+            .await
+            .is_err()
+        );
+
+        // Case F: Sparse ZippedValues fixed-width promoted VariablePackedStruct (B = 192, 2 valid slots).
+        let mut sparse_fixed_buf = Vec::new();
+        for i in 0_u64..2 {
+            sparse_fixed_buf.extend_from_slice(&(200 + i).to_le_bytes());
+            sparse_fixed_buf.extend_from_slice(format!("sparse_id_{i:06}").as_bytes());
+        }
+        assert_eq!(sparse_fixed_buf.len(), 48);
+        let pos_offset = sparse_fixed_buf.len() as u64;
+        sparse_fixed_buf.extend_from_slice(&sparse_pos_buf);
+        let sparse_fixed_layout = pb23::PlanarLayout {
+            structure: Some(sparse_structure),
+            values: Some(pb23::ValuePlane {
+                codec: Some(pb23::value_plane::Codec::Zipped(pb23::ZippedValues {
+                    compression: Some(fixed_comp),
+                    levels: None,
+                    addressing: Some(pb23::zipped_values::Addressing::BitsPerValue(192)),
+                    num_items: 2,
+                    num_visible_items: 2,
+                })),
+            }),
+        };
+        let sparse_fixed_page = PageInfo {
+            num_rows: 4,
+            priority: 0,
+            buffer_offsets_and_sizes: Arc::from([(0_u64, 48_u64), (pos_offset, 16_u64)]),
+            encoding: PageEncoding::from(sparse_fixed_layout),
+        };
+        let sparse_fixed_arr = decode_page(
+            &struct_field,
+            sparse_fixed_page,
+            CountingIo::new(sparse_fixed_buf),
+            0..4,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sparse_fixed_arr.len(), 4);
+        assert!(sparse_fixed_arr.is_null(0));
+        assert!(sparse_fixed_arr.is_valid(1));
+        assert!(sparse_fixed_arr.is_null(2));
+        assert!(sparse_fixed_arr.is_valid(3));
+        let sf_sa = sparse_fixed_arr
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(
+            sf_sa
+                .column(1)
+                .as_any()
+                .downcast_ref::<UInt64Array>()
+                .unwrap()
+                .value(1),
+            200
+        );
+        assert_eq!(
+            sf_sa
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+                .value(3),
+            "sparse_id_000001"
+        );
+    }
 }

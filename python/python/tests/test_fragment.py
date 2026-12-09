@@ -647,8 +647,13 @@ def test_fragment_meta():
 
     assert meta.id == 0
     assert len(meta.files) == 2
+    first_path = meta.files[0].path
+    assert type(first_path) is type(meta.files[1].path)
     with pytest.warns(DeprecationWarning):
-        assert meta.files[0].path() == "0.lance"
+        assert first_path() == "0.lance"
+    restored_path = pickle.loads(pickle.dumps(first_path))
+    assert type(restored_path) is str
+    assert restored_path == "0.lance"
     assert meta.files[0].file_metadata_size_bytes == 25
     assert meta.files[1].path == "1.lance"
     assert meta.files[1].file_metadata_size_bytes is None
@@ -2247,6 +2252,27 @@ def test_fragment_scanner_include_deleted_rows_requires_row_id(tmp_path: Path):
     fragment = _fragment_with_deletions(tmp_path)
     with pytest.raises(ValueError, match="with_row_id"):
         fragment.scanner(include_deleted_rows=True).to_table()
+
+
+def test_fragment_to_pandas_scan_options(tmp_path: Path):
+    dataset = write_dataset(pa.table({"a": range(8)}), tmp_path, max_rows_per_file=4)
+    dataset.delete("a = 5")
+    fragment = dataset.get_fragments()[1]
+
+    frame = fragment.to_pandas(
+        with_row_id=True,
+        include_deleted_rows=True,
+        use_scalar_index=False,
+        ignored_scalar_indices=["a_idx"],
+        io_buffer_size=8192,
+        late_materialization=False,
+        strict_batch_size=True,
+        types_mapper=pd.ArrowDtype,
+    )
+
+    assert frame["a"].tolist() == [4, 5, 6, 7]
+    assert frame["_rowid"].isna().tolist() == [False, True, False, False]
+    assert frame["_rowid"].dtype == pd.ArrowDtype(pa.uint64())
 
 
 def test_fragment_scanner_include_deleted_rows_matches_dataset_scanner(tmp_path: Path):

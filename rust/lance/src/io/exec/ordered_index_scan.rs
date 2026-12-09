@@ -99,6 +99,7 @@ pub struct OrderedIndexScanExec {
     column: String,
     query: Option<Arc<dyn AnyQuery>>,
     options: SortOptions,
+    resume_after: Option<ScalarValue>,
     fetch: Option<usize>,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
@@ -227,6 +228,20 @@ impl OrderedIndexScanExec {
         options: SortOptions,
         fragments: Option<&RoaringBitmap>,
     ) -> Result<Self> {
+        Self::try_new_with_segments_from(dataset, segments, query, options, fragments, None).await
+    }
+
+    /// Like [`Self::try_new_with_segments`], with an optional orthogonal key-order
+    /// resume bound (`resume_after`) passed through
+    /// [`lance_index::scalar::OrderedScalarIndex::search_ordered_from`].
+    pub async fn try_new_with_segments_from(
+        dataset: Arc<Dataset>,
+        segments: Vec<IndexMetadata>,
+        query: Option<Arc<dyn AnyQuery>>,
+        options: SortOptions,
+        fragments: Option<&RoaringBitmap>,
+        resume_after: Option<ScalarValue>,
+    ) -> Result<Self> {
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
                 "ordered index scan needs at least one index segment",
@@ -345,6 +360,7 @@ impl OrderedIndexScanExec {
             column,
             query,
             options,
+            resume_after,
             fetch: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
@@ -372,7 +388,12 @@ impl OrderedIndexScanExec {
                 self.column
             )));
         };
-        let batches = index.search_ordered(self.query.as_deref(), self.options, metrics)?;
+        let batches = index.search_ordered_from(
+            self.query.as_deref(),
+            self.options,
+            self.resume_after.as_ref(),
+            metrics,
+        )?;
         let schema = self.schema();
         let key_type = schema.field(0).data_type();
         let returned = batches.schema();

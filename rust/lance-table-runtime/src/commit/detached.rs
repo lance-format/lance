@@ -224,6 +224,7 @@ async fn do_commit_detached_transaction(
             inline_tx.take(),
             transaction,
             &mut submitted,
+            None,
             may_change_schema,
             hooks,
         )
@@ -247,7 +248,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
-                    ManifestNamingScheme::V2,
+                    Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
                 )
@@ -298,7 +299,7 @@ async fn do_commit_detached_transaction(
                     commit_handler,
                     &dataset.state.base,
                     manifest.version,
-                    ManifestNamingScheme::V2,
+                    Some(ManifestNamingScheme::V2),
                     transaction,
                     None,
                 )

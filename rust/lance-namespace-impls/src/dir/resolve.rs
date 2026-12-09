@@ -274,6 +274,18 @@ impl DirectoryNamespace {
             .into());
         }
 
+        // `table_full_uri` appends the raw name to the root URI, where these
+        // characters would end the path or decode into a different one.
+        manifest::root_table_dir_name(&id[0])?;
+        if id[0].contains(['?', '#', '%']) {
+            return Err(NamespaceError::InvalidInput {
+                message: format!(
+                    "A directory-listed table name must not contain '?', '#' or '%', got {:?}",
+                    id[0]
+                ),
+            }
+            .into());
+        }
         Ok(id[0].clone())
     }
 
