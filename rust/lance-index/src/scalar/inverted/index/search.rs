@@ -996,8 +996,13 @@ impl InvertedIndex {
                                         pause.await;
                                     }
                                     let pool_res = memory_pool.as_ref().zip(addr_reservation);
+                                    let doc_io_stats =
+                                        metrics.io_stats().map(|stats| stats.recorder());
                                     documents
-                                        .address_projection_with_pool_reservation(pool_res)
+                                        .address_projection_with_pool_reservation_and_io_stats(
+                                            pool_res,
+                                            doc_io_stats,
+                                        )
                                         .await?
                                 }
                             };
@@ -1031,7 +1036,15 @@ impl InvertedIndex {
                                 async {
                                     match documents.cached_lengths() {
                                         Some(lengths) => Ok(lengths),
-                                        None => documents.lengths().await,
+                                        None => {
+                                            documents
+                                                .lengths_with_io_stats(
+                                                    metrics
+                                                        .io_stats()
+                                                        .map(|stats| stats.recorder()),
+                                                )
+                                                .await
+                                        }
                                     }
                                 },
                             )?;
@@ -1577,7 +1590,11 @@ impl InvertedIndex {
                                 Some(visibility) => visibility,
                                 None => {
                                     documents
-                                        .visibility(mask.clone(), materialize_selected)
+                                        .visibility_with_io_stats(
+                                            mask.clone(),
+                                            materialize_selected,
+                                            metrics.io_stats().map(|stats| stats.recorder()),
+                                        )
                                         .await?
                                 }
                             };
@@ -1596,7 +1613,15 @@ impl InvertedIndex {
                                 async {
                                     match documents.cached_lengths() {
                                         Some(lengths) => Ok(lengths),
-                                        None => documents.lengths().await,
+                                        None => {
+                                            documents
+                                                .lengths_with_io_stats(
+                                                    metrics
+                                                        .io_stats()
+                                                        .map(|stats| stats.recorder()),
+                                                )
+                                                .await
+                                        }
                                     }
                                 }
                             )?;

@@ -913,6 +913,13 @@ impl IoStatsRecorder for StatsCollector {
             sink.record_read_completed(read_time);
         }
     }
+
+    fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+        self.add(iops, requests, bytes_read);
+        if let Some(sink) = &self.secondary {
+            sink.record_aggregated_stats(iops, requests, bytes_read);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1071,7 +1078,12 @@ impl IoStats {
     /// fold in I/O measured on a separate scheduler (e.g. the one-time reads
     /// performed while opening an index).
     pub fn add_scan_stats(&self, stats: &ScanStats) {
-        self.0.add(stats.iops, stats.requests, stats.bytes_read);
+        IoStatsRecorder::record_aggregated_stats(
+            self.0.as_ref(),
+            stats.iops,
+            stats.requests,
+            stats.bytes_read,
+        );
     }
 }
 
@@ -3640,6 +3652,12 @@ mod tests {
         fn record_read_completed(&self, _read_time: Duration) {
             self.completed.fetch_add(1, Ordering::Relaxed);
         }
+
+        fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+            self.iops.fetch_add(iops, Ordering::Relaxed);
+            self.requests.fetch_add(requests, Ordering::Relaxed);
+            self.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
+        }
     }
 
     #[rstest]
@@ -3660,15 +3678,20 @@ mod tests {
         recorder.record_cloud_reader_attempt(128, true);
         io_stats.record_request(&[0..64]);
         recorder.record_request_transform(&[0..10, 20..30], &[0..30]);
+        io_stats.add_scan_stats(&ScanStats {
+            iops: 5,
+            requests: 2,
+            bytes_read: 400,
+        });
 
         let snap = io_stats.snapshot();
-        assert_eq!(snap.requests, 2);
-        assert_eq!(snap.iops, 2);
-        assert_eq!(snap.bytes_read, 94);
+        assert_eq!(snap.requests, 4);
+        assert_eq!(snap.iops, 7);
+        assert_eq!(snap.bytes_read, 494);
         assert_eq!(forwarded.fragments_selected.load(Ordering::Relaxed), 3);
-        assert_eq!(forwarded.requests.load(Ordering::Relaxed), 2);
-        assert_eq!(forwarded.iops.load(Ordering::Relaxed), 2);
-        assert_eq!(forwarded.bytes_read.load(Ordering::Relaxed), 94);
+        assert_eq!(forwarded.requests.load(Ordering::Relaxed), 4);
+        assert_eq!(forwarded.iops.load(Ordering::Relaxed), 7);
+        assert_eq!(forwarded.bytes_read.load(Ordering::Relaxed), 494);
         assert_eq!(
             *forwarded.logical_ranges.lock().unwrap(),
             vec![0..10, 20..30]

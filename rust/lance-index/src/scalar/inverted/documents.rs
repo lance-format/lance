@@ -2129,11 +2129,25 @@ impl PartitionDocuments {
     }
 
     async fn reader(&self) -> Result<Arc<dyn IndexReader>> {
-        self.store.open_index_file(&self.path).await
+        self.reader_with_io_stats(None).await
+    }
+
+    async fn reader_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        match io_stats {
+            Some(stats) => {
+                self.store
+                    .open_index_file_with_io_stats(&self.path, stats)
+                    .await
+            }
+            None => self.store.open_index_file(&self.path).await,
+        }
     }
 
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None)
+        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, None)
             .await
             .map(|(row_ids, _)| row_ids)
     }
@@ -2145,6 +2159,7 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         Arc<UInt64Array>,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -2159,7 +2174,10 @@ impl PartitionDocuments {
                     partition_id: self.partition_id,
                 },
                 || async move {
-                    let reader = store.open_index_file(&path).await?;
+                    let reader = match io_stats {
+                        Some(stats) => store.open_index_file_with_io_stats(&path, stats).await?,
+                        None => store.open_index_file(&path).await?,
+                    };
                     let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
                     let row_ids = required_u64_column(&batch, identity, &path)?;
                     if row_ids.null_count() != 0 {
@@ -2243,9 +2261,16 @@ impl PartitionDocuments {
     }
 
     pub(crate) async fn lengths(&self) -> Result<Arc<DocLengths>> {
+        self.lengths_with_io_stats(None).await
+    }
+
+    pub(crate) async fn lengths_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<DocLengths>> {
         self.lengths
             .get_or_try_init(|| async {
-                let reader = self.reader().await?;
+                let reader = self.reader_with_io_stats(io_stats).await?;
                 let batch = reader
                     .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
                     .await?;
@@ -2324,30 +2349,35 @@ impl PartitionDocuments {
     }
 
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation(&self.index_cache, None)
+        self.address_projection_with_cache_and_reservation(&self.index_cache, None, None)
             .await
             .map(|(proj, _)| proj)
     }
 
-    pub(crate) async fn address_projection_with_pool_reservation(
+    pub(super) async fn address_projection_with_pool_reservation_and_io_stats(
         &self,
         pool_reservation: Option<(
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
-        self.address_projection_with_cache_and_reservation(&self.index_cache, pool_reservation)
-            .await
+        self.address_projection_with_cache_and_reservation(
+            &self.index_cache,
+            pool_reservation,
+            io_stats,
+        )
+        .await
     }
 
     async fn address_projection_with_cache(
         &self,
         index_cache: &WeakLanceCache,
     ) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation(index_cache, None)
+        self.address_projection_with_cache_and_reservation(index_cache, None, None)
             .await
             .map(|(proj, _)| proj)
     }
@@ -2359,6 +2389,7 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -2404,7 +2435,7 @@ impl PartitionDocuments {
         }
 
         let (row_ids, chosen_reservation) = self
-            .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation)
+            .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation, io_stats)
             .await?;
         let projection = self
             .projection
@@ -2450,11 +2481,23 @@ impl PartitionDocuments {
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
     ) -> Result<DocVisibility> {
+        self.visibility_with_io_stats(mask, materialize_selected, None)
+            .await
+    }
+
+    pub(crate) async fn visibility_with_io_stats(
+        &self,
+        mask: Arc<RowAddrMask>,
+        materialize_selected: bool,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<DocVisibility> {
         if let Some(visibility) = self.immediate_visibility(mask.clone(), materialize_selected) {
             return Ok(visibility);
         }
 
-        let projection = self.address_projection().await?;
+        let (projection, _) = self
+            .address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
+            .await?;
         if mask.is_select_all() {
             return Ok(DocVisibility::Selected(projection.live_doc_ids()));
         }

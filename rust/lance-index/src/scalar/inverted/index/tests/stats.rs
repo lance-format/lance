@@ -2059,6 +2059,40 @@ async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stat
         .await
         .unwrap();
 
+    // Capture exact single-query baselines for A, B, and C against the exact same
+    // uncached initial state so concurrent execution can assert zero bleed.
+    let base_a = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_list(0, true, &base_a)
+            .await
+            .unwrap()
+            .len(),
+        4
+    );
+    let expect_a = base_a.io.snapshot();
+
+    let base_b = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_lens_for_tokens(&[1, 2], Some(&base_b as &dyn MetricsCollector))
+            .await
+            .unwrap(),
+        vec![8, 12]
+    );
+    let expect_b = base_b.io.snapshot();
+
+    let base_c = IoMetricsCollector::with_recorder(Arc::new(LifecycleRecorder::default()));
+    assert_eq!(
+        shared_reader
+            .posting_list(4, true, &base_c)
+            .await
+            .unwrap()
+            .len(),
+        20
+    );
+    let expect_c = base_c.io.snapshot();
+
     let rec_a = Arc::new(LifecycleRecorder::default());
     let rec_b = Arc::new(LifecycleRecorder::default());
     let metrics_a = IoMetricsCollector::with_recorder(rec_a.clone());
@@ -2075,28 +2109,40 @@ async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stat
 
     let snap_a = metrics_a.io.snapshot();
     let snap_b = metrics_b.io.snapshot();
-    assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
-    assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
-    assert_eq!(rec_a.bytes_read.load(Ordering::Relaxed), snap_a.bytes_read);
-    assert_eq!(rec_a.iops.load(Ordering::Relaxed), snap_a.iops);
+    assert_eq!(snap_a.requests, expect_a.requests);
+    assert_eq!(snap_a.iops, expect_a.iops);
+    assert_eq!(snap_a.bytes_read, expect_a.bytes_read);
+    assert_eq!(rec_a.requests.load(Ordering::Relaxed), expect_a.requests);
+    assert_eq!(rec_a.iops.load(Ordering::Relaxed), expect_a.iops);
+    assert_eq!(
+        rec_a.bytes_read.load(Ordering::Relaxed),
+        expect_a.bytes_read
+    );
     assert!(rec_a.started.load(Ordering::Relaxed) > 0);
     assert_eq!(
         rec_a.started.load(Ordering::Relaxed),
         rec_a.completed.load(Ordering::Relaxed)
     );
-    assert_eq!(rec_b.bytes_read.load(Ordering::Relaxed), snap_b.bytes_read);
-    assert_eq!(rec_b.iops.load(Ordering::Relaxed), snap_b.iops);
+
+    assert_eq!(snap_b.requests, expect_b.requests);
+    assert_eq!(snap_b.iops, expect_b.iops);
+    assert_eq!(snap_b.bytes_read, expect_b.bytes_read);
+    assert_eq!(rec_b.requests.load(Ordering::Relaxed), expect_b.requests);
+    assert_eq!(rec_b.iops.load(Ordering::Relaxed), expect_b.iops);
+    assert_eq!(
+        rec_b.bytes_read.load(Ordering::Relaxed),
+        expect_b.bytes_read
+    );
     assert!(rec_b.started.load(Ordering::Relaxed) > 0);
     assert_eq!(
         rec_b.started.load(Ordering::Relaxed),
         rec_b.completed.load(Ordering::Relaxed)
     );
-    // Query A (posting + positions) and Query B (metadata lengths only) stay distinct.
     assert_ne!(snap_a.bytes_read, snap_b.bytes_read);
 
     // Prewarm on a reader sharing the exact same underlying `CurrentIndexReader`
     // concurrently with a foreground query on `shared_reader`: prewarm I/O must
-    // not leak into any query recorder.
+    // not leak into Query C (exact match against standalone baseline C).
     let warm_cache = LanceCache::with_capacity(4 * 1024 * 1024);
     let warm_reader = PostingListReader::try_new(posting_reader_handle, &warm_cache)
         .await
@@ -2110,33 +2156,72 @@ async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stat
     prewarm_res.unwrap();
     assert_eq!(query_c_res.unwrap().len(), 20);
 
-    // Prewarm on `shared_reader` itself also must not mutate prior query recorders.
     let snap_c = metrics_c.io.snapshot();
-    assert!(snap_c.bytes_read > 0 && snap_c.iops > 0);
-    assert_eq!(rec_c.bytes_read.load(Ordering::Relaxed), snap_c.bytes_read);
-    shared_reader.prewarm_posting_lists(true, 2).await.unwrap();
-    assert_eq!(metrics_a.io.snapshot().bytes_read, snap_a.bytes_read);
-    assert_eq!(metrics_a.io.snapshot().iops, snap_a.iops);
-    assert_eq!(metrics_b.io.snapshot().bytes_read, snap_b.bytes_read);
-    assert_eq!(metrics_b.io.snapshot().iops, snap_b.iops);
-    assert_eq!(metrics_c.io.snapshot().bytes_read, snap_c.bytes_read);
-    assert_eq!(metrics_c.io.snapshot().iops, snap_c.iops);
+    assert_eq!(snap_c.requests, expect_c.requests);
+    assert_eq!(snap_c.iops, expect_c.iops);
+    assert_eq!(snap_c.bytes_read, expect_c.bytes_read);
+    assert_eq!(rec_c.requests.load(Ordering::Relaxed), expect_c.requests);
+    assert_eq!(rec_c.iops.load(Ordering::Relaxed), expect_c.iops);
+    assert_eq!(
+        rec_c.bytes_read.load(Ordering::Relaxed),
+        expect_c.bytes_read
+    );
 
-    // A deferred `PostingReader` reopened via `with_store_and_cache` also binds
-    // per-query recorders without leaking into other callers.
+    // Prewarm on `shared_reader` itself also must not mutate prior query recorders.
+    shared_reader.prewarm_posting_lists(true, 2).await.unwrap();
+    assert_eq!(metrics_a.io.snapshot().bytes_read, expect_a.bytes_read);
+    assert_eq!(metrics_b.io.snapshot().bytes_read, expect_b.bytes_read);
+    assert_eq!(metrics_c.io.snapshot().bytes_read, expect_c.bytes_read);
+
+    // Deferred `PostingReader` with cold metadata cache: the FIRST query must include
+    // the cold file-open metadata I/O, while a second identical query on the now-cached
+    // unbound handle records only its own posting read (strictly fewer bytes) and does
+    // not mutate Query D1's recorder.
     let deferred_reader = shared_reader
         .with_store_and_cache(store.clone(), posting_file_path(0), Some(&no_cache))
         .unwrap();
-    let rec_d = Arc::new(LifecycleRecorder::default());
-    let metrics_d = IoMetricsCollector::with_recorder(rec_d.clone());
-    let deferred_posting = deferred_reader
-        .posting_list(5, true, &metrics_d)
-        .await
-        .unwrap();
-    assert_eq!(deferred_posting.len(), 24);
-    let snap_d = metrics_d.io.snapshot();
-    assert!(snap_d.bytes_read > 0 && snap_d.iops > 0);
-    assert_eq!(rec_d.bytes_read.load(Ordering::Relaxed), snap_d.bytes_read);
+    let rec_d1 = Arc::new(LifecycleRecorder::default());
+    let metrics_d1 = IoMetricsCollector::with_recorder(rec_d1.clone());
+    assert_eq!(
+        deferred_reader
+            .posting_list(5, true, &metrics_d1)
+            .await
+            .unwrap()
+            .len(),
+        24
+    );
+    let snap_d1 = metrics_d1.io.snapshot();
+    assert_eq!(
+        rec_d1.bytes_read.load(Ordering::Relaxed),
+        snap_d1.bytes_read
+    );
+
+    let rec_d2 = Arc::new(LifecycleRecorder::default());
+    let metrics_d2 = IoMetricsCollector::with_recorder(rec_d2.clone());
+    assert_eq!(
+        deferred_reader
+            .posting_list(5, true, &metrics_d2)
+            .await
+            .unwrap()
+            .len(),
+        24
+    );
+    let snap_d2 = metrics_d2.io.snapshot();
+    assert_eq!(
+        rec_d2.bytes_read.load(Ordering::Relaxed),
+        snap_d2.bytes_read
+    );
+    assert!(
+        snap_d1.bytes_read > snap_d2.bytes_read,
+        "first deferred query should include cold metadata open I/O: first={}, second={}",
+        snap_d1.bytes_read,
+        snap_d2.bytes_read
+    );
+    assert_eq!(
+        metrics_d1.io.snapshot().bytes_read,
+        snap_d1.bytes_read,
+        "second query must not leak I/O into the first query's open recorder"
+    );
 
     // A query served from `warm_reader`'s prewarmed cache records zero I/O.
     let rec_warm = Arc::new(LifecycleRecorder::default());
@@ -2150,4 +2235,116 @@ async fn test_posting_list_reader_concurrent_queries_and_prewarm_isolate_io_stat
     assert_eq!(metrics_warm.io.snapshot().iops, 0);
     assert_eq!(rec_warm.bytes_read.load(Ordering::Relaxed), 0);
     assert_eq!(rec_warm.started.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn test_bm25_and_tokens_contains_attribute_cold_document_and_posting_io() {
+    use crate::scalar::inverted::InvertedIndexParams;
+    use crate::scalar::inverted::document_tokenizer::DocType;
+    use crate::scalar::inverted::index::InvertedIndex;
+    use crate::scalar::{ScalarIndex, TokenQuery};
+
+    let tmpdir = TempObjDir::default();
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::local().into(),
+        tmpdir.clone(),
+        Arc::new(LanceCache::no_cache()),
+    ));
+
+    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let tok_id = builder.tokens.get_or_add("alpha");
+    assert_eq!(tok_id, 0);
+    let mut pl = PostingListBuilder::new(false);
+    for doc_id in 0..16u32 {
+        pl.add(doc_id, PositionRecorder::Count(1));
+    }
+    builder.posting_lists.push(pl);
+    for doc_id in 0..16u64 {
+        builder.docs.append(doc_id, 8);
+    }
+    builder.write(store.as_ref()).await.unwrap();
+
+    // Write minimal index metadata so `InvertedIndex::load` opens the partition.
+    let metadata = HashMap::from([
+        (
+            "partitions".to_owned(),
+            serde_json::to_string(&vec![0u64]).unwrap(),
+        ),
+        (
+            "params".to_owned(),
+            serde_json::to_string(&InvertedIndexParams::default()).unwrap(),
+        ),
+        (
+            TOKEN_SET_FORMAT_KEY.to_owned(),
+            TokenSetFormat::default().to_string(),
+        ),
+    ]);
+    let mut meta_writer = store
+        .new_index_file(METADATA_FILE, Arc::new(arrow_schema::Schema::empty()))
+        .await
+        .unwrap();
+    meta_writer.finish_with_metadata(metadata).await.unwrap();
+
+    // 1. Warm postings ONLY while leaving `docs.lance` (lengths & row IDs) cold:
+    //    a BM25 query must attribute the cold document-column reads to its recorder.
+    let cache = LanceCache::with_capacity(4 * 1024 * 1024);
+    let index = InvertedIndex::load(store.clone(), None, &cache)
+        .await
+        .unwrap();
+    index.partitions[0]
+        .inverted_list
+        .prewarm_posting_lists(false, 2)
+        .await
+        .unwrap();
+    assert!(
+        index.partitions[0]
+            .docs
+            .modern()
+            .unwrap()
+            .cached_lengths()
+            .is_none(),
+        "lengths must remain cold before the foreground query"
+    );
+
+    let rec_cold_docs = Arc::new(LifecycleRecorder::default());
+    let metrics_cold_docs = Arc::new(IoMetricsCollector::with_recorder(rec_cold_docs.clone()));
+    let (doc_ids, _) = index
+        .bm25_search(
+            Arc::new(Tokens::new(vec!["alpha".to_string()], DocType::Text)),
+            Arc::new(FtsSearchParams::new()),
+            Operator::And,
+            Arc::new(NoFilter),
+            metrics_cold_docs.clone(),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc_ids.len(), 16);
+    assert!(
+        rec_cold_docs.bytes_read.load(Ordering::Relaxed) > 0,
+        "cold document lengths/row-id read must be attributed to query recorder"
+    );
+
+    // 2. `ScalarIndex::search` (`TokenQuery::TokensContains`) must forward both
+    //    IO stats and index metrics to the caller's collector instead of dropping them.
+    let cold_cache = LanceCache::no_cache();
+    let cold_index = InvertedIndex::load(store, None, &cold_cache).await.unwrap();
+    let rec_contains = Arc::new(LifecycleRecorder::default());
+    let metrics_contains = IoMetricsCollector::with_recorder(rec_contains.clone());
+    let res = cold_index
+        .search(
+            &TokenQuery::TokensContains("alpha".to_string()),
+            &metrics_contains,
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.row_addrs().len(), Some(16));
+    assert!(
+        rec_contains.bytes_read.load(Ordering::Relaxed) > 0,
+        "TokensContains must forward per-query IO stats"
+    );
+    assert!(
+        metrics_contains.local.comparisons.load(Ordering::Relaxed) > 0,
+        "TokensContains must forward index metrics via record_into"
+    );
 }

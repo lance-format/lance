@@ -465,6 +465,34 @@ pub trait IndexStore: std::fmt::Debug + Send + Sync + DeepSizeOf {
     /// Open an existing file for retrieval
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>>;
 
+    /// Open an existing file for retrieval, attributing both file-open metadata
+    /// reads and subsequent reads on the returned reader to `stats`.
+    ///
+    /// The default implementation opens via [`Self::open_index_file`] and binds
+    /// `stats` onto the returned reader when supported.
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let reader = self.open_index_file(name).await?;
+        Ok(reader.with_io_stats(stats).unwrap_or(reader))
+    }
+
+    /// Open an existing file while attributing any cold file-open metadata I/O
+    /// to `open_stats`, returning an **unbound** reader safe to share/cache
+    /// across unrelated future callers.
+    ///
+    /// Callers that also want their own subsequent reads attributed should bind
+    /// their recorder via [`IndexReader::with_io_stats`] on the returned handle.
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        _open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file(name).await
+    }
+
     /// Return a store that submits its I/O at the given base priority.
     fn with_io_priority(&self, io_priority: u64) -> Arc<dyn IndexStore>;
 

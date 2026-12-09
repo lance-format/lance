@@ -103,33 +103,60 @@ impl PostingReader {
     }
 
     /// Share immutable open state while binding a recorder only for this read.
+    ///
+    /// When a deferred reader is opened for the first time, file-open metadata
+    /// I/O is attributed to the triggering query's recorder while an unbound
+    /// handle is cached in the `OnceCell` so future callers never leak into it.
     pub(super) async fn for_query(
         &self,
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<Arc<dyn IndexReader>> {
-        let reader = self.get().await?;
-        Ok(metrics
+        let recorder = metrics
             .and_then(|metrics| metrics.io_stats())
-            .and_then(|stats| reader.with_io_stats(stats.recorder()))
+            .map(|stats| stats.recorder());
+        let reader = self.get_with_open_io_stats(recorder.clone()).await?;
+        Ok(recorder
+            .and_then(|stats| reader.with_io_stats(stats))
             .unwrap_or_else(|| reader.clone()))
     }
 
     pub(super) async fn get(&self) -> Result<&Arc<dyn IndexReader>> {
+        self.get_with_open_io_stats(None).await
+    }
+
+    async fn get_with_open_io_stats(
+        &self,
+        open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<&Arc<dyn IndexReader>> {
         match self {
             Self::Opened { reader, .. } => Ok(reader),
-            Self::Deferred { metadata, store, path, reader } => reader.get_or_try_init(|| async {
-                let opened = store.open_index_file(path).await?;
-                if opened.num_rows() != metadata.num_rows
-                    || opened.schema() != &metadata.schema
-                    || opened.schema().metadata != metadata.schema.metadata
-                {
-                    return Err(Error::index(format!(
-                        "FTS posting file {path} changed while reopening an immutable index: expected {} rows, got {}",
-                        metadata.num_rows, opened.num_rows()
-                    )));
-                }
-                Ok(opened)
-            }).await,
+            Self::Deferred {
+                metadata,
+                store,
+                path,
+                reader,
+            } => {
+                reader
+                    .get_or_try_init(|| async {
+                        let opened = match open_io_stats {
+                            Some(stats) => {
+                                store.open_index_file_recording_open(path, stats).await?
+                            }
+                            None => store.open_index_file(path).await?,
+                        };
+                        if opened.num_rows() != metadata.num_rows
+                            || opened.schema() != &metadata.schema
+                            || opened.schema().metadata != metadata.schema.metadata
+                        {
+                            return Err(Error::index(format!(
+                                "FTS posting file {path} changed while reopening an immutable index: expected {} rows, got {}",
+                                metadata.num_rows, opened.num_rows()
+                            )));
+                        }
+                        Ok(opened)
+                    })
+                    .await
+            }
         }
     }
 
