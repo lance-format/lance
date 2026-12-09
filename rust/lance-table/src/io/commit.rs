@@ -715,7 +715,7 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
     let Some((version, filename, naming_scheme)) = latest_local_manifest(filenames)? else {
         return Ok(None);
     };
-    let metadata = std::fs::symlink_metadata(path.join(filename))?;
+    let metadata = std::fs::symlink_metadata(std::path::Path::new(&path).join(filename))?;
     Ok(Some(ManifestLocation {
         version,
         path: naming_scheme.manifest_path(base, version),
