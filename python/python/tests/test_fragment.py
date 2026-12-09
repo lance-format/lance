@@ -647,8 +647,13 @@ def test_fragment_meta():
 
     assert meta.id == 0
     assert len(meta.files) == 2
+    first_path = meta.files[0].path
+    assert type(first_path) is type(meta.files[1].path)
     with pytest.warns(DeprecationWarning):
-        assert meta.files[0].path() == "0.lance"
+        assert first_path() == "0.lance"
+    restored_path = pickle.loads(pickle.dumps(first_path))
+    assert type(restored_path) is str
+    assert restored_path == "0.lance"
     assert meta.files[0].file_metadata_size_bytes == 25
     assert meta.files[1].path == "1.lance"
     assert meta.files[1].file_metadata_size_bytes is None
