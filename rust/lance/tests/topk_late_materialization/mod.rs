@@ -227,10 +227,13 @@ async fn sql_topk_keeps_its_ordering_for_the_parent() {
 /// 3 fragments of 4 rows: `id` is the row number, `text` is derived from it,
 /// and `blob` is a blob v2 column holding `id` bytes, null every third row.
 async fn make_blob_dataset() -> Arc<Dataset> {
+    let mut blob = blob_field("blob", true);
+    blob.metadata_mut()
+        .insert("test:sort-order".into(), "descending".into());
     let schema = Arc::new(Schema::new(vec![
         Field::new("id", DataType::Int32, false),
         Field::new("text", DataType::Utf8, false),
-        blob_field("blob", true),
+        blob,
     ]));
     let ids = (0..12).collect::<Vec<i32>>();
     let texts = StringArray::from_iter_values(ids.iter().map(|id| format!("text {id}")));
@@ -315,18 +318,33 @@ async fn sql_topk_takes_a_blob_column(
 
 /// A sort key can read a field's metadata, so the sort over the narrowed read
 /// must see the metadata the planner gave `blob`.
+#[rstest]
+#[case::extension("ARROW:extension:name", "lance.blob.v2", false)]
+#[case::user_annotation("test:sort-order", "descending", false)]
+#[case::filtered("test:sort-order", "descending", true)]
 #[tokio::test]
-async fn sql_topk_sorting_on_field_metadata_keeps_its_order() {
+async fn sql_topk_sorting_on_field_metadata_keeps_its_order(
+    #[case] key: &str,
+    #[case] value: &str,
+    #[case] with_metadata_filter: bool,
+) {
     let provider = Arc::new(LanceTableProvider::new(
         make_blob_dataset().await,
         false,
         false,
     ));
-    let sql = "SELECT blob, text FROM t \
-               ORDER BY CASE WHEN arrow_metadata(blob, 'ARROW:extension:name') = 'lance.blob.v2' \
-               THEN -id ELSE id END LIMIT 2";
-    let (_, expected) = run(&context(provider.clone(), false), sql).await;
-    let (rewritten, actual) = run(&context(provider, true), sql).await;
+    let predicate = format!("arrow_metadata(blob, '{key}') = '{value}'");
+    let filter = if with_metadata_filter {
+        format!("WHERE {predicate}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT blob, text FROM t {filter} \
+         ORDER BY CASE WHEN {predicate} THEN -id ELSE id END LIMIT 2"
+    );
+    let (_, expected) = run(&context(provider.clone(), false), &sql).await;
+    let (rewritten, actual) = run(&context(provider, true), &sql).await;
     let shown = displayable(rewritten.as_ref()).indent(true).to_string();
 
     assert_eq!(
@@ -334,7 +352,19 @@ async fn sql_topk_sorting_on_field_metadata_keeps_its_order() {
         &StringArray::from(vec!["text 11", "text 10"]),
         "{shown}"
     );
-    assert_eq!(take_output_rows(&rewritten), [2], "{shown}");
+    let schema = actual.schema();
+    let metadata = schema.field_with_name("blob").unwrap().metadata();
+    assert_eq!(metadata["test:sort-order"], "descending");
+    assert_eq!(
+        metadata[lance_arrow::ARROW_EXT_NAME_KEY],
+        lance_arrow::BLOB_V2_EXT_NAME
+    );
+    assert_eq!(metadata[lance_arrow::BLOB_META_KEY], "true");
+    // DataFusion may embed the projection in FilterExec, which the Top-K
+    // rewrite can leave in place while still returning the same rows.
+    if !with_metadata_filter {
+        assert_eq!(take_output_rows(&rewritten), [2], "{shown}");
+    }
     assert_eq!(actual, expected, "{shown}");
 }
 
