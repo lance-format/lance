@@ -538,6 +538,10 @@ impl RaceBeforeRewrite {
 
 #[async_trait]
 impl CommitHandler for RaceBeforeRewrite {
+    fn is_manifest_write_once(&self) -> bool {
+        ConditionalPutCommitHandler.is_manifest_write_once()
+    }
+
     // Every real write goes through the built-in conditional put handler, whose
     // "version not found" is definitive.
     fn is_version_not_found_definitive(&self) -> bool {
@@ -1205,9 +1209,7 @@ enum RaceOutcome {
     ConflictThenRejected,
 }
 
-/// How the second commit's rebase sees the first commit's transaction. An
-/// uncached manifest is decoded again and its inline transaction replaces the
-/// cached one; a decoded rewrite lacks the fragment reuse index.
+/// Whether the rebasing writer shares the first commit's session.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FirstCommitSeenAs {
     /// The shared session caches the manifest under the key the rebase lists.

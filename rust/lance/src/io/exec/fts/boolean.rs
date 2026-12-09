@@ -11,6 +11,7 @@ use datafusion::common::NullEquality;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::empty::EmptyExec;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricsSet};
@@ -252,6 +253,22 @@ pub fn build_boolean_query_children(
     build_boolean_query_children_with_schema(slot, children, FTS_SCHEMA.clone())
 }
 
+fn unwrap_union_for_ordered_should(mut plan: &Arc<dyn ExecutionPlan>) -> Option<&UnionExec> {
+    loop {
+        if let Some(union) = plan.downcast_ref::<UnionExec>() {
+            return Some(union);
+        }
+        if (plan.is::<RepartitionExec>() || plan.is::<CoalescePartitionsExec>())
+            && plan.fetch().is_none()
+            && plan.children().len() == 1
+        {
+            plan = plan.children()[0];
+            continue;
+        }
+        return None;
+    }
+}
+
 pub fn build_boolean_query_children_with_schema(
     slot: BoolSlot,
     mut children: Vec<Arc<dyn ExecutionPlan>>,
@@ -489,7 +506,20 @@ impl ExecutionPlan for BooleanQueryExec {
             .as_ref()
             .map(|m| m.execute(partition, context.clone()))
             .transpose()?;
-        let mut should = self.should.execute(partition, context.clone())?;
+        // Preserve the ordinary `RepartitionExec(UnionExec(children))` plan shape
+        // (required by downstream compound-FTS optimizers) while executing the
+        // `UnionExec` partitions sequentially in canonical clause order so
+        // floating-point score summation is deterministic and keeps O(N) memory
+        // (one accumulator per document).
+        let should_streams: Vec<SendableRecordBatchStream> =
+            if let Some(union) = unwrap_union_for_ordered_should(&self.should) {
+                let num_partitions = union.properties().output_partitioning().partition_count();
+                (0..num_partitions)
+                    .map(|p| union.execute(p, context.clone()))
+                    .collect::<DataFusionResult<Vec<_>>>()?
+            } else {
+                vec![self.should.execute(partition, context.clone())?]
+            };
         let mut must_not = self.must_not.execute(partition, context)?;
         let metrics = Arc::new(FtsIndexMetrics::new(&self.metrics, partition));
         let schema = self.schema.clone();
@@ -506,13 +536,15 @@ impl ExecutionPlan for BooleanQueryExec {
                 }
             }
 
-            // add the scores from the should clause
-            while let Some(batch) = should.try_next().await? {
-                let _timer = elapsed_time.timer();
-                for (key, score) in batch_scored_document_keys(&batch)? {
-                    let entry = res.entry(key).and_modify(|value| *value += score);
-                    if !has_must {
-                        entry.or_insert(score);
+            // Add the scores from the should clauses in canonical clause order.
+            for mut should in should_streams {
+                while let Some(batch) = should.try_next().await? {
+                    let _timer = elapsed_time.timer();
+                    for (key, score) in batch_scored_document_keys(&batch)? {
+                        let entry = res.entry(key).and_modify(|value| *value += score);
+                        if !has_must {
+                            entry.or_insert(score);
+                        }
                     }
                 }
             }

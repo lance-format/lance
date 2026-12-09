@@ -40,7 +40,7 @@ prost.workspace = true
 quick-xml = { workspace = true, optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, optional = true }
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
@@ -63,7 +63,7 @@ io-uring = { workspace = true, features = ["bindgen"] }
 nix = { version = "0.31.3", default-features = false, features = ["fs"] }
 
 [target.'cfg(target_family = "windows")'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 serde_json.workspace = true

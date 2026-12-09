@@ -2015,7 +2015,9 @@ async fn test_remap_to_empty_posting_list() {
         Arc::new(LanceCache::no_cache()),
     ));
 
-    let mut builder = InnerBuilder::new(0, false, TokenSetFormat::default());
+    let source_format = InvertedListFormatVersion::V3;
+    let mut builder =
+        InnerBuilder::new_with_format_version(0, false, TokenSetFormat::default(), source_format);
 
     // index of docs:
     // 0: lance
@@ -2042,7 +2044,7 @@ async fn test_remap_to_empty_posting_list() {
     )
     .await
     .unwrap();
-    let mut builder = index.into_builder().await.unwrap();
+    let mut builder = index.into_builder_for_format(source_format).await.unwrap();
 
     let mapping = HashMap::from([(0, None), (2, Some(3))]);
     builder.remap(&RowAddrRemap::direct(mapping)).await.unwrap();
@@ -2057,6 +2059,12 @@ async fn test_remap_to_empty_posting_list() {
     assert_eq!(builder.docs.row_id(1), 3);
 
     builder.write(store.as_ref()).await.unwrap();
+
+    let posting_file = store.open_index_file(&posting_file_path(0)).await.unwrap();
+    assert_eq!(
+        parse_format_version_from_metadata(&posting_file.schema().metadata).unwrap(),
+        source_format
+    );
 
     // remap to delete all docs
     let mapping = HashMap::from([(1, None), (3, None)]);

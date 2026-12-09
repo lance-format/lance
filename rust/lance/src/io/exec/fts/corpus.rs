@@ -90,7 +90,7 @@ impl<S: Send + Sync + 'static> SharedFtsScorer<S> {
         Ok(self.wait_with_prepared().await?.0)
     }
 
-    pub(super) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
+    pub(crate) async fn wait_with_prepared(&self) -> DataFusionResult<SharedScorerPayload<S>> {
         let mut receiver = self.sender.subscribe();
         loop {
             let result = receiver.borrow_and_update().clone();

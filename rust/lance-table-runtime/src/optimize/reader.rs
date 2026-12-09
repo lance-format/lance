@@ -4,12 +4,13 @@
 use std::sync::{Arc, mpsc};
 
 use arrow_schema::Schema as ArrowSchema;
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt, stream};
 use lance_core::datatypes::BlobHandling;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn};
 use lance_core::{ROW_ADDR_FIELD, ROW_ID_FIELD, Result};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_io::read_budget::QueryId;
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::stream::{RecordBatchStreamAdapter, SendableRecordBatchStream};
 use lance_table::format::Fragment;
@@ -18,20 +19,20 @@ use crate::blob::split_batch_by_bytes;
 use crate::fragment::read_defaults::{
     BATCH_SIZE_FALLBACK, DEFAULT_FRAGMENT_READAHEAD, LEGACY_DEFAULT_FRAGMENT_READAHEAD,
     fragment_readahead_for_budget, get_default_batch_size, get_default_io_buffer_size_override,
-    validate_batch_size,
+    io_buffer_size as read_io_buffer_size, validate_batch_size,
 };
+use crate::read_budget::{ScanBudget, WaitTime};
 use crate::rowids::{CapturedRowIds, make_rowid_capture_stream};
 use crate::{BaseSchedulers, FileFragment, FragReadConfig, Table};
 
 /// Give `config` one scheduler for the table's own files and one per base for
-/// files in other bases, sized by `io_buffer_size`, then
-/// `LANCE_DEFAULT_IO_BUFFER_SIZE`, then the store's max bandwidth.
-pub(super) fn with_read_budget(
+/// files in other bases, with an I/O buffer of `io_buffer_size`, or the
+/// store's max bandwidth when it is `None`.
+pub(super) fn with_io_schedulers(
     config: FragReadConfig,
     store: &Arc<ObjectStore>,
     io_buffer_size: Option<u64>,
 ) -> FragReadConfig {
-    let io_buffer_size = io_buffer_size.or_else(get_default_io_buffer_size_override);
     let scheduler_config = io_buffer_size.map_or_else(
         || SchedulerConfig::max_bandwidth(store),
         SchedulerConfig::new,
@@ -114,12 +115,20 @@ pub(super) fn prepare_reader(
             .max(1)
     };
 
+    // Under a read memory limit each fragment is one unit: the rewrite reads
+    // whole fragments and keeps their batch size, so a fragment larger than
+    // the limit is read alone through the overdraft.
+    let scan_budget = table
+        .session()
+        .read_budget()
+        .map(|budget| ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default()));
     let mut config = FragReadConfig::default()
         .with_row_id(capture_row_ids)
         .with_row_address(has_blob_v2);
     let mut batch_size_bytes = None;
     if !is_legacy {
-        config = with_read_budget(config, store, io_buffer_size);
+        let io_buffer_size = read_io_buffer_size(io_buffer_size, scan_budget.is_some());
+        config = with_io_schedulers(config, store, io_buffer_size);
         if let Some(file_options) = table.file_reader_options() {
             batch_size_bytes = file_options.batch_size_bytes;
             config = config.with_file_reader_options(file_options.clone());
@@ -136,11 +145,37 @@ pub(super) fn prepare_reader(
                 let fragment = FileFragment::new(table.clone(), fragment);
                 let projection = projection.clone();
                 let config = config.clone().with_reader_priority(priority as u32);
+                // Taken here, in fragment order, the order the rewrite consumes them.
+                let admission = scan_budget.as_ref().map(ScanBudget::admission);
                 let open = spawn(async move {
                     let reader = fragment.open(&projection, config).await?;
-                    reader.read_all(batch_size).await
+                    let Some(admission) = admission else {
+                        return reader.read_all(batch_size).await;
+                    };
+                    let rows = fragment.physical_rows().await? as u64;
+                    let estimate = reader.estimate_read(vec![0..rows].into()).await?;
+                    let unit = admission.reserve(rows, estimate).await;
+                    let tasks = reader
+                        .with_io_stats(unit.clone())
+                        .read_all(batch_size)
+                        .await?;
+                    // Each batch measures the unit, which is released once the
+                    // fragment's last batch is decoded.
+                    Ok(tasks
+                        .map(move |task| {
+                            let unit = unit.clone();
+                            task.inspect_ok(move |batch| unit.observe_decoded(batch))
+                                .boxed()
+                        })
+                        .boxed())
                 });
-                async move { open.await? }
+                // Spawned tasks outlive their handles, so a dropped rewrite
+                // would leave this fragment waiting for read memory.
+                let abort = AbortOnDrop(open.abort_handle());
+                async move {
+                    let _abort = abort;
+                    open.await?
+                }
             }
         })
         .buffered(fragment_readahead)
@@ -171,4 +206,13 @@ pub(super) fn prepare_reader(
         row_ids,
         has_blob_v2,
     })
+}
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }

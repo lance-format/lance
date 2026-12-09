@@ -552,6 +552,12 @@ message AddIndexSegment {
    * pruning of stale coverage, which would admit older segments.
    */
   optional uint64 dataset_version = 11;
+  /*
+   * The minor version of the segment's layout, recorded as its
+   * IndexMetadata.minor_version. Absent reads as 0. Dropped from a table that
+   * does not set FLAG_INDEX_MINOR_VERSIONS.
+   */
+  optional uint32 minor_version = 13;
 }
 
 /*

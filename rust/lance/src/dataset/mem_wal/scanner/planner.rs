@@ -378,8 +378,16 @@ impl LsmScanPlanner {
         // (UnionExec emits one per arm; downstream consumers only read
         // partition 0). Arrival order would differ between runs, so an
         // offset above would page through a different row order each time.
+        // A lone source can still have several partitions: a base table with
+        // overlays plans its indexed rows and its overlay-corrected rows as
+        // two, and reading partition 0 alone would drop the corrected rows.
         let plan: Arc<dyn ExecutionPlan> = if source_plans.len() == 1 {
-            source_plans.remove(0)
+            let plan = source_plans.remove(0);
+            if plan.properties().output_partitioning().partition_count() > 1 {
+                Arc::new(OrderedConcatExec::new(plan))
+            } else {
+                plan
+            }
         } else {
             let union = UnionExec::try_new(source_plans)?;
             Arc::new(OrderedConcatExec::new(union))

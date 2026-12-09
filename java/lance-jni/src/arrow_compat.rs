@@ -1,0 +1,1326 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Arrow types that Arrow Java cannot exchange over the C Data Interface.
+//!
+//! Arrow Java (18.x, 19.x) has no vector for 32 or 64-bit decimals: it imports
+//! `Decimal(p, s, 32)` and `Decimal(p, s, 64)` into a 16-byte `DecimalVector`
+//! while the producer's buffer holds 4 or 8 bytes per value. Data that crosses
+//! the boundary is therefore widened to `Decimal128` on the way to Java and
+//! rejected on the way in. Schemas alone carry no buffers and pass unchanged.
+//!
+//! TODO(<https://github.com/lance-format/lance/issues/11681>): accept Decimal128
+//! input for Decimal32/Decimal64 columns, and drop the widening once Arrow Java
+//! supports these widths (<https://github.com/apache/arrow-java/issues/1228>).
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use arrow::compute::cast;
+use arrow::ipc::convert::{fb_to_schema, try_schema_from_ipc_buffer};
+use arrow::ipc::reader::{FileReader, StreamReader};
+use arrow::ipc::writer::{FileWriter, StreamWriter};
+use arrow::ipc::{Block, Footer, Message, MessageHeader, root_as_footer, root_as_message};
+use arrow::record_batch::RecordBatchReader;
+use arrow_array::RecordBatch;
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
+use futures::StreamExt;
+use futures::stream::BoxStream;
+use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
+
+use crate::error::{Error, Result};
+
+/// The type Java receives for `data_type`, or `None` when it needs no change.
+fn widened_type(data_type: &DataType) -> Option<DataType> {
+    let widen_field = |field: &FieldRef| {
+        widened_type(field.data_type())
+            .map(|dt| Arc::new(field.as_ref().clone().with_data_type(dt)))
+    };
+    match data_type {
+        DataType::Decimal32(precision, scale) | DataType::Decimal64(precision, scale) => {
+            Some(DataType::Decimal128(*precision, *scale))
+        }
+        DataType::List(item) => widen_field(item).map(DataType::List),
+        DataType::LargeList(item) => widen_field(item).map(DataType::LargeList),
+        DataType::FixedSizeList(item, size) => {
+            widen_field(item).map(|item| DataType::FixedSizeList(item, *size))
+        }
+        DataType::Map(entries, sorted) => widen_field(entries).map(|e| DataType::Map(e, *sorted)),
+        DataType::Struct(fields) => {
+            if !fields.iter().any(|f| widened_type(f.data_type()).is_some()) {
+                return None;
+            }
+            Some(DataType::Struct(
+                fields
+                    .iter()
+                    .map(|f| widen_field(f).unwrap_or_else(|| f.clone()))
+                    .collect(),
+            ))
+        }
+        DataType::Dictionary(key, value) => {
+            widened_type(value).map(|value| DataType::Dictionary(key.clone(), Box::new(value)))
+        }
+        DataType::ListView(item) => widen_field(item).map(DataType::ListView),
+        DataType::LargeListView(item) => widen_field(item).map(DataType::LargeListView),
+        DataType::RunEndEncoded(run_ends, values) => {
+            widen_field(values).map(|values| DataType::RunEndEncoded(run_ends.clone(), values))
+        }
+        // arrow-cast cannot cast to a union, so a union holding a narrow decimal fails
+        // with an error instead of reaching Java unwidened.
+        DataType::Union(fields, mode) => {
+            if !fields
+                .iter()
+                .any(|(_, f)| widened_type(f.data_type()).is_some())
+            {
+                return None;
+            }
+            Some(DataType::Union(
+                fields
+                    .iter()
+                    .map(|(id, f)| (id, widen_field(f).unwrap_or_else(|| f.clone())))
+                    .collect(),
+                *mode,
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// The schema Java receives for data whose schema is `schema`, or `None` when
+/// no field needs widening.
+pub(crate) fn widened_schema(schema: &Schema) -> Option<SchemaRef> {
+    if !schema
+        .fields()
+        .iter()
+        .any(|f| widened_type(f.data_type()).is_some())
+    {
+        return None;
+    }
+    let fields: Vec<Field> = schema
+        .fields()
+        .iter()
+        .map(|f| match widened_type(f.data_type()) {
+            Some(dt) => f.as_ref().clone().with_data_type(dt),
+            None => f.as_ref().clone(),
+        })
+        .collect();
+    Some(Arc::new(Schema::new_with_metadata(
+        fields,
+        schema.metadata().clone(),
+    )))
+}
+
+fn widen_batch(
+    batch: RecordBatch,
+    target: &SchemaRef,
+) -> std::result::Result<RecordBatch, ArrowError> {
+    if batch.num_columns() != target.fields().len() {
+        return Err(ArrowError::SchemaError(format!(
+            "A batch with {} columns does not match its schema with {} fields",
+            batch.num_columns(),
+            target.fields().len()
+        )));
+    }
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(target.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                Ok(column.clone())
+            } else {
+                cast(column, field.data_type()).map_err(|err| {
+                    let reason = match err {
+                        ArrowError::CastError(reason) => reason,
+                        other => other.to_string(),
+                    };
+                    ArrowError::CastError(format!(
+                        "Column '{}' cannot be widened to {} for Arrow Java: {reason}",
+                        field.name(),
+                        field.data_type()
+                    ))
+                })
+            }
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(target.clone(), columns)
+}
+
+/// Widens the stream's Decimal32/Decimal64 columns before it is exported to Java.
+pub(crate) fn widen_stream_for_java(
+    stream: impl RecordBatchStream + Unpin + 'static,
+) -> RecordBatchStreamAdapter<BoxStream<'static, lance_core::Result<RecordBatch>>> {
+    let source_schema = stream.schema();
+    let Some(target) = widened_schema(&source_schema) else {
+        return RecordBatchStreamAdapter::new(source_schema, stream.boxed());
+    };
+    let batch_schema = target.clone();
+    RecordBatchStreamAdapter::new(
+        target,
+        stream
+            .map(move |batch| {
+                batch.and_then(|batch| widen_batch(batch, &batch_schema).map_err(Into::into))
+            })
+            .boxed(),
+    )
+}
+
+struct WidenedReader {
+    inner: Box<dyn RecordBatchReader + Send>,
+    schema: SchemaRef,
+}
+
+impl Iterator for WidenedReader {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|batch| batch.and_then(|batch| widen_batch(batch, &self.schema)))
+    }
+}
+
+impl RecordBatchReader for WidenedReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Widens the reader's Decimal32/Decimal64 columns before it is exported to Java.
+pub(crate) fn widen_reader_for_java(
+    reader: Box<dyn RecordBatchReader + Send>,
+) -> Box<dyn RecordBatchReader + Send> {
+    match widened_schema(&reader.schema()) {
+        Some(schema) => Box::new(WidenedReader {
+            inner: reader,
+            schema,
+        }),
+        None => reader,
+    }
+}
+
+/// Widens a batch's Decimal32/Decimal64 columns before it is serialized for Java.
+pub(crate) fn widen_batch_for_java(batch: RecordBatch) -> Result<RecordBatch> {
+    match widened_schema(&batch.schema()) {
+        Some(schema) => Ok(widen_batch(batch, &schema)?),
+        None => Ok(batch),
+    }
+}
+
+/// The path below `data_type` and the type of its first Decimal32 or Decimal64.
+fn find_narrow_decimal(data_type: &DataType) -> Option<(Vec<String>, DataType)> {
+    let in_field = |field: &Field| {
+        find_narrow_decimal(field.data_type()).map(|(mut path, found)| {
+            path.insert(0, field.name().clone());
+            (path, found)
+        })
+    };
+    match data_type {
+        DataType::Decimal32(_, _) | DataType::Decimal64(_, _) => {
+            Some((Vec::new(), data_type.clone()))
+        }
+        DataType::List(item)
+        | DataType::LargeList(item)
+        | DataType::ListView(item)
+        | DataType::LargeListView(item)
+        | DataType::FixedSizeList(item, _)
+        | DataType::Map(item, _) => in_field(item),
+        DataType::Struct(fields) => fields.iter().find_map(|f| in_field(f)),
+        DataType::Union(fields, _) => fields.iter().find_map(|(_, f)| in_field(f)),
+        DataType::RunEndEncoded(_, values) => in_field(values),
+        DataType::Dictionary(_, value) => find_narrow_decimal(value),
+        _ => None,
+    }
+}
+
+fn narrow_decimal_message(column: &str, nested: &[String], data_type: &DataType) -> String {
+    let path = std::iter::once(column)
+        .chain(nested.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join(".");
+    format!(
+        "Column '{path}' has type {data_type}, which Arrow Java cannot pass to Lance; use \
+         Decimal128 columns when writing from Java \
+         (https://github.com/lance-format/lance/issues/11681)"
+    )
+}
+
+/// Why Arrow Java data with this schema would hold wrong values, or `None` if it
+/// declares no Decimal32 or Decimal64 field.
+pub(crate) fn java_narrow_decimal_message(schema: &Schema) -> Option<String> {
+    schema.fields().iter().find_map(|field| {
+        find_narrow_decimal(field.data_type())
+            .map(|(nested, found)| narrow_decimal_message(field.name(), &nested, &found))
+    })
+}
+
+/// Rejects data from Java that declares a Decimal32 or Decimal64 field: Arrow
+/// Java fills such a buffer with 16-byte values, so the values would be wrong.
+pub(crate) fn reject_java_narrow_decimals(schema: &Schema) -> Result<()> {
+    match java_narrow_decimal_message(schema) {
+        Some(message) => Err(Error::unsupported_error(message)),
+        None => Ok(()),
+    }
+}
+
+/// [`reject_java_narrow_decimals`] for one imported array, which is a struct for a batch.
+pub(crate) fn reject_java_narrow_decimals_in_type(data_type: &DataType) -> Result<()> {
+    match data_type {
+        DataType::Struct(fields) => reject_java_narrow_decimals(&Schema::new(fields.clone())),
+        other => match find_narrow_decimal(other) {
+            Some((nested, found)) => Err(Error::unsupported_error(narrow_decimal_message(
+                "value", &nested, &found,
+            ))),
+            None => Ok(()),
+        },
+    }
+}
+
+const ARROW_FILE_MAGIC: &[u8] = b"ARROW1";
+/// The magic and padding that start an Arrow IPC file.
+const ARROW_FILE_HEADER_LEN: usize = 8;
+/// The footer length and magic that end an Arrow IPC file.
+const ARROW_FILE_TRAILER_LEN: usize = 10;
+/// The first half of the marker that precedes a message's metadata length.
+const ARROW_CONTINUATION_MARKER: u32 = u32::MAX;
+
+/// Why Arrow IPC bytes cannot be widened.
+const IPC_LENGTHS_BEYOND_BYTES: &str = "declares lengths beyond its bytes";
+const IPC_MESSAGE_UNREADABLE: &str = "contains a message that cannot be read";
+const IPC_COMPRESSION_UNSUPPORTED: &str = "uses compression, which is not supported";
+
+/// The footer of Arrow IPC file bytes, or `None` unless the footer, every block it lists,
+/// and all blocks together fit in `bytes`. arrow-ipc's `FileReader` allocates the lengths
+/// a footer claims before reading them, and a failed allocation aborts the process; a
+/// footer that lists the same small block many times would also be written out that many
+/// times.
+fn ipc_file_footer(bytes: &[u8]) -> Option<Footer<'_>> {
+    let trailer = bytes.len().checked_sub(ARROW_FILE_TRAILER_LEN)?;
+    if trailer < ARROW_FILE_HEADER_LEN || !bytes.ends_with(ARROW_FILE_MAGIC) {
+        return None;
+    }
+    let footer_len = i32::from_le_bytes(bytes[trailer..trailer + 4].try_into().ok()?);
+    let footer_start = trailer
+        .checked_sub(usize::try_from(footer_len).ok()?)
+        .filter(|start| *start >= ARROW_FILE_HEADER_LEN)?;
+    let footer = root_as_footer(&bytes[footer_start..trailer]).ok()?;
+
+    let mut listed = 0usize;
+    let mut add_block = |block: &Block| -> Option<()> {
+        let offset = usize::try_from(block.offset()).ok()?;
+        let meta = usize::try_from(block.metaDataLength()).ok()?;
+        let body = usize::try_from(block.bodyLength()).ok()?;
+        if offset.checked_add(meta)?.checked_add(body)? > footer_start {
+            return None;
+        }
+        listed = listed.checked_add(meta)?.checked_add(body)?;
+        Some(())
+    };
+    let blocks_fit = footer
+        .dictionaries()
+        .is_none_or(|blocks| blocks.iter().all(|b| add_block(b).is_some()))
+        && footer
+            .recordBatches()
+            .is_none_or(|blocks| blocks.iter().all(|b| add_block(b).is_some()));
+    // A well-formed file lays its blocks out one after another in front of the footer, so
+    // their total cannot exceed that region; more means blocks repeat or overlap.
+    (blocks_fit && listed <= footer_start).then_some(footer)
+}
+
+/// The message a file block holds, parsed from the same bytes `FileReader` parses it from:
+/// `read_block` reads metadata and body together and `parse_message` verifies the message
+/// over all of them, so a message may extend past `metaDataLength`. `None` if the block
+/// does not hold a readable message.
+fn block_message<'a>(bytes: &'a [u8], block: &Block) -> Option<Message<'a>> {
+    let offset = usize::try_from(block.offset()).ok()?;
+    let meta_len = usize::try_from(block.metaDataLength()).ok()?;
+    let body_len = usize::try_from(block.bodyLength()).ok()?;
+    let end = offset.checked_add(meta_len)?.checked_add(body_len)?;
+    let block_bytes = bytes.get(offset..end)?;
+    let message = if block_bytes.starts_with(&ARROW_CONTINUATION_MARKER.to_le_bytes()) {
+        block_bytes.get(8..)?
+    } else {
+        block_bytes.get(4..)?
+    };
+    root_as_message(message).ok()
+}
+
+/// Whether a message's body is compressed.
+fn uses_compression(message: &Message<'_>) -> bool {
+    match message.header_type() {
+        MessageHeader::RecordBatch => message
+            .header_as_record_batch()
+            .is_some_and(|batch| batch.compression().is_some()),
+        MessageHeader::DictionaryBatch => message
+            .header_as_dictionary_batch()
+            .and_then(|batch| batch.data())
+            .is_some_and(|batch| batch.compression().is_some()),
+        _ => false,
+    }
+}
+
+/// Rejects a file whose messages use compression: arrow-ipc reads the decompressed length
+/// from inside each compressed buffer and allocates it before decoding, so the lengths
+/// `ipc_file_footer` checks cannot bound it. Lance's own writers never compress.
+fn check_ipc_file_compression(
+    bytes: &[u8],
+    footer: &Footer<'_>,
+) -> std::result::Result<(), &'static str> {
+    for blocks in [footer.dictionaries(), footer.recordBatches()]
+        .into_iter()
+        .flatten()
+    {
+        for block in blocks.iter() {
+            let Some(message) = block_message(bytes, block) else {
+                // `FileReader` parses the same bytes and fails here too; a block it cannot
+                // read must not pass as uncompressed.
+                return Err(IPC_MESSAGE_UNREADABLE);
+            };
+            if uses_compression(&message) {
+                return Err(IPC_COMPRESSION_UNSUPPORTED);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether every length an Arrow IPC stream declares fits in `bytes`, and no message uses
+/// compression. arrow-ipc's `StreamReader` allocates a declared length before reading it,
+/// and the decompressed length inside a compressed buffer is not a framing length, so it
+/// has to be rejected rather than checked.
+fn check_ipc_stream(bytes: &[u8]) -> std::result::Result<(), &'static str> {
+    let mut rest = bytes;
+    loop {
+        // A stream may end right after its last body: `StreamReader` treats a length
+        // prefix it cannot read as the end.
+        let Some((header, tail)) = rest.split_at_checked(4) else {
+            return Ok(());
+        };
+        let first = u32::from_le_bytes(header.try_into().expect("4 bytes"));
+        let (meta_len, tail) = if first == ARROW_CONTINUATION_MARKER {
+            // A marker without the length that follows it is an error, not the end.
+            let Some((header, tail)) = tail.split_at_checked(4) else {
+                return Err(IPC_LENGTHS_BEYOND_BYTES);
+            };
+            (
+                i32::from_le_bytes(header.try_into().expect("4 bytes")),
+                tail,
+            )
+        } else {
+            (first as i32, tail)
+        };
+        if meta_len == 0 {
+            return Ok(());
+        }
+        let Ok(meta_len) = usize::try_from(meta_len) else {
+            return Err(IPC_LENGTHS_BEYOND_BYTES);
+        };
+        let Some((meta, tail)) = tail.split_at_checked(meta_len) else {
+            return Err(IPC_LENGTHS_BEYOND_BYTES);
+        };
+        let Ok(message) = root_as_message(meta) else {
+            return Err(IPC_MESSAGE_UNREADABLE);
+        };
+        if uses_compression(&message) {
+            return Err(IPC_COMPRESSION_UNSUPPORTED);
+        }
+        let Ok(body_len) = usize::try_from(message.bodyLength()) else {
+            return Err(IPC_LENGTHS_BEYOND_BYTES);
+        };
+        let Some((_, tail)) = tail.split_at_checked(body_len) else {
+            return Err(IPC_LENGTHS_BEYOND_BYTES);
+        };
+        rest = tail;
+    }
+}
+
+/// The schema of Arrow IPC file or stream bytes, or `None` if they parse as neither.
+/// Only lengths that fit in `bytes` are read.
+pub(crate) fn ipc_schema(bytes: &[u8]) -> Option<SchemaRef> {
+    // arrow-ipc unwraps optional flatbuffer fields while decoding a schema, and these bytes
+    // can come from a REST server; a panic must not cross the JNI boundary.
+    std::panic::catch_unwind(|| {
+        if bytes.starts_with(ARROW_FILE_MAGIC) {
+            let schema = ipc_file_footer(bytes)?.schema()?;
+            Some(Arc::new(fb_to_schema(schema)))
+        } else {
+            try_schema_from_ipc_buffer(bytes).ok().map(Arc::new)
+        }
+    })
+    .ok()
+    .flatten()
+}
+
+/// Widens the Decimal32/Decimal64 columns of Arrow IPC bytes handed to Java, keeping
+/// the file or stream format. `None` means the bytes go to Java unchanged, including
+/// bytes whose schema cannot be decoded, which Java then reports.
+pub(crate) fn widen_ipc_for_java(bytes: &[u8]) -> std::result::Result<Option<Vec<u8>>, ArrowError> {
+    let Some(target) = ipc_schema(bytes).and_then(|schema| widened_schema(&schema)) else {
+        return Ok(None);
+    };
+    std::panic::catch_unwind(|| rewrite_ipc(bytes, &target)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<&str>()
+            .map(|reason| reason.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(ArrowError::IpcError(format!(
+            "Arrow IPC data with Decimal32/Decimal64 columns could not be decoded: {reason}"
+        )))
+    })
+}
+
+/// Decodes `bytes` and re-encodes them in the same format with `target`'s types. The file
+/// or stream framing is checked first, so arrow-ipc's readers only allocate framing
+/// lengths the input holds; compressed messages are rejected because their decompressed
+/// length lives inside the body.
+fn rewrite_ipc(
+    bytes: &[u8],
+    target: &SchemaRef,
+) -> std::result::Result<Option<Vec<u8>>, ArrowError> {
+    fn failure(bytes: &[u8], reason: &str) -> ArrowError {
+        ArrowError::IpcError(format!(
+            "Arrow IPC data with Decimal32/Decimal64 columns {reason} ({} bytes)",
+            bytes.len()
+        ))
+    }
+    let mut widened = Vec::with_capacity(bytes.len());
+    if bytes.starts_with(ARROW_FILE_MAGIC) {
+        let footer =
+            ipc_file_footer(bytes).ok_or_else(|| failure(bytes, IPC_LENGTHS_BEYOND_BYTES))?;
+        check_ipc_file_compression(bytes, &footer).map_err(|reason| failure(bytes, reason))?;
+        let reader = FileReader::try_new(Cursor::new(bytes), None)?;
+        let mut writer = FileWriter::try_new(&mut widened, target)?;
+        for batch in reader {
+            writer.write(&widen_batch(batch?, target)?)?;
+        }
+        writer.finish()?;
+    } else {
+        check_ipc_stream(bytes).map_err(|reason| failure(bytes, reason))?;
+        let reader = StreamReader::try_new(Cursor::new(bytes), None)?;
+        let mut writer = StreamWriter::try_new(&mut widened, target)?;
+        for batch in reader {
+            writer.write(&widen_batch(batch?, target)?)?;
+        }
+        writer.finish()?;
+    }
+    Ok(Some(widened))
+}
+
+/// [`reject_java_narrow_decimals`] for an Arrow IPC stream from Java, the format the
+/// namespaces accept. Only a schema message that fits in `bytes` is read; anything else
+/// is left to the namespace, which reports its own error.
+pub(crate) fn reject_java_narrow_decimals_in_ipc(bytes: &[u8]) -> Result<()> {
+    // arrow-ipc unwraps optional flatbuffer fields while decoding a schema, and a panic
+    // must not cross the JNI boundary.
+    match std::panic::catch_unwind(|| try_schema_from_ipc_buffer(bytes)) {
+        Ok(Ok(schema)) => reject_java_narrow_decimals(&schema),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::ipc::CompressionType;
+    use arrow::ipc::reader::StreamReader;
+    use arrow::ipc::writer::IpcWriteOptions;
+    use arrow_array::cast::AsArray;
+    use arrow_array::types::Decimal128Type;
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, Decimal32Array, Decimal64Array, DictionaryArray, Int32Array, RecordBatchIterator,
+        record_batch,
+    };
+    use futures::TryStreamExt;
+
+    /// Tracks this thread's largest single allocation so tests can assert that reading a
+    /// schema does not allocate the length a header claims.
+    struct LargestAllocation;
+
+    thread_local! {
+        static LARGEST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // SAFETY: forwards every call to `System`; only records sizes.
+    unsafe impl std::alloc::GlobalAlloc for LargestAllocation {
+        unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
+            LARGEST.with(|largest| largest.set(largest.get().max(layout.size())));
+            // SAFETY: same contract as the caller's.
+            unsafe { std::alloc::System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: std::alloc::Layout) -> *mut u8 {
+            LARGEST.with(|largest| largest.set(largest.get().max(layout.size())));
+            // SAFETY: same contract as the caller's.
+            unsafe { std::alloc::System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn realloc(
+            &self,
+            ptr: *mut u8,
+            layout: std::alloc::Layout,
+            new_size: usize,
+        ) -> *mut u8 {
+            LARGEST.with(|largest| largest.set(largest.get().max(new_size)));
+            // SAFETY: same contract as the caller's.
+            unsafe { std::alloc::System.realloc(ptr, layout, new_size) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
+            // SAFETY: same contract as the caller's.
+            unsafe { std::alloc::System.dealloc(ptr, layout) }
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: LargestAllocation = LargestAllocation;
+
+    fn largest_allocation(f: impl FnOnce()) -> usize {
+        LARGEST.with(|largest| largest.set(0));
+        f();
+        LARGEST.with(|largest| largest.get())
+    }
+
+    fn decimal_batch() -> RecordBatch {
+        let d32 = Decimal32Array::from(vec![Some(100), None, Some(-250)])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let d64 = Decimal64Array::from(vec![Some(1), Some(2), Some(3)])
+            .with_precision_and_scale(18, 0)
+            .unwrap();
+        RecordBatch::try_from_iter([
+            ("i", Arc::new(Int32Array::from(vec![1, 2, 3])) as _),
+            ("d32", Arc::new(d32) as _),
+            ("d64", Arc::new(d64) as _),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn widens_narrow_decimals_and_keeps_other_columns() {
+        let widened = widen_batch_for_java(decimal_batch()).unwrap();
+        assert_eq!(widened.schema().field(0).data_type(), &DataType::Int32);
+        assert_eq!(
+            widened.schema().field(1).data_type(),
+            &DataType::Decimal128(9, 2)
+        );
+        assert_eq!(
+            widened.schema().field(2).data_type(),
+            &DataType::Decimal128(18, 0)
+        );
+        let d32 = widened.column(1).as_primitive::<Decimal128Type>();
+        assert_eq!(d32.value(0), 100);
+        assert!(d32.is_null(1));
+        assert_eq!(d32.value(2), -250);
+    }
+
+    #[test]
+    fn widens_nested_narrow_decimals() {
+        let item = Arc::new(Field::new("item", DataType::Decimal32(9, 2), true));
+        let schema = Schema::new(vec![
+            Field::new("fsl", DataType::FixedSizeList(item.clone(), 2), true),
+            Field::new("list", DataType::List(item), true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("d", DataType::Decimal64(18, 2), true)].into()),
+                true,
+            ),
+        ]);
+        let widened = widened_schema(&schema).unwrap();
+        let wide_item = Arc::new(Field::new("item", DataType::Decimal128(9, 2), true));
+        assert_eq!(
+            widened.field(0).data_type(),
+            &DataType::FixedSizeList(wide_item.clone(), 2)
+        );
+        assert_eq!(widened.field(1).data_type(), &DataType::List(wide_item));
+        assert_eq!(
+            widened.field(2).data_type(),
+            &DataType::Struct(vec![Field::new("d", DataType::Decimal128(18, 2), true)].into())
+        );
+    }
+
+    #[test]
+    fn widens_nested_narrow_decimal_values() {
+        let values = Decimal32Array::from(vec![Some(100), Some(200), None, Some(-300)])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let item = Arc::new(Field::new("item", DataType::Decimal32(9, 2), true));
+        let list = arrow_array::ListArray::new(
+            item,
+            arrow::buffer::OffsetBuffer::from_lengths([1, 1, 1, 1]),
+            Arc::new(values.clone()),
+            None,
+        );
+        let fields = vec![Field::new("d", DataType::Decimal32(9, 2), true)];
+        let strukt =
+            arrow_array::StructArray::new(fields.into(), vec![Arc::new(values) as _], None);
+        let batch = RecordBatch::try_from_iter([
+            ("list", Arc::new(list) as _),
+            ("s", Arc::new(strukt) as _),
+        ])
+        .unwrap();
+
+        let widened = widen_batch_for_java(batch).unwrap();
+        let list_values = widened.column(0).as_list::<i32>().values().clone();
+        let list_values = list_values.as_primitive::<Decimal128Type>();
+        assert_eq!(list_values.value(0), 100);
+        assert!(list_values.is_null(2));
+        assert_eq!(list_values.value(3), -300);
+        let struct_child = widened.column(1).as_struct().column(0).clone();
+        let struct_child = struct_child.as_primitive::<Decimal128Type>();
+        assert_eq!(struct_child.data_type(), &DataType::Decimal128(9, 2));
+        assert_eq!(struct_child.value(1), 200);
+    }
+
+    fn ipc_bytes(batch: &RecordBatch, is_file: bool) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        if is_file {
+            let mut writer = FileWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        } else {
+            let mut writer = StreamWriter::try_new(&mut bytes, &batch.schema()).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
+    #[rstest::rstest]
+    #[case::file(true)]
+    #[case::stream(false)]
+    fn widens_ipc_and_keeps_its_format(#[case] is_file: bool) {
+        let widened = widen_ipc_for_java(&ipc_bytes(&decimal_batch(), is_file))
+            .unwrap()
+            .expect("narrow decimals must be widened");
+        assert_eq!(widened.starts_with(ARROW_FILE_MAGIC), is_file);
+        let batches: Vec<RecordBatch> = if is_file {
+            FileReader::try_new(Cursor::new(widened), None)
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        } else {
+            StreamReader::try_new(Cursor::new(widened), None)
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap()
+        };
+        assert_eq!(
+            batches[0].column(1).data_type(),
+            &DataType::Decimal128(9, 2)
+        );
+        assert_eq!(
+            batches[0]
+                .column(1)
+                .as_primitive::<Decimal128Type>()
+                .value(2),
+            -250
+        );
+    }
+
+    #[test]
+    fn leaves_ipc_without_narrow_decimals_alone() {
+        let batch = record_batch!(("i", Int32, [1])).unwrap();
+        assert!(
+            widen_ipc_for_java(&ipc_bytes(&batch, true))
+                .unwrap()
+                .is_none()
+        );
+        assert!(reject_java_narrow_decimals_in_ipc(&ipc_bytes(&batch, false)).is_ok());
+    }
+
+    /// Reading the schema must not allocate the length the first word claims: the first four
+    /// bytes of "ARROW1" claim about 1.3 GB, and "not " claims about 0.5 GB.
+    #[rstest::rstest]
+    #[case::empty(b"")]
+    #[case::zero_length(&[0, 0, 0, 0])]
+    #[case::text(b"not arrow")]
+    #[case::file_magic(b"ARROW1")]
+    #[case::file_footer_claims_2_gib(b"ARROW1\0\0\xff\xff\xff\x7fARROW1")]
+    #[case::continuation_then_huge_length(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f])]
+    fn leaves_non_ipc_bytes_alone(#[case] bytes: &[u8]) {
+        let largest = largest_allocation(|| {
+            assert!(widen_ipc_for_java(bytes).unwrap().is_none());
+            assert!(reject_java_narrow_decimals_in_ipc(bytes).is_ok());
+        });
+        assert!(largest < 1 << 20, "allocated {largest} bytes");
+    }
+
+    /// A stream whose schema message has no `fields`, which arrow-ipc's decoder unwraps.
+    fn stream_with_schema_without_fields() -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let schema = arrow::ipc::SchemaBuilder::new(&mut fbb).finish();
+        let mut message = arrow::ipc::MessageBuilder::new(&mut fbb);
+        message.add_version(arrow::ipc::MetadataVersion::V5);
+        message.add_header_type(arrow::ipc::MessageHeader::Schema);
+        message.add_header(schema.as_union_value());
+        let message = message.finish();
+        fbb.finish(message, None);
+        let body = fbb.finished_data();
+        let mut bytes = vec![0xff; 4];
+        bytes.extend_from_slice(&(body.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    /// A RecordBatch message header for `decimal_batch`'s schema, with one node and the
+    /// given buffer and body lengths.
+    fn record_batch_message(buffer_len: i64, body_len: i64) -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let nodes = fbb.create_vector(&[arrow::ipc::FieldNode::new(1, 0); 3]);
+        let buffers = fbb.create_vector(&[arrow::ipc::Buffer::new(0, buffer_len); 6]);
+        let mut batch = arrow::ipc::RecordBatchBuilder::new(&mut fbb);
+        batch.add_length(1);
+        batch.add_nodes(nodes);
+        batch.add_buffers(buffers);
+        let batch = batch.finish();
+        let mut message = arrow::ipc::MessageBuilder::new(&mut fbb);
+        message.add_version(arrow::ipc::MetadataVersion::V5);
+        message.add_header_type(arrow::ipc::MessageHeader::RecordBatch);
+        message.add_header(batch.as_union_value());
+        message.add_bodyLength(body_len);
+        let message = message.finish();
+        fbb.finish(message, None);
+        let meta = fbb.finished_data();
+        let mut bytes = vec![0xff; 4];
+        bytes.extend_from_slice(&(meta.len() as i32).to_le_bytes());
+        bytes.extend_from_slice(meta);
+        bytes
+    }
+
+    /// A valid Decimal32 schema followed by a batch whose buffers point past its body:
+    /// arrow-ipc's buffer slicing asserts, inside `rewrite_ipc`.
+    #[test]
+    fn a_batch_that_panics_while_widening_is_an_error() {
+        let mut bytes = ipc_bytes(&decimal_batch().slice(0, 0), false);
+        bytes.truncate(bytes.len() - 8);
+        bytes.extend(record_batch_message(64, 8));
+        bytes.extend([0; 8]);
+        let error = widen_ipc_for_java(&bytes).unwrap_err().to_string();
+        assert!(error.contains("could not be decoded"), "{error}");
+    }
+
+    /// Lengths a message or footer claims are not allocated unless the bytes are there:
+    /// a failed allocation aborts the process, which `catch_unwind` cannot stop.
+    #[test]
+    fn claimed_lengths_beyond_the_bytes_are_not_allocated() {
+        let mut stream = ipc_bytes(&decimal_batch().slice(0, 0), false);
+        stream.truncate(stream.len() - 8);
+        stream.extend(record_batch_message(8, 1 << 55));
+
+        let mut file = ipc_bytes(&decimal_batch(), true);
+        let trailer = file.len() - 10;
+        let footer_len = i32::from_le_bytes(file[trailer..trailer + 4].try_into().unwrap());
+        let footer_start = trailer - footer_len as usize;
+        let footer = arrow::ipc::root_as_footer(&file[footer_start..trailer]).unwrap();
+        let block = footer.recordBatches().unwrap().get(0);
+        let offset = footer_start
+            + footer
+                .recordBatches()
+                .unwrap()
+                .bytes()
+                .as_ptr()
+                .addr()
+                .checked_sub(file[footer_start..].as_ptr().addr())
+                .unwrap();
+        let huge = arrow::ipc::Block::new(block.offset(), block.metaDataLength(), 1 << 55);
+        file[offset..offset + 24].copy_from_slice(&huge.0);
+
+        for bytes in [stream, file] {
+            let largest = largest_allocation(|| {
+                assert!(widen_ipc_for_java(&bytes).is_err() || ipc_schema(&bytes).is_none());
+            });
+            assert!(largest < 1 << 20, "allocated {largest} bytes");
+        }
+    }
+
+    /// An Arrow IPC file whose footer lists `repeats` copies of one block and whose schema
+    /// has a Decimal32 field. The bytes in front of the footer hold exactly one block.
+    fn file_repeating_one_block(repeats: usize) -> Vec<u8> {
+        let mut fbb = flatbuffers::FlatBufferBuilder::new();
+        let mut decimal = arrow::ipc::DecimalBuilder::new(&mut fbb);
+        decimal.add_precision(9);
+        decimal.add_scale(2);
+        decimal.add_bitWidth(32);
+        let decimal = decimal.finish();
+        let name = fbb.create_string("d32");
+        let mut field = arrow::ipc::FieldBuilder::new(&mut fbb);
+        field.add_name(name);
+        field.add_nullable(true);
+        field.add_type_type(arrow::ipc::Type::Decimal);
+        field.add_type_(decimal.as_union_value());
+        let field = field.finish();
+        let fields = fbb.create_vector(&[field]);
+        let mut schema = arrow::ipc::SchemaBuilder::new(&mut fbb);
+        schema.add_fields(fields);
+        let schema = schema.finish();
+        let blocks = fbb.create_vector(&vec![arrow::ipc::Block::new(8, 16, 8); repeats]);
+        let mut footer = arrow::ipc::FooterBuilder::new(&mut fbb);
+        footer.add_version(arrow::ipc::MetadataVersion::V5);
+        footer.add_schema(schema);
+        footer.add_recordBatches(blocks);
+        let footer = footer.finish();
+        fbb.finish(footer, None);
+        let footer_bytes = fbb.finished_data();
+
+        let mut file = ARROW_FILE_MAGIC.to_vec();
+        file.extend_from_slice(&[0, 0]);
+        file.extend_from_slice(&[0; 24]);
+        file.extend_from_slice(footer_bytes);
+        file.extend_from_slice(&(footer_bytes.len() as i32).to_le_bytes());
+        file.extend_from_slice(ARROW_FILE_MAGIC);
+        file
+    }
+
+    /// A footer may not list the same block many times: `FileReader` reads it once per
+    /// entry and the widened result would repeat it just as often.
+    #[test]
+    fn a_footer_that_repeats_a_block_is_rejected() {
+        let once = file_repeating_one_block(1);
+        let schema = ipc_schema(&once).expect("one block must parse");
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal32(9, 2));
+
+        let repeated = file_repeating_one_block(4096);
+        let largest = largest_allocation(|| {
+            assert!(ipc_schema(&repeated).is_none());
+            assert!(widen_ipc_for_java(&repeated).unwrap().is_none());
+        });
+        assert!(largest < 1 << 20, "allocated {largest} bytes");
+    }
+
+    /// A stream may end right after its last message, whose body can be empty: a zero-row
+    /// batch sends no buffers, and a schema-only stream has no body at all. `StreamReader`
+    /// has always treated the missing end-of-stream marker as the end.
+    #[test]
+    fn widens_a_stream_that_ends_after_an_empty_body() {
+        let mut bytes = ipc_bytes(&decimal_batch().slice(0, 0), false);
+        assert!(bytes.ends_with(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0]));
+        bytes.truncate(bytes.len() - 8);
+
+        let widened = widen_ipc_for_java(&bytes)
+            .unwrap()
+            .expect("narrow decimals must be widened");
+        let mut reader = StreamReader::try_new(Cursor::new(widened), None).unwrap();
+        assert_eq!(
+            reader.schema().field(1).data_type(),
+            &DataType::Decimal128(9, 2)
+        );
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(batch.num_rows(), 0);
+        assert!(reader.next().is_none());
+    }
+
+    /// IPC bytes whose batches use compression, written by arrow-ipc itself.
+    fn compressed_ipc_bytes(batch: &RecordBatch, is_file: bool) -> Vec<u8> {
+        let options = IpcWriteOptions::default()
+            .try_with_compression(Some(CompressionType::LZ4_FRAME))
+            .unwrap();
+        let mut bytes = Vec::new();
+        if is_file {
+            let mut writer =
+                FileWriter::try_new_with_options(&mut bytes, &batch.schema(), options).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        } else {
+            let mut writer =
+                StreamWriter::try_new_with_options(&mut bytes, &batch.schema(), options).unwrap();
+            writer.write(batch).unwrap();
+            writer.finish().unwrap();
+        }
+        bytes
+    }
+
+    /// The first record-batch block of a file's footer.
+    fn first_record_block(file: &[u8]) -> arrow::ipc::Block {
+        let trailer = file.len() - ARROW_FILE_TRAILER_LEN;
+        let footer_len = i32::from_le_bytes(file[trailer..trailer + 4].try_into().unwrap());
+        let footer =
+            arrow::ipc::root_as_footer(&file[trailer - footer_len as usize..trailer]).unwrap();
+        *footer.recordBatches().unwrap().get(0)
+    }
+
+    /// Rewrites the first record-batch block's declared lengths in a file's footer.
+    fn patch_first_record_block(file: &mut [u8], meta: i32, body: i64) {
+        let trailer = file.len() - ARROW_FILE_TRAILER_LEN;
+        let footer_len = i32::from_le_bytes(file[trailer..trailer + 4].try_into().unwrap());
+        let footer_start = trailer - footer_len as usize;
+        let footer = arrow::ipc::root_as_footer(&file[footer_start..trailer]).unwrap();
+        let blocks = footer.recordBatches().unwrap();
+        let offset = footer_start
+            + blocks
+                .bytes()
+                .as_ptr()
+                .addr()
+                .checked_sub(file[footer_start..].as_ptr().addr())
+                .unwrap();
+        let patched = arrow::ipc::Block::new(blocks.get(0).offset(), meta, body);
+        file[offset..offset + 24].copy_from_slice(&patched.0);
+    }
+
+    /// Compression puts the decompressed length inside the body, where the framing checks
+    /// cannot see it, so a message that uses it is rejected instead of decoded.
+    #[rstest::rstest]
+    #[case::file(true)]
+    #[case::stream(false)]
+    fn compressed_ipc_is_rejected(#[case] is_file: bool) {
+        let bytes = compressed_ipc_bytes(&decimal_batch(), is_file);
+        let error = widen_ipc_for_java(&bytes).unwrap_err().to_string();
+        assert!(error.contains("uses compression"), "{error}");
+    }
+
+    /// `FileReader` parses a block's message over metadata and body together, so a
+    /// `metaDataLength` that stops short of the flatbuffer must not hide the compression.
+    #[test]
+    fn a_block_with_a_short_metadata_length_is_still_checked() {
+        let mut file = compressed_ipc_bytes(&decimal_batch(), true);
+        let block = first_record_block(&file);
+        patch_first_record_block(
+            &mut file,
+            0,
+            i64::from(block.metaDataLength()) + block.bodyLength(),
+        );
+        let error = widen_ipc_for_java(&file).unwrap_err().to_string();
+        assert!(error.contains("uses compression"), "{error}");
+    }
+
+    /// A block whose message cannot be parsed must not pass as uncompressed.
+    #[test]
+    fn an_unreadable_block_is_rejected() {
+        let mut file = compressed_ipc_bytes(&decimal_batch(), true);
+        patch_first_record_block(&mut file, 0, 0);
+        let error = widen_ipc_for_java(&file).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    /// Dictionary blocks are checked too: the record block is made unreadable, so only a
+    /// compressed dictionary block can produce the compression error.
+    #[test]
+    fn compressed_dictionary_blocks_are_rejected() {
+        let values = Decimal32Array::from(vec![Some(100), Some(-250)])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1, 0]),
+            Arc::new(values),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([("d", Arc::new(dictionary) as _)]).unwrap();
+        let mut file = compressed_ipc_bytes(&batch, true);
+        patch_first_record_block(&mut file, 0, 0);
+        let error = widen_ipc_for_java(&file).unwrap_err().to_string();
+        assert!(error.contains("uses compression"), "{error}");
+    }
+
+    /// `StreamReader` resizes its metadata buffer to the declared length before reading,
+    /// so a length the input cannot fill must be rejected first.
+    #[test]
+    fn a_stream_metadata_length_beyond_the_bytes_is_rejected() {
+        let mut bytes = ipc_bytes(&decimal_batch().slice(0, 0), false);
+        bytes.truncate(bytes.len() - 8);
+        bytes.extend([0xff, 0xff, 0xff, 0xff]);
+        bytes.extend((1u32 << 30).to_le_bytes());
+        let largest = largest_allocation(|| {
+            let error = widen_ipc_for_java(&bytes).unwrap_err().to_string();
+            assert!(error.contains("declares lengths beyond"), "{error}");
+        });
+        assert!(largest < 1 << 20, "allocated {largest} bytes");
+    }
+
+    /// A stream message whose flatbuffer cannot be parsed is rejected before `StreamReader`
+    /// reads it.
+    #[test]
+    fn an_unreadable_stream_message_is_rejected() {
+        let mut bytes = ipc_bytes(&decimal_batch().slice(0, 0), false);
+        bytes.truncate(bytes.len() - 8);
+        bytes.extend([0xff, 0xff, 0xff, 0xff]);
+        bytes.extend(8i32.to_le_bytes());
+        bytes.extend([0xff; 8]);
+        let error = widen_ipc_for_java(&bytes).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+    }
+
+    /// An uncompressed file with a dictionary block passes the checks, and the dictionary's
+    /// values are widened like any other nested decimal.
+    #[test]
+    fn widens_a_dictionary_of_narrow_decimals() {
+        let values = Decimal32Array::from(vec![Some(100), Some(-250)])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let dictionary = DictionaryArray::<Int32Type>::try_new(
+            Int32Array::from(vec![0, 1, 0]),
+            Arc::new(values),
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([("d", Arc::new(dictionary) as _)]).unwrap();
+
+        let widened = widen_ipc_for_java(&ipc_bytes(&batch, true))
+            .unwrap()
+            .expect("narrow decimals must be widened");
+        let mut reader = FileReader::try_new(Cursor::new(widened), None).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        assert_eq!(
+            batch.schema().field(0).data_type(),
+            &DataType::Dictionary(
+                Box::new(DataType::Int32),
+                Box::new(DataType::Decimal128(9, 2))
+            )
+        );
+        let values = batch
+            .column(0)
+            .as_dictionary::<Int32Type>()
+            .values()
+            .clone();
+        let values = values.as_primitive::<Decimal128Type>();
+        assert_eq!(values.value(1), -250);
+    }
+
+    #[test]
+    fn malformed_schema_messages_do_not_panic() {
+        let bytes = stream_with_schema_without_fields();
+        assert!(widen_ipc_for_java(&bytes).unwrap().is_none());
+        assert!(reject_java_narrow_decimals_in_ipc(&bytes).is_ok());
+        assert!(ipc_schema(&bytes).is_none());
+    }
+
+    #[test]
+    fn rejection_reads_ipc_from_java_as_a_stream_only() {
+        // Both namespaces take IPC streams; file bytes are left to their own error.
+        let file = ipc_bytes(&decimal_batch(), true);
+        assert!(reject_java_narrow_decimals_in_ipc(&file).is_ok());
+    }
+
+    #[test]
+    fn rejects_narrow_decimals_in_ipc_from_java() {
+        let message = reject_java_narrow_decimals_in_ipc(&ipc_bytes(&decimal_batch(), false))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Column 'd32'"), "{message}");
+    }
+
+    fn item(data_type: DataType) -> FieldRef {
+        Arc::new(Field::new("item", data_type, true))
+    }
+
+    #[rstest::rstest]
+    #[case::dictionary_of_list(
+        DataType::Dictionary(
+            Box::new(DataType::Int32),
+            Box::new(DataType::List(item(DataType::Decimal32(9, 2)))),
+        ),
+        "Column 'c.item'"
+    )]
+    #[case::run_end_encoded(
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            Arc::new(Field::new("values", DataType::Decimal64(18, 2), true)),
+        ),
+        "Column 'c.values'"
+    )]
+    #[case::list_view(DataType::ListView(item(DataType::Decimal32(9, 2))), "Column 'c.item'")]
+    #[case::large_list_view(
+        DataType::LargeListView(item(DataType::Decimal64(18, 2))),
+        "Column 'c.item'"
+    )]
+    #[case::map(
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Utf8, false),
+                        Field::new("value", DataType::Decimal32(9, 2), true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        ),
+        "Column 'c.entries.value'"
+    )]
+    #[case::union(
+        DataType::Union(
+            arrow_schema::UnionFields::try_new(
+                [0, 1],
+                [
+                    Field::new("i", DataType::Int32, true),
+                    Field::new("d", DataType::Decimal32(9, 2), true),
+                ],
+            )
+            .unwrap(),
+            arrow_schema::UnionMode::Dense,
+        ),
+        "Column 'c.d'"
+    )]
+    fn rejects_narrow_decimals_in_every_nested_type(
+        #[case] data_type: DataType,
+        #[case] expected: &str,
+    ) {
+        let schema = Schema::new(vec![Field::new("c", data_type, true)]);
+        let message = reject_java_narrow_decimals(&schema)
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains(expected), "{message}");
+    }
+
+    #[test]
+    fn rejects_a_narrow_decimal_array_by_value_name() {
+        let message = reject_java_narrow_decimals_in_type(&DataType::Decimal32(9, 2))
+            .unwrap_err()
+            .to_string();
+        assert!(message.contains("Column 'value'"), "{message}");
+    }
+
+    #[test]
+    fn rejects_batches_that_do_not_match_their_schema() {
+        let batch = decimal_batch();
+        let target = widened_schema(&batch.schema()).unwrap();
+        let short = batch.project(&[0, 1]).unwrap();
+        let error = widen_batch(short, &target).unwrap_err().to_string();
+        assert!(
+            error.contains("2 columns") && error.contains("3 fields"),
+            "{error}"
+        );
+        // Zipping would drop the extra column without the column count check.
+        let narrow_target = widened_schema(&batch.project(&[0, 1]).unwrap().schema()).unwrap();
+        let error = widen_batch(batch, &narrow_target).unwrap_err().to_string();
+        assert!(
+            error.contains("3 columns") && error.contains("2 fields"),
+            "{error}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::list_view(DataType::ListView(item(DataType::Decimal32(9, 2))))]
+    #[case::large_list_view(DataType::LargeListView(item(DataType::Decimal64(18, 2))))]
+    #[case::run_end_encoded(DataType::RunEndEncoded(
+        Arc::new(Field::new("run_ends", DataType::Int32, false)),
+        Arc::new(Field::new("values", DataType::Decimal32(9, 2), true)),
+    ))]
+    fn widens_narrow_decimals_in_sql_only_types(#[case] data_type: DataType) {
+        let schema = Schema::new(vec![Field::new("c", data_type, true)]);
+        let widened = widened_schema(&schema).unwrap();
+        assert!(reject_java_narrow_decimals(&widened).is_ok(), "{widened:?}");
+    }
+
+    #[test]
+    fn widens_list_view_values() {
+        let values = Decimal32Array::from(vec![100, -250, 300])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let list = arrow_array::ListViewArray::new(
+            item(DataType::Decimal32(9, 2)),
+            vec![0_i32, 1].into(),
+            vec![1_i32, 2].into(),
+            Arc::new(values),
+            None,
+        );
+        let batch = RecordBatch::try_from_iter([("c", Arc::new(list) as _)]).unwrap();
+        let widened = widen_batch_for_java(batch).unwrap();
+        let values = widened.column(0).as_list_view::<i32>().values().clone();
+        let values = values.as_primitive::<Decimal128Type>();
+        assert_eq!(values.data_type(), &DataType::Decimal128(9, 2));
+        assert_eq!(values.value(1), -250);
+    }
+
+    #[test]
+    fn widens_run_end_encoded_values() {
+        let values = Decimal32Array::from(vec![100, -250])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let run_ends = Int32Array::from(vec![2, 3]);
+        let ree = arrow_array::RunArray::try_new(&run_ends, &values).unwrap();
+        let batch = RecordBatch::try_from_iter([("c", Arc::new(ree) as _)]).unwrap();
+        let widened = widen_batch_for_java(batch).unwrap();
+        let DataType::RunEndEncoded(_, values) = widened.column(0).data_type() else {
+            panic!(
+                "expected run-end encoding: {:?}",
+                widened.column(0).data_type()
+            );
+        };
+        assert_eq!(values.data_type(), &DataType::Decimal128(9, 2));
+    }
+
+    #[test]
+    fn widening_a_union_fails_instead_of_passing_it_through() {
+        let fields = arrow_schema::UnionFields::try_new(
+            [0],
+            [Field::new("d", DataType::Decimal32(9, 2), true)],
+        )
+        .unwrap();
+        let values = Decimal32Array::from(vec![100])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let union = arrow_array::UnionArray::try_new(
+            fields,
+            vec![0_i8].into(),
+            None,
+            vec![Arc::new(values) as _],
+        )
+        .unwrap();
+        let batch = RecordBatch::try_from_iter([("u", Arc::new(union) as _)]).unwrap();
+        let error = widen_batch_for_java(batch).unwrap_err().to_string();
+        assert!(error.contains("Column 'u' cannot be widened"), "{error}");
+        assert_eq!(error.matches("Cast error").count(), 1, "{error}");
+    }
+
+    #[test]
+    fn leaves_schemas_without_narrow_decimals_alone() {
+        let schema = Schema::new(vec![
+            Field::new("i", DataType::Int32, true),
+            Field::new("d", DataType::Decimal128(10, 2), true),
+        ]);
+        assert!(widened_schema(&schema).is_none());
+        assert!(reject_java_narrow_decimals(&schema).is_ok());
+    }
+
+    #[test]
+    fn widens_readers_and_streams() {
+        let batch = decimal_batch();
+        let reader = widen_reader_for_java(Box::new(RecordBatchIterator::new(
+            vec![Ok(batch.clone())],
+            batch.schema(),
+        )));
+        assert_eq!(
+            reader.schema().field(1).data_type(),
+            &DataType::Decimal128(9, 2)
+        );
+        let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            batches[0].column(1).data_type(),
+            &DataType::Decimal128(9, 2)
+        );
+
+        let stream =
+            RecordBatchStreamAdapter::new(batch.schema(), futures::stream::iter(vec![Ok(batch)]));
+        let stream = widen_stream_for_java(stream);
+        assert_eq!(
+            stream.schema().field(2).data_type(),
+            &DataType::Decimal128(18, 0)
+        );
+        let batches: Vec<RecordBatch> = futures::executor::block_on(stream.try_collect()).unwrap();
+        assert_eq!(
+            batches[0].column(2).data_type(),
+            &DataType::Decimal128(18, 0)
+        );
+    }
+
+    #[test]
+    fn rejects_narrow_decimals_from_java_with_the_column_path() {
+        let schema = Schema::new(vec![
+            Field::new("i", DataType::Int32, true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("d", DataType::Decimal32(9, 2), true)].into()),
+                true,
+            ),
+        ]);
+        let err = reject_java_narrow_decimals(&schema).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Column 's.d'"), "{message}");
+        assert!(message.contains("issues/11681"), "{message}");
+        assert!(message.contains("Decimal32(9, 2)"), "{message}");
+        assert!(message.contains("Decimal128"), "{message}");
+    }
+}

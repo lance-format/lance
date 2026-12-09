@@ -30,12 +30,20 @@ if TYPE_CHECKING:
 
 def _normalize_vectors(vectors, ndim):
     if ndim is None:
-        ndim = len(next(iter(vectors)))
+        if isinstance(vectors, np.ndarray) and vectors.ndim == 2 and len(vectors) == 0:
+            ndim = vectors.shape[1]
+        else:
+            ndim = len(next(iter(vectors)))
     values = np.array(vectors, dtype="float32").ravel()
     return pa.FixedSizeListArray.from_arrays(values, list_size=ndim)
 
 
 def _validate_ndim(values, ndim):
+    if type(values) is np.ndarray and values.ndim == 2:
+        # All rows of a rectangular matrix have the same width.
+        if ndim is None:
+            return values.shape[1]
+        values = values[:1]
     for v in values:
         if ndim is None:
             ndim = len(v)

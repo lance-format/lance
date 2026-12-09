@@ -75,7 +75,7 @@ use crate::{Error, Result};
 
 use super::{FilterPlan, PlannedFilteredScan, Scanner, fts_indexed_columns};
 
-enum FtsOverlayPlan {
+pub(super) enum FtsOverlayPlan {
     Unchanged(Option<Vec<IndexMetadata>>),
     RowLevel {
         stale_rows: IndexVisibility,
@@ -166,7 +166,7 @@ fn collect_phrase_columns(query: &FtsQuery, columns: &mut HashSet<String>) {
     }
 }
 
-async fn load_physical_fts_details(
+pub(super) async fn load_physical_fts_details(
     dataset: &Dataset,
     column: &str,
     segment: &IndexMetadata,
@@ -302,7 +302,7 @@ pub fn zero_candidate_plan(
     Ok(Arc::new(SortExec::new(ordering, single_partition)))
 }
 
-fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
+pub(super) fn validate_fts_query_contract(query: &FtsQuery) -> Result<()> {
     fn validate_multiplier(name: &str, value: f32) -> Result<()> {
         if value.is_finite() && value >= 0.0 {
             Ok(())
@@ -420,7 +420,7 @@ pub fn apply_dataset_planner_auto_fuzziness_compatibility_gate(query: &mut FtsQu
 }
 
 /// A restricted corpus scan must count every document before selecting output rows.
-enum FlatMatchFilter<'a> {
+pub(super) enum FlatMatchFilter<'a> {
     BeforeScoring(&'a ExprFilterPlan),
     AtEmission(PreFilterSource),
 }
@@ -815,7 +815,10 @@ impl Scanner {
         }
     }
 
-    async fn fragments_covered_by_fts_query(&self, query: &FtsQuery) -> Result<RoaringBitmap> {
+    pub(super) async fn fragments_covered_by_fts_query(
+        &self,
+        query: &FtsQuery,
+    ) -> Result<RoaringBitmap> {
         let all_fragments = self.get_fragments_as_bitmap();
 
         let mut referenced_fragments = RoaringBitmap::new();
@@ -2324,6 +2327,10 @@ impl Scanner {
             plan,
             Partitioning::RoundRobinBatch(1),
         )?);
+        // Score alone, with no tiebreak: this sort reaches only the union of an
+        // indexed and a flat plan, and the flat side carries no identifier the
+        // index side shares. Ties here are therefore not stable -- see
+        // [`Self::fts_score_sort_exprs`] for why, and what it would take to fix.
         let sort_expr = PhysicalSortExpr {
             expr: expressions::col(SCORE_COL, plan.schema().as_ref())?,
             options: SortOptions {
@@ -2337,7 +2344,7 @@ impl Scanner {
     }
 
     /// Plan match query on unindexed fragments
-    async fn plan_flat_match_query(
+    pub(super) async fn plan_flat_match_query(
         &self,
         fragments: Vec<Fragment>,
         stale_rows: IndexVisibility,
@@ -2419,6 +2426,53 @@ impl Scanner {
         Ok(flat_match_plan)
     }
 
+    /// Which query shapes preserve the index's tie order -- and which do not.
+    ///
+    /// The inverted index cuts its top-k on `(score DESC, segment ASC,
+    /// partition ASC, doc id ASC)`, a total order, so a bounded search returns a
+    /// prefix of the order it emits in and `limit`/`offset` paging through a tie
+    /// neither skips nor repeats a row. That guarantee survives only where
+    /// nothing re-cuts the result on a *different* key.
+    ///
+    /// **Holds** for a single-column `Match`/`Phrase` over a fully indexed
+    /// dataset: [`Self::combine_fts_leaf_plans`] returns the indexed plan
+    /// unwrapped, so no sort sits above the leaf and the limit node slices the
+    /// order the index emitted. Both segment searches merge through one shared
+    /// `merge_segment_hits`, so neither shape can drift onto a score-only cut,
+    /// and the shared cross-partition floor admits scores equal to a sibling's
+    /// floor so a tied winner is never pruned before the merge can rank it.
+    ///
+    /// **Does not hold**, today, in two places:
+    ///
+    /// * `Match`/`Phrase` over a dataset with *unindexed fragments*. The indexed
+    ///   and flat plans are unioned and sorted on score alone, with no tiebreak.
+    ///   A `SortExec` carrying a fetch runs DataFusion's `TopK`, which rejects a
+    ///   row tying the heap max and so keeps whichever tied rows arrive first --
+    ///   and the union's `RepartitionExec` does not preserve input order, so
+    ///   arrival is a race between the two subtrees. Which tied rows survive,
+    ///   and the order they emit in, both vary run to run.
+    /// * `MultiMatch`. Its arms are bounded by the page's own `limit + offset`
+    ///   and each selects by the index's doc-identity order, while this sort
+    ///   re-cuts the union on `(score, row_id)`. Widening the page admits arm
+    ///   hits whose row ids interleave with the ones already returned, so a page
+    ///   can repeat a row and drop another -- deterministically, which makes it
+    ///   harder to notice than a race.
+    ///
+    /// `CombinedFields` is **not** affected: `combined_fields_search` selects on
+    /// `(score DESC, row_id ASC)`, the same key this sort applies, and its flat
+    /// child is unbounded, so the re-cut sees every candidate.
+    ///
+    /// Closing either gap needs more than a tiebreak key. Lucene and
+    /// Elasticsearch pair the `(score, shard, doc)` order with cursor
+    /// pagination (`search_after` over a point-in-time view) precisely because
+    /// offset paging has to re-run the query wider for every page and re-cut the
+    /// result; Elasticsearch caps `from`/`size` at `index.max_result_window` and
+    /// steers deep paging to the cursor instead. Fixing these here means either
+    /// adopting a cursor, or carrying the index's tiebreak out as a sort column
+    /// through the `AggregateExec` that dedups by row id. Left to a follow-up.
+    ///
+    /// # Sort keys
+    ///
     /// Sort keys for an FTS plan whose scores come from more than one source, or
     /// from a source that does not sort.
     ///
@@ -2814,7 +2868,7 @@ impl Scanner {
     /// re-evaluated from current values. A legacy segment without fragment coverage falls back
     /// to a full target scan when a relevant overlay exists because its indexed row set is
     /// unknown.
-    async fn fts_overlay_plan(
+    pub(super) async fn fts_overlay_plan(
         &self,
         column: &str,
         document_granularity: DocumentGranularity,

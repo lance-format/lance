@@ -4,20 +4,20 @@
 use std::ops::Range;
 
 use arrow::array::{Array, UInt64Array, make_array};
-use arrow::compute::CastOptions;
 use arrow::compute::kernels::cast::cast_with_options;
+use arrow::compute::{CastOptions, cast};
 use arrow::datatypes::DataType;
 use arrow::pyarrow::{FromPyArrow, ToPyArrow};
 use arrow_array::cast::AsArray;
-use arrow_array::types::UInt64Type;
+use arrow_array::types::{Int64Type, UInt64Type};
 use arrow_data::ArrayData;
 use lance_table::format::RowIdMeta;
 use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyRange, PyRangeMethods, PyTuple};
-use pyo3::{IntoPyObjectExt, intern};
+use pyo3::types::{PyInt, PyRange, PyRangeMethods, PySequence, PyString, PyTuple};
+use pyo3::{CastError, IntoPyObjectExt, PyTypeInfo, ffi, intern};
 
 use crate::error::PythonErrorExt;
 use crate::fragment::PyRowIdMeta;
@@ -220,4 +220,147 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     let array = cast_with_options(&array, &DataType::UInt64, &cast_options)
         .map_err(|err| PyValueError::new_err(format!("Row ids must fit in a uint64: {}", err)))?;
     Ok(array.as_primitive::<UInt64Type>().values().to_vec())
+}
+
+/// Read the row ids passed to `take_rows`: a `pyarrow.Array` or
+/// `pyarrow.ChunkedArray` of integers, or a sequence of integers. Arrow integers
+/// are read from their buffers, without a Python call per value. Errors match
+/// PyO3's `Vec<u64>` conversion, not [`extract_row_ids`]: a null row id raises
+/// a `TypeError` and a negative one an `OverflowError`, both with its position.
+pub(crate) fn extract_take_row_ids(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let py = ob.py();
+    let pyarrow = PyModule::import(py, "pyarrow")?;
+    let scalar_type = pyarrow.getattr("Scalar")?;
+    // The actual type, as `isinstance` may read a sequence's `__class__`.
+    let ob_type = ob.get_type();
+    let chunks = if ob_type.is_subclass(&pyarrow.getattr("Array")?)? {
+        None
+    } else if ob_type.is_subclass(&pyarrow.getattr("ChunkedArray")?)? {
+        Some(ob.getattr(intern!(py, "chunks"))?)
+    } else {
+        return extract_sequence_row_ids(ob, &scalar_type);
+    };
+    let len = ob.len()?;
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    // An extension array's storage need not hold its row ids, which its
+    // scalars' `__index__`, if any, defines instead.
+    let data_type = ob.getattr(intern!(py, "type"))?;
+    if data_type.is_instance(&pyarrow.getattr("BaseExtensionType")?)? {
+        return extract_sequence_row_ids(ob, &scalar_type);
+    }
+    let mut row_ids = Vec::with_capacity(len);
+    match chunks {
+        None => append_arrow_row_ids(ob, &mut row_ids)?,
+        Some(chunks) => {
+            for chunk in chunks.try_iter()? {
+                append_arrow_row_ids(&chunk?, &mut row_ids)?;
+            }
+        }
+    }
+    Ok(row_ids)
+}
+
+/// Convert a sequence as PyO3 converts a `Vec<u64>` argument, reading each
+/// element's integer once, and name the position of a null or negative element.
+fn extract_sequence_row_ids(
+    ob: &Bound<'_, PyAny>,
+    scalar_type: &Bound<'_, PyAny>,
+) -> PyResult<Vec<u64>> {
+    let py = ob.py();
+    if ob.is_instance_of::<PyString>() {
+        return Err(PyTypeError::new_err("Can't extract `str` to `Vec`"));
+    }
+    // SAFETY: `ob` is a live object, and `PySequence_Check` cannot fail. Unlike
+    // a `PySequence` cast, it accepts NumPy arrays, as PyO3's `Vec` conversion does.
+    if unsafe { ffi::PySequence_Check(ob.as_ptr()) } == 0 {
+        return Err(
+            CastError::new(ob.as_borrowed(), PySequence::type_object(py).into_any()).into(),
+        );
+    }
+    let mut row_ids = Vec::with_capacity(ob.len().unwrap_or(0));
+    for (position, row_id) in ob.try_iter()?.enumerate() {
+        let row_id = row_id?;
+        // An exact `int` is its own integer, so a plain list skips these checks.
+        let index = if row_id.is_exact_instance_of::<PyInt>() {
+            row_id
+        } else {
+            // A null Arrow scalar is checked first, as an extension scalar's
+            // `__index__` may still return an integer for it.
+            let is_null_scalar = row_id.get_type().is_subclass(scalar_type)?
+                && !row_id.getattr(intern!(py, "is_valid"))?.is_truthy()?;
+            if row_id.is_none() || is_null_scalar {
+                return Err(null_row_id_error(position));
+            }
+            // SAFETY: `row_id` is a live object, and `PyNumber_Index` returns a
+            // new reference or null with a Python error set.
+            unsafe { Bound::from_owned_ptr_or_err(py, ffi::PyNumber_Index(row_id.as_ptr())) }?
+        };
+        match index.extract::<u64>() {
+            Ok(value) => row_ids.push(value),
+            Err(_) if index.lt(0)? => return Err(negative_row_id_error(position, index)),
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(row_ids)
+}
+
+/// Append an Arrow integer array's values to `row_ids`. Error positions count
+/// from the start of `row_ids`, so they stay correct across chunks.
+fn append_arrow_row_ids(array: &Bound<'_, PyAny>, row_ids: &mut Vec<u64>) -> PyResult<()> {
+    let array = make_array(ArrayData::from_pyarrow_bound(array)?);
+    // PyArrow infers the null type for empty or all-null input, such as
+    // `pa.array([])` or `pa.array([None])`, so both are checked before the type.
+    if array.is_empty() {
+        return Ok(());
+    }
+    let start = row_ids.len();
+    if let Some(offset) = array
+        .logical_nulls()
+        .and_then(|nulls| nulls.iter().position(|is_valid| !is_valid))
+    {
+        return Err(null_row_id_error(start + offset));
+    }
+    let data_type = array.data_type();
+    if !data_type.is_integer() {
+        return Err(PyTypeError::new_err(format!(
+            "Row ids must be an array of integers, but got an array of type {data_type}"
+        )));
+    }
+
+    // Widening to the 64-bit type of the same signedness is lossless.
+    let signed = data_type.is_signed_integer();
+    let widened_type = if signed {
+        DataType::Int64
+    } else {
+        DataType::UInt64
+    };
+    let array = cast(&array, &widened_type).map_err(|err| {
+        PyValueError::new_err(format!(
+            "Row ids of type {data_type} could not be read as {widened_type}: {err}"
+        ))
+    })?;
+    if signed {
+        let values = array.as_primitive::<Int64Type>().values();
+        if let Some(offset) = values.iter().position(|&value| value < 0) {
+            return Err(negative_row_id_error(start + offset, values[offset]));
+        }
+        row_ids.extend(values.iter().map(|&value| value as u64));
+    } else {
+        row_ids.extend_from_slice(array.as_primitive::<UInt64Type>().values());
+    }
+    Ok(())
+}
+
+fn null_row_id_error(position: usize) -> PyErr {
+    PyTypeError::new_err(format!(
+        "Row ids must not be null, but the row id at position {position} is null"
+    ))
+}
+
+fn negative_row_id_error(position: usize, value: impl std::fmt::Display) -> PyErr {
+    PyOverflowError::new_err(format!(
+        "Row ids must be non-negative, but the row id at position {position} is {value}"
+    ))
 }

@@ -198,6 +198,56 @@ async fn read_ranges_validates_before_counting_rows(
 }
 
 #[tokio::test]
+async fn zero_batch_size_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ObjectStore::local();
+    let base = Path::from_filesystem_path(dir.path()).unwrap();
+    let batch = record_batch!(("id", Int32, [0, 1, 2, 3])).unwrap();
+    let file = write_file(&store, &base, "first.lance", &batch, FILE_VERSION).await;
+    let mut manifest = Manifest::new(
+        Schema::try_from(batch.schema_ref().as_ref()).unwrap(),
+        Arc::new(vec![Fragment {
+            files: vec![file],
+            physical_rows: Some(4),
+            ..Fragment::new(0)
+        }]),
+        DataStorageFormat::new(FILE_VERSION),
+        Default::default(),
+    );
+    publish_manifest(&store, &base, &mut manifest).await;
+    let table = Table::open(dir.path().to_str().unwrap()).await.unwrap();
+    let fragment = table.get_fragment(0).unwrap();
+
+    // The empty projection exercises the system-columns-only path, which
+    // advances over rows with `step_by(batch_size)`.
+    for system_columns_only in [false, true] {
+        let projection = if system_columns_only {
+            Schema::default()
+        } else {
+            table.schema().clone()
+        };
+        let reader = fragment
+            .open(
+                &projection,
+                FragReadConfig::default().with_row_address(true),
+            )
+            .await
+            .unwrap();
+        let errors = [
+            reader.read_all(0).await.err(),
+            reader.read_range(0..1, 0).await.err(),
+            reader.take_range(0..1, 0).await.err(),
+            reader.read_ranges(Arc::from([0u64..1]), 0).await.err(),
+        ];
+        for error in errors {
+            let error = error.expect("zero batch size must be rejected");
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("batch_size"), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn reads_fragments_with_deletions_overlays_and_spilled_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let uri = dir.path().to_str().unwrap();

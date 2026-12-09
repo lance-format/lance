@@ -30,6 +30,7 @@ use std::sync::atomic::AtomicBool;
 use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use futures::future::Either;
@@ -41,7 +42,9 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path::Path};
+use object_store::{
+    Error as ObjectStoreError, GetOptions, GetRange, ObjectStore as OSObjectStore, path::Path,
+};
 use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
@@ -49,6 +52,9 @@ use url::Url;
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 pub mod external_manifest;
+mod local_initial;
+#[doc(hidden)]
+pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
 use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
@@ -931,6 +937,16 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     .boxed()
 }
 
+/// What a handler has established about its entire initial publication call.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InitialManifestPublication {
+    #[default]
+    Unverified,
+    NotPublished,
+    Published,
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -942,6 +958,36 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// A successful commit returns the generation from the final-path write.
+    #[doc(hidden)]
+    fn returns_written_manifest_etag(&self) -> bool {
+        false
+    }
+
+    /// Reject a write before the commit stages transaction or manifest files.
+    /// A read-only handler can return its usual write error here.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.check_can_commit().is_ok());
+    /// ```
+    fn check_can_commit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a pending write to a manifest key can never replace an existing manifest.
+    /// This lets a writer reclaim its files after reading another writer's manifest.
+    /// A lock around an unconditional PUT is insufficient: a timed-out PUT can finish
+    /// after the lock is released.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.is_manifest_write_once());
+    /// ```
+    fn is_manifest_write_once(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -978,6 +1024,45 @@ pub trait CommitHandler: Debug + Send + Sync {
         object_store: &dyn OSObjectStore,
     ) -> Result<ManifestLocation> {
         default_resolve_version(base_path, version, object_store).await
+    }
+
+    /// Resolve a specific version's manifest location and optionally fuse a
+    /// suffix `GET` of the manifest tail in the same round-trip.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_version_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let _ = fetch_tail;
+        let location = self
+            .resolve_version_location(base_path, version, &object_store.inner)
+            .await?;
+        Ok((location, None))
+    }
+
+    /// Resolve the latest manifest location and optionally fuse a suffix `GET`
+    /// of the manifest tail when `should_fetch_tail(version)` returns `true`.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_latest_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_latest_location_with_tail(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let _ = should_fetch_tail;
+        let location = self
+            .resolve_latest_location(base_path, object_store)
+            .await?;
+        Ok((location, None))
     }
 
     /// Check whether an attached manifest version exists without loading it.
@@ -1069,6 +1154,10 @@ pub trait CommitHandler: Debug + Send + Sync {
     ///
     /// This function should return an [CommitError::CommitConflict] if another
     /// transaction has already been committed to the path.
+    ///
+    /// Lance's own commit paths call [`Self::commit_with_transaction_id`]
+    /// instead, which defaults to this method. Override that method to learn
+    /// which transaction is being published.
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1079,6 +1168,110 @@ pub trait CommitHandler: Debug + Send + Sync {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError>;
+
+    /// Like [`Self::commit`], and additionally told which transaction this
+    /// attempt publishes.
+    ///
+    /// At each publication attempt, Lance passes the uuid and read version of
+    /// the transaction being attempted (after any rebase for that attempt),
+    /// whether or not that transaction is inlined into the manifest.
+    ///
+    /// `transaction` keeps the meaning it has in [`Self::commit`]: `Some`
+    /// embeds the transaction in the manifest, `None` leaves the transaction
+    /// section empty because the transaction was written to its own file. An
+    /// override must pass it on unchanged and must never substitute `Some` for
+    /// `None`.
+    ///
+    /// The default forwards to [`Self::commit`]. A handler that overrides this
+    /// method must still implement [`Self::commit`], which remains required and
+    /// is still called by callers that publish without a transaction identity.
+    /// A handler that wraps another handler must forward this method as well;
+    /// otherwise the inner handler only sees [`Self::commit`]. There is no
+    /// counterpart for [`Self::commit_after`].
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.commit(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+        )
+        .await
+    }
+
+    /// Whether this handler uses the built-in native filesystem publication path
+    /// when the resolved store supports it. A wrapper must own its whole
+    /// initial publication before reporting a conclusive outcome.
+    #[doc(hidden)]
+    fn uses_native_initial_publication(&self) -> bool {
+        false
+    }
+
+    /// Publish the first attached manifest of a new history, including a clone
+    /// whose first version is greater than one.
+    ///
+    /// The default preserves the handler's normal commit and makes no claim
+    /// about the outcome of an error. A custom handler must not report a
+    /// conclusive loss based on just the last of several publication attempts.
+    #[doc(hidden)]
+    async fn commit_new_history(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        publication: &mut InitialManifestPublication,
+        initial_lock: Option<&InitialHistoryLock>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if self.uses_native_initial_publication()
+            && let Some(fsync) = object_store.native_initial_manifest_fsync()
+        {
+            return local_initial::commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                fsync,
+                publication,
+                initial_lock,
+            )
+            .await;
+        }
+
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
+        )
+        .await
+    }
 
     /// Whether [`Self::commit_after`] is available.
     fn supports_predecessor_condition(&self) -> bool {
@@ -1190,6 +1383,139 @@ async fn default_resolve_version(
             })
         }
         Err(e) => Err(e.into()),
+    }
+}
+
+/// A prefetched manifest tail block returned by a fused suffix `GET`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct PrefetchedManifestTail {
+    /// Raw trailing bytes from the manifest object.
+    pub bytes: Bytes,
+    /// Authoritative committed byte length from an external manifest store
+    /// (e.g. DynamoDB), when known. Any retry on a large manifest must still
+    /// verify the observed object size matches this length.
+    pub expected_size: Option<u64>,
+}
+
+#[doc(hidden)]
+pub enum ManifestSuffixRead {
+    Ok {
+        meta: ObjectMeta,
+        bytes: Bytes,
+    },
+    NotFound {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    Fallback,
+}
+
+async fn collect_byte_stream(
+    mut stream: lance_io::traits::ByteStream,
+) -> object_store::Result<Bytes> {
+    let Some(first) = stream.try_next().await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = stream.try_next().await? else {
+        return Ok(first);
+    };
+    let mut buf = BytesMut::with_capacity(first.len() + second.len());
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+#[doc(hidden)]
+pub async fn read_manifest_suffix(
+    object_store: &ObjectStore,
+    path: &Path,
+) -> Result<ManifestSuffixRead> {
+    let suffix_len = object_store.block_size().max(20) as u64;
+    let options = GetOptions {
+        range: Some(GetRange::Suffix(suffix_len)),
+        ..Default::default()
+    };
+    match object_store.read_object_stream(path, options).await {
+        Ok((meta, range, stream)) => {
+            let bytes = collect_byte_stream(stream).await?;
+            let expected_len = range.end.saturating_sub(range.start);
+            if range.end != meta.size || bytes.len() as u64 != expected_len {
+                return Ok(ManifestSuffixRead::Fallback);
+            }
+            Ok(ManifestSuffixRead::Ok { meta, bytes })
+        }
+        Err(ObjectStoreError::NotFound { path, source }) => {
+            Ok(ManifestSuffixRead::NotFound { path, source })
+        }
+        Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(ObjectStoreError::Generic { ref source, .. })
+            if {
+                let msg = source.to_string();
+                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
+            } =>
+        {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn default_resolve_version_with_tail(
+    base_path: &Path,
+    version: u64,
+    object_store: &ObjectStore,
+    fetch_tail: bool,
+) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+    if !fetch_tail || is_detached_version(version) {
+        let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+        return Ok((location, None));
+    }
+
+    let v2_path = ManifestNamingScheme::V2.manifest_path(base_path, version);
+    match read_manifest_suffix(object_store, &v2_path).await? {
+        ManifestSuffixRead::Ok { meta, bytes } => Ok((
+            ManifestLocation {
+                version,
+                path: v2_path,
+                size: Some(meta.size),
+                naming_scheme: ManifestNamingScheme::V2,
+                e_tag: meta.e_tag,
+                identity: None,
+                last_modified: None,
+            },
+            Some(PrefetchedManifestTail {
+                bytes,
+                expected_size: None,
+            }),
+        )),
+        ManifestSuffixRead::NotFound { .. } => {
+            // Preserve `default_resolve_version`'s V1 fallback semantics:
+            // explicit V1 resolution does not probe or populate `size`/`e_tag`
+            // here; the subsequent manifest read opens the V1 path directly.
+            let scheme = ManifestNamingScheme::V1;
+            Ok((
+                ManifestLocation {
+                    version,
+                    path: scheme.manifest_path(base_path, version),
+                    size: None,
+                    naming_scheme: scheme,
+                    e_tag: None,
+                    identity: None,
+                    last_modified: None,
+                },
+                None,
+            ))
+        }
+        ManifestSuffixRead::Fallback => {
+            let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+            Ok((location, None))
+        }
     }
 }
 /// Adapt an object_store credentials into AWS SDK creds
@@ -1452,6 +1778,16 @@ impl CommitHandler for UnsafeCommitHandler {
         false
     }
 
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
+    }
+
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1685,12 +2021,30 @@ pub struct RenameCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1757,12 +2111,34 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
+    fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1835,10 +2211,34 @@ impl Debug for ConditionalPutCommitHandler {
 /// conflict.
 struct TencentCosCommitHandler;
 
+impl TencentCosCommitHandler {
+    fn write_error() -> Error {
+        Error::not_supported(
+            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
+             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
+             distributed commit_lock in Python or a custom CommitHandler in Rust.",
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    fn check_can_commit(&self) -> Result<()> {
+        Err(Self::write_error())
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1851,11 +2251,7 @@ impl CommitHandler for TencentCosCommitHandler {
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        Err(CommitError::OtherError(Error::not_supported(
-            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
-             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
-             distributed commit_lock in Python or a custom CommitHandler in Rust.",
-        )))
+        Err(CommitError::OtherError(Self::write_error()))
     }
 }
 

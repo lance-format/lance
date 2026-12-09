@@ -17,9 +17,12 @@ mod flat_combined_fields;
 mod flat_match;
 mod match_query;
 mod matches;
+#[cfg(test)]
+mod partition_scope_tests;
 mod phrase;
 mod query_tokens;
 pub(crate) use query_tokens::default_text_tokenizer;
+pub(crate) mod search_after;
 pub(crate) mod segments;
 mod selection;
 

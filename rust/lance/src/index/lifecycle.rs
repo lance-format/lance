@@ -22,6 +22,7 @@ use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tokio::with_compute_concurrency;
 use lance_index::pb::JsonIndexDetails;
 use lance_index::scalar::bloomfilter::read_bloomfilter_zone_fragments;
+use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::{
@@ -53,7 +54,9 @@ use crate::index::loading::{DatasetIndexInternalExt, load_all_indices, load_all_
 use crate::index::optimize;
 use crate::index::prewarm::{filter_index_segments_by_ids, prewarm_index_segments_by_metadata};
 use crate::index::provenance::{
-    prune_stale_segment_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    normalize_staged_coverage, normalize_staged_publication, prune_stale_segment_coverage,
+    record_written_coverage, remap_merged_segment_coverage, replay_staged_segments,
+    with_local_optimize_coverage,
 };
 use crate::index::scalar::{
     self, IndexDetails, SCALAR_INDEX_PLUGIN_REGISTRY, index_details_type_matches,
@@ -209,6 +212,7 @@ pub(super) async fn build_index_metadata_from_segments(
     let new_indices = futures::stream::iter(segments.into_iter().map(|segment| async move {
         let clustering_id = segment.clustering_id();
         let metadata = segment.metadata().clone();
+        let file_metadata_sizes = segment.file_metadata_sizes().clone();
         let (
             uuid,
             fragment_bitmap,
@@ -219,7 +223,7 @@ pub(super) async fn build_index_metadata_from_segments(
             dataset_version,
         ) = segment.into_parts();
         let is_inverted_index = is_inverted_details_type(&index_details.type_url);
-        if is_inverted_index {
+        let finalized = if is_inverted_index {
             let metadata = IndexMetadata {
                 uuid,
                 name: index_name.to_string(),
@@ -236,11 +240,25 @@ pub(super) async fn build_index_metadata_from_segments(
                 metadata: metadata.clone(),
             };
             crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &metadata)
-                .await?;
+                .await?
+        } else {
+            None
+        };
+        let mut files = match finalized {
+            Some(files) => index_files_to_table(files),
+            None => {
+                let index_dir = dataset.indices_dir().join(uuid.to_string());
+                list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?
+            }
+        };
+        files.retain(|file| file.path != super::provenance::STAGED_COVERAGE_FILE);
+        for file in &mut files {
+            if let Some(&(expected_size, meta_size)) = file_metadata_sizes.get(&file.path)
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
         }
-        let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let mut files =
-            list_index_files_with_sizes(&dataset.table_state.object_store, &index_dir).await?;
         if is_inverted_index {
             retain_committed_inverted_files(&mut files);
         }
@@ -283,6 +301,7 @@ impl Dataset {
                 segment.uuid, segment.dataset_version, self.manifest.version
             )));
         }
+        let source_ids: HashSet<_> = source_segments.iter().map(|segment| segment.uuid).collect();
         // On a tagged table the staged segments are validated against this
         // snapshot before anything reads their addresses or projects their
         // coverage: a rewrite since their build may have moved their rows
@@ -321,6 +340,21 @@ impl Dataset {
                 ));
             }
         }
+        let all_json = source_segments.iter().all(|segment| {
+            segment
+                .index_details
+                .as_deref()
+                .and_then(scalar::json::merge_target_type)
+                .is_some()
+        });
+        let all_json_ngram = all_json
+            && source_segments.iter().all(|segment| {
+                segment
+                    .index_details
+                    .as_deref()
+                    .and_then(scalar::json::merge_target_type)
+                    == Some(IndexType::NGram)
+            });
         let all_vector = source_segments.iter().all(segment_has_vector_details);
         let all_inverted = source_segments.iter().all(segment_has_inverted_details);
         let all_bitmap = source_segments.iter().all(segment_has_bitmap_details);
@@ -338,7 +372,8 @@ impl Dataset {
         let all_rtree = source_segments.iter().all(segment_has_rtree_details);
         let all_ngram = source_segments.iter().all(segment_has_ngram_details);
         let all_minhashlsh = source_segments.iter().all(segment_has_minhashlsh_details);
-        if !all_vector
+        if !all_json
+            && !all_vector
             && !all_inverted
             && !all_bitmap
             && !all_bloomfilter
@@ -379,6 +414,9 @@ impl Dataset {
         // Staged segments are unknown to the snapshot plan: on a tagged table
         // they are planned here as one group and every open below uses that
         // plan (see `frag_reuse::plan_staged_segments`).
+        if all_vector || frag_reuse::TaggedHistory::find(self).await?.is_some() {
+            normalize_staged_coverage(self, &mut source_segments).await?;
+        }
         let staged = if all_vector {
             None
         } else {
@@ -425,7 +463,9 @@ impl Dataset {
         };
 
         let staged = staged.as_ref();
-        let mut merged_segment = if all_vector {
+        let mut merged_segment = if all_json {
+            scalar::json::merge_segments(self, source_segments, staged).await?
+        } else if all_vector {
             crate::index::vector::ivf::merge_segments(self, source_segments).await?
         } else if all_inverted {
             crate::index::scalar::inverted::merge_segments(
@@ -437,10 +477,20 @@ impl Dataset {
             )
             .await?
         } else if all_fmindex {
+            // V0 remapping checks that every carried fragment's indexed values
+            // are current. A tagged plan can be identity and says nothing about
+            // newer overlays on those fragments.
+            let v0_remapped = staged.is_none() && has_remapped_source_coverage;
+            let dataset_version = if v0_remapped {
+                merged_dataset_version
+            } else {
+                source_dataset_version
+            };
             crate::index::scalar::fmindex::merge_segments(
                 self,
                 source_segments,
-                has_remapped_source_coverage,
+                dataset_version,
+                v0_remapped,
                 staged,
             )
             .await?
@@ -469,8 +519,11 @@ impl Dataset {
         } else {
             crate::index::scalar::btree::merge_segments(self, source_segments, staged).await?
         };
-        if !all_ngram && !all_fmindex {
+        if !all_ngram && !all_json_ngram && !all_fmindex {
             merged_segment.dataset_version = merged_dataset_version;
+        }
+        if !source_ids.contains(&merged_segment.uuid) {
+            record_written_coverage(self, &merged_segment).await?;
         }
         Ok(merged_segment)
     }
@@ -1189,31 +1242,36 @@ pub(in crate::index) async fn decide_segment_commit(
     };
 
     let dataset_fragments = dataset.table_state.fragment_bitmap.as_ref().clone();
-    if segments.first().is_some_and(|segment| {
-        segment
-            .index_details()
-            .type_url
-            .ends_with("NGramIndexDetails")
-    }) {
-        let has_retired_coverage = segments
-            .iter()
-            .any(|segment| !(segment.fragment_bitmap() - &dataset_fragments).is_empty());
+    let ngram_segments: Vec<_> = segments
+        .iter()
+        .filter(|segment| {
+            IndexDetailsType::backing_type(segment.index_details()) == Some(IndexDetailsType::NGram)
+        })
+        .collect();
+    if !ngram_segments.is_empty() {
         let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
-        let requires_rebuild = frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
-            segments.iter().any(|segment| {
-                append::fragment_reuse_affects_segment(
-                    frag_reuse_index,
-                    segment.fragment_bitmap(),
-                    segment.dataset_version(),
-                )
-            })
-        });
-        if has_retired_coverage || requires_rebuild {
-            return Err(Error::invalid_input(
-                "CreateIndex: NGram segments built before compaction must be rebuilt or merged \
-                 with merge_existing_index_segments before commit"
-                    .to_string(),
-            ));
+        if let Some(segment) = ngram_segments.into_iter().find(|segment| {
+            !segment.fragment_bitmap().is_subset(&dataset_fragments)
+                || frag_reuse_index.as_ref().is_some_and(|frag_reuse_index| {
+                    append::fragment_reuse_affects_segment(
+                        frag_reuse_index,
+                        segment.fragment_bitmap(),
+                        segment.dataset_version(),
+                    )
+                })
+        }) {
+            let recovery = if IndexDetailsType::from_url(&segment.index_details().type_url)
+                == Some(IndexDetailsType::Json)
+            {
+                "must be rebuilt from the current dataset before commit"
+            } else {
+                "must be rebuilt or merged with merge_existing_index_segments before commit"
+            };
+            return Err(Error::invalid_input(format!(
+                "CreateIndex: NGram segments built before compaction {recovery} (segment {} built at dataset version {})",
+                segment.uuid(),
+                segment.dataset_version(),
+            )));
         }
     }
     // On a tagged table the segments are first validated against this
@@ -1223,19 +1281,18 @@ pub(in crate::index) async fn decide_segment_commit(
     // across says to rebuild. The commit then reads from this snapshot,
     // and the commit loop carries the segments across anything newer
     // through the same rules.
-    let segments = replay_staged_segments(
-        dataset,
-        segments
-            .into_iter()
-            .map(|segment| segment.into_metadata(index_name))
-            .collect(),
-    )
-    .await?
-    .into_iter()
-    .map(IntoIndexSegment::into_index_segment)
-    .collect::<Result<Vec<_>>>()?;
-    let new_indices =
+    let segments: Vec<_> = segments
+        .into_iter()
+        .map(|segment| segment.into_metadata(index_name))
+        .collect();
+    let segments = replay_staged_segments(dataset, segments)
+        .await?
+        .into_iter()
+        .map(IntoIndexSegment::into_index_segment)
+        .collect::<Result<Vec<_>>>()?;
+    let mut new_indices =
         build_index_metadata_from_segments(dataset, index_name, field.id, segments).await?;
+    let recovered_v0 = normalize_staged_publication(dataset, &mut new_indices).await?;
     validate_segment_metadata(index_name, &new_indices)?;
     validate_segment_index_details(index_name, &new_indices)?;
 
@@ -1246,7 +1303,11 @@ pub(in crate::index) async fn decide_segment_commit(
     let mut incoming_fragments = RoaringBitmap::new();
     for segment in &new_indices {
         if let Some(fragment_bitmap) = &segment.fragment_bitmap {
-            incoming_fragments |= fragment_bitmap.clone();
+            let mut bitmap = fragment_bitmap.clone();
+            if let Some(reuse) = &recovered_v0 {
+                reuse.remap_fragment_bitmap(&mut bitmap)?;
+            }
+            incoming_fragments |= bitmap;
         }
     }
 
@@ -1406,7 +1467,7 @@ pub(in crate::index) async fn decide_segment_commit(
         .into_iter()
         .flatten()
         .collect::<Vec<_>>();
-    let mut requires_unchanged_snapshot = false;
+    let mut requires_unchanged_snapshot = recovered_v0.is_some();
     if let Some(history) = history.as_mut() {
         let decision = decide_partial_composition(
             dataset,
@@ -2140,9 +2201,10 @@ impl DatasetIndexExt for Dataset {
             scope.finish();
             Ok(())
         };
+        let optimize = with_local_optimize_coverage(optimize);
         match num_threads {
             Some(num_threads) => Box::pin(with_compute_concurrency(num_threads, optimize)).await,
-            None => optimize.await,
+            None => Box::pin(optimize).await,
         }
     }
 }

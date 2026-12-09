@@ -1,25 +1,204 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
 
 use arrow_schema::SortOptions;
+use datafusion::catalog::Session;
 use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::sorts::sort::SortExec;
+use datafusion_physical_expr::{LexOrdering, PhysicalSortExpr, expressions::Column};
+use lance_core::ROW_ADDR;
+use lance_core::datatypes::OnMissing;
 use lance_file::version::ConcreteFileVersion;
 use lance_index::scalar::AnyQuery;
 use lance_index::scalar::expression::ScalarIndexExpr;
 use lance_index::scalar::registry::IndexOrderingCapability;
+use lance_table::format::{Fragment, IndexMetadata};
 use roaring::RoaringBitmap;
 
-use super::{FilterPlan, Scanner};
+use super::{ColumnOrdering, FilterPlan, Scanner};
+use crate::Error;
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::scalar_logical::load_named_scalar_segments;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
-use crate::{Error, Result};
+use crate::io::exec::{FilterPlan as ExprFilterPlan, LanceFilterExec, Planner, project};
+
+/// Why a scan that orders by a column sorts its rows instead of reading an
+/// index on that column in key order.
+///
+/// With [`OrderedIndexMode::Required`], planning fails with an
+/// [`Error::InvalidInput`] whose source is this value.
+/// [`Scanner::explain_plan`] with `verbose` prints it after the plan under
+/// [`OrderedIndexMode::Auto`] and [`OrderedIndexMode::Off`]. Under `Required`,
+/// `explain_plan` fails with the same error that planning does.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum OrderedIndexDecline {
+    /// The scan orders by more than one column.
+    MultipleOrderKeys { columns: Vec<String> },
+    /// The scan setting in `option`, `ordered_index=off` or
+    /// `use_scalar_index=false`, turns off ordered index reads.
+    Disabled {
+        column: String,
+        option: &'static str,
+    },
+    /// The order column is not a top-level field, such as a field of a struct.
+    NotPlainColumn { column: String },
+    /// The scan runs a vector, full-text, or MinHash search.
+    UnsupportedSearch {
+        column: String,
+        search: &'static str,
+    },
+    /// No index on the column can be read in key order. When the filter is an
+    /// exact search of one index on the column, only that index counts.
+    NoIndex { column: String },
+    /// Every index on the column that could serve the read is named in
+    /// [`Scanner::with_ignored_scalar_indices`]. `indices` lists them.
+    IgnoredIndices {
+        column: String,
+        indices: Vec<String>,
+    },
+    /// The scan has no limit.
+    NoLimit { column: String },
+    /// The dataset or the scan has a property, described by `reason`, that
+    /// the ordered read does not handle.
+    UnsupportedScan {
+        column: String,
+        reason: Cow<'static, str>,
+    },
+    /// `filter` would have to run after the read, so the read could not stop
+    /// at the limit.
+    ResidualFilter {
+        column: String,
+        filter: Cow<'static, str>,
+    },
+    /// The index covers `indexed_fragments` of the dataset's `fragments`
+    /// fragments. `indexed_fragments` is `None` when a segment of the index
+    /// records no fragment coverage, so the count is unknown.
+    PartialCoverage {
+        column: String,
+        index: String,
+        indexed_fragments: Option<usize>,
+        fragments: usize,
+    },
+    /// `source` stopped the read. With an `index`, that index failed to open
+    /// or rejected a read in key order. Without one, the dataset's indices
+    /// failed to load.
+    UnreadableIndex {
+        column: String,
+        index: Option<String>,
+        source: Box<Error>,
+    },
+}
+
+impl OrderedIndexDecline {
+    fn unreadable(column: &str, index: Option<&str>, source: Error) -> Self {
+        // The sort never needed the index, so an index that fails to open
+        // must not fail the scan unless it requires the ordered read.
+        if !matches!(source, Error::NotSupported { .. }) {
+            log::warn!("sorting instead of reading the index on '{column}' in order: {source}");
+        }
+        Self::UnreadableIndex {
+            column: column.to_owned(),
+            index: index.map(str::to_owned),
+            source: Box::new(source),
+        }
+    }
+}
+
+impl fmt::Display for OrderedIndexDecline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OrderedIndexScan declined: ")?;
+        match self {
+            Self::MultipleOrderKeys { columns } => write!(
+                f,
+                "the scan orders by {} columns ({}), and an ordered index read serves one",
+                columns.len(),
+                columns.join(", ")
+            ),
+            Self::Disabled { column, option } => write!(
+                f,
+                "{option} turns off ordered index reads for column '{column}'"
+            ),
+            Self::NotPlainColumn { column } => {
+                write!(f, "order column '{column}' is not a top-level field")
+            }
+            Self::UnsupportedSearch { column, search } => write!(
+                f,
+                "the scan runs a {search}, which an ordered index read of column '{column}' \
+                 cannot serve"
+            ),
+            Self::NoIndex { column } => write!(
+                f,
+                "column '{column}' has no ordered index that this scan can read"
+            ),
+            Self::IgnoredIndices { column, indices } => write!(
+                f,
+                "every ordered index on column '{column}' is ignored by the scan: '{}'",
+                indices.join("', '")
+            ),
+            Self::NoLimit { column } => write!(
+                f,
+                "the scan has no limit, so an ordered index read of column '{column}' could not \
+                 stop early"
+            ),
+            Self::UnsupportedScan { column, reason } => write!(
+                f,
+                "column '{column}' cannot be read in key order from an index because {reason}"
+            ),
+            Self::ResidualFilter { column, filter } => write!(
+                f,
+                "{filter} is not one exact search of an index on column '{column}', so an \
+                 ordered read cannot apply it before the limit"
+            ),
+            Self::PartialCoverage {
+                column,
+                index,
+                indexed_fragments: Some(indexed_fragments),
+                fragments,
+            } => write!(
+                f,
+                "index '{index}' on column '{column}' covers {indexed_fragments} of the \
+                 dataset's {fragments} fragments"
+            ),
+            Self::PartialCoverage {
+                column,
+                index,
+                indexed_fragments: None,
+                fragments,
+            } => write!(
+                f,
+                "index '{index}' on column '{column}' has a segment that records no fragment \
+                 coverage, so it cannot prove that it covers the dataset's {fragments} fragments"
+            ),
+            Self::UnreadableIndex {
+                column,
+                index: Some(index),
+                source,
+            } => write!(
+                f,
+                "index '{index}' on column '{column}' cannot be read in key order: {source}"
+            ),
+            Self::UnreadableIndex {
+                column,
+                index: None,
+                source,
+            } => write!(
+                f,
+                "the dataset's indices failed to load to read column '{column}' in key order: \
+                 {source}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for OrderedIndexDecline {}
 
 /// Whether a scan may read a B-tree index in key order to serve `order_by`.
 ///
@@ -39,19 +218,23 @@ use crate::{Error, Result};
 pub enum OrderedIndexMode {
     /// Always sort.
     Off,
-    /// Read the index in key order when it can serve the ordering, and sort
-    /// otherwise.
+    /// Read the index in key order when it can serve the ordering. Sort instead
+    /// when the ordered path is ineligible or a filter selects only a few rows.
     #[default]
     Auto,
+    /// Force the ordered index path and fail planning with
+    /// [`Error::InvalidInput`] when the scan cannot use it.
+    Required,
 }
 
 impl OrderedIndexMode {
-    const ALL: [Self; 2] = [Self::Off, Self::Auto];
+    const ALL: [Self; 3] = [Self::Off, Self::Auto, Self::Required];
 
     fn name(self) -> &'static str {
         match self {
             Self::Off => "off",
             Self::Auto => "auto",
+            Self::Required => "required",
         }
     }
 }
@@ -65,7 +248,7 @@ impl fmt::Display for OrderedIndexMode {
 impl FromStr for OrderedIndexMode {
     type Err = Error;
 
-    fn from_str(name: &str) -> Result<Self> {
+    fn from_str(name: &str) -> Result<Self, Error> {
         Self::ALL
             .into_iter()
             .find(|mode| mode.name().eq_ignore_ascii_case(name))
@@ -84,11 +267,18 @@ impl Scanner {
     /// With [`OrderedIndexMode::Auto`], the default, a scan with a limit that
     /// orders by one column with a B-tree index reads that index in key order
     /// and stops after `offset + limit` live rows, instead of sorting every
-    /// row. This applies when the scan has no filter or a filter that the same
-    /// index answers exactly. An index named in
-    /// [`Self::with_ignored_scalar_indices`] never serves the read.
-    /// [`OrderedIndexMode::Off`] always sorts. Other uses of scalar indices are
-    /// not affected.
+    /// row. When an exact scalar index filter selects only a few rows, `Auto`
+    /// can take and sort those rows without scanning the ordering index. Ordinary
+    /// top-k scans can merge sorted rows from fragments outside the index coverage.
+    /// An index named in [`Self::with_ignored_scalar_indices`] never serves the read.
+    /// [`OrderedIndexMode::Off`] always sorts. [`OrderedIndexMode::Required`]
+    /// skips the sparse take path and fails planning with [`Error::InvalidInput`]
+    /// when the scan cannot serve `order_by` from an index.
+    /// The error's source is the [`OrderedIndexDecline`] that says why. Under
+    /// `Auto` and `Off`, [`Self::explain_plan`] with `verbose` prints the same
+    /// reason after the plan. Under `Required`, `explain_plan` fails with the
+    /// same error that planning does. A scan without `order_by` is not
+    /// affected. Other uses of scalar indices are not affected.
     ///
     /// ```
     /// # use lance::dataset::scanner::{ColumnOrdering, OrderedIndexMode};
@@ -97,7 +287,7 @@ impl Scanner {
     /// let mut scan = dataset.scan();
     /// scan.order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".to_string())]))?
     ///     .limit(Some(10), None)?
-    ///     .ordered_index(OrderedIndexMode::Off);
+    ///     .ordered_index(OrderedIndexMode::Required);
     /// let newest_ten = scan.try_into_batch().await?;
     /// # Ok(())
     /// # }
@@ -109,139 +299,574 @@ impl Scanner {
 
     pub(super) async fn try_ordered_read(
         &self,
+        ordering: &[ColumnOrdering],
         filter_plan: &mut FilterPlan,
-    ) -> Option<Arc<dyn ExecutionPlan>> {
-        let (Some([ordering]), Some(limit)) = (self.ordering.as_deref(), self.limit) else {
-            return None;
+        session: Option<&dyn Session>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, session, true, None)
+            .await
+    }
+
+    /// Build a key-ordered B-tree scan WITHOUT an inner `with_fetch` cap, with an
+    /// optional orthogonal `resume_after` bound, so [`EqualKeyTieSortExec`] can
+    /// sort complete equal-key runs across pages and segments before the first
+    /// irreversible fetch.
+    pub(super) async fn try_ordered_read_unbounded(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        self.try_ordered_read_impl(ordering, filter_plan, None, false, resume_after)
+            .await
+    }
+
+    async fn try_ordered_read_impl(
+        &self,
+        ordering: &[ColumnOrdering],
+        filter_plan: &mut FilterPlan,
+        session: Option<&dyn Session>,
+        apply_fetch: bool,
+        resume_after: Option<datafusion::common::ScalarValue>,
+    ) -> Result<Arc<dyn ExecutionPlan>, OrderedIndexDecline> {
+        // Limit threshold under `OrderedIndexMode::Auto` for non-covering ordered scans so very
+        // large limits on wide projections continue to use sequential scan + `SortExec` instead
+        // of hundreds of thousands of random row-address takes.
+        const MAX_NON_COVERING_ORDERED_SCAN_LIMIT: usize = 10_000;
+
+        let [ordering] = ordering else {
+            return Err(OrderedIndexDecline::MultipleOrderKeys {
+                columns: ordering
+                    .iter()
+                    .map(|ordering| ordering.column_name.clone())
+                    .collect(),
+            });
         };
-        let is_legacy_storage = self
-            .dataset
-            .manifest()
-            .data_storage_format
-            .lance_file_format()
-            == ConcreteFileVersion::V1;
-        // The node applies the dataset's deletion files, not the list's, and has to
-        // skip the index rows of every other fragment, which can be most of the index.
-        let is_fragment_subset = self
-            .fragments
-            .as_ref()
-            .is_some_and(|fragments| fragments != self.dataset.fragments().as_ref());
-        // With stable row ids, an update can add the fragment it writes to the index's
-        // fragment bitmap without indexing its rows (issue 10351), so the bitmap
-        // cannot prove that the index covers every fragment.
-        let has_stable_row_ids = self.dataset.manifest().uses_stable_row_ids();
-        if self.ordered_index == OrderedIndexMode::Off
-            || !self.use_scalar_index
-            || self.external_row_mask.is_some()
-            || self.physical_row_addr_prefilter.is_some()
-            || self.include_deleted_rows
-            || is_legacy_storage
-            || is_fragment_subset
-            || has_stable_row_ids
-        {
-            return None;
+        let column = &ordering.column_name;
+        let disabled_by = if self.ordered_index == OrderedIndexMode::Off {
+            Some("ordered_index=off")
+        } else if !self.use_scalar_index {
+            Some("use_scalar_index=false")
+        } else {
+            None
+        };
+        if let Some(option) = disabled_by {
+            return Err(OrderedIndexDecline::Disabled {
+                column: column.clone(),
+                option,
+            });
         }
-        let fetch = self
-            .offset
-            .unwrap_or(0)
-            .checked_add(limit)
-            .and_then(|fetch| usize::try_from(fetch).ok())?;
-        let schema = self.dataset.schema();
-        let field = schema
-            .fields
-            .iter()
-            .find(|field| field.name == ordering.column_name)?;
-        let expr_filter = &filter_plan.expr_filter_plan;
-        let (index_name, query) = match &expr_filter.index_query {
-            None if expr_filter.full_expr.is_none() => (None, None),
-            Some(ScalarIndexExpr::Query(search)) if expr_filter.is_exact_index_search() => {
-                (Some(search.index_name.clone()), Some(search.query.clone()))
-            }
-            _ => return None,
+        let search = if self.nearest.is_some() {
+            Some("vector search")
+        } else if self.full_text_query.is_some() {
+            Some("full-text search")
+        } else if self.minhash_query.is_some() {
+            Some("MinHash search")
+        } else {
+            None
         };
+        if let Some(search) = search {
+            return Err(OrderedIndexDecline::UnsupportedSearch {
+                column: column.clone(),
+                search,
+            });
+        }
+        let schema = self.dataset.schema();
+        let Some(field) = schema.fields.iter().find(|field| &field.name == column) else {
+            return Err(OrderedIndexDecline::NotPlainColumn {
+                column: column.clone(),
+            });
+        };
+        let fetch = if apply_fetch {
+            Some(self.ordered_fetch(column)?)
+        } else {
+            self.check_ordered_scan_eligibility(column)?;
+            None
+        };
+        if apply_fetch
+            && self.ordered_index == OrderedIndexMode::Auto
+            && let Some(limit) = self.limit.and_then(|l| usize::try_from(l).ok())
+            && limit > MAX_NON_COVERING_ORDERED_SCAN_LIMIT
+            && self
+                .projection_plan
+                .physical_projection
+                .field_ids
+                .iter()
+                .any(|&id| id != field.id)
+        {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.clone(),
+                reason: format!(
+                    "limit {limit} exceeds non-covering ordered scan threshold \
+                     {MAX_NON_COVERING_ORDERED_SCAN_LIMIT}"
+                )
+                .into(),
+            });
+        }
+        let residual_filter = |filter: String| OrderedIndexDecline::ResidualFilter {
+            column: column.clone(),
+            filter: filter.into(),
+        };
+        if let Some(expr) = filter_plan.post_materialization_expr() {
+            return Err(residual_filter(format!("filter `{expr}`")));
+        }
+        let fragments = self.dataset.fragments();
+        let expr_filter = &filter_plan.expr_filter_plan;
+        // Cursor pagination retains a single same-column search and complete index coverage.
+        // An unindexed input would also need to honor the cursor's resume bound.
+        let exact_index_query = match (&expr_filter.index_query, &expr_filter.full_expr) {
+            (None, None) => None,
+            (Some(index_query), _)
+                if apply_fetch && !expr_filter.has_refine() && !index_query.needs_recheck() =>
+            {
+                Some(index_query)
+            }
+            (Some(index_query @ ScalarIndexExpr::Query(_)), _)
+                if !apply_fetch && expr_filter.is_exact_index_search() =>
+            {
+                Some(index_query)
+            }
+            (_, Some(expr)) => return Err(residual_filter(format!("filter `{expr}`"))),
+            (Some(index_query), None) => {
+                return Err(residual_filter(format!("index query `{index_query}`")));
+            }
+        };
+        let filter_covered = if let Some(index_query) = exact_index_query
+            && apply_fetch
+        {
+            let (relevant_frags, _, stale_rows) = self
+                .partition_frags_by_coverage(index_query, fragments.clone())
+                .await
+                .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
+            if !stale_rows.is_empty() {
+                return Err(residual_filter(format!(
+                    "data overlay on filter `{}`",
+                    expr_filter
+                        .full_expr
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| index_query.to_string())
+                )));
+            }
+            Some(
+                relevant_frags
+                    .iter()
+                    .map(|fragment| fragment.id as u32)
+                    .collect::<RoaringBitmap>(),
+            )
+        } else {
+            None
+        };
+        let indices = self
+            .dataset
+            .load_indices()
+            .await
+            .map_err(|source| OrderedIndexDecline::unreadable(column, None, source))?;
+        let pinned_same_col_index = match exact_index_query {
+            Some(ScalarIndexExpr::Query(search))
+                if indices.iter().any(|index| {
+                    index.name == search.index_name && index.keyed_field() == Some(field.id)
+                }) =>
+            {
+                Some(search.index_name.as_str())
+            }
+            _ => None,
+        };
+        if !apply_fetch
+            && let Some(ScalarIndexExpr::Query(search)) = exact_index_query
+            && pinned_same_col_index.is_none()
+        {
+            return Err(residual_filter(format!(
+                "the filter's search of index '{}'",
+                search.index_name
+            )));
+        }
         let options = SortOptions {
             descending: !ordering.ascending,
             nulls_first: ordering.nulls_first,
         };
-        // The sort never needed the index, so an index that fails to open
-        // must not fail the scan.
-        let scan = match self
-            .ordered_index_scan(&field.name, field.id, index_name.as_deref(), query, options)
-            .await
-        {
-            Ok(scan) => scan?,
-            Err(error @ Error::NotSupported { .. }) => {
-                log::debug!("sorting instead of reading the index in order: {error}");
-                return None;
-            }
-            Err(error) => {
-                log::warn!(
-                    "sorting instead of reading the index on '{}' in order: {error}",
-                    field.name
-                );
-                return None;
-            }
+        let dataset_frag_bitmap: RoaringBitmap = fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        let mut decline = OrderedIndexDecline::NoIndex {
+            column: column.clone(),
         };
-        let plan = scan.with_fetch(Some(fetch))?;
-        filter_plan.disable_refine();
-        Some(plan)
-    }
-
-    async fn ordered_index_scan(
-        &self,
-        column: &str,
-        field_id: i32,
-        index_name: Option<&str>,
-        query: Option<Arc<dyn AnyQuery>>,
-        options: SortOptions,
-    ) -> Result<Option<OrderedIndexScanExec>> {
-        let indices = self.dataset.load_indices().await?;
         let mut checked = HashSet::new();
+        let mut ignored = Vec::new();
+        struct CandidatePlan {
+            usable_fragments: usize,
+            has_pruning_query: bool,
+            usable_bitmap: RoaringBitmap,
+            exec: OrderedIndexScanExec,
+        }
+        let mut best_candidate: Option<CandidatePlan> = None;
+
         for index in indices.iter() {
-            if index.keyed_field() != Some(field_id)
-                || index_name.is_some_and(|name| name != index.name)
-                || self.ignored_scalar_index_names.contains(&index.name)
+            if index.keyed_field() != Some(field.id)
+                || pinned_same_col_index.is_some_and(|name| name != index.name)
                 || !checked.insert(index.name.as_str())
             {
                 continue;
             }
-            let details = IndexDetails(fetch_index_details(&self.dataset, column, index).await?);
-            if details.is_vector()
-                || details.get_plugin()?.ordering_capability(&details.0)
-                    != IndexOrderingCapability::Bidirectional
+            if self.ignored_scalar_index_names.contains(&index.name) {
+                ignored.push(index);
+                continue;
+            }
+            let unreadable =
+                |source| OrderedIndexDecline::unreadable(column, Some(&index.name), source);
+            if !self
+                .is_ordered_index(column, index)
+                .await
+                .map_err(unreadable)?
             {
                 continue;
             }
-            let segments = load_named_scalar_segments(&self.dataset, column, &index.name).await?;
-            let Some(indexed) = segments
+            let is_coverage_unknown = indices
+                .iter()
+                .any(|segment| segment.name == index.name && segment.fragment_bitmap.is_none());
+            if apply_fetch && is_coverage_unknown {
+                decline = OrderedIndexDecline::PartialCoverage {
+                    column: column.clone(),
+                    index: index.name.clone(),
+                    indexed_fragments: None,
+                    fragments: fragments.len(),
+                };
+                continue;
+            }
+            let segments = load_named_scalar_segments(&self.dataset, column, &index.name)
+                .await
+                .map_err(unreadable)?;
+            let Some(btree_bitmap) = segments
                 .iter()
                 .try_fold(RoaringBitmap::new(), |indexed, segment| {
                     Some(indexed | segment.fragment_bitmap.as_ref()?)
                 })
             else {
+                decline = OrderedIndexDecline::PartialCoverage {
+                    column: column.clone(),
+                    index: index.name.clone(),
+                    indexed_fragments: None,
+                    fragments: fragments.len(),
+                };
                 continue;
             };
-            if segments.is_empty()
-                || !self
-                    .dataset
-                    .fragments()
-                    .iter()
-                    .all(|fragment| indexed.contains(fragment.id as u32))
+            let usable_bitmap = match &filter_covered {
+                Some(fc) => &(&btree_bitmap & fc) & &dataset_frag_bitmap,
+                None => &btree_bitmap & &dataset_frag_bitmap,
+            };
+            let usable_fragments = usable_bitmap.len() as usize;
+            let active_segments: Vec<IndexMetadata> = segments
+                .into_iter()
+                .filter(|segment| {
+                    segment
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|bm| !(bm & &usable_bitmap).is_empty())
+                })
+                .collect();
+            if active_segments.is_empty()
+                || usable_fragments == 0
+                || (!apply_fetch && usable_fragments < fragments.len())
             {
+                decline = OrderedIndexDecline::PartialCoverage {
+                    column: column.clone(),
+                    index: index.name.clone(),
+                    indexed_fragments: (!is_coverage_unknown)
+                        .then(|| btree_bitmap.intersection_len(&dataset_frag_bitmap) as usize),
+                    fragments: fragments.len(),
+                };
                 continue;
             }
-            let scan = OrderedIndexScanExec::try_new_with_segments(
+
+            let (pruning_query, rem_filter_expr) = match exact_index_query {
+                Some(expr) => split_ordered_index_expr(expr, &index.name),
+                None => (None, None),
+            };
+            let has_pruning_query = pruning_query.is_some();
+            let scope_filter = (usable_fragments < fragments.len()).then_some(&usable_bitmap);
+            let mut exec = match OrderedIndexScanExec::try_new_with_segments_from(
                 self.dataset.clone(),
-                segments,
-                query,
+                active_segments,
+                pruning_query,
                 options,
-                None,
+                scope_filter,
+                resume_after.clone(),
             )
-            .await?;
-            return Ok(Some(scan));
+            .await
+            {
+                Ok(exec) => exec,
+                Err(source) if !apply_fetch => return Err(unreadable(source)),
+                Err(source) => {
+                    decline = unreadable(source);
+                    continue;
+                }
+            };
+            if let Some(rem_filter) = rem_filter_expr {
+                exec =
+                    exec.with_filter_expr(rem_filter, self.ordered_index == OrderedIndexMode::Auto);
+            }
+
+            let is_better = best_candidate.as_ref().is_none_or(|prev| {
+                (usable_fragments, has_pruning_query)
+                    > (prev.usable_fragments, prev.has_pruning_query)
+            });
+            if is_better {
+                let is_perfect = usable_fragments == fragments.len()
+                    && (exact_index_query.is_none() || has_pruning_query);
+                best_candidate = Some(CandidatePlan {
+                    usable_fragments,
+                    has_pruning_query,
+                    usable_bitmap,
+                    exec,
+                });
+                if is_perfect {
+                    break;
+                }
+            }
         }
-        Ok(None)
+
+        if let Some(mut chosen) = best_candidate {
+            let unreadable = |source| OrderedIndexDecline::unreadable(column, None, source);
+            if let Some(fetch) = fetch
+                && chosen.usable_fragments < fragments.len()
+            {
+                let unindexed_frags: Vec<Fragment> = fragments
+                    .iter()
+                    .filter(|fragment| !chosen.usable_bitmap.contains(fragment.id as u32))
+                    .cloned()
+                    .collect();
+                let unindexed_filter = expr_filter
+                    .full_expr
+                    .as_ref()
+                    .cloned()
+                    .map(ExprFilterPlan::new_refine_only)
+                    .unwrap_or_default();
+                let mut unindexed_projection = self
+                    .dataset
+                    .empty_projection()
+                    .union_column(column, OnMissing::Error)
+                    .map_err(unreadable)?;
+                if let Some(expr) = unindexed_filter.refine_expr.as_ref() {
+                    let filter_cols = Planner::column_names_in_expr(expr);
+                    unindexed_projection = unindexed_projection
+                        .union_columns(filter_cols, OnMissing::Ignore)
+                        .map_err(unreadable)?;
+                }
+                unindexed_projection.with_row_addr = true;
+                let planned_unindexed = self
+                    .filtered_read(
+                        &unindexed_filter,
+                        unindexed_projection,
+                        false,
+                        Some(Arc::new(unindexed_frags)),
+                        None,
+                        false,
+                        session,
+                    )
+                    .await
+                    .map_err(unreadable)?;
+                let mut unindexed_plan = planned_unindexed.plan;
+                if !planned_unindexed.filter_pushed_down
+                    && let Some(expr) = unindexed_filter.refine_expr.as_ref()
+                {
+                    let planner = Planner::new(unindexed_plan.schema());
+                    let optimized = planner.optimize_expr(expr.clone()).map_err(unreadable)?;
+                    unindexed_plan = Arc::new(match session {
+                        Some(session) => LanceFilterExec::try_new_with_session(
+                            optimized,
+                            unindexed_plan,
+                            session,
+                        )
+                        .map_err(unreadable)?,
+                        None => LanceFilterExec::try_new(optimized, unindexed_plan)
+                            .map_err(unreadable)?,
+                    });
+                }
+                let unindexed_projected: Arc<dyn ExecutionPlan> = Arc::new(
+                    project(unindexed_plan, chosen.exec.schema().as_ref())
+                        .map_err(|err| unreadable(Error::from(err)))?,
+                );
+                let merge_order = LexOrdering::from([
+                    PhysicalSortExpr::new(Arc::new(Column::new(column, 0)), options),
+                    PhysicalSortExpr::new(
+                        Arc::new(Column::new(ROW_ADDR, 1)),
+                        SortOptions::default(),
+                    ),
+                ]);
+                let sorted_unindexed: Arc<dyn ExecutionPlan> = Arc::new(
+                    SortExec::new(merge_order, unindexed_projected)
+                        .with_preserve_partitioning(true)
+                        .with_fetch(Some(fetch)),
+                );
+                chosen.exec = chosen
+                    .exec
+                    .with_extra_sorted_inputs(vec![sorted_unindexed])
+                    .map_err(unreadable)?;
+            }
+            let plan = if let Some(fetch) = fetch {
+                chosen.exec.with_fetch(Some(fetch)).ok_or_else(|| {
+                    unreadable(Error::internal(
+                        "OrderedIndexScanExec does not accept a fetch",
+                    ))
+                })?
+            } else {
+                Arc::new(chosen.exec)
+            };
+            filter_plan.disable_refine();
+            return Ok(plan);
+        }
+
+        if matches!(decline, OrderedIndexDecline::NoIndex { .. }) {
+            let mut ignored_indices = Vec::new();
+            for index in ignored {
+                // The scan never reads an ignored index, so an error loading one
+                // only leaves it out of the reason.
+                if self.is_ordered_index(column, index).await.unwrap_or(false) {
+                    ignored_indices.push(index.name.clone());
+                }
+            }
+            if !ignored_indices.is_empty() {
+                return Err(OrderedIndexDecline::IgnoredIndices {
+                    column: column.clone(),
+                    indices: ignored_indices,
+                });
+            }
+        }
+        Err(decline)
     }
+
+    async fn is_ordered_index(&self, column: &str, index: &IndexMetadata) -> crate::Result<bool> {
+        let details = IndexDetails(fetch_index_details(&self.dataset, column, index).await?);
+        Ok(!details.is_vector()
+            && details.get_plugin()?.ordering_capability(&details.0)
+                == IndexOrderingCapability::Bidirectional)
+    }
+
+    /// Returns `offset + limit` when the dataset and the scan's options let an
+    /// ordered read stop there, or the reason they do not.
+    fn ordered_fetch(&self, column: &str) -> Result<usize, OrderedIndexDecline> {
+        let offset = self.offset.unwrap_or(0);
+        let Some(limit) = self.limit else {
+            return Err(OrderedIndexDecline::NoLimit {
+                column: column.to_owned(),
+            });
+        };
+        let Some(fetch) = offset
+            .checked_add(limit)
+            .and_then(|fetch| usize::try_from(fetch).ok())
+        else {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.to_owned(),
+                reason: format!(
+                    "offset {offset} plus limit {limit} overflows the number of rows the read \
+                     can fetch"
+                )
+                .into(),
+            });
+        };
+        self.check_ordered_scan_eligibility(column)?;
+        Ok(fetch)
+    }
+
+    fn check_ordered_scan_eligibility(&self, column: &str) -> Result<(), OrderedIndexDecline> {
+        let dataset_fragments = self.dataset.fragments();
+        let unsupported: Option<Cow<'static, str>> = if self
+            .dataset
+            .manifest()
+            .data_storage_format
+            .lance_file_format()
+            == ConcreteFileVersion::V1
+        {
+            Some("the dataset stores its rows in the legacy file format".into())
+        } else if let Some(fragments) = self
+            .fragments
+            .as_ref()
+            .filter(|fragments| *fragments != dataset_fragments.as_ref())
+        {
+            // The node applies the dataset's deletion files, not the list's, and has to
+            // skip the index rows of every other fragment, which can be most of the index.
+            Some(
+                format!(
+                    "the scan reads a list of {} fragments that differs from the dataset's {} \
+                     fragments",
+                    fragments.len(),
+                    dataset_fragments.len()
+                )
+                .into(),
+            )
+        } else if self.dataset.manifest().uses_stable_row_ids() {
+            // With stable row ids, an update can add the fragment it writes to the index's
+            // fragment bitmap without indexing its rows (issue 10351), so the bitmap
+            // cannot prove that the index covers every fragment.
+            Some(
+                "the dataset uses stable row ids, so an index's fragment bitmap cannot prove \
+                 that it covers every fragment"
+                    .into(),
+            )
+        } else if self.include_deleted_rows {
+            Some("the scan includes deleted rows".into())
+        } else {
+            None
+        };
+        if let Some(reason) = unsupported {
+            return Err(OrderedIndexDecline::UnsupportedScan {
+                column: column.to_owned(),
+                reason,
+            });
+        }
+        let filter = if self.external_row_mask.is_some() {
+            Some("the row id prefilter")
+        } else if self.physical_row_addr_prefilter.is_some() {
+            Some("the physical row address prefilter")
+        } else {
+            None
+        };
+        if let Some(filter) = filter {
+            return Err(OrderedIndexDecline::ResidualFilter {
+                column: column.to_owned(),
+                filter: filter.into(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Extract at most one conjunctive leaf query targeting `index_name` for B-tree
+/// page pruning while preserving all remaining predicates as an exact row-address
+/// filter expression.
+fn split_ordered_index_expr(
+    expr: &ScalarIndexExpr,
+    index_name: &str,
+) -> (Option<Arc<dyn AnyQuery>>, Option<ScalarIndexExpr>) {
+    fn extract_once(
+        expr: &ScalarIndexExpr,
+        index_name: &str,
+        extracted: &mut Option<Arc<dyn AnyQuery>>,
+    ) -> Option<ScalarIndexExpr> {
+        match expr {
+            ScalarIndexExpr::Query(search)
+                if extracted.is_none() && search.index_name == index_name =>
+            {
+                *extracted = Some(search.query.clone());
+                None
+            }
+            ScalarIndexExpr::And(lhs, rhs) => {
+                let left = extract_once(lhs, index_name, extracted);
+                let right = extract_once(rhs, index_name, extracted);
+                match (left, right) {
+                    (None, None) => None,
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (Some(l), Some(r)) => Some(ScalarIndexExpr::And(Box::new(l), Box::new(r))),
+                }
+            }
+            _ => Some(expr.clone()),
+        }
+    }
+
+    let mut pruning = None;
+    let remaining = extract_once(expr, index_name, &mut pruning);
+    (pruning, remaining)
 }
 
 #[cfg(test)]
@@ -261,10 +886,14 @@ mod tests {
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
+    use lance_datafusion::exec::{
+        ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
+    };
     use lance_file::version::LanceFileVersion;
     use lance_index::IndexType;
     use lance_index::optimize::OptimizeOptions;
     use lance_index::scalar::btree::BTreeParameters;
+    use lance_index::scalar::minhash_lsh::MinHashQuery;
     use lance_index::scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
     };
@@ -272,7 +901,7 @@ mod tests {
     use rstest::rstest;
 
     use super::super::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner};
-    use super::OrderedIndexMode;
+    use super::{OrderedIndexDecline, OrderedIndexMode};
     use crate::dataset::transaction::{Operation, Transaction};
     use crate::dataset::{UpdateBuilder, WriteDestination, WriteParams};
     use crate::index::DatasetIndexExt;
@@ -372,6 +1001,14 @@ mod tests {
         dataset
     }
 
+    /// Declares `v` as a covering column of every segment of `ts_idx`.
+    async fn cover_v(dataset: &mut Dataset) {
+        let segments = dataset.load_indices_by_name(INDEX).await.unwrap().len();
+        for _ in 0..segments {
+            declare_covering(dataset, "ts", "v").await;
+        }
+    }
+
     async fn scan(
         dataset: &Dataset,
         configure: &impl Fn(&mut Scanner),
@@ -386,7 +1023,7 @@ mod tests {
 
     enum Expect<'a> {
         OrderedScan(&'a str),
-        Sort,
+        Sort { reason_prefix: &'a str },
     }
 
     async fn assert_ordered_read(
@@ -397,11 +1034,35 @@ mod tests {
         let (plan, rows) = scan(dataset, &configure, OrderedIndexMode::Auto).await;
         let (sorted_plan, sorted_rows) = scan(dataset, &configure, OrderedIndexMode::Off).await;
         assert!(!sorted_plan.contains("OrderedIndexScan"), "{sorted_plan}");
+        let mut scanner = dataset.scan();
+        configure(&mut scanner);
+        let verbose_plan = scanner.explain_plan(true).await.unwrap();
+        let required_plan = scanner
+            .ordered_index(OrderedIndexMode::Required)
+            .explain_plan(true)
+            .await;
         match expect {
             Expect::OrderedScan(node) => {
-                assert!(plan.contains(node) && !plan.contains("SortExec"), "{plan}")
+                assert!(plan.contains(node) && !plan.contains("SortExec"), "{plan}");
+                assert!(!verbose_plan.contains("declined"), "{verbose_plan}");
+                assert_eq!(required_plan.unwrap(), verbose_plan);
             }
-            Expect::Sort => assert_eq!(plan, sorted_plan),
+            Expect::Sort { reason_prefix } => {
+                assert_eq!(plan, sorted_plan);
+                let declined = format!("OrderedIndexScan declined: {reason_prefix}");
+                let last_line = verbose_plan.lines().last().unwrap();
+                assert!(
+                    last_line.starts_with(&declined)
+                        && verbose_plan.matches("declined").count() == 1
+                        && !plan.contains("declined"),
+                    "{verbose_plan}"
+                );
+                let error = required_plan.unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(error.to_string().contains(&declined), "{error}");
+                let planning_error = scanner.create_plan().await.unwrap_err();
+                assert_eq!(error.to_string(), planning_error.to_string());
+            }
         }
         assert_eq!(rows, sorted_rows);
         rows
@@ -412,6 +1073,8 @@ mod tests {
     #[case::auto("auto", OrderedIndexMode::Auto)]
     #[case::upper_case("AUTO", OrderedIndexMode::Auto)]
     #[case::mixed_case("Off", OrderedIndexMode::Off)]
+    #[case::required("required", OrderedIndexMode::Required)]
+    #[case::upper_case_required("REQUIRED", OrderedIndexMode::Required)]
     fn test_ordered_index_mode_parses_names(#[case] name: &str, #[case] mode: OrderedIndexMode) {
         assert_eq!(name.parse::<OrderedIndexMode>().unwrap(), mode);
         assert_eq!(mode.to_string().parse::<OrderedIndexMode>().unwrap(), mode);
@@ -424,7 +1087,8 @@ mod tests {
     fn test_ordered_index_mode_rejects_unknown_names(#[case] name: &str) {
         let error = name.parse::<OrderedIndexMode>().unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        let expected = format!("unknown ordered_index mode '{name}', expected one of: off, auto");
+        let expected =
+            format!("unknown ordered_index mode '{name}', expected one of: off, auto, required");
         assert!(error.to_string().contains(&expected), "{error}");
     }
 
@@ -449,8 +1113,12 @@ mod tests {
             Some("ts IS NULL")
         )]
         filter: Option<&str>,
+        #[values(false, true)] covered: bool,
     ) {
-        let dataset = dataset(WriteParams::default()).await;
+        let mut dataset = dataset(WriteParams::default()).await;
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let ordering = ColumnOrdering {
             ascending,
             nulls_first,
@@ -513,7 +1181,10 @@ mod tests {
         };
         let node = format!("OrderedIndexScan: index={INDEX}, order=[ts DESC NULLS LAST], fetch=23");
         let expect = if enable_stable_row_ids {
-            Expect::Sort
+            Expect::Sort {
+                reason_prefix: "column 'ts' cannot be read in key order from an index because the dataset uses stable row ids, so an index's fragment \
+                 bitmap cannot prove that it covers every fragment",
+            }
         } else {
             Expect::OrderedScan(&node)
         };
@@ -620,13 +1291,13 @@ mod tests {
     #[rstest]
     #[case::scalar_index_disabled(|scanner: &mut Scanner| {
         scanner.use_scalar_index(false);
-    })]
+    }, "use_scalar_index=false turns off ordered index reads for column 'ts'")]
     #[case::no_limit(|scanner: &mut Scanner| {
         scanner.limit(None, Some(3)).unwrap();
-    })]
+    }, "the scan has no limit, so an ordered index read of column 'ts' could not stop early")]
     #[case::offset_plus_limit_overflows(|scanner: &mut Scanner| {
         scanner.limit(Some(i64::MAX), Some(i64::MAX)).unwrap();
-    })]
+    }, "column 'ts' cannot be read in key order from an index because offset 9223372036854775807 plus limit 9223372036854775807 overflows the number of rows the read can fetch")]
     #[case::two_order_columns(|scanner: &mut Scanner| {
         scanner
             .order_by(Some(vec![
@@ -634,58 +1305,122 @@ mod tests {
                 ColumnOrdering::asc_nulls_last("id".into()),
             ]))
             .unwrap();
-    })]
+    }, "the scan orders by 2 columns (ts, id), and an ordered index read serves one")]
     #[case::unindexed_order_column(|scanner: &mut Scanner| {
         scanner
             .order_by(Some(vec![ColumnOrdering::asc_nulls_last("v".into())]))
             .unwrap();
-    })]
+    }, "column 'v' has no ordered index that this scan can read")]
     #[case::filter_on_another_column(|scanner: &mut Scanner| {
         scanner.filter("v > 100").unwrap();
-    })]
+    }, "filter `v > Int64(100)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::filter_with_a_residual(|scanner: &mut Scanner| {
         scanner.filter("ts > 5 AND v < 2000").unwrap();
-    })]
-    #[case::filter_of_two_index_queries(|scanner: &mut Scanner| {
-        scanner.filter("ts < 10 OR ts > 290").unwrap();
-    })]
+    }, "filter `ts > Int32(5) AND v < Int64(2000)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::row_id_prefilter(|scanner: &mut Scanner| {
         scanner.with_row_id_prefilter(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(0..50)));
-    })]
+    }, "the row id prefilter is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::physical_row_prefilter(|scanner: &mut Scanner| {
         scanner.with_physical_row_addr_prefilter(RowAddrTreeMap::from_iter(0..50));
-    })]
+    }, "the physical row address prefilter is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::deleted_rows_included(|scanner: &mut Scanner| {
         scanner.with_row_id().include_deleted_rows();
-    })]
+    }, "column 'ts' cannot be read in key order from an index because the scan includes deleted rows")]
     #[case::fragment_subset(|scanner: &mut Scanner| {
         let fragments = scanner.dataset.fragments()[1..].to_vec();
         scanner.with_fragments(fragments);
-    })]
+    }, "column 'ts' cannot be read in key order from an index because the scan reads a list of 2 fragments that differs from the dataset's 3 fragments")]
+    #[case::row_id_take(|scanner: &mut Scanner| {
+        scanner.filter("_rowid IN (1, 2, 3)").unwrap();
+    }, "filter `_rowid = UInt64(1) OR _rowid = UInt64(2) OR _rowid = UInt64(3)` is not one exact search of an index on column 'ts', so an ordered read cannot apply it before the limit")]
     #[case::vector_search(|scanner: &mut Scanner| {
         scanner.nearest("vec", &Float32Array::from(vec![10.0, 10.0]), 30).unwrap();
-    })]
+    }, "the scan runs a vector search, which an ordered index read of column 'ts' cannot serve")]
     #[case::vector_search_unordered_results(|scanner: &mut Scanner| {
         scanner
             .nearest("vec", &Float32Array::from(vec![10.0, 10.0]), 30)
             .unwrap()
             .ordered_results(false);
-    })]
+    }, "the scan runs a vector search, which an ordered index read of column 'ts' cannot serve")]
     #[tokio::test]
-    async fn test_ordered_read_declines_scan_options(#[case] decline: fn(&mut Scanner)) {
-        let dataset = dataset(WriteParams::default()).await;
+    async fn test_ordered_decline_scan_options(
+        #[case] decline: fn(&mut Scanner),
+        #[case] reason: &str,
+        #[values(false, true)] covered: bool,
+    ) {
+        let mut dataset = dataset(WriteParams::default()).await;
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let configure = |scanner: &mut Scanner| {
             decline(order_by_ts(scanner));
         };
-        assert_ordered_read(&dataset, configure, Expect::Sort).await;
+        let expect = Expect::Sort {
+            reason_prefix: reason,
+        };
+        assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    #[tokio::test]
+    async fn test_ordered_decline_with_ordered_index_off() {
+        let dataset = dataset(WriteParams::default()).await;
+        let mut scanner = dataset.scan();
+        order_by_ts(&mut scanner).ordered_index(OrderedIndexMode::Off);
+        let plan = scanner.explain_plan(true).await.unwrap();
+        assert!(
+            plan.ends_with(
+                "OrderedIndexScan declined: ordered_index=off turns off ordered index reads \
+                 for column 'ts'\n"
+            ),
+            "{plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ordered_decline_precedes_a_failing_source() {
+        let dataset = dataset(WriteParams::default()).await;
+        let mut scanner = dataset.scan();
+        order_by_ts(&mut scanner)
+            .minhash_search(MinHashQuery::new("even", "text"))
+            .unwrap();
+        let source_error = scanner.explain_plan(false).await.unwrap_err();
+        assert!(
+            source_error
+                .to_string()
+                .contains("No MinHash LSH index found for column text"),
+            "{source_error}"
+        );
+        let error = scanner
+            .ordered_index(OrderedIndexMode::Required)
+            .explain_plan(false)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(
+            error.to_string().contains(
+                "OrderedIndexScan declined: the scan runs a MinHash search, which an ordered \
+                 index read of column 'ts' cannot serve"
+            ),
+            "{error}"
+        );
     }
 
     const ONE_SEGMENT: &[&[u32]] = &[&[0, 1, 2]];
     const SEGMENT_PER_FRAGMENT: &[&[u32]] = &[&[0], &[1], &[2]];
+    const IGNORED_TS_INDEX: &str =
+        "every ordered index on column 'ts' is ignored by the scan: 'ts_idx'";
 
     #[rstest]
-    #[case::order_column_index(INDEX, ONE_SEGMENT, Expect::Sort)]
-    #[case::order_column_index_in_three_segments(INDEX, SEGMENT_PER_FRAGMENT, Expect::Sort)]
+    #[case::order_column_index(
+        INDEX,
+        ONE_SEGMENT,
+        Expect::Sort { reason_prefix: IGNORED_TS_INDEX }
+    )]
+    #[case::order_column_index_in_three_segments(
+        INDEX,
+        SEGMENT_PER_FRAGMENT,
+        Expect::Sort { reason_prefix: IGNORED_TS_INDEX }
+    )]
     #[case::unrelated_index(
         "id_idx",
         ONE_SEGMENT,
@@ -696,8 +1431,9 @@ mod tests {
         #[case] ignored: &str,
         #[case] segment_fragments: &[&[u32]],
         #[case] expect: Expect<'static>,
+        #[values(false, true)] covered: bool,
     ) {
-        let mut dataset = segmented_dataset(segment_fragments).await;
+        let mut dataset = segmented_dataset("memory://", segment_fragments).await;
         dataset
             .create_index(
                 &["id"],
@@ -708,10 +1444,39 @@ mod tests {
             )
             .await
             .unwrap();
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let configure = |scanner: &mut Scanner| {
             order_by_ts(scanner).with_ignored_scalar_indices([ignored]);
         };
         assert_ordered_read(&dataset, configure, expect).await;
+    }
+
+    #[rstest]
+    #[case::first_ignored(INDEX, "ts_idx_2")]
+    #[case::second_ignored("ts_idx_2", INDEX)]
+    #[tokio::test]
+    async fn test_ordered_read_serves_a_kept_index_beside_an_ignored_one(
+        #[case] ignored: &str,
+        #[case] kept: &str,
+    ) {
+        let mut dataset = dataset(WriteParams::default()).await;
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some("ts_idx_2".into()),
+                &btree(),
+                false,
+            )
+            .await
+            .unwrap();
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner).with_ignored_scalar_indices([ignored]);
+        };
+        let node = format!("OrderedIndexScan: index={kept}, order=[ts ASC NULLS LAST], fetch=10");
+        assert_ordered_read(&dataset, configure, Expect::OrderedScan(&node)).await;
     }
 
     /// Overwrites `column` with `value` in the row whose `ts` is `key`.
@@ -786,7 +1551,7 @@ mod tests {
         #[case] covered_segments: usize,
         #[case] node: &str,
     ) {
-        let mut dataset = segmented_dataset(segment_fragments).await;
+        let mut dataset = segmented_dataset("memory://", segment_fragments).await;
         let (ts_id, id_id) = declare_covering(&mut dataset, "ts", "id").await;
         for _ in 1..covered_segments {
             declare_covering(&mut dataset, "ts", "id").await;
@@ -811,11 +1576,14 @@ mod tests {
         );
 
         let dataset = overlay(dataset, "ts", 6, 1000).await;
-        assert_ordered_read(&dataset, configure, Expect::Sort).await;
+        let expect = Expect::Sort {
+            reason_prefix: IndexShape::NewerKeyOverlay.reason(),
+        };
+        assert_ordered_read(&dataset, configure, expect).await;
     }
 
-    async fn segmented_dataset(segment_fragments: &[&[u32]]) -> Dataset {
-        let mut dataset = write("memory://", WriteParams::default()).await;
+    async fn segmented_dataset(uri: &str, segment_fragments: &[&[u32]]) -> Dataset {
+        let mut dataset = write(uri, WriteParams::default()).await;
         index_segments(&mut dataset, &btree(), segment_fragments).await;
         delete(&mut dataset).await;
         dataset
@@ -843,9 +1611,13 @@ mod tests {
             .unwrap();
     }
 
-    async fn recommit_segment(dataset: &mut Dataset, segment: IndexMetadata, fragments: &[u32]) {
+    async fn recommit_segment(
+        dataset: &mut Dataset,
+        segment: IndexMetadata,
+        fragments: Option<&[u32]>,
+    ) {
         let recommitted = IndexMetadata {
-            fragment_bitmap: Some(fragments.iter().copied().collect()),
+            fragment_bitmap: fragments.map(|fragments| fragments.iter().copied().collect()),
             ..segment.clone()
         };
         let transaction = Transaction::new(
@@ -901,16 +1673,18 @@ mod tests {
                     .unwrap();
                 (dataset, 2)
             }
-            Segments::OnePerFragment => (segmented_dataset(&[&[0], &[1], &[2]]).await, 3),
+            Segments::OnePerFragment => {
+                (segmented_dataset("memory://", &[&[0], &[1], &[2]]).await, 3)
+            }
             Segments::OneEmptiedByDeletes => {
-                let mut dataset = segmented_dataset(&[&[0], &[1], &[2]]).await;
+                let mut dataset = segmented_dataset("memory://", &[&[0], &[1], &[2]]).await;
                 dataset.delete("id >= 200").await.unwrap();
                 (dataset, 2)
             }
             Segments::FragmentClaimedTwice => {
                 // The commit finds the overlap and recomputes each segment's
                 // coverage from its rows, so the scan sees disjoint segments.
-                let mut dataset = segmented_dataset(&[&[0, 1], &[2]]).await;
+                let mut dataset = segmented_dataset("memory://", &[&[0, 1], &[2]]).await;
                 let last = dataset
                     .load_indices_by_name(INDEX)
                     .await
@@ -918,7 +1692,7 @@ mod tests {
                     .into_iter()
                     .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
                     .unwrap();
-                recommit_segment(&mut dataset, last, &[1, 2]).await;
+                recommit_segment(&mut dataset, last, Some(&[1, 2])).await;
                 (dataset, 2)
             }
         };
@@ -957,8 +1731,8 @@ mod tests {
 
     #[derive(Debug)]
     enum IndexShape {
-        AppendedFragment,
-        SegmentsMissingAFragment,
+        FragmentSubsetOfPartialIndex,
+        SegmentWithoutCoverage,
         SegmentWithNewerKeyOverlay,
         BitmapIndex,
         NestedKey,
@@ -969,7 +1743,44 @@ mod tests {
         StableRowIdsClaimingAnUpdatedFragment,
     }
 
-    async fn claim_updated_fragment() -> Dataset {
+    impl IndexShape {
+        fn reason(&self) -> &'static str {
+            match self {
+                Self::FragmentSubsetOfPartialIndex => {
+                    "column 'ts' cannot be read in key order from an index because the scan reads \
+                     a list of 3 fragments that differs from the dataset's 4 fragments"
+                }
+                Self::SegmentWithoutCoverage => {
+                    "index 'ts_idx' on column 'ts' has a segment that records no fragment \
+                     coverage, so it cannot prove that it covers the dataset's 3 fragments"
+                }
+                Self::SegmentWithNewerKeyOverlay | Self::NewerKeyOverlay => {
+                    "index 'ts_idx' on column 'ts' cannot be read in key order: Not supported: \
+                     ordered index scan cannot read segment"
+                }
+                Self::BitmapIndex => "column 'id' has no ordered index that this scan can read",
+                Self::NestedKey => "order column 's.k' is not a top-level field",
+                Self::LegacyStorage => {
+                    "column 'ts' cannot be read in key order from an index because the dataset \
+                     stores its rows in the legacy file format"
+                }
+                Self::MissingIndexFiles => {
+                    "index 'ts_idx' on column 'ts' cannot be read in key order: "
+                }
+                Self::FullTextSearch { .. } => {
+                    "the scan runs a full-text search, which an ordered index read of column 'ts' \
+                     cannot serve"
+                }
+                Self::StableRowIdsClaimingAnUpdatedFragment => {
+                    "column 'ts' cannot be read in key order from an index because the dataset \
+                     uses stable row ids, so an index's fragment bitmap cannot prove that it \
+                     covers every fragment"
+                }
+            }
+        }
+    }
+
+    async fn claim_updated_fragment(covered: bool) -> Dataset {
         let dataset = dataset(WriteParams {
             enable_stable_row_ids: true,
             ..Default::default()
@@ -987,22 +1798,38 @@ mod tests {
             .unwrap();
         assert_eq!(updated.rows_updated, 6);
         let mut dataset = Arc::unwrap_or_clone(updated.new_dataset);
-        let index = dataset.load_indices_by_name(INDEX).await.unwrap().remove(0);
+        if covered {
+            cover_v(&mut dataset).await;
+        }
         let fragments = dataset
             .fragments()
             .iter()
             .map(|fragment| fragment.id as u32)
-            .collect::<Vec<_>>();
-        recommit_segment(&mut dataset, index, &fragments).await;
+            .collect();
+        // Reproduce a stale bitmap from disk to test the reader's fallback.
+        let mut indices = dataset
+            .table_view()
+            .to_table()
+            .load_index_metadata()
+            .await
+            .unwrap()
+            .as_ref()
+            .clone();
+        indices
+            .iter_mut()
+            .find(|index| index.name == INDEX)
+            .unwrap()
+            .fragment_bitmap = Some(fragments);
+        crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, indices).await;
         dataset
     }
 
     #[rstest]
     #[tokio::test]
-    async fn test_ordered_read_declines_index_shapes(
+    async fn test_ordered_decline_index_shapes(
         #[values(
-            IndexShape::AppendedFragment,
-            IndexShape::SegmentsMissingAFragment,
+            IndexShape::FragmentSubsetOfPartialIndex,
+            IndexShape::SegmentWithoutCoverage,
             IndexShape::SegmentWithNewerKeyOverlay,
             IndexShape::BitmapIndex,
             IndexShape::NestedKey,
@@ -1014,12 +1841,13 @@ mod tests {
             IndexShape::StableRowIdsClaimingAnUpdatedFragment
         )]
         shape: IndexShape,
+        #[values(false, true)] covered: bool,
     ) {
         let mut order_column = "ts";
         let mut full_text_query = None;
         let tempdir = TempStrDir::default();
-        let dataset = match shape {
-            IndexShape::AppendedFragment => {
+        let mut dataset = match shape {
+            IndexShape::FragmentSubsetOfPartialIndex => {
                 let mut dataset = dataset(WriteParams::default()).await;
                 let batch = rows(ROWS..ROWS + 30);
                 dataset
@@ -1031,11 +1859,30 @@ mod tests {
                     .unwrap();
                 dataset
             }
-            IndexShape::SegmentsMissingAFragment => segmented_dataset(&[&[0], &[2]]).await,
+            IndexShape::SegmentWithoutCoverage => {
+                let dataset = segmented_dataset(tempdir.as_str(), &[&[0, 1], &[2]]).await;
+                let segment = dataset
+                    .load_indices_by_name(INDEX)
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|segment| segment.fragment_bitmap.as_ref().unwrap().contains(2))
+                    .unwrap();
+                // A commit recomputes a missing bitmap from any segment it can open.
+                dataset
+                    .table_state
+                    .object_store
+                    .remove_dir_all(dataset.indices_dir().join(segment.uuid.to_string()))
+                    .await
+                    .unwrap();
+                let mut dataset = Dataset::open(tempdir.as_str()).await.unwrap();
+                recommit_segment(&mut dataset, segment, None).await;
+                dataset
+            }
             IndexShape::SegmentWithNewerKeyOverlay => {
                 let key_in_fragment_2 = 250;
                 overlay(
-                    segmented_dataset(&[&[0, 1], &[2]]).await,
+                    segmented_dataset("memory://", &[&[0, 1], &[2]]).await,
                     "ts",
                     key_in_fragment_2,
                     -1,
@@ -1112,7 +1959,16 @@ mod tests {
                 full_text_query = Some((FullTextSearchQuery::new("even".into()), ordered_results));
                 dataset
             }
-            IndexShape::StableRowIdsClaimingAnUpdatedFragment => claim_updated_fragment().await,
+            IndexShape::StableRowIdsClaimingAnUpdatedFragment => {
+                claim_updated_fragment(covered).await
+            }
+        };
+        if covered && !matches!(shape, IndexShape::StableRowIdsClaimingAnUpdatedFragment) {
+            cover_v(&mut dataset).await;
+        }
+        let fragments = match shape {
+            IndexShape::FragmentSubsetOfPartialIndex => Some(dataset.fragments()[..3].to_vec()),
+            _ => None,
         };
         let configure = |scanner: &mut Scanner| {
             scanner
@@ -1130,8 +1986,441 @@ mod tests {
                     .unwrap()
                     .ordered_results(*ordered_results);
             }
+            if let Some(fragments) = &fragments {
+                scanner.with_fragments(fragments.clone());
+            }
         };
-        let rows = assert_ordered_read(&dataset, configure, Expect::Sort).await;
+        let expect = Expect::Sort {
+            reason_prefix: shape.reason(),
+        };
+        let rows = assert_ordered_read(&dataset, configure, expect).await;
         assert_eq!(rows.num_rows(), 10, "{shape:?}");
+    }
+
+    #[tokio::test]
+    async fn test_ordered_decline_with_a_partial_index_before_a_full_one() {
+        let mut dataset = write("memory://", WriteParams::default()).await;
+        let partial = dataset
+            .create_index_builder(&["ts"], IndexType::BTree, &btree())
+            .name("partial_ts_idx".into())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        dataset
+            .commit_existing_index_segments("partial_ts_idx", "ts", vec![partial])
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &btree(),
+                false,
+            )
+            .await
+            .unwrap();
+        delete(&mut dataset).await;
+        let node = format!("OrderedIndexScan: index={INDEX}, order=[ts ASC NULLS LAST], fetch=10");
+        assert_ordered_read(
+            &dataset,
+            |scanner: &mut Scanner| {
+                order_by_ts(scanner);
+            },
+            Expect::OrderedScan(&node),
+        )
+        .await;
+        let expect = Expect::Sort {
+            reason_prefix: "the scan has no limit, so an ordered index read of column 'ts' \
+                            could not stop early",
+        };
+        assert_ordered_read(
+            &dataset,
+            |scanner: &mut Scanner| {
+                order_by_ts(scanner).limit(None, None).unwrap();
+            },
+            expect,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn sparse_cross_column_top_k_skips_ordering_index_pages() {
+        async fn check(
+            dataset: &Dataset,
+            predicate: &str,
+            expected: &[Option<i32>],
+            taken: usize,
+            offset: Option<i64>,
+            batch_size: Option<usize>,
+        ) {
+            let mut scan = dataset.scan();
+            scan.project(&["ts"])
+                .unwrap()
+                .filter(predicate)
+                .unwrap()
+                .order_by(Some(vec![ColumnOrdering::desc_nulls_last("ts".into())]))
+                .unwrap()
+                .limit(Some(10), offset)
+                .unwrap();
+            if let Some(batch_size) = batch_size {
+                scan.batch_size(batch_size);
+            }
+            let report = analyze_plan_report(
+                scan.create_plan().await.unwrap(),
+                LanceExecutionOptions {
+                    batch_size,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.outcome, ExecutionOutcome::Complete, "{report:?}");
+            let ordered = report
+                .operators
+                .iter()
+                .find(|operator| operator.name == "OrderedIndexScanExec")
+                .unwrap_or_else(|| panic!("{predicate}: {}", report.plan));
+            let count = |name: &str| {
+                ordered
+                    .metrics
+                    .iter()
+                    .filter(|metric| metric.name == name)
+                    .map(|metric| match metric.value {
+                        ExecutionMetricValue::Count(value) => value,
+                        _ => panic!("expected a counter for {name}"),
+                    })
+                    .sum::<usize>()
+            };
+            assert_eq!(count("pages_loaded"), 0, "{}", report.plan);
+            assert_eq!(count("rows_scanned"), 0, "{}", report.plan);
+            assert_eq!(count("sparse_take_rows"), taken, "{}", report.plan);
+            assert!(
+                count("output_rows") <= (10 + offset.unwrap_or(0)) as usize,
+                "{}",
+                report.plan
+            );
+            let actual = scan.try_into_batch().await.unwrap();
+            let baseline = scan
+                .ordered_index(OrderedIndexMode::Off)
+                .try_into_batch()
+                .await
+                .unwrap();
+            assert_eq!(actual, baseline, "{predicate}");
+            assert_eq!(
+                actual["ts"]
+                    .as_primitive::<arrow_array::types::Int32Type>()
+                    .iter()
+                    .collect::<Vec<_>>(),
+                expected,
+            );
+        }
+
+        let batch = arrow_array::record_batch!(
+            ("ts", Int32, (0..256).map(Some).collect::<Vec<_>>()),
+            (
+                "cat",
+                Int32,
+                (0..256)
+                    .map(|i| match i {
+                        0 => 1,
+                        1..=11 => 3,
+                        12..=24 => 4,
+                        64 => 5,
+                        65 | 128 => 6,
+                        _ => 0,
+                    })
+                    .collect::<Vec<_>>()
+            )
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 64,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let index_params = btree().with_params(&BTreeParameters {
+            zone_size: Some(32),
+            range_id: None,
+        });
+        dataset
+            .create_index(&["ts"], IndexType::BTree, None, &index_params, false)
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["cat"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        let top_ten = (2..=11).rev().map(Some).collect::<Vec<_>>();
+        check(&dataset, "cat = 3", &top_ten, 11, None, None).await;
+        let page = (13..=22).rev().map(Some).collect::<Vec<_>>();
+        check(&dataset, "cat = 4", &page, 13, Some(2), Some(4)).await;
+        check(&dataset, "cat = 2", &[], 0, None, None).await;
+        check(&dataset, "cat = 1", &[Some(0)], 1, None, None).await;
+        check(&dataset, "cat = 1 AND ts > 0", &[], 1, None, None).await;
+
+        // Removing a whole fragment leaves its addresses in both indices.
+        dataset.delete("ts >= 64 AND ts < 128").await.unwrap();
+        assert!(!dataset.fragment_bitmap().contains(1));
+        check(&dataset, "cat = 5", &[], 0, None, None).await;
+        check(&dataset, "cat = 6", &[Some(128)], 1, None, None).await;
+
+        let extra = arrow_array::record_batch!(
+            ("ts", Int32, [Some(300), None, Some(400), Some(350)]),
+            ("cat", Int32, [1, 1, 2, 3])
+        )
+        .unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        let merged_top_ten = std::iter::once(Some(350))
+            .chain(top_ten.into_iter().take(9))
+            .collect::<Vec<_>>();
+        check(&dataset, "cat = 3", &merged_top_ten, 11, None, None).await;
+        check(
+            &dataset,
+            "cat = 1",
+            &[Some(300), Some(0), None],
+            1,
+            None,
+            None,
+        )
+        .await;
+        check(&dataset, "cat = 2", &[Some(400)], 0, None, None).await;
+        dataset.delete("ts = 0").await.unwrap();
+        check(&dataset, "cat = 1", &[Some(300), None], 1, None, None).await;
+    }
+
+    #[tokio::test]
+    async fn test_btree_ordered_scan_cross_column_filters_and_unindexed_fragments() {
+        let n = 3_000usize;
+        let mut ts: Vec<Option<i64>> = Vec::with_capacity(n);
+        let mut cat: Vec<i32> = Vec::with_capacity(n);
+        let mut ids: Vec<String> = Vec::with_capacity(n);
+        for i in 0..n {
+            if i % 100 == 0 {
+                ts.push(None);
+            } else {
+                ts.push(Some(((i * 7919) % 50_000) as i64));
+            }
+            cat.push((i % 10) as i32);
+            ids.push(format!("row_{i:06}"));
+        }
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("ts", DataType::Int64, true),
+            Field::new("cat", DataType::Int32, false),
+            Field::new("id", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(ts)),
+                Arc::new(Int32Array::from(cat)),
+                Arc::new(StringArray::from(ids)),
+            ],
+        )
+        .unwrap();
+
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema.clone()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 1000,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &btree(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["cat"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+
+        // 1. Cross-column exact scalar index filter (cat = 3 via Bitmap) + ORDER BY ts DESC
+        let ord_desc = ColumnOrdering::desc_nulls_last("ts".to_string());
+        let mut fast = dataset.scan();
+        fast.project(&["ts", "cat", "id"])
+            .unwrap()
+            .filter("cat = 3")
+            .unwrap()
+            .order_by(Some(vec![ord_desc.clone()]))
+            .unwrap()
+            .limit(Some(10), Some(0))
+            .unwrap();
+        let plan_str = fast.explain_plan(false).await.unwrap();
+        assert!(
+            plan_str.contains("OrderedIndexScan") && !plan_str.contains("SortExec"),
+            "{plan_str}"
+        );
+        let fast_batch = fast.try_into_batch().await.unwrap();
+
+        let mut slow = dataset.scan();
+        slow.ordered_index(OrderedIndexMode::Off)
+            .project(&["ts", "cat", "id"])
+            .unwrap()
+            .filter("cat = 3")
+            .unwrap()
+            .order_by(Some(vec![ord_desc.clone()]))
+            .unwrap()
+            .limit(Some(10), Some(0))
+            .unwrap();
+        let slow_batch = slow.try_into_batch().await.unwrap();
+        assert_eq!(&fast_batch["ts"], &slow_batch["ts"]);
+        assert_eq!(&fast_batch["cat"], &slow_batch["cat"]);
+
+        let mut filter_plan = fast.create_filter_plan(true, None, None).await.unwrap();
+        let cursor_plan = fast
+            .try_ordered_read_unbounded(
+                std::slice::from_ref(&ord_desc),
+                &mut filter_plan,
+                Some(datafusion::common::ScalarValue::Int64(Some(30_000))),
+            )
+            .await;
+        assert!(matches!(
+            cursor_plan,
+            Err(OrderedIndexDecline::ResidualFilter { .. })
+        ));
+
+        // 2. Conjunctive same-column Range + cross-column Bitmap filter (prunes B-tree pages + filters)
+        let mut conj_fast = dataset.scan();
+        conj_fast
+            .project(&["ts", "cat", "id"])
+            .unwrap()
+            .filter("ts >= 10000 AND ts <= 30000 AND cat = 3")
+            .unwrap()
+            .order_by(Some(vec![ord_desc.clone()]))
+            .unwrap()
+            .limit(Some(10), Some(2))
+            .unwrap();
+        let conj_plan = conj_fast.explain_plan(false).await.unwrap();
+        assert!(
+            conj_plan.contains("OrderedIndexScan")
+                && conj_plan.contains("query=")
+                && conj_plan.contains("filter=")
+                && !conj_plan.contains("SortExec"),
+            "{conj_plan}"
+        );
+        let conj_fast_batch = conj_fast.try_into_batch().await.unwrap();
+        let mut conj_slow = dataset.scan();
+        conj_slow
+            .ordered_index(OrderedIndexMode::Off)
+            .project(&["ts", "cat", "id"])
+            .unwrap()
+            .filter("ts >= 10000 AND ts <= 30000 AND cat = 3")
+            .unwrap()
+            .order_by(Some(vec![ord_desc]))
+            .unwrap()
+            .limit(Some(10), Some(2))
+            .unwrap();
+        let conj_slow_batch = conj_slow.try_into_batch().await.unwrap();
+        assert_eq!(&conj_fast_batch["ts"], &conj_slow_batch["ts"]);
+        assert_eq!(&conj_fast_batch["cat"], &conj_slow_batch["cat"]);
+
+        // 3. Deletions + newly appended unindexed fragment (with new global max, min, and NULL)
+        dataset.delete("ts >= 49500").await.unwrap();
+        let extra = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(99_999), Some(-10), None])),
+                Arc::new(Int32Array::from(vec![3, 3, 4])),
+                Arc::new(StringArray::from(vec!["new_max", "new_min", "new_null"])),
+            ],
+        )
+        .unwrap();
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(extra)], schema), None)
+            .await
+            .unwrap();
+
+        let cursor_scan = dataset.scan();
+        let mut filter_plan = cursor_scan
+            .create_filter_plan(true, None, None)
+            .await
+            .unwrap();
+        let cursor_plan = cursor_scan
+            .try_ordered_read_unbounded(
+                &[ColumnOrdering::desc_nulls_last("ts".to_string())],
+                &mut filter_plan,
+                Some(datafusion::common::ScalarValue::Int64(Some(30_000))),
+            )
+            .await;
+        assert!(matches!(
+            cursor_plan,
+            Err(OrderedIndexDecline::PartialCoverage { .. })
+        ));
+
+        for ord in [
+            ColumnOrdering::desc_nulls_last("ts".to_string()),
+            ColumnOrdering::asc_nulls_first("ts".to_string()),
+            ColumnOrdering::asc_nulls_last("ts".to_string()),
+        ] {
+            for filter in [None, Some("cat = 3")] {
+                let mut fast = dataset.scan();
+                fast.project(&["ts", "id"])
+                    .unwrap()
+                    .order_by(Some(vec![ord.clone()]))
+                    .unwrap()
+                    .limit(Some(12), Some(0))
+                    .unwrap();
+                if let Some(f) = filter {
+                    fast.filter(f).unwrap();
+                }
+                let plan_str = fast.explain_plan(false).await.unwrap();
+                assert!(plan_str.contains("OrderedIndexScan"), "{plan_str}");
+                let fast_batch = fast.try_into_batch().await.unwrap();
+
+                let mut slow = dataset.scan();
+                slow.ordered_index(OrderedIndexMode::Off)
+                    .project(&["ts", "id"])
+                    .unwrap()
+                    .order_by(Some(vec![ord.clone()]))
+                    .unwrap()
+                    .limit(Some(12), Some(0))
+                    .unwrap();
+                if let Some(f) = filter {
+                    slow.filter(f).unwrap();
+                }
+                let slow_batch = slow.try_into_batch().await.unwrap();
+                assert_eq!(
+                    &fast_batch["ts"], &slow_batch["ts"],
+                    "mismatch with deletions + unindexed fragment for {ord:?} filter={filter:?}"
+                );
+            }
+        }
     }
 }

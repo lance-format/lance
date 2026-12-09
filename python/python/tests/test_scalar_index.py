@@ -145,6 +145,45 @@ def test_create_scalar_index_rejects_invalid_uuid(tmp_path):
         dataset.merge_index_metadata("also-not-a-uuid", index_type="BTREE")
 
 
+def test_create_scalar_index_type_errors(tmp_path):
+    schema = pa.schema(
+        [
+            pa.field("vec", pa.list_(pa.float32(), 1)),
+            pa.field("plain_binary", pa.large_binary()),
+            pa.field("tagged_binary", pa.large_binary(), metadata={"k": "v"}),
+        ]
+    )
+    data = pa.table(
+        [
+            pa.array([[1.0], [2.0]], pa.list_(pa.float32(), 1)),
+            pa.array([b"a", b"b"], pa.large_binary()),
+            pa.array([b"a", b"b"], pa.large_binary()),
+        ],
+        schema=schema,
+    )
+    dataset = lance.write_dataset(data, tmp_path / "ds")
+
+    with pytest.raises(NotImplementedError) as exc_info:
+        dataset.create_scalar_index("vec", "BOGUS")
+    assert exc_info.value.args == (
+        'Only "BTREE", "BITMAP", "NGRAM", "ZONEMAP", "LABEL_LIST", "INVERTED", '
+        '"BLOOMFILTER", "RTREE", "MINHASHLSH" or "FM" are supported for scalar '
+        "columns.  Received BOGUS",
+    )
+
+    with pytest.raises(TypeError) as exc_info:
+        dataset.create_scalar_index("vec", "BTREE")
+    assert exc_info.value.args == (
+        "BTREE/BITMAP index column vec must be int, float, bool, str, large_str, "
+        "binary, large_binary, decimal, fixed-size-binary, or temporal",
+    )
+
+    # large_binary is only accepted for INVERTED when it is lance.json
+    for column in ["plain_binary", "tagged_binary"]:
+        with pytest.raises(TypeError, match="INVERTED index column .* must be string"):
+            dataset.create_scalar_index(column, "INVERTED")
+
+
 @pytest.fixture
 def btree_comparison_datasets(tmp_path):
     """Setup datasets for B-tree comparison tests"""
@@ -939,6 +978,91 @@ def test_full_text_search(dataset, with_position, base_tokenizer):
         dataset.to_table(
             with_row_id=True, full_text_query=query, include_deleted_rows=True
         )
+
+
+@pytest.mark.parametrize(
+    "profile, expected_ids",
+    [
+        pytest.param({}, [0, 1], id="text"),
+        pytest.param({"analyzer": "code"}, [1], id="code"),
+        pytest.param({"base_tokenizer": "ngram"}, [0, 1], id="ngram"),
+    ],
+)
+def test_fts_none_options_use_profile_defaults(tmp_path, profile, expected_ids):
+    values = ["running", "run", "getUserName", None, "", "walk"]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(values)), "omitted": values, "provided": values}),
+        tmp_path,
+        max_rows_per_file=3,
+    )
+    assert len(ds.get_fragments()) == 2
+    options = (
+        dict.fromkeys(
+            [
+                "analyzer",
+                "base_tokenizer",
+                "language",
+                "lower_case",
+                "stem",
+                "remove_stop_words",
+                "ascii_folding",
+                "min_ngram_length",
+                "max_ngram_length",
+                "prefix_only",
+                "split_identifiers",
+                "split_on_numerics",
+                "preserve_original",
+                "index_operators",
+            ]
+        )
+        | profile
+    )
+    expected_tokens = [
+        (token.text, token.position) for token in lance.tokenize("RUN", **profile)
+    ]
+    assert [
+        (token.text, token.position) for token in lance.tokenize("RUN", **options)
+    ] == expected_tokens
+
+    ds.create_scalar_index("omitted", "INVERTED", **profile)
+    ds.create_scalar_index("provided", "INVERTED", **options)
+    expected_params = ds.stats.index_stats("omitted_idx")["indices"][0]["params"]
+    actual_params = ds.stats.index_stats("provided_idx")["indices"][0]["params"]
+    assert actual_params == expected_params
+    for column in ["omitted", "provided"]:
+        result = ds.to_table(
+            columns=["id"],
+            full_text_query=MatchQuery("RUN", column, fuzziness=0),
+        )
+        assert sorted(result["id"].to_pylist()) == expected_ids
+
+
+@pytest.mark.parametrize("stem, expected_stem", [(None, True), (False, False)])
+@pytest.mark.parametrize(
+    "options, query, expected_ids",
+    [
+        pytest.param({"max_token_length": None}, "x" * 41, [0], id="unlimited"),
+        pytest.param({"custom_stop_words": None}, "the", [], id="default-stop-words"),
+        pytest.param({"custom_stop_words": []}, "the", [1], id="empty-stop-words"),
+    ],
+)
+def test_fts_none_options_preserve_nullable_settings(
+    tmp_path, stem, expected_stem, options, query, expected_ids
+):
+    ds = lance.write_dataset(
+        pa.table({"id": range(4), "text": ["x" * 41, "the", None, ""]}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    assert len(ds.get_fragments()) == 2
+    ds.create_scalar_index("text", "INVERTED", stem=stem, **options)
+    params = ds.stats.index_stats("text_idx")["indices"][0]["params"]
+    assert params["stem"] is expected_stem
+    result = ds.to_table(
+        columns=["id"],
+        full_text_query=MatchQuery(query, "text", fuzziness=0),
+    )
+    assert sorted(result["id"].to_pylist()) == expected_ids
 
 
 @pytest.mark.parametrize("block_size", [128, 256])
@@ -3363,6 +3487,26 @@ def test_bitmap_index(tmp_path: Path):
     assert indices[0].index_type == "Bitmap"
 
 
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP"])
+def test_scalar_index_on_dictionary_column(tmp_path: Path, index_type: str):
+    values = pa.array([["a", "b", "c", None][i % 4] for i in range(100)])
+    tbl = pa.table({"cat": values.dictionary_encode(), "x": range(100)})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    dataset.create_scalar_index("cat", index_type=index_type)
+
+    indices = dataset.describe_indices()
+    assert len(indices) == 1
+    assert indices[0].field_names == ["cat"]
+
+    for predicate, expected in [
+        ("cat = 'a'", 25),
+        ("cat IN ('b', 'c')", 50),
+        ("cat IS NULL", 25),
+    ]:
+        assert "ScalarIndexQuery" in dataset.scanner(filter=predicate).explain_plan()
+        assert dataset.count_rows(predicate) == expected
+
+
 def test_bitmap_empty_range(tmp_path: Path):
     data = pa.table({"c0": pa.array([1, 2, 3], type=pa.int64())})
     dataset = lance.write_dataset(data, tmp_path / "dataset")
@@ -3999,6 +4143,55 @@ def test_json_index():
     assert ds.to_table(filter=filter) == ds.to_table(
         filter=filter, use_scalar_index=False
     )
+
+
+@pytest.mark.parametrize(
+    "target,defer_index_remap",
+    [
+        ("bitmap", False),
+        ("ngram", False),
+        ("ngram", True),
+    ],
+)
+def test_optimize_json_index_after_append(target, defer_index_remap):
+    if target == "bitmap":
+        old, new = 7, 7
+        predicate = "json_get_int(doc, 'x') = 7"
+    else:
+        old, new = "old needle", "new needle"
+        predicate = "contains(json_get_string(doc, 'x'), 'needle')"
+
+    def rows(ids, value):
+        return pa.table(
+            {
+                "id": ids,
+                "doc": pa.array([json.dumps({"x": value})] * len(ids), type=pa.json_()),
+            }
+        )
+
+    old_ids = [0, 1] if defer_index_remap else [0]
+    ds = lance.write_dataset(rows(old_ids, old), "memory://", max_rows_per_file=1)
+    ds.create_scalar_index(
+        "doc",
+        IndexConfig("json", {"target_index_type": target, "path": "x"}),
+        name="json_idx",
+    )
+    if defer_index_remap:
+        metrics = ds.optimize.compact_files(
+            target_rows_per_fragment=2, defer_index_remap=True
+        )
+        assert metrics.fragments_removed == 2
+
+    new_id = len(old_ids)
+    ds.insert(rows([new_id], new))
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 1
+
+    ds.optimize.optimize_indices()
+
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 0
+    scan = ds.scanner(columns=["id"], filter=predicate)
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert sorted(scan.to_table()["id"].to_pylist()) == [*old_ids, new_id]
 
 
 def test_json_index_non_exact_floats():
@@ -5298,45 +5491,6 @@ def generate_multi_fragment_dataset(tmp_path, num_fragments=4, rows_per_fragment
     return ds
 
 
-def generate_multi_fragment_bitmap_dataset(
-    tmp_path, num_fragments=4, rows_per_fragment=40
-):
-    """
-    Generate a multi-fragment dataset with a low-cardinality integer column
-    suitable for distributed bitmap index tests.
-    """
-
-    def make_mock_bitmap_table(start_id: int) -> pa.Table:
-        ids = list(range(start_id, start_id + rows_per_fragment))
-        return pa.table(
-            {
-                "id": pa.array(ids, type=pa.int32()),
-                "category": pa.array([row_id % 5 for row_id in ids], type=pa.int32()),
-            }
-        )
-
-    ds = lance.write_dataset(
-        make_mock_bitmap_table(0),
-        tmp_path,
-        max_rows_per_file=rows_per_fragment,
-    )
-
-    for fragment_idx in range(1, num_fragments):
-        ds = lance.write_dataset(
-            make_mock_bitmap_table(fragment_idx * rows_per_fragment),
-            tmp_path,
-            mode="append",
-            max_rows_per_file=rows_per_fragment,
-        )
-
-    fragments = ds.get_fragments()
-    assert len(fragments) == num_fragments, (
-        f"Expected {num_fragments} fragments, got {len(fragments)}"
-    )
-
-    return ds
-
-
 # ============================================================================
 # Distributed FTS Index Unit Tests
 # ============================================================================
@@ -5988,23 +6142,23 @@ def test_distribute_btree_index_build(tmp_path):
     )
 
 
-def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path):
-    dataset_path = tmp_path / "bitmap_segments.lance"
-    ds = generate_multi_fragment_bitmap_dataset(
-        dataset_path, num_fragments=4, rows_per_fragment=40
+@pytest.mark.parametrize("index_type", ["BITMAP", IndexConfig("bitmap", {})])
+def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path, index_type):
+    ds = lance.write_dataset(
+        pa.table({"id": range(8), "category": [0, 1] * 4}),
+        tmp_path,
+        max_rows_per_file=2,
     )
 
     index_name = "bitmap_segment_idx"
     fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
-    fragment_groups = [
-        fragment_ids[idx : idx + 2] for idx in range(0, len(fragment_ids), 2)
-    ]
-    assert len(fragment_groups) >= 2
+    assert len(fragment_ids) == 4
+    fragment_groups = [fragment_ids[:2], fragment_ids[2:]]
 
     staged_segments = [
         ds.create_index_uncommitted(
             column="category",
-            index_type="BITMAP",
+            index_type=index_type,
             name=index_name,
             fragment_ids=fragment_group,
         )
@@ -6014,38 +6168,47 @@ def test_bitmap_uncommitted_segments_can_be_committed_from_python(tmp_path):
     assert len({segment.uuid for segment in staged_segments}) == len(staged_segments)
     for segment, fragment_group in zip(staged_segments, fragment_groups):
         assert segment.fragment_ids == set(fragment_group)
-        assert any(file.path == "bitmap_page_lookup.lance" for file in segment.files)
-        assert all(not file.path.startswith("part_") for file in segment.files)
+        assert [file.path for file in segment.files] == ["bitmap_page_lookup.lance"]
 
     merged_segment = ds.merge_existing_index_segments(staged_segments)
     assert merged_segment.uuid not in {segment.uuid for segment in staged_segments}
     assert merged_segment.fragment_ids == set(fragment_ids)
-    assert any(file.path == "bitmap_page_lookup.lance" for file in merged_segment.files)
-    assert all(not file.path.startswith("part_") for file in merged_segment.files)
+    assert [file.path for file in merged_segment.files] == ["bitmap_page_lookup.lance"]
 
     ds = ds.commit_existing_index_segments(index_name, "category", [merged_segment])
     descriptions = {index.name: index for index in ds.describe_indices()}
     assert len(descriptions[index_name].segments) == 1
 
-    filter_expr = "category = 3"
-    without_index = ds.scanner(
-        filter=filter_expr,
-        columns=["id", "category"],
-        use_scalar_index=False,
-    ).to_table()
-    with_index = ds.scanner(
-        filter=filter_expr,
-        columns=["id", "category"],
-        use_scalar_index=True,
-    ).to_table()
+    scan = ds.scanner(filter="category = 1", columns=["id"])
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert sorted(scan.to_table()["id"].to_pylist()) == [1, 3, 5, 7]
 
-    assert with_index.num_rows == without_index.num_rows
-    assert with_index["id"].to_pylist() == without_index["id"].to_pylist()
-    assert set(with_index["category"].to_pylist()) == {3}
-    assert (
-        "ScalarIndexQuery"
-        in ds.scanner(filter=filter_expr, use_scalar_index=True).explain_plan()
+
+@pytest.mark.parametrize("num_fragments", [1, 2])
+def test_json_bitmap_fragment_build_writes_canonical_index(tmp_path, num_fragments):
+    values = pa.array(['{"x": 1}', '{"x": 2}', '{"x": 3}'], type=pa.json_())
+    ds = lance.write_dataset(pa.table({"doc": values}), tmp_path, max_rows_per_file=1)
+    fragment_ids = [fragment.fragment_id for fragment in ds.get_fragments()]
+    assert len(fragment_ids) == 3
+
+    ds.create_scalar_index(
+        "doc",
+        IndexConfig("json", {"target_index_type": "bitmap", "path": "x"}),
+        fragment_ids=fragment_ids[:num_fragments],
     )
+
+    files = list((tmp_path / "_indices").rglob("*.lance"))
+    assert [file.name for file in files] == ["bitmap_page_lookup.lance"]
+    assert not lance.dataset(tmp_path).describe_indices()
+
+
+def test_bitmap_segment_rejects_shard_parameters(tmp_path):
+    ds = lance.write_dataset(pa.table({"value": [1]}), tmp_path)
+    with pytest.raises(ValueError, match="shard_id.*no longer supported"):
+        ds.create_index_uncommitted(
+            "value", IndexConfig("bitmap", {"shard_id": 0}), fragment_ids=[0]
+        )
+    assert not list((tmp_path / "_indices").rglob("*.lance"))
 
 
 def test_ngram_segment_merge_and_commit_from_python(tmp_path):
@@ -6771,6 +6934,75 @@ def test_scan_statistics_callback(tmp_path):
     for key, value in scan_stats.all_counts.items():
         assert isinstance(key, str)
         assert isinstance(value, int)
+
+
+@pytest.mark.parametrize("data_storage_version", ["stable", "legacy"])
+def test_scan_counts_scalar_index_evaluations_apart_from_loads(
+    tmp_path: Path, data_storage_version: str
+):
+    def rows(start):
+        values = range(start, start + 100)
+        return pa.table({"a": values, "b": [value % 10 for value in values]})
+
+    dataset = lance.write_dataset(
+        rows(0), tmp_path, data_storage_version=data_storage_version
+    )
+    dataset.create_scalar_index("a", "BTREE")
+    dataset.create_scalar_index("b", "BTREE")
+    dataset = lance.write_dataset(rows(100), tmp_path, mode="append")
+    indexed, unindexed = dataset.get_fragments()
+    # Legacy files take index results through another plan node.
+    is_legacy = data_storage_version == "legacy"
+
+    def evaluations_and_loads(filter, fragment, expected):
+        summaries = []
+        scanner = dataset.scanner(
+            filter=filter, fragments=[fragment], scan_stats_callback=summaries.append
+        )
+        assert ("MaterializeIndex" in scanner.explain_plan()) == is_legacy
+        assert scanner.to_table()["a"].to_pylist() == expected
+        stats = summaries[0]
+        evaluations = stats.all_counts.get("scalar_index_evaluations", 0)
+        return evaluations, stats.indices_loaded
+
+    assert evaluations_and_loads("a = 7", indexed, [7]) == (1, 1)
+    # Served from the index cache: nothing is loaded, but the search counts.
+    assert evaluations_and_loads("a = 7", indexed, [7]) == (1, 0)
+    # Each predicate the filter searches counts.
+    assert evaluations_and_loads("a = 7 AND b = 7", indexed, [7]) == (2, 1)
+    assert evaluations_and_loads("a = 7 AND b = 7", indexed, [7]) == (2, 0)
+    # The OR searches one index twice; the AND stops at a predicate matching no row.
+    assert evaluations_and_loads("a = 7 OR a = 8", indexed, [7, 8]) == (2, 0)
+    assert evaluations_and_loads("a = 1000 AND b = 7", indexed, []) == (1, 0)
+    # No index segment covers the appended fragment; only the legacy node searches.
+    evaluations = 1 if is_legacy else 0
+    assert evaluations_and_loads("a = 107", unindexed, [107]) == (evaluations, 0)
+
+
+def test_scan_counts_a_shared_scalar_prefilter_once(tmp_path: Path):
+    text = ["hello world"] * 16
+    table = pa.table({"a": range(16), "title": text, "body": text})
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_scalar_index("a", "BTREE")
+    dataset.create_scalar_index("title", "INVERTED")
+    dataset.create_scalar_index("body", "INVERTED")
+
+    def evaluations_and_loads():
+        summaries = []
+        scanner = dataset.scanner(
+            filter="a = 1",
+            prefilter=True,
+            full_text_query=MultiMatchQuery("hello", ["title", "body"]),
+            scan_stats_callback=summaries.append,
+        )
+        assert scanner.explain_plan().count("SharedPrefilter") == 2
+        assert scanner.to_table()["a"].to_pylist() == [1]
+        stats = summaries[0]
+        return stats.all_counts["scalar_index_evaluations"], stats.indices_loaded
+
+    # One search and one load for the shared prefilter, plus a load per field.
+    assert evaluations_and_loads() == (1, 3)
+    assert evaluations_and_loads() == (1, 0)
 
 
 def test_nested_field_btree_index(tmp_path):
@@ -7649,7 +7881,9 @@ def test_ordered_index_read_serves_order_by_limit(tmp_path, options):
 
 def test_ordered_index_rejects_unknown_mode(tmp_path):
     dataset = lance.write_dataset(pa.table({"ts": pa.array([2, 1])}), tmp_path)
-    expected = "unknown ordered_index mode 'sorted', expected one of: off, auto"
+    expected = (
+        "unknown ordered_index mode 'sorted', expected one of: off, auto, required"
+    )
     with pytest.raises(ValueError, match=expected):
         dataset.scanner(order_by=["ts"], limit=1, ordered_index="sorted")
 
@@ -7666,6 +7900,52 @@ def test_ordered_index_read_honors_batch_size(tmp_path):
     batches = list(dataset.to_batches(**options))
     assert all(batch.num_rows <= 2 for batch in batches), [b.num_rows for b in batches]
     assert pa.Table.from_batches(batches)["ts"].to_pylist() == list(range(16))
+
+
+@pytest.fixture
+def ts_index_dataset(tmp_path):
+    table = pa.table({"ts": pa.array(range(59, -1, -1), pa.int32())})
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=20)
+    dataset.create_scalar_index("ts", "BTREE", name="ts_idx")
+    return dataset
+
+
+def test_ordered_index_required_without_limit(ts_index_dataset):
+    reason = (
+        "OrderedIndexScan declined: the scan has no limit, so an ordered index read "
+        "of column 'ts' could not stop early"
+    )
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        ts_index_dataset.to_table(order_by=["ts"], ordered_index="required")
+    required = ts_index_dataset.scanner(order_by=["ts"], ordered_index="required")
+    with pytest.raises(ValueError, match=re.escape(reason)):
+        required.explain_plan(verbose=True)
+    plan = ts_index_dataset.scanner(order_by=["ts"]).explain_plan(verbose=True)
+    assert plan.endswith(reason + "\n") and "SortExec" in plan, plan
+
+
+def test_ordered_index_required_reads_the_index(ts_index_dataset):
+    def read(**options):
+        summaries = []
+        scanner = ts_index_dataset.scanner(
+            order_by=["ts"],
+            limit=10,
+            ordered_index="required",
+            scan_stats_callback=summaries.append,
+            **options,
+        )
+        plan = scanner.explain_plan(verbose=True)
+        assert "OrderedIndexScan: index=ts_idx" in plan, plan
+        assert "declined" not in plan, plan
+        ts = scanner.to_table()["ts"].to_pylist()
+        stats = summaries[0]
+        evaluations = stats.all_counts.get("scalar_index_evaluations", 0)
+        return ts, evaluations, stats.indices_loaded
+
+    # A read in key order alone searches no predicate.
+    assert read() == (list(range(10)), 0, 0)
+    # The filter is one search of the index, which the plan already opened.
+    assert read(filter="ts >= 7") == (list(range(7, 17)), 1, 0)
 
 
 @pytest.mark.parametrize("second_size", [64, 16_384], ids=["equal", "different"])
@@ -8011,3 +8291,21 @@ def test_index_scan_statistics_ngram_postings(tmp_path, stable_row_ids):
         0,
         "ngram_posting",
     )
+
+
+@pytest.mark.skipif(
+    not hasattr(pa, "decimal32"), reason="pyarrow before 19 has no decimal32"
+)
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP", "ZONEMAP"])
+@pytest.mark.parametrize("width", [32, 64])
+def test_decimal32_and_decimal64_scalar_index(tmp_path, index_type, width):
+    data_type = pa.decimal32(9, 2) if width == 32 else pa.decimal64(18, 2)
+    values = pa.array([Decimal("1.00"), Decimal("-2.00"), None], data_type)
+    ds = lance.write_dataset(
+        pa.table({"value": values}), tmp_path, data_storage_version="2.3"
+    )
+    ds.create_scalar_index("value", index_type)
+
+    scanner = ds.scanner(filter="value = -2")
+    assert "ScalarIndexQuery" in scanner.explain_plan()
+    assert scanner.to_table()["value"].to_pylist() == [Decimal("-2.00")]
