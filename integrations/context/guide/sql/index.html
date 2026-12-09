@@ -1051,6 +1051,11 @@ references immediately. Existing partition streams retain their own references.<
 <td>How many times its input's median task a skewed task reads, at least (see <code>SQL_SCALES_SKEW_THRESHOLD_BYTES</code>); 1 or more.</td>
 </tr>
 <tr>
+<td><code>SQL_SCALES_REUSE_EXCHANGES</code></td>
+<td><code>false</code></td>
+<td>Exchange reuse (see <a href="#exchange-reuse">Exchange reuse</a>): a stage of a staged query that computes the same rows as another of its stages runs once, for the consumers of both.</td>
+</tr>
+<tr>
 <td><code>SQL_SCALES_RETENTION_SECONDS</code></td>
 <td><code>86400</code></td>
 <td>Minimum time since a member first observes abandoned outputs before automatic cleanup. Each output carries its owner’s setting; the cleaner waits at least both that duration and its own setting. Must exceed <code>SQL_MAX_TIMEOUT_MS</code>.</td>
@@ -1583,6 +1588,36 @@ when known. The <code>ScalesExec</code> line of <code>EXPLAIN ANALYZE</code> lis
 <code>adaptive join stage &lt;stage&gt;#&lt;join&gt;=[...]</code>. The swap changes only which
 input a task holds in memory; the plan format and worker protocol are those
 of adaptive coalescing.</p>
+<h4 id="exchange-reuse">Exchange reuse<a class="headerlink" href="#exchange-reuse" title="Permanent link">&para;</a></h4>
+<p>The distributed planner plans a stage for every exchange, so a subquery or
+common table expression that a query reads twice (the <code>revenue</code> view of TPC-H
+Q15, or the same join in a query and its <code>HAVING</code> subquery) runs as two
+stages that compute the same rows. With <code>SQL_SCALES_REUSE_EXCHANGES=true</code>, a
+staged query runs such stages once: when it is planned, its stages are
+compared bottom-up, and a stage whose exchange, planned tasks and plan equal
+those of a stage compared before it is replaced by that stage. Its consumers
+read that stage's committed outputs, and it runs no tasks; so does every
+stage below it that only it read. Two plans are equal when they encode to the
+same task plan, which names each table with the version the query bound, the
+projections, filters and expressions, the stages below (after they were
+compared the same way) and the partitioning of the stage's output. A
+partial match counts too: when only a lower stage of two subqueries is
+equal, both read one run of it.</p>
+<p>Only reproducible stages are reused (see the recovery contract above): a
+stage with volatile functions, limits, windows or order-dependent aggregates
+in it or below it may write other rows each time it runs, so both copies run.
+When the outputs of a reused stage are lost, the first consumer to find out
+recomputes them; a task of another consumer that read the lost generation
+runs again on the next one, and tasks that already finished keep what they
+read, because the recomputed tasks write the same rows.</p>
+<p>Every replaced stage is reported: the query's <code>stats.reused_stages</code> lists
+each planned stage that ran no tasks with the stage it <code>reuses</code>, and the
+<code>ScalesExec</code> line of <code>EXPLAIN</code> and <code>EXPLAIN ANALYZE</code> shows it as
+<code>reused stage &lt;stage&gt;=[stage &lt;reused&gt;]</code>. <code>EXPLAIN</code>'s distributed plan
+draws the reused stage under each of its consumers, and the <code>routing</code> row
+lists only the stages that run. Streaming (<code>streaming</code>) queries do not
+reuse exchanges: their stages hand rows to their consumers as they go,
+without committing them.</p>
 <p>Recovery consumes stage listings incrementally and retains presence and size
 information only for physical objects named by the selected committed
 manifest. Shared data/index files are tracked once, and abandoned attempts do
@@ -1851,6 +1886,10 @@ the query ran:</p>
 <tr>
 <td><code>adaptive_joins</code></td>
 <td>For a staged query with adaptive join selection enabled, per partitioned hash join: <code>stage</code>, <code>join</code>, <code>join_type</code>, <code>decision</code> and, when known, <code>build_bytes</code> and <code>probe_bytes</code> (see <a href="#adaptive-join-selection">Adaptive join selection</a>). Absent otherwise.</td>
+</tr>
+<tr>
+<td><code>reused_stages</code></td>
+<td>For a staged query with exchange reuse enabled, each planned stage that ran no tasks because it computes the same rows as another stage: <code>stage</code> and the stage it <code>reuses</code>. Absent when none.</td>
 </tr>
 </tbody>
 </table>
