@@ -13,30 +13,10 @@ use lance_core::datatypes::{Field, Schema};
 use lance_core::deepsize::DeepSizeOf;
 use lance_io::ReadBatchParams;
 
+use crate::read_budget::WidthProjection;
+
 #[derive(Debug)]
-struct ColumnWidthKey {
-    /// Physical field IDs in projection order, including the root.
-    field_ids: Vec<i32>,
-    layout: DataType,
-}
-
-impl ColumnWidthKey {
-    fn new(field: &Field) -> Self {
-        fn append_ids(field: &Field, ids: &mut Vec<i32>) {
-            ids.push(field.id);
-            for child in &field.children {
-                append_ids(child, ids);
-            }
-        }
-
-        let mut field_ids = Vec::new();
-        append_ids(field, &mut field_ids);
-        Self {
-            field_ids,
-            layout: field.data_type(),
-        }
-    }
-}
+struct ColumnWidthKey(WidthProjection);
 
 #[derive(Debug, DeepSizeOf)]
 struct ColumnWidth(f64);
@@ -47,7 +27,7 @@ impl CacheKey for ColumnWidthKey {
     fn key(&self) -> Cow<'_, str> {
         Cow::Owned(format!(
             "decoded-width/{:?}/{:?}",
-            self.field_ids, self.layout
+            self.0.field_ids, self.0.layout
         ))
     }
 
@@ -139,7 +119,7 @@ impl FileWidths {
             .iter()
             .enumerate()
             .filter(|(_, field)| may_need_width(field))
-            .map(|(index, field)| (index, ColumnWidthKey::new(field)))
+            .map(|(index, field)| (index, ColumnWidthKey(WidthProjection::new(field))))
             .collect();
         if columns.is_empty() {
             return None;
@@ -193,7 +173,7 @@ impl FileWidths {
                 batch
                     .columns()
                     .get(*index)
-                    .is_none_or(|column| column.data_type() != &key.layout)
+                    .is_none_or(|column| column.data_type() != &key.0.layout)
             })
         {
             return;
@@ -227,7 +207,7 @@ impl FileWidths {
     pub(super) async fn load(&self, schema: &Schema) -> BTreeMap<i32, f64> {
         let mut widths = BTreeMap::new();
         for field in schema.fields.iter().filter(|field| may_need_width(field)) {
-            let key = ColumnWidthKey::new(field);
+            let key = ColumnWidthKey(WidthProjection::new(field));
             if let Some(width) = self.cache.get_with_key(&key).await {
                 widths.insert(field.id, width.0);
             }

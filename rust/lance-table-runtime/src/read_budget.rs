@@ -10,19 +10,21 @@
 //! order the scan consumes them.
 //!
 //! Page metadata gives the decoded size of fixed-width pages. Complete-file
-//! observations can size the other pages' first reservation. Each reader still
-//! starts with a probe for those pages, then the scan sizes units from decoded
-//! batches, per byte read and per row.
+//! measurements and caller hints can size the other pages' first reservation.
+//! Each reader still starts with a probe for those pages, then the scan sizes
+//! units from decoded batches, per byte read and per row.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::RecordBatch;
-use lance_core::Result;
+use arrow_schema::DataType;
+use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
+use lance_core::{Error, Result};
 use lance_file::reader::{ReadEstimate, ReadEstimates};
 use lance_io::read_budget::{Admission, BudgetReader, Reservation};
 
@@ -48,6 +50,77 @@ pub const PROBE_UNIT_ROWS: u64 = 128;
 /// the unit target: decoding to that many times the assumed ratio still keeps
 /// it within one unit, and a short scan is spared a second round of requests.
 const WHOLE_PROBE_HEADROOM: f64 = 16.0;
+
+/// Identity of the projected field whose Arrow bytes a width describes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WidthProjection {
+    /// Physical field IDs in projection order, including the root.
+    pub(crate) field_ids: Vec<i32>,
+    pub(crate) layout: DataType,
+}
+
+impl WidthProjection {
+    pub(crate) fn new(field: &Field) -> Self {
+        fn append_ids(field: &Field, ids: &mut Vec<i32>) {
+            ids.push(field.id);
+            for child in &field.children {
+                append_ids(child, ids);
+            }
+        }
+
+        let mut field_ids = Vec::new();
+        append_ids(field, &mut field_ids);
+        Self {
+            field_ids,
+            layout: field.data_type(),
+        }
+    }
+}
+
+/// Estimates of Arrow bytes per row for top-level fields of one dataset.
+///
+/// A read budget uses these estimates before it has decode feedback, where
+/// page metadata leaves the size unknown and the file has no measured width.
+/// A hint matches the ordered field IDs and Arrow layout of the supplied field.
+#[derive(Clone, Debug, Default)]
+pub struct DecodedColumnWidths(BTreeMap<i32, (WidthProjection, f64)>);
+
+impl DecodedColumnWidths {
+    /// Supply or replace an estimate for a projected field of this dataset.
+    /// `bytes_per_row` must be finite and positive.
+    ///
+    /// ```
+    /// # use lance_core::{Result, datatypes::Field};
+    /// # use lance_table_runtime::read_budget::DecodedColumnWidths;
+    /// # fn example(field: &Field) -> Result<()> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// widths.insert(field, 1024.0)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn insert(&mut self, field: &Field, bytes_per_row: f64) -> Result<()> {
+        if !bytes_per_row.is_finite() || bytes_per_row <= 0.0 || bytes_per_row >= u64::MAX as f64 {
+            return Err(Error::invalid_input(format!(
+                "Decoded width for field '{}' must be positive and fit in u64 bytes per row, got {bytes_per_row}",
+                field.name
+            )));
+        }
+        self.0
+            .insert(field.id, (WidthProjection::new(field), bytes_per_row));
+        Ok(())
+    }
+
+    pub(crate) fn for_projection(&self, schema: &Schema) -> BTreeMap<i32, f64> {
+        schema
+            .fields
+            .iter()
+            .filter_map(|field| {
+                let (projection, width) = self.0.get(&field.id)?;
+                (*projection == WidthProjection::new(field)).then_some((field.id, *width))
+            })
+            .collect()
+    }
+}
 
 /// Ranges of one fragment that a budgeted scan admits and reads together.
 pub struct ReadUnit {
@@ -152,9 +225,7 @@ pub async fn plan_units(
     batch_size: u32,
     scan: &ScanBudget,
 ) -> Result<Vec<ReadUnit>> {
-    let estimates = reader
-        .estimate_read_for_budget(ranges.to_vec().into())
-        .await?;
+    let estimates = scan.estimate_read(reader, ranges.to_vec().into()).await?;
     let rows = range_rows(ranges);
     let baseline = estimates.baseline;
     let planning_memory = if !scan.is_measured() && baseline.unknown_bytes > 0 {
@@ -181,9 +252,7 @@ pub async fn plan_units(
         units.push(take_rows(&mut remaining, rows_per_unit));
     }
     futures::future::try_join_all(units.into_iter().map(|ranges| async move {
-        let estimates = reader
-            .estimate_read_for_budget(ranges.clone().into())
-            .await?;
+        let estimates = scan.estimate_read(reader, ranges.clone().into()).await?;
         Ok(ReadUnit::with_estimates(ranges, estimates, None))
     }))
     .await
@@ -244,9 +313,7 @@ impl UnitSplitter {
         let estimates = if rows == self.rows {
             self.estimates
         } else {
-            reader
-                .estimate_read_for_budget(ranges.clone().into())
-                .await?
+            scan.estimate_read(reader, ranges.clone().into()).await?
         };
         Ok(Some(ReadUnit::with_estimates(ranges, estimates, probe)))
     }
@@ -464,6 +531,7 @@ impl Drop for GateProbe {
 pub struct ScanBudget {
     reader: BudgetReader,
     whole_read: bool,
+    decoded_widths: Option<Arc<DecodedColumnWidths>>,
     decoded: Arc<DecodedRatio>,
     gate: Arc<StartGate>,
     /// Where the scan's reads add the time they waited for the budget.
@@ -475,6 +543,7 @@ impl ScanBudget {
         Self {
             reader,
             whole_read: false,
+            decoded_widths: None,
             decoded: Arc::new(DecodedRatio::new()),
             gate: Arc::default(),
             wait_time,
@@ -497,10 +566,34 @@ impl ScanBudget {
         Self {
             reader: self.reader.sibling(),
             whole_read: self.whole_read,
+            decoded_widths: self.decoded_widths.clone(),
             decoded: self.decoded.clone(),
             gate: Arc::default(),
             wait_time: self.wait_time.clone(),
         }
+    }
+
+    /// Supply caller widths for initial reservations of this scan's readers.
+    #[doc(hidden)]
+    pub fn with_decoded_column_widths(mut self, widths: Option<Arc<DecodedColumnWidths>>) -> Self {
+        self.decoded_widths = widths;
+        self
+    }
+
+    /// Combine this scan's width information with the fragment's read estimate.
+    #[doc(hidden)]
+    pub async fn estimate_read(
+        &self,
+        reader: &FragmentReader,
+        ranges: Arc<[Range<u64>]>,
+    ) -> Result<ReadEstimates> {
+        let widths = self
+            .decoded_widths
+            .as_deref()
+            .filter(|_| !self.is_measured());
+        reader
+            .estimate_read_with_decoded_widths(ranges, widths)
+            .await
     }
 
     pub fn is_whole_read(&self) -> bool {
@@ -795,6 +888,7 @@ impl IoStatsRecorder for UnitReservation {
 
 #[cfg(test)]
 mod tests {
+    use arrow_schema::{Field as ArrowField, Schema as ArrowSchema};
     use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 
     use super::*;
@@ -985,6 +1079,41 @@ mod tests {
         scan.decoded.measured.store(true, Ordering::Release);
         drop(probe);
         assert!(!within_5s(waiting).await, "a measured scan needs no probe");
+    }
+
+    #[test]
+    fn decoded_width_matches_field_id_and_layout() {
+        let layout = DataType::Struct(
+            vec![
+                ArrowField::new("text", DataType::Utf8, false),
+                ArrowField::new("id", DataType::Int32, false),
+            ]
+            .into(),
+        );
+        let schema = Schema::try_from(&ArrowSchema::new(vec![
+            ArrowField::new("payload", layout.clone(), false),
+            ArrowField::new("other", layout.clone(), false),
+        ]))
+        .unwrap();
+        let payload = schema.field("payload").unwrap();
+        let mut widths = DecodedColumnWidths::default();
+        let error = widths.insert(payload, f64::NAN).unwrap_err();
+        assert!(matches!(&error, Error::InvalidInput { .. }));
+        assert!(error.to_string().contains("payload"));
+        widths.insert(payload, 1024.0).unwrap();
+
+        assert_eq!(
+            widths.for_projection(&schema),
+            BTreeMap::from([(payload.id, 1024.0)])
+        );
+        let subset = schema.project(&["payload.text"]).unwrap();
+        assert_eq!(subset.field("payload").unwrap().id, payload.id);
+        assert!(widths.for_projection(&subset).is_empty());
+
+        let mut reassigned = schema.project(&["payload"]).unwrap();
+        reassigned.fields[0].children[0].id = schema.field("other.text").unwrap().id;
+        assert_eq!(reassigned.fields[0].data_type(), layout);
+        assert!(widths.for_projection(&reassigned).is_empty());
     }
 
     /// Growth covers extra I/O. Its decoded share grows only if the admission

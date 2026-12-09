@@ -216,7 +216,8 @@ impl FilteredReadStream {
                 .await?;
             let (mut rows, mut estimate) = (0, ReadEstimates::default());
             for fragment in &fragments {
-                let (fragment_rows, fragment_estimate) = fragment.estimate_all().await?;
+                let (fragment_rows, fragment_estimate) =
+                    fragment.estimate_all(&scan_budget).await?;
                 rows += fragment_rows;
                 estimate = estimate.try_add(fragment_estimate)?;
             }
@@ -387,7 +388,7 @@ impl BudgetedRowBatchState {
 impl RowStreamRead {
     /// Estimate a whole contiguous fragment for initial row-stream batch
     /// sizing without decoding sample rows.
-    async fn initial_fragment_estimate(&self) -> Option<(u64, ReadEstimates)> {
+    async fn initial_fragment_estimate(&self, scan: &ScanBudget) -> Option<(u64, ReadEstimates)> {
         let (fragment, physical_rows) =
             self.dataset
                 .get_fragments()
@@ -406,8 +407,8 @@ impl RowStreamRead {
                 return None;
             }
         };
-        let estimate = match reader
-            .estimate_read_for_budget(vec![0..physical_rows].into())
+        let estimate = match scan
+            .estimate_read(&reader, vec![0..physical_rows].into())
             .await
         {
             Ok(estimate) => estimate,
@@ -425,6 +426,7 @@ impl RowStreamRead {
         &self,
         slice: &RecordBatch,
         batch_index: u32,
+        scan: &ScanBudget,
     ) -> DataFusionResult<PreparedBatchRead> {
         let keys = self.key_array(slice, "input")?;
         let (internal_plan, options) = self.plan_batch(keys).await?;
@@ -488,7 +490,7 @@ impl RowStreamRead {
             .await?;
         let (mut rows, mut estimate) = (0u64, ReadEstimates::default());
         for fragment in &fragments {
-            let (fragment_rows, fragment_estimate) = fragment.estimate_all().await?;
+            let (fragment_rows, fragment_estimate) = fragment.estimate_all(scan).await?;
             rows += fragment_rows;
             estimate = estimate.try_add(fragment_estimate)?;
         }
@@ -542,7 +544,10 @@ impl RowStreamRead {
             let initial_estimate = match state.initial_estimate {
                 Some(est) => est,
                 None => {
-                    let est = state.row_stream.initial_fragment_estimate().await;
+                    let est = state
+                        .row_stream
+                        .initial_fragment_estimate(&state.scan_budget)
+                        .await;
                     state.initial_estimate = Some(est);
                     est
                 }
@@ -566,7 +571,7 @@ impl RowStreamRead {
                 let batch_index = state.next_batch_index;
                 let prepared = state
                     .row_stream
-                    .prepare_batch_read(&slice, batch_index)
+                    .prepare_batch_read(&slice, batch_index, &state.scan_budget)
                     .await?;
                 if prepared.fragments.is_empty() {
                     // All keys null/stale/deleted: open StartGate immediately

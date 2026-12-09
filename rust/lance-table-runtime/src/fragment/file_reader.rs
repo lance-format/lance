@@ -32,6 +32,7 @@ use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 use super::FragmentOpenCache;
 use super::open_cache::{FileOpenState, PhysicalProjection};
 use super::{FileFragment, FragReadConfig};
+use crate::read_budget::DecodedColumnWidths;
 
 /// A trait for file readers to be implemented by both the v1 and v2 readers
 ///
@@ -84,13 +85,14 @@ pub trait GenericFileReader: std::fmt::Debug + Send + Sync {
     }
 
     /// Estimate a read for a budget that learns from decoding. Readers with
-    /// per-file widths supply them alongside their metadata estimate.
+    /// width information supply an initial estimate alongside the baseline.
     #[doc(hidden)]
-    fn estimate_read_for_budget(
-        &self,
+    fn estimate_read_for_budget<'a>(
+        &'a self,
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
-    ) -> BoxFuture<'_, Result<ReadEstimates>> {
+        _widths: Option<&'a DecodedColumnWidths>,
+    ) -> BoxFuture<'a, Result<ReadEstimates>> {
         self.estimate_read(ranges, projection)
             .map_ok(ReadEstimates::from)
             .boxed()

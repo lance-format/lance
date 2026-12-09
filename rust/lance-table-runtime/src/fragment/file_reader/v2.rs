@@ -31,6 +31,7 @@ use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 
 use super::GenericFileReader;
 use super::decoded_width::FileWidths;
+use crate::read_budget::DecodedColumnWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
 /// Adaptation belongs at the dataset boundary so the released file readers
@@ -485,16 +486,17 @@ impl GenericFileReader for Reader {
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
-        self.estimate_read_for_budget(ranges, projection)
+        self.estimate_read_for_budget(ranges, projection, None)
             .map_ok(ReadEstimates::initial)
             .boxed()
     }
 
-    fn estimate_read_for_budget(
-        &self,
+    fn estimate_read_for_budget<'a>(
+        &'a self,
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
-    ) -> BoxFuture<'_, Result<ReadEstimates>> {
+        widths: Option<&'a DecodedColumnWidths>,
+    ) -> BoxFuture<'a, Result<ReadEstimates>> {
         async move {
             let physical_schema = legacy_blob_read_schema(&projection, &self.legacy_blobs);
             let projection = file_versions::reader_projection_from_field_ids(
@@ -502,10 +504,13 @@ impl GenericFileReader for Reader {
                 physical_schema.as_ref(),
                 self.field_id_to_column_idx.as_ref(),
             )?;
-            let widths = match &self.decoded_widths {
-                Some(widths) => widths.load(physical_schema.as_ref()).await,
-                None => BTreeMap::new(),
-            };
+            let mut widths = widths.map_or_else(BTreeMap::new, |hints| {
+                hints.for_projection(physical_schema.as_ref())
+            });
+            // A matching file mean supersedes the caller's initial estimate.
+            if let Some(observed) = &self.decoded_widths {
+                widths.extend(observed.load(physical_schema.as_ref()).await);
+            }
             self.reader
                 .estimate_read_with_decoded_widths(&ranges, projection, &widths)
                 .await
