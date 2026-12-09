@@ -245,6 +245,19 @@ class FragmentMetadata:
         )
 
 
+class _DataFilePath(str):
+    # Older callers use data_file.path() instead of the property.
+    def __call__(self):
+        warnings.warn(
+            "DataFile.path() is deprecated, use DataFile.path instead",
+            DeprecationWarning,
+        )
+        return self
+
+    def __reduce__(self):
+        return (str, (str(self),))
+
+
 @dataclass
 class DataFile:
     """
@@ -311,19 +324,7 @@ class DataFile:
 
     @property
     def path(self) -> str:
-        # path used to be a method. This is for backwards compatibility.
-        class CallableStr(str):
-            def __call__(self):
-                warnings.warn(
-                    "DataFile.path() is deprecated, use DataFile.path instead",
-                    DeprecationWarning,
-                )
-                return self
-
-            def __reduce__(self):
-                return (str, (str(self),))
-
-        return CallableStr(self._path)
+        return _DataFilePath(self._path)
 
     def field_ids(self) -> List[int]:
         warnings.warn(
