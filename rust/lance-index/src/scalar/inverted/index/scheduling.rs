@@ -8,6 +8,7 @@ use futures::{Stream, TryStreamExt};
 use lance_core::{Result, utils::tokio::spawn_cpu};
 
 use super::format::{DEFAULT_FTS_SEARCH_CHUNK, configured_fts_search_chunk};
+use crate::scalar::inverted::FtsSearchResults;
 
 // A large partition can retain much more position data than a small one. Bound
 // the data queued with each CPU task independently of the partition count.
@@ -90,13 +91,37 @@ pub(super) async fn score_ready_partitions<T, R, S, W, F>(
     chunk_size: usize,
     weight: W,
     score: F,
-) -> Result<Vec<R>>
+) -> Result<FtsSearchResults<R>>
 where
     T: Send + 'static,
     R: Send + 'static,
     S: Stream<Item = Result<T>>,
     W: Fn(&T) -> usize,
-    F: Fn(Vec<T>) -> Result<Vec<R>> + Clone + Send + 'static,
+    F: Fn(Vec<T>) -> Result<FtsSearchResults<R>> + Clone + Send + 'static,
+{
+    let batches = score_ready_batches(loads, chunk_size, weight, score);
+    futures::pin_mut!(batches);
+    let Some(mut output) = batches.try_next().await? else {
+        return Ok(FtsSearchResults::unaccounted(Vec::new()));
+    };
+    while let Some(batch) = batches.try_next().await? {
+        output.append(batch)?;
+    }
+    Ok(output)
+}
+
+fn score_ready_batches<T, R, S, W, F>(
+    loads: S,
+    chunk_size: usize,
+    weight: W,
+    score: F,
+) -> impl Stream<Item = Result<R>>
+where
+    T: Send + 'static,
+    R: Send + 'static,
+    S: Stream<Item = Result<T>>,
+    W: Fn(&T) -> usize,
+    F: Fn(Vec<T>) -> Result<R> + Clone + Send + 'static,
 {
     ready_scoring_chunks(loads, chunk_size, SCORING_BATCH_BYTES, weight)
         .map_ok(move |loaded| {
@@ -104,8 +129,6 @@ where
             async move { spawn_cpu(move || score(loaded)).await }
         })
         .try_buffer_unordered(2)
-        .try_concat()
-        .await
 }
 
 /// Preserve the original partition-load window when scoring batches shrink.
@@ -171,15 +194,34 @@ impl Drop for SearchGuard<'_> {
 mod tests {
     use std::{sync::Arc, time::Duration};
 
-    use datafusion_execution::memory_pool::{
-        GreedyMemoryPool, MemoryConsumer, MemoryPool, MemoryReservation,
-    };
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
     use futures::StreamExt;
     use tokio::sync::{Notify, oneshot};
 
-    use super::super::search_candidates::{PartitionCandidates, rescore_partition_candidates};
+    use super::super::search_candidates::{
+        PartitionCandidates, rescore_partition_candidates_with_memory,
+    };
     use super::super::{DocCandidate, DocId, MemBM25Scorer, Scorer};
     use super::*;
+    use crate::scalar::inverted::FtsSearchMemory;
+
+    async fn score_ready_partitions<T, R, S, W, F>(
+        loads: S,
+        chunk_size: usize,
+        weight: W,
+        score: F,
+    ) -> Result<Vec<R>>
+    where
+        T: Send + 'static,
+        R: Send + 'static,
+        S: Stream<Item = Result<T>>,
+        W: Fn(&T) -> usize,
+        F: Fn(Vec<T>) -> Result<Vec<R>> + Clone + Send + 'static,
+    {
+        score_ready_batches(loads, chunk_size, weight, score)
+            .try_concat()
+            .await
+    }
 
     #[tokio::test]
     async fn ready_partition_releases_before_pending_load() {
@@ -258,8 +300,7 @@ mod tests {
         }
 
         struct ScoredPartition {
-            rows: Vec<(DocId, f32)>,
-            _reservation: MemoryReservation,
+            rows: FtsSearchResults<(DocId, f32)>,
             _released: NotifyOnDrop,
         }
 
@@ -282,21 +323,24 @@ mod tests {
         let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4096));
         let produced = Arc::new(Notify::new());
         let released = Arc::new(Notify::new());
-        let mut scoring = Box::pin(score_ready_partitions(loads, 1, |_| 1, {
-            let pool = pool.clone();
+        let mut scoring = Box::pin(super::score_ready_partitions(loads, 1, |_| 1, {
+            let memory = FtsSearchMemory::for_pool(&pool).unwrap();
             let produced = produced.clone();
             let released = released.clone();
             move |mut partitions| {
-                let rows = rescore_partition_candidates(partitions.pop().unwrap(), &scorer);
-                let reservation = MemoryConsumer::new("scored partition fixture").register(&pool);
-                reservation.try_grow(rows.capacity() * std::mem::size_of::<(DocId, f32)>())?;
+                let rows = rescore_partition_candidates_with_memory(
+                    partitions.pop().unwrap(),
+                    &scorer,
+                    Some(memory.as_ref()),
+                    None,
+                    None,
+                )?;
                 let output = ScoredPartition {
                     rows,
-                    _reservation: reservation,
                     _released: NotifyOnDrop(released.clone()),
                 };
                 produced.notify_one();
-                Ok(vec![output])
+                Ok(FtsSearchResults::unaccounted(vec![output]))
             }
         }));
 
@@ -320,10 +364,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(output.len(), 1);
-            assert_eq!(output[0].rows, [(doc_id, expected_score)]);
+            assert_eq!(output[0].rows.rows, [(doc_id, expected_score)]);
             assert_eq!(
                 pool.reserved(),
-                output[0].rows.capacity() * std::mem::size_of::<(DocId, f32)>()
+                output[0].rows.rows.capacity() * std::mem::size_of::<(DocId, f32)>()
             );
             drop(output);
         }

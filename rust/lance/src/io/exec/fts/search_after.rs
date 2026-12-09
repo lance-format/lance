@@ -22,7 +22,8 @@ use lance_index::scalar::inverted::query::{
     normalize_fts_score, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    InvertedIndex, MemBM25Scorer, PreparedBm25Query, prepare_bm25_query_with_operator,
+    FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer, PreparedBm25Query,
+    prepare_bm25_query_with_operator, reserve_heap,
 };
 use lance_index::vector::graph::OrderedFloat;
 use lance_select::RowAddrMask;
@@ -91,9 +92,9 @@ pub async fn execute_indexed_fts_search_after(
     shared_scorer_override: Option<SharedScorerOverride>,
     external_mask: Option<Arc<RowAddrMask>>,
     context: Arc<TaskContext>,
-) -> Result<Option<Vec<(u64, f32)>>> {
+) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
     if limit == 0 || segments.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     }
 
     let metrics_set = ExecutionPlanMetricsSet::new();
@@ -105,7 +106,7 @@ pub async fn execute_indexed_fts_search_after(
         return Ok(None);
     }
     let Some(first_index) = indices.first() else {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     };
 
     let memory_pool = Some(Arc::clone(context.memory_pool()));
@@ -158,7 +159,7 @@ pub async fn execute_indexed_fts_search_after(
     };
 
     if tokens.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     }
 
     // Build global vocabulary + BM25 scorer across ALL committed segments BEFORE
@@ -202,7 +203,7 @@ pub async fn execute_indexed_fts_search_after(
     .await;
 
     if surviving_indices.is_empty() {
-        return Ok(Some(Vec::new()));
+        return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
     }
 
     // Legacy `_rowid`-domain segments on a `stable_row_ids` dataset store logical
@@ -259,10 +260,11 @@ async fn search_segments_after(
     boost: f32,
     row_id_to_addr: Option<RowIdToAddrFn>,
     memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
-) -> Result<Vec<(u64, f32)>> {
+) -> Result<FtsSearchResults<(u64, f32)>> {
+    let memory = memory_pool.as_ref().and_then(FtsSearchMemory::for_pool);
     if indices.len() == 1 {
         let mut results = indices[0]
-            .bm25_search_prepared_after(
+            .bm25_search_prepared_after_with_memory(
                 prepared,
                 params,
                 operator,
@@ -272,9 +274,10 @@ async fn search_segments_after(
                 boost,
                 row_id_to_addr,
                 memory_pool,
+                memory,
             )
             .await?;
-        results.truncate(limit);
+        results.rows.truncate(limit);
         return Ok(results);
     }
 
@@ -286,9 +289,10 @@ async fn search_segments_after(
         let metrics = Arc::clone(&metrics);
         let row_id_to_addr = row_id_to_addr.clone();
         let memory_pool = memory_pool.clone();
+        let memory = memory.clone();
         async move {
             index
-                .bm25_search_prepared_after(
+                .bm25_search_prepared_after_with_memory(
                     prepared,
                     params,
                     operator,
@@ -298,6 +302,7 @@ async fn search_segments_after(
                     boost,
                     row_id_to_addr,
                     memory_pool,
+                    memory,
                 )
                 .await
         }
@@ -308,10 +313,16 @@ async fn search_segments_after(
 
     // Bounded min-heap on `(OrderedFloat(score), Reverse(row_addr))` wrapped in `Reverse`
     // so `peek()` is the worst retained entry (lowest score, or highest `_rowaddr` on tie).
+    let heap_memory = memory.as_deref().map(FtsSearchMemory::reservation);
     let mut heap: BinaryHeap<Reverse<(OrderedFloat, Reverse<u64>)>> =
-        BinaryHeap::with_capacity(limit.min(4096));
+        BinaryHeap::with_capacity(if heap_memory.is_some() {
+            0
+        } else {
+            limit.min(4096)
+        });
 
     while let Some(segment_hits) = result_stream.try_next().await? {
+        let (segment_hits, _segment_memory) = segment_hits.into_parts();
         for (row_addr, score) in segment_hits {
             let norm = normalize_fts_score(score);
             if let Some(after_cursor) = after
@@ -321,6 +332,7 @@ async fn search_segments_after(
             }
             let key = (OrderedFloat(norm), Reverse(row_addr));
             if heap.len() < limit {
+                reserve_heap(&mut heap, heap_memory.as_ref())?;
                 heap.push(Reverse(key));
             } else if heap.peek().is_some_and(|worst| worst.0 < key) {
                 heap.pop();
@@ -329,10 +341,13 @@ async fn search_segments_after(
         }
     }
 
-    let mut out: Vec<(u64, f32)> = heap
-        .into_iter()
-        .map(|Reverse((score, Reverse(row_addr)))| (row_addr, score.0))
-        .collect();
-    out.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut out = FtsSearchResults::collect(
+        heap.into_vec()
+            .into_iter()
+            .map(|Reverse((score, Reverse(row_addr)))| (row_addr, score.0)),
+        memory.as_deref(),
+    )?;
+    out.rows
+        .sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     Ok(out)
 }

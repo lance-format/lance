@@ -10,7 +10,8 @@
 //!   indexed (and mixed indexed+unindexed) `Match(boost > 0, finite)` and
 //!   `Phrase` queries execute the indexed arm directly via
 //!   `InvertedIndex::bm25_search_prepared_after` using WAND/MaxScore/
-//!   BulkConjunction with `CompetitiveFloorMode::Inclusive` and `O(k)` memory.
+//!   BulkConjunction with `CompetitiveFloorMode::Inclusive` and a bounded
+//!   winner heap.
 //! - **Path 3B (`execute_general_fts_search_after`)**: flat, overlay-backed,
 //!   non-positive/non-finite `boost`, `MultiMatch`, `Boolean`, `Boost`, and
 //!   `CombinedFields` queries evaluate the exact unbounded FTS plan, resolve
@@ -47,6 +48,7 @@ use crate::index::scalar::inverted::{load_segment_details, resolve_fts_field};
 use crate::io::exec::fts::SharedFtsScorer;
 use crate::io::exec::fts::search_after::{IndexedFtsLeaf, execute_indexed_fts_search_after};
 use crate::io::exec::{FilterPlan as ExprFilterPlan, get_physical_optimizer};
+use lance_index::scalar::inverted::{FtsSearchResults, reserve_bytes};
 
 use super::Scanner;
 use super::fts::{FlatMatchFilter, FtsOverlayPlan, load_physical_fts_details};
@@ -212,21 +214,30 @@ impl Scanner {
         {
             indexed_hits
         } else {
-            self.execute_general_fts_search_after(
-                base_scanner,
-                &filter_plan.expr_filter_plan,
-                resolved_fts,
-                probe_limit,
-                after,
-                options.clone(),
-                context.clone(),
+            FtsSearchResults::unaccounted(
+                self.execute_general_fts_search_after(
+                    base_scanner,
+                    &filter_plan.expr_filter_plan,
+                    resolved_fts,
+                    probe_limit,
+                    after,
+                    options.clone(),
+                    context.clone(),
+                )
+                .await?,
             )
-            .await?
         };
 
         let has_more_after_probe = hits.len() > page_limit;
-        hits.truncate(page_limit);
-
+        hits.rows.truncate(page_limit);
+        let (hits, hit_memory) = hits.into_parts();
+        let winner_memory = hit_memory
+            .as_ref()
+            .map(|reservation| reservation.new_empty());
+        reserve_bytes(
+            winner_memory.as_ref(),
+            hits.len() * (size_of::<u64>() + size_of::<f32>()),
+        )?;
         let mut winner_addrs = Vec::with_capacity(hits.len());
         let mut winner_scores = Vec::with_capacity(hits.len());
         for (addr, score) in hits {
@@ -240,6 +251,7 @@ impl Scanner {
             winner_addrs.push(addr);
             winner_scores.push(norm);
         }
+        drop(hit_memory);
 
         // Phase B: respect soft `max_page_bytes` before Blob hydration and hydrate
         // user-projected columns (carrying `_score`) ONLY for the deliverable prefix.
@@ -311,7 +323,7 @@ impl Scanner {
         after: Option<FtsSearchAfter>,
         options: LanceExecutionOptions,
         context: Arc<TaskContext>,
-    ) -> Result<Option<Vec<(u64, f32)>>> {
+    ) -> Result<Option<FtsSearchResults<(u64, f32)>>> {
         let (column, leaf, is_phrase) = match &resolved_fts.query {
             FtsQuery::Match(m) if m.boost.is_finite() && m.boost > 0.0 => {
                 let Some(col) = m.column.as_deref() else {
@@ -345,13 +357,13 @@ impl Scanner {
 
         let target_fragments = self.dataset.fragments();
         if target_fragments.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
         let unindexed_fragments = self.dataset.unindexed_fragments(&index.name).await?;
         if unindexed_fragments.len() == target_fragments.len() {
             if self.fast_search {
-                return Ok(Some(Vec::new()));
+                return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
             }
             return Ok(None);
         }
@@ -372,7 +384,7 @@ impl Scanner {
             },
         };
         if segments.is_empty() {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(FtsSearchResults::unaccounted(Vec::new())));
         }
 
         if is_phrase {
@@ -567,6 +579,7 @@ impl Scanner {
             return Ok(None);
         };
 
+        let (indexed_hits, indexed_memory) = indexed_hits.into_parts();
         for (row_addr, score) in indexed_hits {
             let norm = normalize_fts_score(score);
             if let Some(cursor) = after
@@ -583,6 +596,10 @@ impl Scanner {
             }
         }
 
+        let merged_memory = indexed_memory
+            .as_ref()
+            .map(|reservation| reservation.new_empty());
+        drop(indexed_memory);
         let mut merged: Vec<(u64, f32)> = heap
             .into_iter()
             .map(|Reverse((score, Reverse(addr)))| (addr, score.0))
@@ -592,7 +609,11 @@ impl Scanner {
                 .cmp(&OrderedFloat(a.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
-        Ok(Some(merged))
+        reserve_bytes(
+            merged_memory.as_ref(),
+            merged.capacity() * size_of::<(u64, f32)>(),
+        )?;
+        Ok(Some(FtsSearchResults::from_reserved(merged, merged_memory)))
     }
 
     /// Path 3B: exact fallback for flat, mixed indexed+unindexed, overlay-backed,
@@ -2999,6 +3020,7 @@ mod tests {
         .unwrap()
         .expect("modern FRI segment must use indexed search-after");
         assert_eq!(hits.len(), 4);
+        drop(hits);
         assert_eq!(ok_pool.reserved(), 0);
 
         // Full end-to-end pagination over the FRI-compacted dataset matches oracle.
@@ -3233,6 +3255,7 @@ mod tests {
         .unwrap()
         .expect("modern FRI segment must use indexed search-after");
         assert_eq!(hits.len(), 4);
+        drop(hits);
         assert_eq!(ok_pool.reserved(), 0);
 
         let q = FullTextSearchQuery::new_query(FtsQuery::Match(match_query));
@@ -3253,6 +3276,194 @@ mod tests {
         )
         .await;
         assert_eq!(extract_id_addr_score(&paged_batches), oracle);
+    }
+
+    #[rstest]
+    #[case::match_query(false)]
+    #[case::phrase_query(true)]
+    #[tokio::test]
+    async fn native_fts_query_uses_task_pool_and_preserves_ties_and_cursor_pages(
+        #[case] phrase: bool,
+    ) {
+        use crate::io::exec::fts::{MatchQueryExec, PhraseQueryExec};
+        use datafusion::error::DataFusionError;
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::ExecutionPlan;
+        use lance_index::scalar::inverted::query::FtsSearchParams;
+
+        const ROWS: usize = 160;
+        const LIMIT: usize = 3;
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, (0..ROWS as i32).collect::<Vec<_>>()),
+            ("text", Utf8, vec!["alpha beta"; ROWS])
+        )
+        .unwrap();
+        let schema = batch.schema();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: ROWS / 2,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                None,
+                &InvertedIndexParams::default().with_position(true),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        assert_eq!(dataset.fragments().len(), 2);
+        let matching =
+            MatchQuery::new("alpha beta".to_owned()).with_column(Some("text".to_owned()));
+        let phrasing =
+            PhraseQuery::new("alpha beta".to_owned()).with_column(Some("text".to_owned()));
+        let plan = |limit| -> Arc<dyn ExecutionPlan> {
+            let params = FtsSearchParams::new().with_limit(limit);
+            if phrase {
+                Arc::new(PhraseQueryExec::new_with_document_granularity(
+                    dataset.clone(),
+                    phrasing.clone(),
+                    params,
+                    PreFilterSource::None,
+                    DocumentGranularity::Row,
+                ))
+            } else {
+                Arc::new(MatchQueryExec::new_with_document_granularity(
+                    dataset.clone(),
+                    matching.clone(),
+                    params,
+                    PreFilterSource::None,
+                    DocumentGranularity::Row,
+                ))
+            }
+        };
+        let budget = |bytes| {
+            let pool = Arc::new(GreedyMemoryPool::new(bytes));
+            let runtime = Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool.clone())
+                    .build()
+                    .unwrap(),
+            );
+            (pool, Arc::new(TaskContext::default().with_runtime(runtime)))
+        };
+        let pairs = |batch: &RecordBatch| {
+            let addrs = batch[ROW_ADDR].as_primitive::<UInt64Type>();
+            let scores = batch[SCORE_COL].as_primitive::<Float32Type>();
+            (0..batch.num_rows())
+                .map(|row| (addrs.value(row), scores.value(row).to_bits()))
+                .collect::<Vec<_>>()
+        };
+        let bounded = plan(Some(LIMIT));
+        let (tight_pool, tight_ctx) = budget(1);
+        let error = bounded
+            .execute(0, tight_ctx)
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error.find_root(), DataFusionError::ResourcesExhausted(message) if message.contains("FTS search")),
+            "{error:?}"
+        );
+        assert_eq!(tight_pool.reserved(), 0);
+
+        let (pool, context) = budget(2 * 1024 * 1024);
+        let unbounded = plan(None);
+        let mut cursor = unbounded
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap();
+        let expected = pairs(&cursor.try_next().await.unwrap().unwrap());
+        assert_eq!(expected.len(), ROWS);
+        assert!(expected.iter().all(|(_, score)| *score == expected[0].1));
+        for (plan, expected) in [
+            (bounded, &expected[..LIMIT]),
+            (unbounded, expected.as_slice()),
+        ] {
+            let mut stream = plan.execute(0, context.clone()).unwrap();
+            let batch = stream.try_next().await.unwrap().unwrap();
+            assert_eq!(pairs(&batch), expected);
+            drop(stream);
+            assert!(pool.reserved() > 0);
+            drop(batch);
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        let segments = dataset
+            .scan()
+            .fts_segments("text", DocumentGranularity::Row)
+            .await
+            .unwrap()
+            .unwrap();
+        let leaf = || {
+            if phrase {
+                IndexedFtsLeaf::Phrase(&phrasing)
+            } else {
+                IndexedFtsLeaf::Match(&matching)
+            }
+        };
+        let (tight_cursor_pool, tight_cursor_ctx) = budget(ROWS * size_of::<u64>() + 512);
+        let error = execute_indexed_fts_search_after(
+            dataset.clone(),
+            "text",
+            leaf(),
+            &segments,
+            &PreFilterSource::None,
+            LIMIT,
+            None,
+            None,
+            None,
+            tight_cursor_ctx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&error, Error::External { source } if matches!(source.downcast_ref::<DataFusionError>(), Some(DataFusionError::ResourcesExhausted(message)) if message.contains("FTS search"))),
+            "{error:?}"
+        );
+        assert_eq!(tight_cursor_pool.reserved(), 0);
+        let mut after = None;
+        for page in expected[..2 * LIMIT].chunks(LIMIT) {
+            let hits = execute_indexed_fts_search_after(
+                dataset.clone(),
+                "text",
+                leaf(),
+                &segments,
+                &PreFilterSource::None,
+                LIMIT,
+                after,
+                None,
+                None,
+                context.clone(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                hits.iter()
+                    .map(|(addr, score)| (*addr, score.to_bits()))
+                    .collect::<Vec<_>>(),
+                page
+            );
+            let &(row_addr, score) = hits.last().unwrap();
+            after = Some(FtsSearchAfter {
+                row_addr,
+                score_bits: score.to_bits(),
+            });
+            assert!(pool.reserved() > 0);
+            drop(hits);
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     #[tokio::test]

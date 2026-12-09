@@ -6,18 +6,22 @@
 use std::cmp::Ordering;
 use std::sync::Arc;
 
+use arrow::array::ArrayData;
 use arrow::array::{AsArray, ListBuilder, UInt32Builder};
+use arrow::buffer::Buffer;
 use arrow::datatypes::{Float32Type, UInt64Type};
-use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array};
+use arrow_array::{Array, Float32Array, RecordBatch, UInt64Array, make_array};
 use arrow_schema::{DataType, Field, SchemaRef};
+use datafusion::error::DataFusionError;
+use datafusion::execution::memory_pool::MemoryReservation;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{
     FtsQuery, FtsSearchParams, Operator, Tokens, uses_fuzzy_expansion,
 };
 use lance_index::scalar::inverted::{
-    DOC_INDEX_COL, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
-    prepare_bm25_query_with_operator,
+    DOC_INDEX_COL, FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer,
+    PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator, reserve_bytes,
 };
 
 use super::selection::FtsIndexMetrics;
@@ -73,20 +77,29 @@ pub(super) fn scored_documents_batch(
     limit: Option<usize>,
 ) -> Result<RecordBatch> {
     if rerank {
-        documents.sort_by(|left, right| {
-            right
-                .score
-                .0
-                .partial_cmp(&left.score.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| left.row_id.cmp(&right.row_id))
-        });
+        documents.sort_by(compare_ranked_documents);
         if let Some(limit) = limit {
             documents.truncate(limit);
         }
     }
-    let row_ids = UInt64Array::from_iter_values(documents.iter().map(|document| document.row_id));
-    let scores = Float32Array::from_iter_values(documents.iter().map(|document| document.score.0));
+    build_scored_documents_batch(schema, documents.iter())
+}
+
+fn compare_ranked_documents(left: &ScoredDoc, right: &ScoredDoc) -> Ordering {
+    right
+        .score
+        .0
+        .partial_cmp(&left.score.0)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| left.row_id.cmp(&right.row_id))
+}
+
+fn build_scored_documents_batch<'a>(
+    schema: SchemaRef,
+    documents: impl Iterator<Item = &'a ScoredDoc> + Clone,
+) -> Result<RecordBatch> {
+    let row_ids = UInt64Array::from_iter_values(documents.clone().map(|document| document.row_id));
+    let scores = Float32Array::from_iter_values(documents.clone().map(|document| document.score.0));
     let mut columns = vec![Arc::new(row_ids) as Arc<dyn Array>];
     if schema.field_with_name(DOC_INDEX_COL).is_ok() {
         let mut builder = ListBuilder::new(UInt32Builder::new()).with_field(Field::new(
@@ -94,7 +107,7 @@ pub(super) fn scored_documents_batch(
             DataType::UInt32,
             false,
         ));
-        for document in &documents {
+        for document in documents {
             builder.values().append_slice(&document.doc_index);
             builder.append(true);
         }
@@ -102,6 +115,89 @@ pub(super) fn scored_documents_batch(
     }
     columns.push(Arc::new(scores));
     Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+pub(super) fn native_scored_documents_batch(
+    schema: SchemaRef,
+    documents: FtsSearchResults<ScoredDoc>,
+    rerank: bool,
+    limit: Option<usize>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<RecordBatch> {
+    let (documents, _document_memory) = documents.into_parts();
+    let Some(memory) = memory else {
+        return scored_documents_batch(schema, documents, rerank, limit);
+    };
+    let batch = if rerank {
+        // Sort indices with the input ordinal as the final key to preserve
+        // stable output order and let the task pool account for sort scratch.
+        let mut order = FtsSearchResults::collect(0..documents.len(), Some(memory))?;
+        order.rows.sort_unstable_by(|&left, &right| {
+            compare_ranked_documents(&documents[left], &documents[right]).then(left.cmp(&right))
+        });
+        if let Some(limit) = limit {
+            order.rows.truncate(limit);
+        }
+        build_scored_documents_batch(schema, order.iter().map(|&index| &documents[index]))?
+    } else {
+        build_scored_documents_batch(schema, documents.iter())?
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .map(|column| reserve_output_array(column.to_data(), memory).map(make_array))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+}
+
+struct ReservedOutputBuffer {
+    buffer: Buffer,
+    _reservation: MemoryReservation,
+}
+
+impl AsRef<[u8]> for ReservedOutputBuffer {
+    fn as_ref(&self) -> &[u8] {
+        self.buffer.as_slice()
+    }
+}
+
+// Downstream slices and cloned batches keep the charge with their buffers.
+fn reserve_output_array(data: ArrayData, memory: &FtsSearchMemory) -> Result<ArrayData> {
+    let buffers = data
+        .buffers()
+        .iter()
+        .map(|buffer| {
+            let reservation = memory.reservation();
+            reserve_bytes(Some(&reservation), buffer.capacity())?;
+            Ok(Buffer::from(bytes::Bytes::from_owner(
+                ReservedOutputBuffer {
+                    buffer: buffer.clone(),
+                    _reservation: reservation,
+                },
+            )))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let children = data
+        .child_data()
+        .iter()
+        .map(|child| reserve_output_array(child.clone(), memory))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(data
+        .into_builder()
+        .buffers(buffers)
+        .child_data(children)
+        .build()?)
+}
+
+pub(super) fn native_search_error(error: Error) -> DataFusionError {
+    match error {
+        Error::External { source } => match source.downcast::<DataFusionError>() {
+            Ok(error) if matches!(*error, DataFusionError::ResourcesExhausted(_)) => *error,
+            Ok(error) => Error::External { source: error }.into(),
+            Err(source) => Error::External { source }.into(),
+        },
+        other => other.into(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

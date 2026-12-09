@@ -13,9 +13,11 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use super::search_memory::{FtsSearchMemory, PostingAllocations, reserve_bytes};
 use arc_swap::ArcSwapWeak;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
@@ -209,6 +211,26 @@ impl DocLengths {
 
     pub(crate) fn total_tokens(&self) -> u64 {
         self.total_tokens
+    }
+
+    pub(super) fn pin_for_search(
+        self: &Arc<Self>,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<Vec<Arc<MemoryReservation>>> {
+        let Some(memory) = memory else {
+            return Ok(Vec::new());
+        };
+        let mut allocations = PostingAllocations::default();
+        let buffer = self.values.inner();
+        allocations.add(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+        allocations.add(
+            Arc::as_ptr(self) as usize,
+            2 * size_of::<usize>() + size_of::<Self>()
+            // This shared slot can be populated by scoring on any clone.
+            + if self.quantized_scoring { self.values.len() } else { 0 },
+        );
+        let mut pins = memory.pin_postings(&[allocations])?;
+        Ok(pins.pop().unwrap_or_default())
     }
 
     #[inline]
@@ -562,7 +584,7 @@ impl SharedAddressReservations {
         )
         .register(pool);
         if bytes > 0 {
-            reservation.try_grow(bytes)?;
+            reserve_bytes(Some(&reservation), bytes)?;
         }
         let reservation = Arc::new(reservation);
         self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));

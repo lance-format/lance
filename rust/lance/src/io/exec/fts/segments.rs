@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use datafusion::execution::memory_pool::MemoryReservation;
 use futures::TryStreamExt;
 use futures::future::try_join_all;
 use futures::stream::{self, StreamExt};
@@ -18,7 +19,10 @@ use lance_index::metrics::MetricsCollector;
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::ScoredDoc;
 use lance_index::scalar::inverted::query::{FtsSearchParams, Operator, Tokens};
-use lance_index::scalar::inverted::{CombinedFieldColumn, InvertedIndex, MemBM25Scorer};
+use lance_index::scalar::inverted::{
+    CombinedFieldColumn, FtsSearchMemory, FtsSearchResults, InvertedIndex, MemBM25Scorer,
+    reserve_bytes, reserve_heap,
+};
 use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
@@ -648,19 +652,38 @@ fn merge_segment_hits(
     candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc>>,
     limit: usize,
     segment_ordinal: usize,
-    documents: Vec<ScoredDoc>,
-) {
+    documents: FtsSearchResults<ScoredDoc>,
+    memory: Option<&MemoryReservation>,
+) -> Result<()> {
+    let (documents, _segment_memory) = documents.into_parts();
     for (rank, document) in documents.into_iter().enumerate() {
         let document = RankedSegmentDoc::new(segment_ordinal, rank, document);
         if candidates.len() < limit {
+            reserve_heap(candidates, memory)?;
+            reserve_bytes(
+                memory,
+                document.document.doc_index.capacity() * size_of::<u32>(),
+            )?;
             candidates.push(std::cmp::Reverse(document));
         } else if candidates.peek().is_some_and(|worst| worst.0 < document) {
-            candidates.pop();
+            if let Some(evicted) = candidates.pop() {
+                let bytes = evicted.0.document.doc_index.capacity() * size_of::<u32>();
+                drop(evicted);
+                if let Some(memory) = memory {
+                    memory.shrink(bytes);
+                }
+            }
+            reserve_bytes(
+                memory,
+                document.document.doc_index.capacity() * size_of::<u32>(),
+            )?;
             candidates.push(std::cmp::Reverse(document));
         }
     }
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
@@ -668,90 +691,28 @@ pub(super) async fn search_prepared_segments(
     metrics: Arc<FtsIndexMetrics>,
     initial_score_floor: Option<f32>,
     unordered_results: bool,
-) -> Result<Vec<ScoredDoc>> {
-    if indices.len() == 1 {
-        let index = &indices[0];
-        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
-            index
-                .bm25_search_prepared_documents_with_score_floor(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                    initial_score_floor,
-                )
-                .await?
-        } else {
-            index
-                .bm25_search_prepared_documents(
-                    prepared.query.clone(),
-                    prepared.params.clone(),
-                    prepared.operator,
-                    pre_filter,
-                    metrics,
-                )
-                .await?
-        };
-        if let Some(limit) = prepared.params.limit {
-            documents.truncate(limit);
-        }
-        return Ok(documents);
-    }
-
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
     let limit = prepared.params.limit.unwrap_or(usize::MAX);
-    let mut candidates = std::collections::BinaryHeap::new();
-    let searches = indices
-        .iter()
-        .enumerate()
-        .map(|(segment_ordinal, index)| {
-            let index = Arc::clone(index);
-            let prepared = prepared.clone();
-            let pre_filter = pre_filter.clone();
-            let metrics = metrics.clone();
-            async move {
-                let documents = if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_prepared_documents_with_score_floor(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_prepared_documents(
-                            prepared.query.clone(),
-                            prepared.params.clone(),
-                            prepared.operator,
-                            pre_filter,
-                            metrics,
-                        )
-                        .await
-                }?;
-                Result::Ok((segment_ordinal, documents))
-            }
-        })
-        .collect::<Vec<_>>();
-    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    let mut searches = searches;
-
-    while let Some((segment_ordinal, documents)) = searches.try_next().await? {
-        merge_segment_hits(&mut candidates, limit, segment_ordinal, documents);
-    }
-
-    let documents = if unordered_results {
-        candidates.into_vec()
-    } else {
-        candidates.into_sorted_vec()
-    };
-    Ok(documents
-        .into_iter()
-        .map(|std::cmp::Reverse(document)| document.document)
-        .collect())
+    let searches = indices.iter().map(|index| {
+        index.bm25_search_prepared_documents_with_memory(
+            prepared.query.clone(),
+            prepared.params.clone(),
+            prepared.operator,
+            pre_filter.clone(),
+            metrics.clone(),
+            initial_score_floor,
+            memory.clone(),
+        )
+    });
+    merge_segment_results(
+        indices.len(),
+        searches,
+        limit,
+        unordered_results,
+        memory.as_deref(),
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,92 +725,72 @@ pub(super) async fn search_segments(
     metrics: Arc<FtsIndexMetrics>,
     base_scorer: Arc<MemBM25Scorer>,
     initial_score_floor: Option<f32>,
-) -> Result<Vec<ScoredDoc>> {
-    if indices.len() == 1 {
-        let index = &indices[0];
-        let mut documents = if let Some(initial_score_floor) = initial_score_floor {
-            index
-                .bm25_search_documents_with_score_floor(
-                    tokens,
-                    params.clone(),
-                    operator,
-                    pre_filter,
-                    metrics,
-                    Some(base_scorer.as_ref()),
-                    initial_score_floor,
-                )
-                .await?
-        } else {
-            index
-                .bm25_search_documents(
-                    tokens,
-                    params.clone(),
-                    operator,
-                    pre_filter,
-                    metrics,
-                    Some(base_scorer.as_ref()),
-                )
-                .await?
-        };
-        if let Some(limit) = params.limit {
-            documents.truncate(limit);
-        }
+    memory: Option<Arc<FtsSearchMemory>>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
+    let limit = params.limit.unwrap_or(usize::MAX);
+    let searches = indices.iter().map(|index| {
+        index.bm25_search_documents_with_memory(
+            tokens.clone(),
+            params.clone(),
+            operator,
+            pre_filter.clone(),
+            metrics.clone(),
+            Some(base_scorer.as_ref()),
+            initial_score_floor,
+            memory.clone(),
+        )
+    });
+    merge_segment_results(indices.len(), searches, limit, false, memory.as_deref()).await
+}
+
+async fn merge_segment_results<F: Future<Output = Result<FtsSearchResults<ScoredDoc>>>>(
+    num_segments: usize,
+    mut searches: impl Iterator<Item = F>,
+    limit: usize,
+    unordered_results: bool,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<FtsSearchResults<ScoredDoc>> {
+    if num_segments == 1
+        && let Some(search) = searches.next()
+    {
+        let mut documents = search.await?;
+        documents.rows.truncate(limit);
         return Ok(documents);
     }
-
-    let limit = params.limit.unwrap_or(usize::MAX);
     let mut candidates = std::collections::BinaryHeap::new();
-    let searches = indices
-        .iter()
+    let heap_memory = memory.map(FtsSearchMemory::reservation);
+    let searches = searches
         .enumerate()
-        .map(|(segment_ordinal, index)| {
-            let index = Arc::clone(index);
-            let tokens = tokens.clone();
-            let params = params.clone();
-            let pre_filter = pre_filter.clone();
-            let metrics = metrics.clone();
-            let base_scorer = base_scorer.clone();
-            async move {
-                let documents = if let Some(initial_score_floor) = initial_score_floor {
-                    index
-                        .bm25_search_documents_with_score_floor(
-                            tokens,
-                            params,
-                            operator,
-                            pre_filter,
-                            metrics,
-                            Some(base_scorer.as_ref()),
-                            initial_score_floor,
-                        )
-                        .await
-                } else {
-                    index
-                        .bm25_search_documents(
-                            tokens,
-                            params,
-                            operator,
-                            pre_filter,
-                            metrics,
-                            Some(base_scorer.as_ref()),
-                        )
-                        .await
-                }?;
-                Result::Ok((segment_ordinal, documents))
-            }
-        })
-        .collect::<Vec<_>>();
-    let searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
-    let mut searches = searches;
-
+        .map(|(ordinal, search)| async move { Result::Ok((ordinal, search.await?)) });
+    let mut searches = stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
     while let Some((segment_ordinal, documents)) = searches.try_next().await? {
-        merge_segment_hits(&mut candidates, limit, segment_ordinal, documents);
+        merge_segment_hits(
+            &mut candidates,
+            limit,
+            segment_ordinal,
+            documents,
+            heap_memory.as_ref(),
+        )?;
     }
-
-    Ok(candidates
-        .into_sorted_vec()
-        .into_iter()
-        .map(|std::cmp::Reverse(document)| document.document)
-        .collect())
+    let documents = if unordered_results {
+        candidates.into_vec()
+    } else {
+        candidates.into_sorted_vec()
+    };
+    if memory.is_none() {
+        return Ok(FtsSearchResults::unaccounted(
+            documents
+                .into_iter()
+                .map(|std::cmp::Reverse(document)| document.document)
+                .collect(),
+        ));
+    }
+    let mut results = FtsSearchResults::with_capacity(documents.len(), memory)?;
+    for std::cmp::Reverse(document) in documents {
+        results.retain_bytes(document.document.doc_index.capacity() * size_of::<u32>())?;
+        results.rows.push(document.document);
+    }
+    Ok(results)
 }
 
 #[cfg(test)]
