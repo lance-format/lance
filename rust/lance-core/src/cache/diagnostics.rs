@@ -25,6 +25,7 @@ pub const MAX_CACHE_TYPE_SERIES: usize = 64;
 pub struct CacheOperationContext {
     type_name: Option<&'static str>,
     origin: CacheLoadOrigin,
+    pub(super) expected_size_bytes: Option<usize>,
     pub(super) owner: Option<super::CacheEntryOwner>,
     pub(super) index_file: Option<super::InternalCacheKey>,
 }
@@ -34,6 +35,7 @@ impl CacheOperationContext {
         Self {
             type_name: Some(type_name),
             origin,
+            expected_size_bytes: None,
             owner: None,
             index_file: None,
         }
@@ -47,6 +49,13 @@ impl CacheOperationContext {
     /// Return whether the operation came from demand or explicit warming.
     pub fn origin(self) -> CacheLoadOrigin {
         self.origin
+    }
+
+    /// Advisory byte estimate supplied before loading the value. `None` means
+    /// unknown, while `Some(0)` is an explicit zero estimate. The loader can
+    /// use more or fewer bytes than estimated.
+    pub fn expected_size_bytes(self) -> Option<usize> {
+        self.expected_size_bytes
     }
 }
 
