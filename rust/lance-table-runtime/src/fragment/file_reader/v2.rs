@@ -13,7 +13,8 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::future::BoxFuture;
-use futures::{FutureExt, StreamExt};
+use futures::{FutureExt, StreamExt, TryFutureExt};
+use lance_core::cache::LanceCache;
 use lance_core::datatypes::{
     BLOB_DESC_LANCE_FIELD, BLOB_V2_DESC_FIELDS, BlobKind, Field as LanceField, Schema,
 };
@@ -21,7 +22,7 @@ use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
 use lance_encoding::decoder::{ColumnInfo, FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::page_layout::Layout;
-use lance_file::reader::{ProjectedFileReader, ReadEstimate};
+use lance_file::reader::{ProjectedFileReader, ReadEstimate, ReadEstimates};
 use lance_file::version::ConcreteFileVersion;
 use lance_file::{LanceEncodingsIo, versions as file_versions};
 use lance_io::ReadBatchParams;
@@ -29,6 +30,7 @@ use lance_io::scheduler::FileScheduler;
 use lance_table::utils::stream::{ReadBatchTask, ReadBatchTaskStream};
 
 use super::GenericFileReader;
+use super::decoded_width::FileWidths;
 
 /// Request the legacy descriptor layout for the blobs a file stores that way.
 /// Adaptation belongs at the dataset boundary so the released file readers
@@ -208,6 +210,8 @@ pub(super) struct Reader {
     legacy_blobs: Arc<HashSet<i32>>,
     default_priority: u32,
     file_scheduler: FileScheduler,
+    decoded_widths: Option<Arc<FileWidths>>,
+    observe_units: bool,
 }
 
 impl Reader {
@@ -254,8 +258,16 @@ impl Reader {
             legacy_blobs,
             default_priority,
             file_scheduler,
+            decoded_widths: None,
+            observe_units: false,
         }
     }
+
+    pub(super) fn enable_decoded_widths(&mut self, cache: LanceCache) {
+        self.decoded_widths =
+            FileWidths::new(cache, self.reader.num_rows(), &self.projection).map(Arc::new);
+    }
+
     async fn read_tasks(
         &self,
         reader: &ProjectedFileReader,
@@ -271,6 +283,13 @@ impl Reader {
             self.field_id_to_column_idx.as_ref(),
         )?;
         let legacy_blobs = self.legacy_blobs.clone();
+        let mut observation = self.decoded_widths.as_ref().and_then(|widths| {
+            if has_legacy_blobs || !Arc::ptr_eq(&output_schema, &self.projection) {
+                return None;
+            }
+            let range = widths.contiguous_range(&params, self.observe_units)?;
+            Some((widths.clone(), range.start))
+        });
         Ok(reader
             .read_tasks(
                 params,
@@ -282,9 +301,17 @@ impl Reader {
             .map(move |task| {
                 let output_schema = output_schema.clone();
                 let legacy_blobs = legacy_blobs.clone();
+                let measured_batch = observation.as_mut().map(|(widths, next_row)| {
+                    let start = *next_row;
+                    *next_row += u64::from(task.num_rows);
+                    (widths.clone(), start..*next_row)
+                });
                 ReadBatchTask {
                     task: async move {
                         let batch = task.task.await?;
+                        if let Some((widths, range)) = measured_batch {
+                            widths.observe(range, &batch).await;
+                        }
                         if has_legacy_blobs {
                             normalize_legacy_blob_batch(batch, &output_schema, &legacy_blobs)
                         } else {
@@ -458,6 +485,16 @@ impl GenericFileReader for Reader {
         ranges: Arc<[Range<u64>]>,
         projection: Arc<Schema>,
     ) -> BoxFuture<'_, Result<ReadEstimate>> {
+        self.estimate_read_for_budget(ranges, projection)
+            .map_ok(ReadEstimates::initial)
+            .boxed()
+    }
+
+    fn estimate_read_for_budget(
+        &self,
+        ranges: Arc<[Range<u64>]>,
+        projection: Arc<Schema>,
+    ) -> BoxFuture<'_, Result<ReadEstimates>> {
         async move {
             let physical_schema = legacy_blob_read_schema(&projection, &self.legacy_blobs);
             let projection = file_versions::reader_projection_from_field_ids(
@@ -465,9 +502,19 @@ impl GenericFileReader for Reader {
                 physical_schema.as_ref(),
                 self.field_id_to_column_idx.as_ref(),
             )?;
-            self.reader.estimate_read(&ranges, Some(projection)).await
+            let widths = match &self.decoded_widths {
+                Some(widths) => widths.load(physical_schema.as_ref()).await,
+                None => BTreeMap::new(),
+            };
+            self.reader
+                .estimate_read_with_decoded_widths(&ranges, projection, &widths)
+                .await
         }
         .boxed()
+    }
+
+    fn observe_widths_across_units(&mut self) {
+        self.observe_units = true;
     }
 
     fn with_io_stats(&self, stats: Arc<dyn IoStatsRecorder>) -> Box<dyn GenericFileReader> {

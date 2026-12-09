@@ -42,7 +42,7 @@ use lance_io::object_store::ObjectStoreParams;
 use lance_io::read_budget::{QueryId, ReadMemoryBudget};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::utils::tracking_store::IoStats;
-use rand::{RngCore, SeedableRng};
+use rand::{Rng, RngCore, SeedableRng};
 use rstest::rstest;
 
 use super::dataset_scanner_read::v2_blob_array;
@@ -51,12 +51,13 @@ use crate::blob::blob_field;
 use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::fragment::FragReadConfig;
 use crate::dataset::optimize::{CompactionOptions, compact_files};
-use crate::dataset::{ProjectionRequest, WriteParams};
+use crate::dataset::{ColumnAlteration, ProjectionRequest, WriteParams};
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::{
     FilteredReadExec, FilteredReadOptions, FilteredReadThreadingMode, GatherProbe, io_buffer_size,
 };
+use crate::io::exec::read_budget::{PROBE_UNIT_ROWS, ScanBudget, UnitSplitter, plan_units};
 use crate::io::exec::{LanceScanConfig, LanceScanExec, TakeExec};
 use crate::session::Session;
 use crate::utils::test::{DatagenExt, FailingProxyStore, FragmentCount, FragmentRowCount};
@@ -164,6 +165,277 @@ pub(super) async fn open(dir: &str, limit: Option<u64>) -> Arc<Dataset> {
         .await
         .unwrap();
     Arc::new(dataset)
+}
+
+#[tokio::test]
+async fn decoded_width_requires_a_complete_file_and_survives_append() {
+    let dir = TempStrDir::default();
+    let schema = Arc::new(ArrowSchema::new(vec![
+        Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+            COMPRESSION_META_KEY.into(),
+            "zstd".into(),
+        )])),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![Arc::new(StringArray::from(vec![
+            "small".to_owned(),
+            "a".repeat(4096),
+            "b".repeat(4096),
+        ]))],
+    )
+    .unwrap();
+    let input = || RecordBatchIterator::new(vec![Ok(batch.clone())], schema.clone());
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(input(), &dir, Some(params)).await.unwrap();
+    let mut dataset = open(&dir, Some(16 * 1024 * 1024)).await.as_ref().clone();
+    dataset.append(input(), None).await.unwrap();
+
+    let estimate = async |dataset: &Dataset, frag_id| {
+        dataset
+            .get_fragment(frag_id)
+            .unwrap()
+            .open(dataset.schema(), FragReadConfig::default())
+            .await
+            .unwrap()
+            .estimate_read_for_budget(Arc::from([0..3]))
+            .await
+            .unwrap()
+    };
+    let cold = estimate(&dataset, 0).await;
+    assert!(cold.baseline.unknown_bytes > 0);
+    assert!(cold.with_widths.is_none());
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let partial = reader
+        .read_ranges(Arc::from([0..1]), 1)
+        .await
+        .unwrap()
+        .buffered(1)
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    assert_eq!(partial[0].num_rows(), 1);
+    assert_eq!(estimate(&dataset, 0).await, cold);
+
+    // A complete fragment can be learned even when the scan covers only a
+    // subset of the dataset and produces more than one batch.
+    let full = dataset
+        .scan()
+        .with_fragments(vec![dataset.fragments()[0].clone()])
+        .batch_size(1)
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(
+        full["value"].as_string::<i32>(),
+        batch["value"].as_string::<i32>()
+    );
+    let warm = estimate(&dataset, 0).await;
+    assert_eq!(warm.baseline, cold.baseline);
+    let initial = warm.with_widths.unwrap();
+    assert_eq!(initial.bytes, warm.baseline.bytes);
+    assert!(initial.decoded_bytes >= 2 * 4096);
+    assert!(estimate(&dataset, 1).await.with_widths.is_none());
+
+    dataset.append(input(), None).await.unwrap();
+    assert_eq!(estimate(&dataset, 0).await, warm);
+    assert!(estimate(&dataset, 2).await.with_widths.is_none());
+}
+
+#[tokio::test]
+async fn warmed_decoded_width_still_probes_a_skewed_tail() {
+    const SMALL_ROWS: usize = 4096;
+    const TAIL_ROWS: usize = 384;
+    const TAIL_WIDTH: usize = 8 * 1024;
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let dir = TempStrDir::default();
+    let field = Field::new("value", DataType::Utf8, false).with_metadata(HashMap::from([(
+        COMPRESSION_META_KEY.into(),
+        "zstd".into(),
+    )]));
+    let schema = Arc::new(ArrowSchema::new(vec![field]));
+    let mut rng = rand::rngs::StdRng::seed_from_u64(4);
+    let mut values = vec!["x".to_owned(); SMALL_ROWS];
+    values.extend((0..TAIL_ROWS).map(|_| {
+        let mut value: String = (0..512)
+            .map(|_| char::from(rng.random_range(b'a'..=b'z')))
+            .collect();
+        value.extend(std::iter::repeat_n('x', TAIL_WIDTH - value.len()));
+        value
+    }));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(values))]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let dataset = open(&dir, Some(LIMIT)).await;
+    let mut full = dataset
+        .scan()
+        .batch_size(64)
+        .try_into_stream()
+        .await
+        .unwrap();
+    while full.try_next().await.unwrap().is_some() {}
+
+    let reader = dataset
+        .get_fragment(0)
+        .unwrap()
+        .open(dataset.schema(), FragReadConfig::default())
+        .await
+        .unwrap();
+    let tail = SMALL_ROWS as u64..(SMALL_ROWS + TAIL_ROWS) as u64;
+    let budget = dataset.session.read_budget().unwrap();
+    let scan = ScanBudget::new(budget.reader(QueryId::unique()), Default::default());
+    let warmed = reader
+        .estimate_read_for_budget(Arc::from([tail.clone()]))
+        .await
+        .unwrap()
+        .with_widths
+        .unwrap();
+    assert!(warmed.bytes + warmed.decoded_bytes <= scan.unit_bytes());
+
+    let batch_size = TAIL_ROWS as u32;
+    let mut planned = plan_units(&reader, &[tail], batch_size, &scan)
+        .await
+        .unwrap();
+    assert_eq!(planned.len(), 1);
+    let mut splitter = UnitSplitter::new(planned.pop().unwrap(), batch_size);
+    let mut probe = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
+    let probe_rows = probe.rows();
+    assert!(probe_rows <= PROBE_UNIT_ROWS);
+    let reservation = scan.admission().reserve_unit(&mut probe).await;
+    let mut batches = reader
+        .with_io_stats(reservation.clone())
+        .read_ranges(probe.ranges.into(), batch_size)
+        .await
+        .unwrap()
+        .buffered(1);
+    let batch = batches.try_next().await.unwrap().unwrap();
+    assert_eq!(batch.num_rows() as u64, probe_rows);
+    assert_eq!(batch["value"].as_string::<i32>().value(0).len(), TAIL_WIDTH);
+    reservation.observe_decoded(&batch);
+    drop(batches);
+    drop(reservation);
+
+    assert!(scan.is_measured());
+    let next = splitter.next_unit(&reader, &scan).await.unwrap().unwrap();
+    assert!(next.rows() < TAIL_ROWS as u64 - probe_rows);
+    assert_released(&dataset);
+}
+
+#[tokio::test]
+async fn decoded_width_follows_physical_children_across_a_rename() {
+    let dir = TempStrDir::default();
+    let children = Fields::from(vec![
+        Field::new("a", DataType::Utf8, false),
+        Field::new("b", DataType::Utf8, false),
+    ]);
+    let wide = "wide".repeat(1024);
+    let nested = StructArray::new(
+        children,
+        vec![
+            Arc::new(StringArray::from(vec!["x"; 4])),
+            Arc::new(StringArray::from(vec![wide.as_str(); 4])),
+        ],
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("s", Arc::new(nested) as ArrayRef)]).unwrap();
+    let params = WriteParams {
+        data_storage_version: Some(LanceFileVersion::V2_2),
+        ..Default::default()
+    };
+    Dataset::write(
+        RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+        &dir,
+        Some(params),
+    )
+    .await
+    .unwrap();
+    let mut dataset = open(&dir, Some(16 * 1024 * 1024)).await.as_ref().clone();
+    let version_before_rename = dataset.version().version;
+    let before_rename = dataset.schema().project(&["s.a"]).unwrap();
+    let path = dataset.fragments()[0].files[0].path.clone();
+    let estimate = async |dataset: &Dataset| {
+        let projection = dataset.schema().project(&["s.a"]).unwrap();
+        dataset
+            .get_fragment(0)
+            .unwrap()
+            .open(&projection, FragReadConfig::default())
+            .await
+            .unwrap()
+            .estimate_read_for_budget(Arc::from([0..4]))
+            .await
+            .unwrap()
+    };
+    dataset
+        .scan()
+        .project(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let warm = estimate(&dataset).await;
+    assert!(warm.with_widths.is_some());
+
+    dataset
+        .alter_columns(&[
+            ColumnAlteration::new("s.a".into()).rename("old".into()),
+            ColumnAlteration::new("s.b".into()).rename("a".into()),
+        ])
+        .await
+        .unwrap();
+    let renamed = dataset.schema().project(&["s.a"]).unwrap();
+    assert_eq!(dataset.fragments()[0].files[0].path, path);
+    assert_eq!(renamed.fields[0].id, before_rename.fields[0].id);
+    assert_eq!(
+        renamed.fields[0].data_type(),
+        before_rename.fields[0].data_type()
+    );
+    assert_ne!(
+        renamed.fields[0].children[0].id,
+        before_rename.fields[0].children[0].id
+    );
+    assert!(estimate(&dataset).await.with_widths.is_none());
+
+    let reopened = DatasetBuilder::from_uri(format!("file-object-store://{dir}"))
+        .with_session(dataset.session.clone())
+        .load()
+        .await
+        .unwrap();
+    let old_version = reopened
+        .checkout_version(version_before_rename)
+        .await
+        .unwrap();
+    assert_eq!(estimate(&old_version).await, warm);
+    assert!(estimate(&reopened).await.with_widths.is_none());
+    let read = reopened
+        .scan()
+        .project(&["s.a"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let values = read["s.a"].as_string::<i32>();
+    assert_eq!(values, batch["s"].as_struct().column(1).as_string::<i32>());
+    let learned = estimate(&reopened).await.with_widths.unwrap();
+    assert!(learned.decoded_bytes >= (4 * wide.len()) as u64);
+    assert_released(&reopened);
 }
 
 /// The rows of `batches` in `id` order, so reads that return rows in any

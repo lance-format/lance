@@ -52,7 +52,7 @@ use futures::StreamExt;
 use lance_core::datatypes::{Field, Schema};
 use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, Result};
-use lance_file::reader::ReadEstimate;
+use lance_file::reader::ReadEstimates;
 use roaring::RoaringBitmap;
 use tokio::sync::OnceCell;
 
@@ -942,7 +942,7 @@ pub(crate) async fn estimate_overlay_reads(
     fragment: &FileFragment,
     read_config: &FragReadConfig,
     io_stats: Option<&Arc<dyn IoStatsRecorder>>,
-) -> Result<ReadEstimate> {
+) -> Result<ReadEstimates> {
     let estimates = futures::future::try_join_all(planner.atomic_fields.iter().flat_map(|plan| {
         plan.overlays_newest_first
             .iter()
@@ -958,7 +958,7 @@ pub(crate) async fn estimate_overlay_reads(
                     .filter(|range| !range.is_empty())
                     .collect::<Vec<_>>();
                 if overlay_ranges.is_empty() {
-                    return Ok(ReadEstimate::default());
+                    return Ok(ReadEstimates::default());
                 }
                 let file = &planner.files[overlay.file];
                 let reader = file
@@ -976,15 +976,17 @@ pub(crate) async fn estimate_overlay_reads(
                     })
                     .await?;
                 let Some(reader) = reader else {
-                    return Ok(ReadEstimate::default());
+                    return Ok(ReadEstimates::default());
                 };
                 PlannedOverlayFile::reader_with_stats(reader, io_stats.cloned())
-                    .estimate_read(overlay_ranges.into(), plan.fetch_projection.clone())
+                    .estimate_read_for_budget(overlay_ranges.into(), plan.fetch_projection.clone())
                     .await
             })
     }))
     .await?;
-    Ok(estimates.into_iter().sum())
+    estimates
+        .into_iter()
+        .try_fold(ReadEstimates::default(), ReadEstimates::try_add)
 }
 
 /// Resolve overlays for one base batch: route each relevant atomic field against the

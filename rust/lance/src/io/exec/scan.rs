@@ -140,7 +140,7 @@ fn budgeted_fragment_batches(
             );
             SpawnedTask::spawn(capture_compute_concurrency(
                 async move {
-                    let reader = Arc::new(open.await?);
+                    let mut reader = open.await?;
                     // A scan range counts rows after deletions, like `read_range`.
                     // A whole fragment is read by physical row, like `read_all`,
                     // which keeps deleted rows when they are made null.
@@ -149,6 +149,10 @@ fn budgeted_fragment_batches(
                         Some(range) => range.start as u64..range.end as u64,
                         None => 0..file_fragment.fragment.physical_rows().await? as u64,
                     };
+                    if range.is_none() {
+                        reader.observe_widths_for_full_read(std::slice::from_ref(&rows));
+                    }
+                    let reader = Arc::new(reader);
                     let units = plan_units(&reader, &[rows], batch_size, &planning).await?;
                     Ok::<_, DataFusionError>(stream::iter(units.into_iter().map(move |unit| {
                         Ok::<_, DataFusionError>((reader.clone(), range.is_some(), unit))
