@@ -1510,3 +1510,213 @@ fn bloom_insert(number_of_items: u64) -> Vec<Action> {
     ));
     actions
 }
+
+fn config_actions(key: &str) -> Vec<Action> {
+    vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+        UpdateMap {
+            update_entries: vec![UpdateMapEntry::from((key, Some("v")))],
+            replace: false,
+        },
+    ))]
+}
+
+/// One step per key, each writing that key.
+fn steps_writing(keys: &[&str]) -> Operation {
+    Operation::CompositeOperation(CompositeOperation::new(
+        keys.iter()
+            .map(|key| UserStep::new(format!("set {key}"), config_actions(key)))
+            .collect(),
+    ))
+}
+
+/// The conflict `ours`, read at `table()`, meets landing after `committed`,
+/// each committed on the one before.
+fn conflict(ours: &Operation, committed: &[Operation]) -> Conflict {
+    let read = table();
+    let mut latest = read.clone();
+    let mut footprints = vec![];
+    for theirs in committed {
+        let theirs = Transaction::new(latest.version, theirs.clone(), None);
+        latest = theirs
+            .build_manifest(Some(&latest), vec![], "tx.txn", &default_build_config())
+            .unwrap()
+            .0;
+        footprints.push(Footprint::of(&theirs));
+    }
+    let window = Window::new(&read, &latest, footprints);
+    match Footprint::of(&Transaction::new(read.version, ours.clone(), None)).check(&window) {
+        Verdict::Conflict(conflict) => conflict,
+        Verdict::Compatible => panic!("{ours:?} lands after {committed:?}"),
+    }
+}
+
+/// A conflict names the step of ours that touched what changed, and the
+/// committed transaction when it is the only one.
+#[test]
+fn test_a_conflict_names_the_step_and_a_lone_commit() {
+    let found = conflict(
+        &steps_writing(&["a", "b", "c"]),
+        &[steps_writing(&["x", "b"])],
+    );
+
+    assert_eq!(found.steps, vec![1]);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::MapEntry {
+            map: ConfigMap::Config,
+            key: "b".into(),
+        })
+    );
+    assert_eq!(found.committed, Some(0));
+}
+
+/// The window shows what changed, not which commit changed it, so with
+/// several commits a changed part names none of them.
+#[test]
+fn test_a_changed_part_names_no_commit_among_several() {
+    let found = conflict(
+        &steps_writing(&["a", "b"]),
+        &[steps_writing(&["a"]), steps_writing(&["b"])],
+    );
+
+    assert_eq!(found.steps, vec![0]);
+    assert_eq!(found.other_steps, 1);
+    assert_eq!(found.committed, None);
+}
+
+/// Every step that needs a changed part conflicts, not just the first.
+#[test]
+fn test_every_step_sharing_a_changed_part_is_named() {
+    let found = conflict(&steps_writing(&["a", "b", "a"]), &[steps_writing(&["a"])]);
+
+    assert_eq!(found.steps, vec![0, 2]);
+}
+
+/// A forbid that fires names the committed transaction whose facts trip it.
+#[rstest]
+#[case::lone_commit(vec![append()])]
+#[case::lone_offender(vec![steps_writing(&["x"]), append()])]
+fn test_a_collision_names_the_commit_that_tripped_it(#[case] committed: Vec<Operation>) {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new(
+            "require c",
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+            )],
+        ),
+    ]));
+
+    let found = conflict(&ours, &committed);
+
+    assert_eq!(found.steps, vec![1]);
+    assert!(
+        matches!(
+            found.cause,
+            ConflictCause::Collision(Collision::ValuesWritten(C) | Collision::RowsInserted)
+        ),
+        "{:?}",
+        found.cause
+    );
+    assert_eq!(found.committed, Some(committed.len() - 1));
+}
+
+/// A named operation, which cannot state what it did, setting config `key`.
+fn named_config(key: &str) -> Operation {
+    Operation::UpdateConfig {
+        config_updates: Some(UpdateMap {
+            update_entries: vec![UpdateMapEntry::from((key, Some("v")))],
+            replace: false,
+        }),
+        table_metadata_updates: None,
+        schema_metadata_updates: None,
+        field_metadata_updates: HashMap::new(),
+    }
+}
+
+/// A commit is named only when no other could be at fault: not when several
+/// trip a forbid, when a part changed among several commits, or when an
+/// opaque commit, which trips no forbid, could have done the same.
+#[rstest]
+#[case::two_offenders(vec![append(), append()])]
+#[case::changed_part_beside_an_offender(vec![steps_writing(&["t"]), append()])]
+#[case::offender_beside_an_opaque_commit(vec![named_config("u"), append()])]
+fn test_an_uncertain_commit_is_not_named(#[case] committed: Vec<Operation>) {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new(
+            "require c",
+            vec![Action::AlterField(
+                AlterField::new(FieldRef::Committed(C)).with_nullable(false),
+            )],
+        ),
+    ]));
+
+    let found = conflict(&ours, &committed);
+
+    assert_eq!(found.committed, None);
+}
+
+/// An opaque transaction conflicts as a whole from its first opaque step, and
+/// a lone commit is named.
+#[test]
+fn test_an_opaque_transaction_names_its_first_opaque_step() {
+    let ours = Operation::CompositeOperation(CompositeOperation::new(vec![
+        UserStep::new("tag", config_actions("t")),
+        UserStep::new("import", vec![new_fragment_with_row_ids(RowIdMeta::Column)]),
+        UserStep::new(
+            "import again",
+            vec![new_fragment_with_row_ids(RowIdMeta::Column)],
+        ),
+    ]));
+
+    let found = conflict(&ours, &[steps_writing(&["x"])]);
+
+    assert_eq!(found.steps, vec![1]);
+    assert_eq!(found.cause, ConflictCause::Unstated);
+    assert_eq!(found.committed, Some(0));
+}
+
+/// A reset conflicts with the whole transaction and names the commit that
+/// reset.
+#[test]
+fn test_a_reset_names_the_resetting_commit() {
+    let found = conflict(&steps_writing(&["a"]), &[steps_writing(&["x"]), reset()]);
+
+    assert!(found.steps.is_empty());
+    assert_eq!(found.cause, ConflictCause::TableReset);
+    assert_eq!(found.committed, Some(1));
+}
+
+/// An opaque commit explains a conflict only when nothing the window shows
+/// does, and then it is named.
+#[test]
+fn test_an_opaque_commit_names_itself_when_nothing_else_explains() {
+    let found = conflict(
+        &steps_writing(&["a"]),
+        &[steps_writing(&["x"]), named_config("u")],
+    );
+
+    assert!(found.steps.is_empty());
+    assert_eq!(found.cause, ConflictCause::CommittedUnstated);
+    assert_eq!(found.committed, Some(1));
+}
+
+/// The cause is given for the steps it explains; steps that conflict for
+/// other causes are counted, not named with it.
+#[test]
+fn test_a_conflict_names_only_the_steps_its_cause_explains() {
+    let keys = ["a", "b", "c", "d", "e"];
+
+    let found = conflict(&steps_writing(&keys), &[steps_writing(&keys)]);
+
+    assert_eq!(found.steps, vec![0]);
+    assert_eq!(found.other_steps, 4);
+    assert_eq!(
+        found.cause,
+        ConflictCause::Changed(Part::MapEntry {
+            map: ConfigMap::Config,
+            key: "a".into(),
+        })
+    );
+}

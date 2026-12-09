@@ -297,11 +297,28 @@ fn updates_schema_or_field_metadata(operation: &Operation) -> bool {
 mod check;
 mod finish;
 mod init;
+pub(crate) mod message;
 mod staged_update;
 
 impl<'a> TransactionRebase<'a> {
     #[track_caller]
     fn retryable_conflict_err(&self, other_transaction: &Transaction, other_version: u64) -> Error {
+        // A user who lost to an action set knows its steps, not its operation.
+        if matches!(
+            other_transaction.operation,
+            Operation::CompositeOperation(_)
+        ) && !matches!(self.transaction.operation, Operation::CompositeOperation(_))
+        {
+            return Error::retryable_commit_conflict_source(
+                other_version,
+                message::named_conflict_message(
+                    &self.transaction.operation,
+                    other_transaction,
+                    other_version,
+                )
+                .into(),
+            );
+        }
         Error::retryable_commit_conflict_source(
             other_version,
             format!(

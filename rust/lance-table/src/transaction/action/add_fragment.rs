@@ -118,7 +118,7 @@ impl AddFragment {
         }
         // Checked here so a later decode failure is always committed state's.
         if let Some(RowIdMeta::Inline(data)) = &self.parts.row_id_meta {
-            read_row_ids(data).map_err(ApplyError::Rejected)?;
+            read_row_ids(data).map_err(ApplyError::rejection)?;
         }
         let id = state.add_fragment_id(self.parts.id)?;
         if !self.parts.data_change {

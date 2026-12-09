@@ -150,7 +150,9 @@ pub use assert_unique_keys::AssertUniqueKeys;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
-pub use footprint::{ConfigMap, Footprint, Verdict, Window};
+pub use footprint::{
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+};
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
 pub use remove_index_segment::RemoveIndexSegment;
@@ -402,6 +404,9 @@ impl CompositeOperation {
 /// the exact squash behavior is up to the implementing system.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct UserStep {
+    /// What the user did, in their terms. Shown to end users in commit
+    /// conflict errors, which name the step that conflicted rather than its
+    /// actions; an empty description is shown as the step's position.
     pub description: String,
     pub actions: Vec<Action>,
 }

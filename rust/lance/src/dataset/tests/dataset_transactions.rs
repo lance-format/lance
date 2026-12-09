@@ -4354,7 +4354,10 @@ mod composite {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("preempted"),
+            error.to_string().contains(
+                "Commit conflict with a concurrent step \"step\" (version 2) in step \"step\": \
+                 the data of field 'a' in fragment 0 changed. Retry the operation."
+            ),
             "unexpected error: {error}"
         );
     }

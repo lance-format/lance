@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Footprint, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -12,7 +12,7 @@ use crate::transaction::action::apply::TOMBSTONED_FIELD;
 use lance_core::datatypes::{Field, LogicalType};
 #[cfg(test)]
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 /// What changed between the manifest `since` and the latest one, and the
 /// footprints of the transactions committed in between.
@@ -239,40 +239,101 @@ impl Footprint {
     /// `window`.
     pub fn check(&self, window: &Window<'_>) -> Verdict {
         match self.conflict_in(window) {
-            Ok(()) => Verdict::Compatible,
-            Err(reason) => Verdict::Conflict(reason),
+            None => Verdict::Compatible,
+            Some(conflict) => Verdict::Conflict(conflict),
         }
     }
 
     /// Why this transaction cannot land at the end of `window`, if it cannot.
-    fn conflict_in(&self, window: &Window<'_>) -> Result<(), String> {
+    ///
+    /// Checks every part and forbid, which a compatible transaction costs
+    /// anyway, so every conflicting step is found. An opaque committed
+    /// transaction is blamed only when nothing the manifests show explains
+    /// the conflict.
+    fn conflict_in(&self, window: &Window<'_>) -> Option<Conflict> {
         if self.did.opaque {
-            return Err("what this transaction touches cannot be stated".into());
+            return Some(Conflict {
+                steps: self.opaque_step.into_iter().collect(),
+                other_steps: 0,
+                cause: ConflictCause::Unstated,
+                committed: (window.committed.len() == 1).then_some(0),
+            });
         }
         let committed = &window.committed;
-        for theirs in committed {
-            if theirs.did.opaque {
-                return Err("a concurrent transaction touched what cannot be stated".into());
+        if let Some(index) = committed.iter().position(|theirs| theirs.did.reset_table) {
+            return Some(Self::whole_conflict(ConflictCause::TableReset, index));
+        }
+
+        let mut steps: BTreeSet<usize> = BTreeSet::new();
+        let mut changed: Option<(&Part, &BTreeSet<usize>)> = None;
+        for (part, part_steps) in &self.parts {
+            if window.changed(part) {
+                steps.extend(part_steps);
+                changed.get_or_insert((part, part_steps));
             }
-            if theirs.did.reset_table {
-                return Err("a concurrent transaction reset the table".into());
+        }
+        let mut collisions = vec![];
+        // The commits that did something a forbid names.
+        let mut offenders = BTreeSet::new();
+        for (index, theirs) in committed.iter().enumerate() {
+            for (forbid, step) in &self.forbids {
+                if forbid.occurs_in(&theirs.did, &window.since.schema) {
+                    steps.insert(*step);
+                    offenders.insert(index);
+                    collisions.push((forbid.collision(), *step));
+                }
             }
         }
 
-        if let Some(part) = self.parts.iter().find(|part| window.changed(part)) {
-            return Err(format!("{part:?} changed"));
-        }
-
-        for theirs in committed {
-            if let Some(forbid) = self
-                .forbids
-                .iter()
-                .find(|forbid| forbid.occurs_in(&theirs.did, &window.since.schema))
-            {
-                return Err(forbid.describe());
+        // The cause is given only for the steps it explains; the other
+        // conflicting steps are counted.
+        let (cause, cause_steps) = match (changed, collisions.first()) {
+            (Some((part, part_steps)), _) => {
+                (ConflictCause::Changed(part.clone()), part_steps.clone())
             }
+            (None, Some((collision, _))) => {
+                let collision_steps = collisions
+                    .iter()
+                    .filter(|(other, _)| other == collision)
+                    .map(|(_, step)| *step)
+                    .collect();
+                (ConflictCause::Collision(collision.clone()), collision_steps)
+            }
+            (None, None) => {
+                return committed
+                    .iter()
+                    .position(|theirs| theirs.did.opaque)
+                    .map(|index| Self::whole_conflict(ConflictCause::CommittedUnstated, index));
+            }
+        };
+        // Name a commit only when it must be at fault: a changed part could be
+        // any commit's doing, and an opaque commit trips no forbid.
+        let culprit = if committed.len() == 1 {
+            Some(0)
+        } else if changed.is_none()
+            && offenders.len() == 1
+            && !committed.iter().any(|theirs| theirs.did.opaque)
+        {
+            offenders.first().copied()
+        } else {
+            None
+        };
+        Some(Conflict {
+            other_steps: steps.len() - cause_steps.len(),
+            steps: cause_steps.into_iter().collect(),
+            cause,
+            committed: culprit,
+        })
+    }
+
+    /// A conflict of the whole transaction with the commit at `index`.
+    fn whole_conflict(cause: ConflictCause, index: usize) -> Conflict {
+        Conflict {
+            steps: vec![],
+            other_steps: 0,
+            cause,
+            committed: Some(index),
         }
-        Ok(())
     }
 }
 
