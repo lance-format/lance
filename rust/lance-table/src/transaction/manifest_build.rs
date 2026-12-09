@@ -2198,11 +2198,10 @@ impl Transaction {
             // Validate and add new base paths to the manifest
             for new_base in new_bases {
                 // Check for conflicts with existing base paths
-                if let Some(existing_base) = manifest
-                    .base_paths
-                    .values()
-                    .find(|bp| bp.name == new_base.name || bp.path == new_base.path)
-                {
+                if let Some(existing_base) = manifest.base_paths.values().find(|bp| {
+                    (new_base.name.is_some() && bp.name == new_base.name)
+                        || bp.path == new_base.path
+                }) {
                     return Err(Error::invalid_input(format!(
                         "Conflict detected: Base path with name '{:?}' or path '{}' already exists. Existing: name='{:?}', path='{}'",
                         new_base.name, new_base.path, existing_base.name, existing_base.path

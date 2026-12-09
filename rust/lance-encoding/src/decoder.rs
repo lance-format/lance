@@ -4418,6 +4418,12 @@ impl SchedulerContext {
         &self.io
     }
 
+    /// Use a separate request for speculative I/O so it cannot merge with
+    /// required reads or propagate its failures to other columns.
+    pub(crate) fn unbatched_io(&self) -> &dyn EncodingsIo {
+        self.batch.shared.inner.as_ref()
+    }
+
     /// Submits the reads the schedulers queued since the last step as one request.
     pub fn flush_io(&self) {
         self.batch.flush();

@@ -1811,9 +1811,14 @@ mod tests {
             | NestedEstimateCase::RetainedDictionary { .. } => true,
             NestedEstimateCase::FixedSizeList { has_page_estimates } => has_page_estimates,
         };
+        let layout = field
+            .metadata()
+            .get(STRUCTURAL_ENCODING_META_KEY)
+            .cloned()
+            .unwrap_or_else(|| STRUCTURAL_ENCODING_MINIBLOCK.to_owned());
         let field = field.with_metadata(HashMap::from([(
             STRUCTURAL_ENCODING_META_KEY.to_string(),
-            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+            layout.clone(),
         )]));
         let batch =
             RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
@@ -1828,8 +1833,8 @@ mod tests {
         for column in &encoded.page_table {
             for page in column.page_infos.iter() {
                 if has_continuations {
-                    // Both tested formats use u32 chunk metadata. A single row
-                    // across three chunks requires continuation-only chunks.
+                    // Both tested formats use u32 chunk metadata. The long
+                    // list must span at least three value chunks.
                     assert!(page.buffer_offsets_and_sizes[0].1 / 4 >= 3);
                 }
                 let compression = match &page.encoding {
@@ -1841,6 +1846,13 @@ mod tests {
                         other => panic!("expected MiniBlock layout: {other:?}"),
                     },
                     PageEncoding::Planar(page) => {
+                        assert_eq!(
+                            matches!(
+                                page.structure.as_ref().unwrap().codec,
+                                Some(pb23::structural_plane::Codec::Sparse(_))
+                            ),
+                            layout == STRUCTURAL_ENCODING_SPARSE
+                        );
                         match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
                             pb23::value_plane::Codec::Chunked(page) => {
                                 assert_eq!(page.dictionary.is_some(), has_dictionary);
@@ -1965,6 +1977,11 @@ mod tests {
             // List bounds include complete chunks. Fixed-width FSL children
             // retain the existing schema-based logical-size contract instead.
             if is_list {
+                if layout == STRUCTURAL_ENCODING_SPARSE {
+                    let retained = decoded.array.get_buffer_memory_size() as u64;
+                    assert!(direct >= retained, "planned {direct}, retained {retained}");
+                    assert!(planned[candidate] >= retained);
+                }
                 assert!(
                     decoded.array.get_buffer_memory_size() as u64 <= 2 * planned[candidate] + 64,
                     "retained {} bytes, planned {}",
@@ -2417,21 +2434,23 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::ordinary(&[8], false, false, false)]
-    #[case::nested_fsl(&[3, 4], false, false, false)]
-    #[case::nested_lists(&[8], false, true, false)]
-    #[case::nullable_ancestor(&[3, 4], false, false, true)]
-    #[case::continuation(&[8], true, false, false)]
+    #[case::ordinary(&[8], DictionaryListShape::Ordinary)]
+    #[case::nested_fsl(&[3, 4], DictionaryListShape::Ordinary)]
+    #[case::nested_lists(&[8], DictionaryListShape::Nested)]
+    #[case::nullable_ancestor(&[3, 4], DictionaryListShape::NullableParent)]
+    #[case::continuation(&[8], DictionaryListShape::Continuation)]
     #[tokio::test]
     async fn test_plan_decoded_bytes_list_expanded_fsl_dictionary(
         #[case] dimensions: &[i32],
-        #[case] has_continuations: bool,
-        #[case] has_nested_lists: bool,
-        #[case] has_nullable_ancestor: bool,
+        #[case] shape: DictionaryListShape,
         #[values(DataType::Int8, DataType::Int64, DataType::Decimal128(18, 0))] leaf_type: DataType,
         #[values(false, true)] is_large: bool,
         #[values(false, true)] is_nullable: bool,
+        #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE)] layout: &str,
     ) {
+        let has_continuations = matches!(shape, DictionaryListShape::Continuation);
+        let has_nested_lists = matches!(shape, DictionaryListShape::Nested);
+        let has_nullable_ancestor = matches!(shape, DictionaryListShape::NullableParent);
         let mut list_layers = Vec::new();
         let mut rows = 48;
         for depth in 0..if has_nested_lists { 2 } else { 1 } {
@@ -2508,6 +2527,9 @@ mod tests {
             ));
             field = Field::new("parent", array.data_type().clone(), true);
         }
+        field
+            .metadata_mut()
+            .insert(STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned());
         let (array, ranges) = if has_continuations {
             (array.slice(7, 1), vec![0..1])
         } else {
@@ -2527,20 +2549,26 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::dictionary_then_plain([true, false])]
-    #[case::plain_then_dictionary([false, true])]
-    #[case::different_dictionaries([true, true])]
+    #[case::dictionary_then_plain([Some(true), Some(false)])]
+    #[case::plain_then_dictionary([Some(false), Some(true)])]
+    #[case::different_dictionaries([Some(true), Some(true)])]
+    #[case::dictionary_then_empty([Some(true), None])]
+    #[case::empty_then_dictionary([None, Some(true)])]
     #[tokio::test]
     async fn test_plan_decoded_bytes_list_expanded_fsl_dictionary_mixed_pages(
-        #[case] dictionaries: [bool; 2],
+        #[case] dictionaries: [Option<bool>; 2],
         #[values(false, true)] is_large: bool,
+        #[values(STRUCTURAL_ENCODING_MINIBLOCK, STRUCTURAL_ENCODING_SPARSE)] layout: &str,
     ) {
         let mut pages = Vec::new();
         let mut batches = Vec::new();
-        for (page_index, has_dictionary) in dictionaries.into_iter().enumerate() {
+        for (page_index, dictionary) in dictionaries.into_iter().enumerate() {
+            let has_values = dictionary.is_some();
+            let has_dictionary = dictionary == Some(true);
+            let items_per_list = if has_values { 24 } else { 0 };
             // Keep over 100 materialized FSL items after parent nulls so the
             // current writer considers dictionary encoding on both pages.
-            let values = Int32Array::from_iter((0..192 * 64).map(|i| {
+            let values = Int32Array::from_iter((0..8 * items_per_list * 64).map(|i| {
                 let value = if has_dictionary { i % 128 } else { i };
                 (page_index == 0 || i % 17 != 0).then_some((page_index * 10_000 + value) as i32)
             }));
@@ -2563,23 +2591,30 @@ mod tests {
             let array: ArrayRef = if is_large {
                 Arc::new(LargeListArray::new(
                     items,
-                    OffsetBuffer::new((0_i64..=8).map(|i| i * 24).collect::<Vec<_>>().into()),
+                    OffsetBuffer::new(
+                        (0_i64..=8)
+                            .map(|i| i * items_per_list as i64)
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
                     values,
                     nulls,
                 ))
             } else {
                 Arc::new(ListArray::new(
                     items,
-                    OffsetBuffer::new((0_i32..=8).map(|i| i * 24).collect::<Vec<_>>().into()),
+                    OffsetBuffer::new(
+                        (0_i32..=8)
+                            .map(|i| i * items_per_list as i32)
+                            .collect::<Vec<_>>()
+                            .into(),
+                    ),
                     values,
                     nulls,
                 ))
             };
             let field = Field::new("lists", array.data_type().clone(), true).with_metadata(
-                HashMap::from([(
-                    STRUCTURAL_ENCODING_META_KEY.to_owned(),
-                    STRUCTURAL_ENCODING_MINIBLOCK.to_owned(),
-                )]),
+                HashMap::from([(STRUCTURAL_ENCODING_META_KEY.to_owned(), layout.to_owned())]),
             );
             let batch =
                 RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
@@ -2596,12 +2631,25 @@ mod tests {
                     let PageEncoding::Planar(page) = &page.encoding else {
                         panic!("expected Planar page")
                     };
-                    let pb23::value_plane::Codec::Chunked(values) =
-                        page.values.as_ref().unwrap().codec.as_ref().unwrap()
-                    else {
-                        panic!("expected MiniBlock values")
-                    };
-                    assert_eq!(values.dictionary.is_some(), has_dictionary);
+                    assert_eq!(
+                        matches!(
+                            page.structure.as_ref().unwrap().codec,
+                            Some(pb23::structural_plane::Codec::Sparse(_))
+                        ),
+                        layout == STRUCTURAL_ENCODING_SPARSE || !has_values
+                    );
+                    match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
+                        pb23::value_plane::Codec::Chunked(values) => {
+                            assert!(has_values);
+                            assert_eq!(values.dictionary.is_some(), has_dictionary);
+                        }
+                        pb23::value_plane::Codec::Zipped(_) => {
+                            assert_eq!(layout, STRUCTURAL_ENCODING_SPARSE);
+                            assert!(!has_dictionary);
+                        }
+                        pb23::value_plane::Codec::None(_) => assert!(!has_values),
+                        other => panic!("unexpected FSL value plane: {other:?}"),
+                    }
                 }
             }
             let stored_schema = Arc::new(ArrowSchema::from(encoded.schema.as_ref()));
@@ -2648,6 +2696,89 @@ mod tests {
             assert!(planned[candidate] >= retained);
             start += count;
         }
+    }
+
+    #[rstest::rstest]
+    #[case::empty_prefix(false, &[0..2])]
+    #[case::empty_tail(false, &[1..3])]
+    #[case::empty_only(false, &[0..1])]
+    #[case::nested_empty(true, &[0..1])]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_list_expanded_fsl_dictionary_empty(
+        #[case] nested_empty: bool,
+        #[case] ranges: &[Range<u64>],
+        #[values(false, true)] is_large: bool,
+        #[values(false, true)] is_nullable: bool,
+    ) {
+        let values = Arc::new(FixedSizeListArray::new(
+            Arc::new(Field::new("item", DataType::Int32, false)),
+            3,
+            Arc::new(Int32Array::from_iter_values((0..128 * 3).map(|i| i % 6))),
+            None,
+        ));
+        let item = Arc::new(
+            Field::new("items", values.data_type().clone(), false).with_metadata(HashMap::from([
+                (COMPRESSION_META_KEY.to_owned(), "none".to_owned()),
+                (DICT_DIVISOR_META_KEY.to_owned(), "1".to_owned()),
+            ])),
+        );
+        let offsets = if nested_empty {
+            let mut offsets = vec![0_i64; 130];
+            offsets.push(128);
+            offsets
+        } else {
+            vec![0, 0, 128, 128]
+        };
+        let nulls = is_nullable
+            .then(|| NullBuffer::from_iter((0..offsets.len() - 1).map(|i| i == 129 || i % 3 != 0)));
+        let mut array: ArrayRef = if is_large {
+            Arc::new(LargeListArray::new(
+                item,
+                OffsetBuffer::new(offsets.into()),
+                values,
+                nulls,
+            ))
+        } else {
+            Arc::new(ListArray::new(
+                item,
+                OffsetBuffer::new(
+                    offsets
+                        .into_iter()
+                        .map(|n| n as i32)
+                        .collect::<Vec<_>>()
+                        .into(),
+                ),
+                values,
+                nulls,
+            ))
+        };
+        if nested_empty {
+            // The selected parent has 129 empty/null lists and no FSL slots;
+            // the unselected parent keeps a real dictionary on the page.
+            array = Arc::new(ListArray::new(
+                Arc::new(Field::new("items", array.data_type().clone(), is_nullable)),
+                OffsetBuffer::new(vec![0_i32, 129, 130].into()),
+                array,
+                None,
+            ));
+        }
+        let field = Field::new("lists", array.data_type().clone(), is_nullable).with_metadata(
+            HashMap::from([(
+                STRUCTURAL_ENCODING_META_KEY.to_owned(),
+                STRUCTURAL_ENCODING_SPARSE.to_owned(),
+            )]),
+        );
+        check_nested_estimates(
+            field,
+            array,
+            TestEncoding::StructuralSparse,
+            ranges,
+            NestedEstimateCase::List {
+                has_continuations: false,
+                has_dictionary: true,
+            },
+        )
+        .await;
     }
 
     #[rstest::rstest]
@@ -3060,6 +3191,7 @@ mod tests {
     enum DictionaryListShape {
         Ordinary,
         Nested,
+        NullableParent,
         StructItems,
         Continuation,
         SingleRow,
@@ -3824,11 +3956,7 @@ mod tests {
         let mut decoder =
             StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
         load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
-        let is_structural_fsl = matches!(
-            &item_type,
-            DataType::FixedSizeList(child, _) if matches!(child.data_type(), DataType::Struct(_))
-        );
-        let planned = if !is_structural_fsl && layout != STRUCTURAL_ENCODING_FULLZIP {
+        let planned = if layout != STRUCTURAL_ENCODING_FULLZIP {
             // Empty/all-null pages also use sparse NoValues storage, even
             // when the field requests a dense layout for populated pages.
             let PageEncoding::Planar(page) = &encoded.page_table[0].page_infos[0].encoding else {
@@ -3853,6 +3981,75 @@ mod tests {
         if let Some(planned) = planned {
             assert!(planned[7] >= decoded.array.get_buffer_memory_size() as u64);
         }
+    }
+
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn test_plan_decoded_bytes_sparse_fsl_before_list_unsupported(
+        #[values(1, 3)] dimension: i32,
+        #[values(false, true)] large: bool,
+    ) {
+        let leaf = Arc::new(list_estimate_field("item", DataType::Int32, true));
+        let list = Field::new(
+            "lists",
+            if large {
+                DataType::LargeList(leaf)
+            } else {
+                DataType::List(leaf)
+            },
+            true,
+        );
+        let field = Field::new(
+            "fsl",
+            DataType::FixedSizeList(
+                Arc::new(Field::new(
+                    "item",
+                    DataType::Struct(vec![list].into()),
+                    true,
+                )),
+                dimension,
+            ),
+            true,
+        )
+        .with_metadata(HashMap::from([(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_SPARSE.to_string(),
+        )]));
+        let array = list_estimate_array(&field, 32, false);
+        let batch =
+            RecordBatch::try_new(Arc::new(ArrowSchema::new(vec![field])), vec![array]).unwrap();
+        let encoded = encode_batch(
+            &batch,
+            Arc::new(Schema::try_from(batch.schema().as_ref()).unwrap()),
+            test_encoding_strategy(TestEncoding::StructuralSparse).as_ref(),
+            &EncodingOptions::default(),
+        )
+        .await
+        .unwrap();
+        let PageEncoding::Planar(page) = &encoded.page_table[0].page_infos[0].encoding else {
+            panic!("expected Planar");
+        };
+        assert!(matches!(
+            page.structure.as_ref().unwrap().codec,
+            Some(pb23::structural_plane::Codec::Sparse(_))
+        ));
+        let mut decoder =
+            StructuralStructDecoder::new(batch.schema().fields.clone(), true, true, false).unwrap();
+        load_struct_pages(&mut decoder, &encoded, &[0..32]).await;
+        assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
+        for error in [
+            decoder.decoded_bytes(32).unwrap_err(),
+            decoder.plan_decoded_bytes(32).unwrap_err(),
+        ] {
+            assert!(matches!(error, lance_core::Error::NotSupported { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Repeated byte planning is unavailable")
+            );
+        }
+        let decoded = decoder.drain(32).unwrap().decode().unwrap();
+        assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -3890,11 +4087,23 @@ mod tests {
                     true,
                 )),
                 5
-            )
+            ),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Struct(vec![Field::new("value", DataType::Int32, false)].into()), true)), 3),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Struct(vec![Field::new("value", DataType::Boolean, false)].into()), true)), 3),
+            DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Struct(vec![Field::new("value", DataType::Null, true)].into()), true)), 3)
         )]
         data_type: DataType,
         #[values(false, true)] large: bool,
     ) {
+        let expected_items = if nested {
+            129
+        } else if let DataType::FixedSizeList(child, dimension) = &data_type
+            && matches!(child.data_type(), DataType::Struct(_))
+        {
+            (items as u64 * *dimension as u64).max(1)
+        } else {
+            1
+        };
         let mut array = arrow_array::new_null_array(&data_type, items);
         if nested {
             // More intermediate slots than either parent rows or leaf values.
@@ -3963,7 +4172,7 @@ mod tests {
         let decoded = ordinary.drain(1).unwrap().decode().unwrap();
         assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
         let estimate = decoder.decoded_repeated_bytes(1).unwrap();
-        assert_eq!(estimate.max_items, if nested { 129 } else { 1 });
+        assert_eq!(estimate.max_items, expected_items);
         assert_eq!(decoder.decoded_repeated_bytes(1).unwrap(), estimate);
         let decoded = decoder.drain(1).unwrap().decode().unwrap();
         assert_eq!(RecordBatch::from(decoded.array.as_struct()), batch);
@@ -4249,17 +4458,35 @@ mod tests {
     #[tokio::test]
     async fn test_plan_decoded_bytes_sparse_list_fixed_width(
         #[case] data_type: DataType,
-        #[values(0, 1, 2)] fsl_depth: usize,
+        #[values((0, None), (1, None), (2, None), (0, Some(1)), (0, Some(3)))] fsl_layout: (
+            usize,
+            Option<i32>,
+        ),
         #[values(false, true)] large: bool,
         #[values(1, 2)] depth: usize,
         #[values(false, true)] child_nullable: bool,
         #[values(false, true)] struct_items: bool,
     ) {
+        let (fsl_depth, fsl_dimension) = fsl_layout;
         let mut field = list_estimate_field("item", data_type, child_nullable);
         for dimension in [3, 5].into_iter().take(fsl_depth) {
             field = list_estimate_field(
                 "item",
                 DataType::FixedSizeList(Arc::new(field), dimension),
+                child_nullable,
+            );
+        }
+        if let Some(dimension) = fsl_dimension {
+            field = list_estimate_field(
+                "item",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new(
+                        "item",
+                        DataType::Struct(vec![field].into()),
+                        child_nullable,
+                    )),
+                    dimension,
+                ),
                 child_nullable,
             );
         }
@@ -4290,8 +4517,9 @@ mod tests {
             StructuralStructDecoder::new(schema.fields.clone(), true, true, false).unwrap();
         let ranges = [0..3, 5..9, 16..24, 40..57];
         let mut expected = Vec::new();
-        for page_index in 0..if fsl_depth == 0 { 2 } else { 3 } {
-            let is_empty_page = fsl_depth != 0 && page_index == 1;
+        let has_fsl = fsl_depth != 0 || fsl_dimension.is_some();
+        for page_index in 0..if has_fsl { 3 } else { 2 } {
+            let is_empty_page = has_fsl && page_index == 1;
             let array = if is_empty_page {
                 arrow_array::new_null_array(field.data_type(), 64)
             } else {
@@ -4311,10 +4539,18 @@ mod tests {
                     let PageEncoding::Planar(page) = &page.encoding else {
                         panic!("expected Planar page");
                     };
-                    assert!(matches!(
-                        page.structure.as_ref().unwrap().codec,
-                        Some(pb23::structural_plane::Codec::Sparse(_))
-                    ));
+                    let Some(pb23::structural_plane::Codec::Sparse(structure)) =
+                        page.structure.as_ref().unwrap().codec.as_ref()
+                    else {
+                        panic!("expected sparse structure");
+                    };
+                    assert_eq!(
+                        structure.layers.iter().any(|layer| matches!(
+                            layer.layer,
+                            Some(pb23::sparse_structural_layer::Layer::FixedSizeList(_))
+                        )),
+                        fsl_dimension.is_some()
+                    );
                     match page.values.as_ref().unwrap().codec.as_ref().unwrap() {
                         pb23::value_plane::Codec::Chunked(values) => {
                             assert!(!is_empty_page);
@@ -4371,18 +4607,25 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::constant_int32(DataType::Int32, true)]
-    #[case::constant_boolean(DataType::Boolean, true)]
-    #[case::null(DataType::Null, false)]
-    #[case::wide_binary(DataType::FixedSizeBinary(1024), false)]
-    #[case::odd_binary(DataType::FixedSizeBinary(3), false)]
+    #[case::constant_int32(DataType::Int32, true, None)]
+    #[case::constant_boolean(DataType::Boolean, true, None)]
+    #[case::null(DataType::Null, false, None)]
+    #[case::wide_binary(DataType::FixedSizeBinary(1024), false, None)]
+    #[case::odd_binary(DataType::FixedSizeBinary(3), false, None)]
+    #[case::structural_fsl_constant_int32(DataType::Int32, true, Some(3))]
+    #[case::structural_fsl_constant_boolean(DataType::Boolean, true, Some(3))]
+    #[case::structural_fsl_null(DataType::Null, false, Some(3))]
+    #[case::structural_fsl_wide_binary(DataType::FixedSizeBinary(1024), false, Some(3))]
+    #[case::structural_fsl_odd_binary(DataType::FixedSizeBinary(3), false, Some(3))]
     #[case::wide_fsl(
         DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Int32, true)), 128),
-        false
+        false,
+        None
     )]
     #[case::wide_boolean_fsl(
         DataType::FixedSizeList(Arc::new(Field::new("value", DataType::Boolean, true)), 4097),
-        false
+        false,
+        None
     )]
     #[case::wide_nested_fsl(
         DataType::FixedSizeList(
@@ -4393,29 +4636,50 @@ mod tests {
             )),
             4
         ),
-        false
+        false,
+        None
     )]
     #[tokio::test]
     async fn test_plan_decoded_bytes_sparse_list_fixed_layouts(
         #[case] data_type: DataType,
         #[case] constant: bool,
+        #[case] fsl_dimension: Option<i32>,
         #[values(false, true)] large: bool,
         #[values(false, true)] nullable: bool,
     ) {
-        let item = list_estimate_field(
+        let scalar_rows = 17 * fsl_dimension.unwrap_or(1) as usize;
+        let mut item = list_estimate_field(
             "item",
             data_type.clone(),
             nullable || data_type == DataType::Null,
         );
-        let values = if constant {
+        let mut values = if constant {
             arrow_cast::cast(
-                &Int32Array::from_iter((0..17).map(|i| (!nullable || i % 5 != 0).then_some(7))),
+                &Int32Array::from_iter(
+                    (0..scalar_rows).map(|i| (!nullable || i % 5 != 0).then_some(7)),
+                ),
                 &data_type,
             )
             .unwrap()
         } else {
-            list_estimate_array(&item, 17, false)
+            list_estimate_array(&item, scalar_rows, false)
         };
+        if let Some(dimension) = fsl_dimension {
+            let flag = list_estimate_field("flag", DataType::Boolean, nullable);
+            let fields = Fields::from(vec![item, flag.clone()]);
+            let values_struct = StructArray::new(
+                fields.clone(),
+                vec![values, list_estimate_array(&flag, scalar_rows, false)],
+                None,
+            );
+            values = Arc::new(FixedSizeListArray::new(
+                Arc::new(Field::new("item", DataType::Struct(fields), false)),
+                dimension,
+                Arc::new(values_struct),
+                None,
+            ));
+            item = list_estimate_field("item", values.data_type().clone(), false);
+        }
         let lists: ArrayRef = if large {
             Arc::new(LargeListArray::new(
                 Arc::new(item),

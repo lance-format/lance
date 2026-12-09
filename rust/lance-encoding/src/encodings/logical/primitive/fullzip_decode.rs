@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::fmt::Debug;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::vec;
 
 use arrow_buffer::ScalarBuffer;
@@ -821,11 +822,68 @@ pub(super) fn has_padded_fixed_control_words(
             == Some(data_buf_size)
 }
 
-/// Cacheable state for FullZip encoding, storing the decoded repetition index
+/// Largest repetition index eligible for the v2.3 writer's clustered tail.
+pub(super) const MAX_CLUSTERED_REP_INDEX_BYTES: u64 = 16 * 1024;
+
+/// Cacheable state for FullZip encoding, storing the repetition index.
 #[derive(Debug)]
-struct FullZipCacheableState {
-    /// The raw repetition index buffer for future decoding
+pub(super) struct FullZipCacheableState {
     rep_index_buffer: LanceBuffer,
+    // Prefetched bytes are verified only if the page is requested. Concurrent
+    // readers can safely verify the same immutable bytes.
+    validated: AtomicBool,
+}
+
+impl FullZipCacheableState {
+    pub(super) fn unvalidated(bytes: Bytes) -> Self {
+        // Both speculative reads and demand batches can return slices of a
+        // coalesced read. A surviving small index must not retain that block.
+        let rep_index_buffer = if bytes.len() as u64 <= MAX_CLUSTERED_REP_INDEX_BYTES {
+            LanceBuffer::from(bytes.to_vec())
+        } else {
+            LanceBuffer::from_bytes(bytes, 1)
+        };
+        Self {
+            rep_index_buffer,
+            validated: AtomicBool::new(false),
+        }
+    }
+
+    fn validate(&self, scheduler: &FullZipScheduler) -> Result<()> {
+        let Some(rep_index) = scheduler.rep_index else {
+            return Err(Error::invalid_input(
+                "Full-zip page has no repetition index",
+            ));
+        };
+        let expected = (scheduler.rows_in_page + 1) * rep_index.bytes_per_value;
+        if self.rep_index_buffer.len() as u64 != expected {
+            return Err(Error::corrupt_file_named(
+                "full_zip_layout",
+                format!(
+                    "Full-zip repetition index has {} bytes, expected {expected}",
+                    self.rep_index_buffer.len()
+                ),
+            ));
+        }
+        let mut prev = 0;
+        for offset in ByteUnpacker::new(
+            self.rep_index_buffer.clone(),
+            rep_index.bytes_per_value as usize,
+        ) {
+            if offset < prev || offset > scheduler.data_buf_size {
+                return Err(Error::corrupt_file_named(
+                    "full_zip_layout",
+                    format!(
+                        "Full-zip repetition index offset {offset} is out of order (prev={prev}) or exceeds {}-byte data buffer",
+                        scheduler.data_buf_size
+                    ),
+                ));
+            }
+            prev = offset;
+        }
+        self.validated.store(true, Ordering::Relaxed);
+        Ok(())
+    }
 }
 
 impl DeepSizeOf for FullZipCacheableState {
@@ -882,41 +940,34 @@ impl StructuralPageScheduler for FullZipScheduler {
             Ok(buffers) => buffers,
             Err(error) => return std::future::ready(Err(error)).boxed(),
         };
-        if let Some(rep_index_buffer) = rep_index_buffer {
-            let rep_buf = LanceBuffer::from_bytes(rep_index_buffer, 1);
-            if let Some(rep_index) = self.rep_index {
-                let mut prev = 0_u64;
-                for offset in ByteUnpacker::new(rep_buf.clone(), rep_index.bytes_per_value as usize)
-                {
-                    if offset < prev || offset > self.data_buf_size {
-                        return std::future::ready(Err(Error::corrupt_file_named(
-                            "full_zip_layout",
-                            format!(
-                                "Full-zip repetition index offset {offset} is out of order (prev={prev}) or exceeds {}-byte data buffer",
-                                self.data_buf_size
-                            ),
-                        )))
-                        .boxed();
-                    }
-                    prev = offset;
-                }
-            }
-            let state = Arc::new(FullZipCacheableState {
-                rep_index_buffer: rep_buf,
-            });
-            std::future::ready(Ok(state as Arc<dyn CachedPageData>)).boxed()
+        let result = if let Some(rep_index_buffer) = rep_index_buffer {
+            let state = FullZipCacheableState::unvalidated(rep_index_buffer);
+            state
+                .validate(self)
+                .map(|()| Arc::new(state) as Arc<dyn CachedPageData>)
         } else {
-            std::future::ready(Ok(Arc::new(NoCachedPageData) as Arc<dyn CachedPageData>)).boxed()
-        }
+            Ok(Arc::new(NoCachedPageData) as Arc<dyn CachedPageData>)
+        };
+        std::future::ready(result).boxed()
     }
 
     /// Loads previously cached repetition index data from the cache system.
     /// This method is called when a scheduler instance needs to use cached data
     /// that was initialized by another instance or in a previous operation.
     fn try_load(&mut self, cache: &Arc<dyn CachedPageData>) -> Result<()> {
-        self.cached_state = Some(cache.clone().as_arc_any().downcast().map_err(|_| {
-            Error::invalid_input_source("Cached full-zip page data has an unexpected type".into())
-        })?);
+        let state = cache
+            .clone()
+            .as_arc_any()
+            .downcast::<FullZipCacheableState>()
+            .map_err(|_| {
+                Error::invalid_input_source(
+                    "Cached full-zip page data has an unexpected type".into(),
+                )
+            })?;
+        if !state.validated.load(Ordering::Relaxed) {
+            state.validate(self)?;
+        }
+        self.cached_state = Some(state);
         Ok(())
     }
 
