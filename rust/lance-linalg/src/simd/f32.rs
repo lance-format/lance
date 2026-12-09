@@ -7,15 +7,35 @@ use std::fmt::Formatter;
 
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::*;
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
 use std::arch::loongarch64::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
 use std::mem::transmute;
 use std::ops::{Add, AddAssign, Mul, Sub, SubAssign};
 
 use super::{FloatSimd, SIMD};
+
+#[cfg(target_arch = "x86_64")]
+fn min_lane_x86(lhs: f32, rhs: f32) -> f32 {
+    if lhs < rhs { lhs } else { rhs }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn reduce_min_x8_x86(values: [f32; 8]) -> f32 {
+    let m0 = min_lane_x86(values[0], values[4]);
+    let m1 = min_lane_x86(values[1], values[5]);
+    let m2 = min_lane_x86(values[2], values[6]);
+    let m3 = min_lane_x86(values[3], values[7]);
+    min_lane_x86(min_lane_x86(m0, m2), min_lane_x86(m1, m3))
+}
+
+#[cfg(target_arch = "x86_64")]
+fn reduce_min_x16_x86(values: [f32; 16]) -> f32 {
+    let paired = std::array::from_fn(|i| min_lane_x86(values[i], values[i + 8]));
+    reduce_min_x8_x86(paired)
+}
 
 /// 8 of 32-bit `f32` values. Use 256-bit SIMD if possible.
 #[allow(non_camel_case_types)]
@@ -31,7 +51,7 @@ pub struct f32x8(float32x4x2_t);
 
 /// 8 of 32-bit `f32` values. Use 256-bit SIMD if possible.
 #[allow(non_camel_case_types)]
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
 #[derive(Clone, Copy)]
 pub struct f32x8(v8f32);
 
@@ -57,8 +77,7 @@ impl f32x8 {
     /// supports it (gated at runtime via `is_x86_feature_detected!`). On
     /// other architectures (and on x86_64 hosts without AVX2) the function
     /// falls back to a per-index scalar load followed by `Self::from(&out)`,
-    /// which goes through `load_unaligned` (NEON / LASX / `_mm256_loadu_ps`
-    /// depending on platform). Per-tier macro stamping (e.g., the
+    /// which uses the platform's unaligned load or portable array representation. Per-tier macro stamping (e.g., the
     /// `multiversion` crate) was considered but doesn't fit here: the function
     /// returns `Self` and `_mm256_i32gather_ps::<4>` requires the const-generic
     /// stride to be a compile-time literal — neither composes with the macro.
@@ -68,10 +87,10 @@ impl f32x8 {
     /// If any index is negative or lands outside `slice`.
     #[inline]
     pub fn gather(slice: &[f32], indices: &[i32; 8]) -> Self {
-        // Every backend below reads without bounds checking: `vgatherdps` does
-        // none, and the NEON / LASX arms offset a raw pointer. Check once here
-        // so an out-of-range index panics on every host rather than reading out
-        // of bounds on some and panicking on others.
+        // The AVX2 and NEON backends below read without bounds checking:
+        // `vgatherdps` does none, and the NEON arm offsets a raw pointer. Check
+        // once here so an out-of-range index panics on every host rather than
+        // reading out of bounds on some and panicking on others.
         for &i in indices {
             assert!(
                 (i as usize) < slice.len(),
@@ -107,7 +126,7 @@ impl f32x8 {
             Self::load_unaligned(values.as_ptr())
         }
 
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             // loongarch64 does not have relevant SIMD instructions.
             let ptr = slice.as_ptr();
@@ -180,14 +199,16 @@ impl<'a> From<&'a [f32; 8]> for f32x8 {
 impl SIMD<f32, 8> for f32x8 {
     fn splat(val: f32) -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_set1_ps(val))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_set1_ps(val)) }
+        } else {
+            Self::from(&[val; 8])
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             Self(float32x4x2_t(vdupq_n_f32(val), vdupq_n_f32(val)))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(transmute(lasx_xvreplgr2vr_w(transmute(val))))
         }
@@ -199,14 +220,16 @@ impl SIMD<f32, 8> for f32x8 {
 
     fn zeros() -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_setzero_ps())
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_setzero_ps()) }
+        } else {
+            Self::splat(0.0)
         }
         #[cfg(target_arch = "aarch64")]
         {
             Self::splat(0.0)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self::splat(0.0)
         }
@@ -220,13 +243,13 @@ impl SIMD<f32, 8> for f32x8 {
     unsafe fn load(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            Self(_mm256_load_ps(ptr))
+            Self(ptr.cast::<__m256>().read())
         }
         #[cfg(target_arch = "aarch64")]
         {
             Self::load_unaligned(ptr)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self(transmute(lasx_xvld::<0>(transmute(ptr))))
         }
@@ -249,7 +272,7 @@ impl SIMD<f32, 8> for f32x8 {
         {
             Self(vld1q_f32_x2(ptr))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self(transmute(lasx_xvld::<0>(transmute(ptr))))
         }
@@ -262,13 +285,13 @@ impl SIMD<f32, 8> for f32x8 {
     unsafe fn store(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            _mm256_store_ps(ptr, self.0);
+            ptr.cast::<__m256>().write(self.0);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             vst1q_f32_x2(ptr, self.0);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             lasx_xvst::<0>(transmute(self.0), transmute(ptr));
         }
@@ -281,13 +304,13 @@ impl SIMD<f32, 8> for f32x8 {
     unsafe fn store_unaligned(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            _mm256_storeu_ps(ptr, self.0);
+            ptr.cast::<__m256>().write_unaligned(self.0);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             vst1q_f32_x2(ptr, self.0);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             lasx_xvst::<0>(transmute(self.0), transmute(ptr));
         }
@@ -300,26 +323,30 @@ impl SIMD<f32, 8> for f32x8 {
     #[inline]
     fn reduce_sum(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let mut sum = self.0;
-            // Shift and add vector, until only 1 value left.
-            // sums = [x0-x7], shift = [x4-x7]
-            let mut shift = _mm256_permute2f128_ps(sum, sum, 1);
-            // [x0+x4, x1+x5, ..]
-            sum = _mm256_add_ps(sum, shift);
-            shift = _mm256_permute_ps(sum, 14);
-            sum = _mm256_add_ps(sum, shift);
-            sum = _mm256_hadd_ps(sum, sum);
-            let mut results: [f32; 8] = [0f32; 8];
-            _mm256_storeu_ps(results.as_mut_ptr(), sum);
-            results[0]
+        if is_x86_feature_detected!("avx") {
+            unsafe {
+                let mut sum = self.0;
+                // Shift and add vector, until only 1 value left.
+                // sums = [x0-x7], shift = [x4-x7]
+                let mut shift = _mm256_permute2f128_ps(sum, sum, 1);
+                // [x0+x4, x1+x5, ..]
+                sum = _mm256_add_ps(sum, shift);
+                shift = _mm256_permute_ps(sum, 14);
+                sum = _mm256_add_ps(sum, shift);
+                sum = _mm256_hadd_ps(sum, sum);
+                let mut results: [f32; 8] = [0f32; 8];
+                _mm256_storeu_ps(results.as_mut_ptr(), sum);
+                results[0]
+            }
+        } else {
+            self.as_array().iter().sum()
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             let sum = vaddq_f32(self.0.0, self.0.1);
             vaddvq_f32(sum)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             self.as_array().iter().sum()
         }
@@ -332,18 +359,22 @@ impl SIMD<f32, 8> for f32x8 {
     fn reduce_min(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
         {
-            unsafe {
-                let mut min = self.0;
-                // Shift and add vector, until only 1 value left.
-                // sums = [x0-x7], shift = [x4-x7]
-                let mut shift = _mm256_permute2f128_ps(min, min, 1);
-                // [x0+x4, x1+x5, ..]
-                min = _mm256_min_ps(min, shift);
-                shift = _mm256_permute_ps(min, 14);
-                min = _mm256_min_ps(min, shift);
-                shift = _mm256_permute_ps(min, 1);
-                min = _mm256_min_ps(min, shift);
-                _mm256_cvtss_f32(min)
+            if is_x86_feature_detected!("avx") {
+                unsafe {
+                    let mut min = self.0;
+                    // Shift and add vector, until only 1 value left.
+                    // sums = [x0-x7], shift = [x4-x7]
+                    let mut shift = _mm256_permute2f128_ps(min, min, 1);
+                    // [x0+x4, x1+x5, ..]
+                    min = _mm256_min_ps(min, shift);
+                    shift = _mm256_permute_ps(min, 14);
+                    min = _mm256_min_ps(min, shift);
+                    shift = _mm256_permute_ps(min, 1);
+                    min = _mm256_min_ps(min, shift);
+                    _mm256_cvtss_f32(min)
+                }
+            } else {
+                reduce_min_x8_x86(self.as_array())
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -351,7 +382,7 @@ impl SIMD<f32, 8> for f32x8 {
             let m = vminq_f32(self.0.0, self.0.1);
             vminvq_f32(m)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             let m1 = lasx_xvpermi_d::<14>(transmute(self.0));
             let m2 = lasx_xvfmin_s(transmute(m1), self.0);
@@ -369,8 +400,13 @@ impl SIMD<f32, 8> for f32x8 {
 
     fn min(&self, rhs: &Self) -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_min_ps(self.0, rhs.0))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_min_ps(self.0, rhs.0)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| min_lane_x86(lhs[i], rhs[i]));
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -379,7 +415,7 @@ impl SIMD<f32, 8> for f32x8 {
                 vminq_f32(self.0.1, rhs.0.1),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfmin_s(self.0, rhs.0))
         }
@@ -412,7 +448,7 @@ impl SIMD<f32, 8> for f32x8 {
                 }
             }
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             for i in 0..8 {
                 if self.as_array().get_unchecked(i) == &val {
@@ -433,15 +469,23 @@ impl SIMD<f32, 8> for f32x8 {
 impl FloatSimd<f32, 8> for f32x8 {
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_fmadd_ps(a.0, b.0, self.0);
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
+            unsafe {
+                self.0 = _mm256_fmadd_ps(a.0, b.0, self.0);
+            }
+        } else {
+            let acc = self.as_array();
+            let a = a.as_array();
+            let b = b.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| a[i].mul_add(b[i], acc[i]));
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             self.0.0 = vfmaq_f32(self.0.0, a.0.0, b.0.0);
             self.0.1 = vfmaq_f32(self.0.1, a.0.1, b.0.1);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfmadd_s(a.0, b.0, self.0);
         }
@@ -460,8 +504,13 @@ impl Add for f32x8 {
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_add_ps(self.0, rhs.0))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_add_ps(self.0, rhs.0)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| lhs[i] + rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -470,7 +519,7 @@ impl Add for f32x8 {
                 vaddq_f32(self.0.1, rhs.0.1),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfadd_s(self.0, rhs.0))
         }
@@ -485,15 +534,20 @@ impl AddAssign for f32x8 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_add_ps(self.0, rhs.0)
+        if is_x86_feature_detected!("avx") {
+            unsafe { self.0 = _mm256_add_ps(self.0, rhs.0) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| lhs[i] + rhs[i]);
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             self.0.0 = vaddq_f32(self.0.0, rhs.0.0);
             self.0.1 = vaddq_f32(self.0.1, rhs.0.1);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfadd_s(self.0, rhs.0);
         }
@@ -512,8 +566,13 @@ impl Sub for f32x8 {
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_sub_ps(self.0, rhs.0))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_sub_ps(self.0, rhs.0)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| lhs[i] - rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -522,7 +581,7 @@ impl Sub for f32x8 {
                 vsubq_f32(self.0.1, rhs.0.1),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfsub_s(self.0, rhs.0))
         }
@@ -537,15 +596,20 @@ impl SubAssign for f32x8 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_sub_ps(self.0, rhs.0)
+        if is_x86_feature_detected!("avx") {
+            unsafe { self.0 = _mm256_sub_ps(self.0, rhs.0) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| lhs[i] - rhs[i]);
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             self.0.0 = vsubq_f32(self.0.0, rhs.0.0);
             self.0.1 = vsubq_f32(self.0.1, rhs.0.1);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfsub_s(self.0, rhs.0);
         }
@@ -564,8 +628,13 @@ impl Mul for f32x8 {
     #[inline]
     fn mul(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_mul_ps(self.0, rhs.0))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_mul_ps(self.0, rhs.0)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 8] = std::array::from_fn(|i| lhs[i] * rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -574,7 +643,7 @@ impl Mul for f32x8 {
                 vmulq_f32(self.0.1, rhs.0.1),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfmul_s(self.0, rhs.0))
         }
@@ -605,7 +674,7 @@ pub struct f32x16(float32x4x4_t);
 
 /// 16 of 32-bit `f32` values. Use 256-bit SIMD
 #[allow(non_camel_case_types)]
-#[cfg(target_arch = "loongarch64")]
+#[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
 #[derive(Clone, Copy)]
 pub struct f32x16(v8f32, v8f32);
 
@@ -650,8 +719,10 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn splat(val: f32) -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_set1_ps(val), _mm256_set1_ps(val))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_set1_ps(val), _mm256_set1_ps(val)) }
+        } else {
+            Self::from(&[val; 16])
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -662,7 +733,7 @@ impl SIMD<f32, 16> for f32x16 {
                 vdupq_n_f32(val),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(
                 transmute(lasx_xvreplgr2vr_w(transmute(val))),
@@ -678,14 +749,16 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn zeros() -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_setzero_ps(), _mm256_setzero_ps())
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_setzero_ps(), _mm256_setzero_ps()) }
+        } else {
+            Self::splat(0.0)
         }
         #[cfg(target_arch = "aarch64")]
         {
             Self::splat(0.0)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self::splat(0.0)
         }
@@ -699,13 +772,16 @@ impl SIMD<f32, 16> for f32x16 {
     unsafe fn load(ptr: *const f32) -> Self {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            Self(_mm256_load_ps(ptr), _mm256_load_ps(ptr.add(8)))
+            Self(
+                ptr.cast::<__m256>().read(),
+                ptr.add(8).cast::<__m256>().read(),
+            )
         }
         #[cfg(target_arch = "aarch64")]
         {
             Self::load_unaligned(ptr)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self(
                 transmute(lasx_xvld::<0>(transmute(ptr))),
@@ -732,7 +808,7 @@ impl SIMD<f32, 16> for f32x16 {
         {
             Self(vld1q_f32_x4(ptr))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             Self(
                 transmute(lasx_xvld::<0>(transmute(ptr))),
@@ -749,14 +825,14 @@ impl SIMD<f32, 16> for f32x16 {
     unsafe fn store(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            _mm256_store_ps(ptr, self.0);
-            _mm256_store_ps(ptr.add(8), self.1);
+            ptr.cast::<__m256>().write(self.0);
+            ptr.add(8).cast::<__m256>().write(self.1);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             vst1q_f32_x4(ptr, self.0);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             lasx_xvst::<0>(transmute(self.0), transmute(ptr));
             lasx_xvst::<32>(transmute(self.1), transmute(ptr));
@@ -771,14 +847,14 @@ impl SIMD<f32, 16> for f32x16 {
     unsafe fn store_unaligned(&self, ptr: *mut f32) {
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            _mm256_storeu_ps(ptr, self.0);
-            _mm256_storeu_ps(ptr.add(8), self.1);
+            ptr.cast::<__m256>().write_unaligned(self.0);
+            ptr.add(8).cast::<__m256>().write_unaligned(self.1);
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
             vst1q_f32_x4(ptr, self.0);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             lasx_xvst::<0>(transmute(self.0), transmute(ptr));
             lasx_xvst::<32>(transmute(self.1), transmute(ptr));
@@ -792,19 +868,23 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn reduce_sum(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let mut sum = _mm256_add_ps(self.0, self.1);
-            // Shift and add vector, until only 1 value left.
-            // sums = [x0-x7], shift = [x4-x7]
-            let mut shift = _mm256_permute2f128_ps(sum, sum, 1);
-            // [x0+x4, x1+x5, ..]
-            sum = _mm256_add_ps(sum, shift);
-            shift = _mm256_permute_ps(sum, 14);
-            sum = _mm256_add_ps(sum, shift);
-            sum = _mm256_hadd_ps(sum, sum);
-            let mut results: [f32; 8] = [0f32; 8];
-            _mm256_storeu_ps(results.as_mut_ptr(), sum);
-            results[0]
+        if is_x86_feature_detected!("avx") {
+            unsafe {
+                let mut sum = _mm256_add_ps(self.0, self.1);
+                // Shift and add vector, until only 1 value left.
+                // sums = [x0-x7], shift = [x4-x7]
+                let mut shift = _mm256_permute2f128_ps(sum, sum, 1);
+                // [x0+x4, x1+x5, ..]
+                sum = _mm256_add_ps(sum, shift);
+                shift = _mm256_permute_ps(sum, 14);
+                sum = _mm256_add_ps(sum, shift);
+                sum = _mm256_hadd_ps(sum, sum);
+                let mut results: [f32; 8] = [0f32; 8];
+                _mm256_storeu_ps(results.as_mut_ptr(), sum);
+                results[0]
+            }
+        } else {
+            self.as_array().iter().sum()
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -813,7 +893,7 @@ impl SIMD<f32, 16> for f32x16 {
             sum1 = vaddq_f32(sum1, sum2);
             vaddvq_f32(sum1)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         {
             self.as_array().iter().sum()
         }
@@ -826,15 +906,19 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn reduce_min(&self) -> f32 {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            let mut m1 = _mm256_min_ps(self.0, self.1);
-            let mut m2 = _mm256_permute2f128_ps(m1, m1, 1);
-            m1 = _mm256_min_ps(m1, m2);
-            m2 = _mm256_permute_ps(m1, 14);
-            m1 = _mm256_min_ps(m1, m2);
-            m2 = _mm256_permute_ps(m1, 1);
-            m1 = _mm256_min_ps(m1, m2);
-            _mm256_cvtss_f32(m1)
+        if is_x86_feature_detected!("avx") {
+            unsafe {
+                let mut m1 = _mm256_min_ps(self.0, self.1);
+                let mut m2 = _mm256_permute2f128_ps(m1, m1, 1);
+                m1 = _mm256_min_ps(m1, m2);
+                m2 = _mm256_permute_ps(m1, 14);
+                m1 = _mm256_min_ps(m1, m2);
+                m2 = _mm256_permute_ps(m1, 1);
+                m1 = _mm256_min_ps(m1, m2);
+                _mm256_cvtss_f32(m1)
+            }
+        } else {
+            reduce_min_x16_x86(self.as_array())
         }
 
         #[cfg(target_arch = "aarch64")]
@@ -844,7 +928,7 @@ impl SIMD<f32, 16> for f32x16 {
             let m = vminq_f32(m1, m2);
             vminvq_f32(m)
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             let m1 = lasx_xvfmin_s(self.0, self.1);
             let m2 = lasx_xvpermi_d::<14>(transmute(m1));
@@ -864,8 +948,13 @@ impl SIMD<f32, 16> for f32x16 {
     #[inline]
     fn min(&self, rhs: &Self) -> Self {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_min_ps(self.0, rhs.0), _mm256_min_ps(self.1, rhs.1))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_min_ps(self.0, rhs.0), _mm256_min_ps(self.1, rhs.1)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| min_lane_x86(lhs[i], rhs[i]));
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -876,7 +965,7 @@ impl SIMD<f32, 16> for f32x16 {
                 vminq_f32(self.0.3, rhs.0.3),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfmin_s(self.0, rhs.0), lasx_xvfmin_s(self.1, rhs.1))
         }
@@ -921,7 +1010,7 @@ impl SIMD<f32, 16> for f32x16 {
             }
             None
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             for i in 0..16 {
                 if self.as_array().get_unchecked(i) == &val {
@@ -941,9 +1030,17 @@ impl FloatSimd<f32, 16> for f32x16 {
     #[inline]
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_fmadd_ps(a.0, b.0, self.0);
-            self.1 = _mm256_fmadd_ps(a.1, b.1, self.1);
+        if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
+            unsafe {
+                self.0 = _mm256_fmadd_ps(a.0, b.0, self.0);
+                self.1 = _mm256_fmadd_ps(a.1, b.1, self.1);
+            }
+        } else {
+            let acc = self.as_array();
+            let a = a.as_array();
+            let b = b.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| a[i].mul_add(b[i], acc[i]));
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -952,7 +1049,7 @@ impl FloatSimd<f32, 16> for f32x16 {
             self.0.2 = vfmaq_f32(self.0.2, a.0.2, b.0.2);
             self.0.3 = vfmaq_f32(self.0.3, a.0.3, b.0.3);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfmadd_s(a.0, b.0, self.0);
             self.1 = lasx_xvfmadd_s(a.1, b.1, self.1);
@@ -972,8 +1069,13 @@ impl Add for f32x16 {
     #[inline]
     fn add(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_add_ps(self.0, rhs.0), _mm256_add_ps(self.1, rhs.1))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_add_ps(self.0, rhs.0), _mm256_add_ps(self.1, rhs.1)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| lhs[i] + rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -984,7 +1086,7 @@ impl Add for f32x16 {
                 vaddq_f32(self.0.3, rhs.0.3),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfadd_s(self.0, rhs.0), lasx_xvfadd_s(self.1, rhs.1))
         }
@@ -999,9 +1101,16 @@ impl AddAssign for f32x16 {
     #[inline]
     fn add_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_add_ps(self.0, rhs.0);
-            self.1 = _mm256_add_ps(self.1, rhs.1);
+        if is_x86_feature_detected!("avx") {
+            unsafe {
+                self.0 = _mm256_add_ps(self.0, rhs.0);
+                self.1 = _mm256_add_ps(self.1, rhs.1);
+            }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| lhs[i] + rhs[i]);
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1010,7 +1119,7 @@ impl AddAssign for f32x16 {
             self.0.2 = vaddq_f32(self.0.2, rhs.0.2);
             self.0.3 = vaddq_f32(self.0.3, rhs.0.3);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfadd_s(self.0, rhs.0);
             self.1 = lasx_xvfadd_s(self.1, rhs.1);
@@ -1030,8 +1139,13 @@ impl Mul for f32x16 {
     #[inline]
     fn mul(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_mul_ps(self.0, rhs.0), _mm256_mul_ps(self.1, rhs.1))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_mul_ps(self.0, rhs.0), _mm256_mul_ps(self.1, rhs.1)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| lhs[i] * rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1042,7 +1156,7 @@ impl Mul for f32x16 {
                 vmulq_f32(self.0.3, rhs.0.3),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfmul_s(self.0, rhs.0), lasx_xvfmul_s(self.1, rhs.1))
         }
@@ -1059,8 +1173,13 @@ impl Sub for f32x16 {
     #[inline]
     fn sub(self, rhs: Self) -> Self::Output {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            Self(_mm256_sub_ps(self.0, rhs.0), _mm256_sub_ps(self.1, rhs.1))
+        if is_x86_feature_detected!("avx") {
+            unsafe { Self(_mm256_sub_ps(self.0, rhs.0), _mm256_sub_ps(self.1, rhs.1)) }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| lhs[i] - rhs[i]);
+            Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1071,7 +1190,7 @@ impl Sub for f32x16 {
                 vsubq_f32(self.0.3, rhs.0.3),
             ))
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             Self(lasx_xvfsub_s(self.0, rhs.0), lasx_xvfsub_s(self.1, rhs.1))
         }
@@ -1086,9 +1205,16 @@ impl SubAssign for f32x16 {
     #[inline]
     fn sub_assign(&mut self, rhs: Self) {
         #[cfg(target_arch = "x86_64")]
-        unsafe {
-            self.0 = _mm256_sub_ps(self.0, rhs.0);
-            self.1 = _mm256_sub_ps(self.1, rhs.1);
+        if is_x86_feature_detected!("avx") {
+            unsafe {
+                self.0 = _mm256_sub_ps(self.0, rhs.0);
+                self.1 = _mm256_sub_ps(self.1, rhs.1);
+            }
+        } else {
+            let lhs = self.as_array();
+            let rhs = rhs.as_array();
+            let values: [f32; 16] = std::array::from_fn(|i| lhs[i] - rhs[i]);
+            *self = Self::from(&values)
         }
         #[cfg(target_arch = "aarch64")]
         unsafe {
@@ -1097,7 +1223,7 @@ impl SubAssign for f32x16 {
             self.0.2 = vsubq_f32(self.0.2, rhs.0.2);
             self.0.3 = vsubq_f32(self.0.3, rhs.0.3);
         }
-        #[cfg(target_arch = "loongarch64")]
+        #[cfg(all(target_arch = "loongarch64", not(simd_fallback)))]
         unsafe {
             self.0 = lasx_xvfsub_s(self.0, rhs.0);
             self.1 = lasx_xvfsub_s(self.1, rhs.1);
@@ -1137,27 +1263,34 @@ mod tests {
             f32x16::from(&values16),
         );
 
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") {
-            std::hint::black_box(vectors);
-            return;
-        }
-
         assert_eq!(vectors.0.as_array(), values8);
         assert_eq!(vectors.1.as_array(), values8);
         assert_eq!(vectors.2.as_array(), values16);
         assert_eq!(vectors.3.as_array(), values16);
+
+        #[repr(align(32))]
+        struct Aligned<T>(T);
+
+        let input8 = Aligned(values8);
+        let mut output8 = Aligned([0.0; 8]);
+        unsafe {
+            let vector = f32x8::load(input8.0.as_ptr());
+            vector.store(output8.0.as_mut_ptr());
+        }
+        assert_eq!(output8.0, values8);
+
+        let input16 = Aligned(values16);
+        let mut output16 = Aligned([0.0; 16]);
+        unsafe {
+            let vector = f32x16::load(input16.0.as_ptr());
+            vector.store(output16.0.as_mut_ptr());
+        }
+        assert_eq!(output16.0, values16);
     }
 
     #[test]
     fn test_basic_ops() {
-        // Load / store / arithmetic on `f32x8` lower to AVX intrinsics, and
-        // `multiply_add` lowers to `_mm256_fmadd_ps`, which needs FMA. Both
-        // are present from the AvxFma tier up.
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
-            return;
-        }
+        // Exercise both the AVX+FMA path and the scalar fallback on legacy hosts.
         let a = (0..8).map(|f| f as f32).collect::<Vec<_>>();
         let b = (10..18).map(|f| f as f32).collect::<Vec<_>>();
 
@@ -1178,6 +1311,11 @@ mod tests {
                 .all(|(x, &y)| (x * (x + 10)) as f32 == y)
         );
 
+        let mut assigned = f32x8::zeros();
+        assigned += simd_a;
+        assigned += simd_b;
+        assert_eq!(assigned.as_array(), simd_add.as_array());
+
         let simd_sub = simd_b - simd_a;
         assert!(simd_sub.as_array().iter().all(|&v| v == 10.0));
 
@@ -1191,15 +1329,19 @@ mod tests {
             "f32x8([100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0, 100.0])",
             format!("{:?}", simd_power)
         );
+
+        let a: [f32; 8] = std::array::from_fn(|i| 0.1 + i as f32 * 0.01);
+        let b: [f32; 8] = std::array::from_fn(|i| 0.5 + i as f32 * 0.02);
+        let initial: [f32; 8] = std::array::from_fn(|i| 0.01 + i as f32 * 0.001);
+        let mut acc = f32x8::from(&initial);
+        acc.multiply_add(f32x8::from(&a), f32x8::from(&b));
+        let expected = std::array::from_fn(|i| a[i].mul_add(b[i], initial[i]));
+        assert_eq!(acc.as_array().map(f32::to_bits), expected.map(f32::to_bits));
     }
 
     #[test]
     fn test_f32x8_cmp_ops() {
         // `min` / `reduce_min` are AVX intrinsics; `find` is a scalar scan.
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") {
-            return;
-        }
         let a = [1.0_f32, 2.0, 5.0, 6.0, 7.0, 3.0, 2.0, 1.0];
         let b = [2.0_f32, 1.0, 4.0, 5.0, 9.0, 5.0, 6.0, 2.0];
         let c = [2.0_f32, 1.0, 4.0, 5.0, 7.0, 3.0, 2.0, 1.0];
@@ -1220,15 +1362,33 @@ mod tests {
         assert_eq!(Some(2), simd_a.find(5.0));
         assert_eq!(Some(1), simd_a.find(2.0));
         assert_eq!(None, simd_a.find(-200.0));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let numeric = f32x8::splat(1.0);
+            let nan = f32x8::splat(f32::NAN);
+            assert!(numeric.min(&nan).as_array().iter().all(|v| v.is_nan()));
+            assert_eq!(nan.min(&numeric).as_array(), [1.0; 8]);
+            assert!(nan.reduce_min().is_nan());
+
+            let positive_zero = f32x8::splat(0.0);
+            let negative_zero = f32x8::splat(-0.0);
+            assert!(positive_zero.min(&negative_zero).as_array()[0].is_sign_negative());
+            assert!(negative_zero.min(&positive_zero).as_array()[0].is_sign_positive());
+
+            for lane in 0..8 {
+                let mut values = [1.0; 8];
+                values[lane] = f32::NAN;
+                values[(lane + 1) % 8] = 2.0;
+                let got = f32x8::from(&values).reduce_min();
+                assert_eq!(got.to_bits(), reduce_min_x8_x86(values).to_bits());
+            }
+        }
     }
 
     #[test]
     fn test_basic_f32x16_ops() {
         // `f32x16` is a pair of `__m256`; `multiply_add` needs FMA.
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") || !std::is_x86_feature_detected!("fma") {
-            return;
-        }
         let a = (0..16).map(|f| f as f32).collect::<Vec<_>>();
         let b = (10..26).map(|f| f as f32).collect::<Vec<_>>();
 
@@ -1249,6 +1409,14 @@ mod tests {
                 .all(|(x, &y)| (x * (x + 10)) as f32 == y)
         );
 
+        let simd_sub = simd_b - simd_a;
+        assert!(simd_sub.as_array().iter().all(|&v| v == 10.0));
+
+        let mut assigned = f32x16::zeros();
+        assigned += simd_a;
+        assigned += simd_b;
+        assert_eq!(assigned.as_array(), simd_add.as_array());
+
         simd_a -= simd_b;
         assert_eq!(simd_a.reduce_sum(), -160.0);
 
@@ -1259,15 +1427,19 @@ mod tests {
             format!("f32x16({:?})", [100.0; 16]),
             format!("{:?}", simd_power)
         );
+
+        let a: [f32; 16] = std::array::from_fn(|i| 0.1 + i as f32 * 0.01);
+        let b: [f32; 16] = std::array::from_fn(|i| 0.5 + i as f32 * 0.02);
+        let initial: [f32; 16] = std::array::from_fn(|i| 0.01 + i as f32 * 0.001);
+        let mut acc = f32x16::from(&initial);
+        acc.multiply_add(f32x16::from(&a), f32x16::from(&b));
+        let expected = std::array::from_fn(|i| a[i].mul_add(b[i], initial[i]));
+        assert_eq!(acc.as_array().map(f32::to_bits), expected.map(f32::to_bits));
     }
 
     #[test]
     fn test_f32x16_cmp_ops() {
         // `min` / `reduce_min` are AVX intrinsics; `find` is a scalar scan.
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") {
-            return;
-        }
         let a = [
             1.0_f32, 2.0, 5.0, 6.0, 7.0, 3.0, 2.0, 1.0, -0.5, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0,
         ];
@@ -1297,17 +1469,33 @@ mod tests {
         assert_eq!(Some(1), simd_a.find(2.0));
         assert_eq!(Some(13), simd_a.find(9.0));
         assert_eq!(None, simd_a.find(-200.0));
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            let numeric = f32x16::splat(1.0);
+            let nan = f32x16::splat(f32::NAN);
+            assert!(numeric.min(&nan).as_array().iter().all(|v| v.is_nan()));
+            assert_eq!(nan.min(&numeric).as_array(), [1.0; 16]);
+            assert!(nan.reduce_min().is_nan());
+
+            let positive_zero = f32x16::splat(0.0);
+            let negative_zero = f32x16::splat(-0.0);
+            assert!(positive_zero.min(&negative_zero).as_array()[0].is_sign_negative());
+            assert!(negative_zero.min(&positive_zero).as_array()[0].is_sign_positive());
+
+            for lane in 0..16 {
+                let mut values = [1.0; 16];
+                values[lane] = f32::NAN;
+                values[(lane + 1) % 16] = 2.0;
+                let got = f32x16::from(&values).reduce_min();
+                assert_eq!(got.to_bits(), reduce_min_x16_x86(values).to_bits());
+            }
+        }
     }
 
     #[test]
     fn test_f32x8_gather() {
-        // `f32x8::gather` does its own runtime AVX2 detection and falls back
-        // to a scalar gather, so this test only needs whatever reading the
-        // `__m256`-backed result costs: AVX, for `reduce_sum`.
-        #[cfg(target_arch = "x86_64")]
-        if !std::is_x86_feature_detected!("avx") {
-            return;
-        }
+        // `f32x8::gather` and reading the result both have scalar fallbacks.
         let a = (0..256).map(|f| f as f32).collect::<Vec<_>>();
         let idx = [0_i32, 4, 8, 12, 16, 20, 24, 29];
         let v = f32x8::gather(&a, &idx);
@@ -1317,19 +1505,13 @@ mod tests {
     /// Directly exercises `gather_scalar_x86`, the per-index scalar fallback
     /// `f32x8::gather` takes on x86_64 hosts without AVX2. Runtime AVX2 hosts
     /// route through `gather_avx2` instead, so the fallback is otherwise never
-    /// hit under coverage. Reading the `__m256`-backed result needs AVX, so
-    /// skip on hosts without it.
+    /// hit under coverage.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_gather_scalar_x86() {
         let a = (0..256).map(|f| f as f32).collect::<Vec<_>>();
         let idx = [0_i32, 4, 8, 12, 16, 20, 24, 29];
         let v = gather_scalar_x86(&a, &idx);
-
-        if !std::is_x86_feature_detected!("avx") {
-            std::hint::black_box(v);
-            return;
-        }
 
         let expected = idx.map(|i| a[i as usize]);
         assert_eq!(v.as_array(), expected);
@@ -1347,8 +1529,8 @@ mod tests {
         let _ = gather_scalar_x86(&a, &idx);
     }
 
-    /// `gather` validates before dispatching, so every backend — `vgatherdps`,
-    /// the x86 scalar fallback, and the NEON / LASX raw-pointer arms — rejects
+    /// `gather` validates before dispatching, so every backend - `vgatherdps`,
+    /// the x86 scalar fallback, NEON and the portable array arm - rejects
     /// a bad index identically instead of reading out of bounds.
     #[rstest]
     #[case::past_end(99)]
