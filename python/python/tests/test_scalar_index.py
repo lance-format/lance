@@ -1790,7 +1790,12 @@ import sys
 import lance
 import pyarrow as pa
 
-dataset = lance.write_dataset(pa.table({"code": ["getUserName"]}), sys.argv[1])
+dataset = lance.write_dataset(
+    pa.table({"code": ["getUserName", None]}),
+    sys.argv[1],
+    max_rows_per_file=1,
+)
+assert len(dataset.get_fragments()) == 2
 dataset.create_scalar_index("code", index_type="INVERTED", **json.loads(sys.argv[2]))
 expected = json.loads(sys.argv[3])
 if expected is not None:
@@ -1817,33 +1822,69 @@ if expected is not None:
     )
 
 
-def test_code_analyzer_format_version_from_env(tmp_path):
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", [None, "3"])
+def test_code_analyzer_format_version_from_env(tmp_path, code_parameter, env_value):
     result = _run_code_format_probe(
-        tmp_path, "3", {"analyzer": "code"}, expected_format_version=3
+        tmp_path, env_value, {code_parameter: "code"}, expected_format_version=3
     )
     assert result.returncode == 0, result.stderr
 
+
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", ["1", "2"])
+def test_code_analyzer_rejects_non_v3_env_format_version(
+    tmp_path, code_parameter, env_value
+):
+    result = _run_code_format_probe(tmp_path, env_value, {code_parameter: "code"})
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert "requires FTS format_version=3" in result.stderr
+    assert f"LANCE_FTS_FORMAT_VERSION={env_value}" in result.stderr
+    assert "pass format_version=3" in result.stderr
+    assert "unset" in result.stderr
+
+
+@pytest.mark.parametrize("env_value", ["1", "2"])
+def test_code_analyzer_block_size_error_names_env_format_version(tmp_path, env_value):
     result = _run_code_format_probe(
-        tmp_path, None, {"analyzer": "code"}, expected_format_version=3
+        tmp_path, env_value, {"analyzer": "code", "block_size": 256}
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert (
+        f"FTS format_version={env_value} is incompatible with block_size=256"
+        in result.stderr
+    )
+    assert f"LANCE_FTS_FORMAT_VERSION={env_value}" in result.stderr
+    assert "pass format_version=3" in result.stderr
+    assert "unset" in result.stderr
 
 
-def test_code_analyzer_rejects_non_v3_env_format_version(tmp_path):
-    for env_value in ("1", "2"):
-        result = _run_code_format_probe(tmp_path, env_value, {"analyzer": "code"})
-        assert result.returncode != 0
-        assert "requires FTS format_version=3" in result.stderr
-
-
-def test_code_analyzer_explicit_v3_overrides_env(tmp_path):
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("env_value", ["1", "2", "bogus"])
+def test_code_analyzer_explicit_v3_overrides_env(tmp_path, code_parameter, env_value):
     result = _run_code_format_probe(
         tmp_path,
-        "2",
-        {"analyzer": "code", "format_version": 3},
+        env_value,
+        {code_parameter: "code", "format_version": 3},
         expected_format_version=3,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("code_parameter", ["analyzer", "base_tokenizer"])
+@pytest.mark.parametrize("format_version", [1, 2])
+def test_code_analyzer_explicit_invalid_version_is_not_attributed_to_env(
+    tmp_path, code_parameter, format_version
+):
+    result = _run_code_format_probe(
+        tmp_path, "3", {code_parameter: "code", "format_version": format_version}
+    )
+    assert result.returncode != 0
+    assert "ValueError" in result.stderr
+    assert "requires FTS format_version=3" in result.stderr
+    assert "LANCE_FTS_FORMAT_VERSION" not in result.stderr
 
 
 def test_unindexed_full_text_search_on_empty_index(tmp_path):
