@@ -1893,8 +1893,8 @@ mod tests {
             uri: dataset.uri().to_string(),
             version: dataset.manifest.version,
             manifest_etag: dataset.manifest_location().e_tag.clone(),
-            serialized_manifest: None,
             storage_options: [("region".to_string(), "test".to_string())].into(),
+            ..Default::default()
         };
         let from_sync =
             filtered_read_exec_to_proto_with_table(&exec, &state, table.clone()).unwrap();

@@ -5,20 +5,25 @@
 
 use std::sync::Arc;
 
-use lance_core::Result;
+use lance_core::{Error, Result};
 use lance_datafusion::pb;
 use lance_io::object_store::StorageOptions;
 use prost::Message;
 
 use crate::Dataset;
 use crate::dataset::builder::DatasetBuilder;
+use crate::dataset::refs::{BranchLocation, check_valid_branch};
 
 /// Build a [`TableIdentifier`] from a [`Dataset`].
 ///
-/// Default: lightweight mode (uri + version + etag only, no serialized manifest).
-/// Includes the dataset's latest storage options (if any) so the remote executor
-/// can open or cache the dataset with the correct storage configuration.
+/// Includes the snapshot identity and latest storage options. An authorized
+/// branch handle also carries its table root and branch selector.
 pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::TableIdentifier> {
+    let (table_root_uri, branch) = dataset
+        .refs
+        .table_root_and_branch()
+        .map(|(root, branch)| (Some(root.to_owned()), Some(branch.to_owned())))
+        .unwrap_or_default();
     Ok(pb::TableIdentifier {
         uri: dataset.uri().to_string(),
         version: dataset.manifest.version,
@@ -29,6 +34,8 @@ pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::Tabl
             .await?
             .map(|StorageOptions(m)| m)
             .unwrap_or_default(),
+        table_root_uri,
+        branch,
     })
 }
 
@@ -38,25 +45,36 @@ pub async fn table_identifier_from_dataset(dataset: &Dataset) -> Result<pb::Tabl
 pub async fn table_identifier_from_dataset_with_manifest(
     dataset: &Dataset,
 ) -> Result<pb::TableIdentifier> {
+    let mut table_id = table_identifier_from_dataset(dataset).await?;
     let manifest_proto = lance_table::format::pb::Manifest::from(dataset.manifest.as_ref());
-    Ok(pb::TableIdentifier {
-        uri: dataset.uri().to_string(),
-        version: dataset.manifest.version,
-        manifest_etag: dataset.manifest_location().e_tag.clone(),
-        serialized_manifest: Some(manifest_proto.encode_to_vec()),
-        storage_options: dataset
-            .latest_storage_options()
-            .await?
-            .map(|StorageOptions(m)| m)
-            .unwrap_or_default(),
-    })
+    table_id.serialized_manifest = Some(manifest_proto.encode_to_vec());
+    Ok(table_id)
 }
 
 /// Open a dataset from a table identifier proto.
 pub async fn open_dataset_from_table_identifier(
     table_id: &pb::TableIdentifier,
 ) -> Result<Arc<Dataset>> {
-    let mut builder = DatasetBuilder::from_uri(&table_id.uri).with_version(table_id.version);
+    let mut builder = match (
+        table_id.table_root_uri.as_deref(),
+        table_id.branch.as_deref(),
+    ) {
+        (None, None) => DatasetBuilder::from_uri(&table_id.uri).with_version(table_id.version),
+        (Some(root), Some(branch)) => {
+            check_valid_branch(branch)?;
+            if root.is_empty() || BranchLocation::branch_uri(root, branch) != table_id.uri {
+                return Err(Error::invalid_input(
+                    "TableIdentifier URI does not match its table root and branch",
+                ));
+            }
+            DatasetBuilder::from_uri(root).with_branch(branch, Some(table_id.version))
+        }
+        _ => {
+            return Err(Error::invalid_input(
+                "TableIdentifier requires table_root_uri and branch together",
+            ));
+        }
+    };
     if let Some(manifest_bytes) = &table_id.serialized_manifest {
         builder = builder.with_serialized_manifest(manifest_bytes)?;
     }
@@ -74,7 +92,6 @@ pub async fn resolve_dataset(
     dataset: Option<Arc<Dataset>>,
     table_id: Option<&pb::TableIdentifier>,
 ) -> Result<Arc<Dataset>> {
-    use lance_core::Error;
     match dataset {
         Some(ds) => Ok(ds),
         None => {
@@ -89,12 +106,13 @@ pub async fn resolve_dataset(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::RecordBatchIterator;
     use arrow_array::types::UInt32Type;
+    use arrow_array::{RecordBatchIterator, record_batch};
     use lance_datagen::{array, gen_batch};
+    use rstest::rstest;
     use std::collections::HashMap;
 
-    async fn make_test_dataset() -> (Arc<Dataset>, tempfile::TempDir) {
+    async fn make_test_dataset() -> (Dataset, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let batch = gen_batch()
             .col("x", array::step::<UInt32Type>())
@@ -109,7 +127,7 @@ mod tests {
         )
         .await
         .unwrap();
-        (Arc::new(ds), dir)
+        (ds, dir)
     }
 
     #[test]
@@ -118,8 +136,7 @@ mod tests {
             uri: "s3://bucket/table.lance".to_string(),
             version: 42,
             manifest_etag: Some("etag123".to_string()),
-            serialized_manifest: None,
-            storage_options: HashMap::new(),
+            ..Default::default()
         };
         let bytes = id.encode_to_vec();
         let back = pb::TableIdentifier::decode(bytes.as_slice()).unwrap();
@@ -138,9 +155,8 @@ mod tests {
         let id = pb::TableIdentifier {
             uri: "s3://bucket/table.lance".to_string(),
             version: 7,
-            manifest_etag: None,
-            serialized_manifest: None,
             storage_options: opts.clone(),
+            ..Default::default()
         };
         let bytes = id.encode_to_vec();
         let back = pb::TableIdentifier::decode(bytes.as_slice()).unwrap();
@@ -155,6 +171,8 @@ mod tests {
         assert_eq!(id.uri, dataset.uri());
         assert_eq!(id.version, dataset.manifest.version);
         assert!(id.serialized_manifest.is_none());
+        assert!(id.table_root_uri.is_none());
+        assert!(id.branch.is_none());
 
         // Roundtrip: open the dataset back from the identifier
         let back = open_dataset_from_table_identifier(&id).await.unwrap();
@@ -172,6 +190,8 @@ mod tests {
         assert_eq!(id.uri, dataset.uri());
         assert_eq!(id.version, dataset.manifest.version);
         assert!(id.serialized_manifest.is_some());
+        assert!(id.table_root_uri.is_none());
+        assert!(id.branch.is_none());
 
         // Verify the serialized manifest bytes decode
         let manifest_bytes = id.serialized_manifest.as_ref().unwrap();
@@ -182,5 +202,132 @@ mod tests {
         let back = open_dataset_from_table_identifier(&id).await.unwrap();
         assert_eq!(back.uri(), dataset.uri());
         assert_eq!(back.manifest.version, dataset.manifest.version);
+    }
+
+    #[rstest]
+    #[case::lightweight(false)]
+    #[case::serialized_manifest(true)]
+    #[tokio::test]
+    async fn test_table_identifier_reads_branch_and_main_at_same_version(
+        #[case] include_manifest: bool,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().join("tree").join("table");
+        let rows = |id| {
+            let batch = record_batch!(("id", Int32, [id])).unwrap();
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema())
+        };
+        let mut main = Dataset::write(rows(0), uri.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        let mut branch = main.create_branch("team/dev", 1, None).await.unwrap();
+        branch.append(rows(1), None).await.unwrap();
+        main.append(rows(2), None).await.unwrap();
+        assert_eq!(main.version_id(), branch.version_id());
+
+        for (dataset, selector, expected) in
+            [(&main, None, [0, 2]), (&branch, Some("team/dev"), [0, 1])]
+        {
+            let identifier = if include_manifest {
+                table_identifier_from_dataset_with_manifest(dataset)
+                    .await
+                    .unwrap()
+            } else {
+                table_identifier_from_dataset(dataset).await.unwrap()
+            };
+            let identifier =
+                pb::TableIdentifier::decode(identifier.encode_to_vec().as_slice()).unwrap();
+            assert_eq!(identifier.uri, dataset.uri());
+            assert_eq!(identifier.version, 2);
+            assert_eq!(identifier.branch.as_deref(), selector);
+            assert_eq!(
+                identifier.table_root_uri.as_deref(),
+                selector.map(|_| main.uri())
+            );
+            let restored = open_dataset_from_table_identifier(&identifier)
+                .await
+                .unwrap();
+            assert_eq!(restored.uri(), dataset.uri());
+            assert_eq!(restored.version_id(), 2);
+            assert_eq!(
+                restored
+                    .scan()
+                    .scan_in_order(true)
+                    .try_into_batch()
+                    .await
+                    .unwrap(),
+                record_batch!(("id", Int32, expected.to_vec())).unwrap(),
+            );
+            if selector.is_some() {
+                let legacy = pb::TableIdentifier {
+                    table_root_uri: None,
+                    branch: None,
+                    ..identifier
+                };
+                let legacy =
+                    pb::TableIdentifier::decode(legacy.encode_to_vec().as_slice()).unwrap();
+                let error = open_dataset_from_table_identifier(&legacy)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+                assert!(error.to_string().contains("base_store_params"), "{error}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_table_identifier_rejects_inconsistent_branch_binding() {
+        let (mut main, _directory) = make_test_dataset().await;
+        let branch = main.create_branch("dev", 1, None).await.unwrap();
+        let identifier = table_identifier_from_dataset_with_manifest(&branch)
+            .await
+            .unwrap();
+        let main_identifier = table_identifier_from_dataset_with_manifest(&main)
+            .await
+            .unwrap();
+        let cases = [
+            (
+                pb::TableIdentifier {
+                    branch: None,
+                    ..identifier.clone()
+                },
+                "requires table_root_uri and branch together",
+            ),
+            (
+                pb::TableIdentifier {
+                    table_root_uri: None,
+                    ..identifier.clone()
+                },
+                "requires table_root_uri and branch together",
+            ),
+            (
+                pb::TableIdentifier {
+                    uri: main_identifier.uri,
+                    ..identifier.clone()
+                },
+                "URI does not match",
+            ),
+            (
+                pb::TableIdentifier {
+                    serialized_manifest: main_identifier.serialized_manifest,
+                    ..identifier.clone()
+                },
+                "belongs to branch 'main', expected 'dev'",
+            ),
+            (
+                pb::TableIdentifier {
+                    version: identifier.version + 1,
+                    ..identifier
+                },
+                "has version 1, expected 2",
+            ),
+        ];
+        for (identifier, message) in cases {
+            let error = open_dataset_from_table_identifier(&identifier)
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains(message), "{error}");
+        }
     }
 }

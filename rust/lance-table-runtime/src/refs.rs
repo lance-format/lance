@@ -159,6 +159,18 @@ impl Refs {
         self.table_root.as_ref().unwrap_or(&self.base_location)
     }
 
+    /// The bound table root URI and selector for a named branch opened through it.
+    #[doc(hidden)]
+    pub fn table_root_and_branch(&self) -> Option<(&str, &str)> {
+        let root = self.table_root.as_ref()?;
+        let branch = self.base_location.branch.as_deref()?;
+        if self.object_store.table_root() == Some(&root.path) {
+            Some((&root.uri, branch))
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn location(&self) -> &BranchLocation {
         &self.base_location
     }

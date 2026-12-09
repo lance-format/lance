@@ -890,15 +890,10 @@ impl Dataset {
     }
 
     fn _serialized_branch_root(&self) -> Option<(String, String)> {
-        let root = self.ds.refs.storage_root();
-        if root.branch.is_some() {
-            return None;
-        }
         self.ds
-            .manifest()
-            .branch
-            .as_ref()
-            .map(|branch| (root.uri.clone(), branch.clone()))
+            .refs
+            .table_root_and_branch()
+            .map(|(root, branch)| (root.to_owned(), branch.to_owned()))
     }
 
     /// Internal: apply constructor-only configuration to this native handle.

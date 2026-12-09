@@ -646,6 +646,27 @@ impl TableBuilder {
     }
 
     async fn load_impl(mut self, session: Arc<TableSession>) -> Result<Table> {
+        if let (Some(manifest), Some(Ref::Version(branch, version))) =
+            (&self.manifest, &self.version)
+        {
+            // Check the serialized snapshot against the explicit selector
+            // before binding the store or resolving the branch registration.
+            if manifest.branch.as_deref() != branch.as_deref() {
+                return Err(Error::invalid_input(format!(
+                    "Serialized manifest belongs to branch '{}', expected '{}'",
+                    normalize_branch(manifest.branch.as_deref()),
+                    normalize_branch(branch.as_deref()),
+                )));
+            }
+            if let Some(version) = version
+                && manifest.version != *version
+            {
+                return Err(Error::invalid_input(format!(
+                    "Serialized manifest has version {}, expected {version}",
+                    manifest.version,
+                )));
+            }
+        }
         self.apply_storage_options_override();
         let managed_store_active =
             self.namespace_managed.is_some() && self.commit_handler.is_none();

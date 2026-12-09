@@ -22,6 +22,9 @@ use crate::dataset::{
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
+use crate::io::exec::table_identifier::{
+    open_dataset_from_table_identifier, table_identifier_from_dataset_with_manifest,
+};
 use crate::session::caches::ManifestTransactionKey;
 use lance_table::io::commit::{
     CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme, ManifestWriter,
@@ -2708,24 +2711,25 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     let error = opened.checkout_version(1).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("base_store_params"), "{error}");
-    let saved = lance_table::format::pb::Manifest::from(opened.manifest.as_ref()).encode_to_vec();
-    let restored = leaf_reader
-        .clone()
-        .with_serialized_manifest(&saved)
-        .unwrap()
-        .load()
+    let identifier = table_identifier_from_dataset_with_manifest(&opened)
+        .await
+        .unwrap();
+    assert!(identifier.table_root_uri.is_none());
+    assert!(identifier.branch.is_none());
+    let restored = open_dataset_from_table_identifier(&identifier)
         .await
         .unwrap();
     assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+    assert_eq!(
+        restored.refs.storage_root().path,
+        opened.refs.storage_root().path
+    );
     for other in ["main", "sibling"] {
-        let error = restored.checkout_branch(other).await.unwrap_err();
+        let error = opened.checkout_branch(other).await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("main table URI"), "{error}");
     }
-    let error = restored
-        .checkout_version("main_snapshot")
-        .await
-        .unwrap_err();
+    let error = opened.checkout_version("main_snapshot").await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("main table URI"), "{error}");
     let error = leaf_reader
