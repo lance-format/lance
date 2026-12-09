@@ -1,0 +1,390 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>Hubert Yuan · Lance contributor No. 0093 — Lance</title>
+
+
+<meta name="description" content="Contributor · Format Smith · 2 commits since Apr 2025">
+
+<link rel="canonical" href="https://lance.org/community/contributors/huberty/">
+
+<meta property="og:type" content="profile">
+<meta property="og:site_name" content="Lance">
+<meta property="og:title" content="Hubert Yuan · Lance contributor No. 0093">
+<meta property="og:description" content="Contributor · Format Smith · 2 commits since Apr 2025">
+<meta property="og:url" content="https://lance.org/community/contributors/huberty/">
+<meta property="og:image" content="https://lance.org/community/contributors/huberty/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Hubert Yuan · Lance contributor No. 0093">
+<meta name="twitter:description" content="Contributor · Format Smith · 2 commits since Apr 2025">
+<meta name="twitter:image" content="https://lance.org/community/contributors/huberty/og.jpg">
+
+<link rel="icon" href="../../../logo/logo.png">
+<link rel="stylesheet" href="../../../assets/tokens.css">
+<link rel="stylesheet" href="../../../assets/site.css">
+<script>
+/* Set the theme before first paint to avoid a light-mode flash. */
+(function () {
+  try {
+    var t = localStorage.getItem("ld-theme");
+    if (t !== "light" && t !== "dark") {
+      t = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+    }
+    document.documentElement.dataset.theme = t;
+  } catch (e) { document.documentElement.dataset.theme = "light"; }
+})();
+</script>
+</head>
+<body>
+<div class="ld-shell">
+  <header class="ld-header">
+    <a class="ld-brand" href="../../.." aria-label="Lance">
+      <img src="../../../logo/wide.png" alt="Lance">
+    </a>
+    <nav class="ld-topnav" aria-label="Sections">
+      <a class="ld-toptab" href="../../..">Home</a>
+      <a class="ld-toptab" href="../../../quickstart/">Getting Started</a>
+      <a class="ld-toptab" href="../../../guide/read_and_write/">User Guide</a>
+      <a class="ld-toptab" href="../../../format/">Specification</a>
+      <a class="ld-toptab" href="../../../examples/python/llm_dataset_creation/">Examples</a>
+      <a class="ld-toptab" href="../../../integrations/">Integrations</a>
+      <a class="ld-toptab active" href="../../">Community</a>
+      <a class="ld-toptab" href="../../../sdk_docs/">SDK Docs</a>
+    </nav>
+    <div class="ld-header__actions">
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="search-open" type="button" aria-label="Search docs" title="Search (/)">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--ghost" href="https://github.com/lance-format/lance" target="_blank" rel="noopener" aria-label="Lance on GitHub">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.4 7.4 0 0 1 2-.27c.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span class="ld-btn__label">GitHub</span>
+        <span class="ld-btn__count" id="gh-stars" hidden></span>
+      </a>
+      <a class="ld-btn ld-btn--ghost ld-btn--icon" href="https://discord.gg/lance" target="_blank" rel="noopener" aria-label="Join the Lance Discord" title="Discord">
+        <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M20.32 4.37a19.8 19.8 0 0 0-4.89-1.52.07.07 0 0 0-.08.04c-.21.38-.44.87-.61 1.25a18.27 18.27 0 0 0-5.48 0 12.64 12.64 0 0 0-.62-1.25.08.08 0 0 0-.08-.04c-1.71.3-3.35.81-4.88 1.52a.07.07 0 0 0-.04.03C.53 9.05-.32 13.58.1 18.06c0 .02.01.04.03.05a19.9 19.9 0 0 0 6 3.03c.03.01.06 0 .08-.02.46-.63.87-1.3 1.22-2a.08.08 0 0 0-.04-.11 13.1 13.1 0 0 1-1.87-.89.08.08 0 0 1-.01-.13c.13-.09.25-.19.37-.29a.07.07 0 0 1 .08-.01c3.93 1.79 8.18 1.79 12.06 0a.07.07 0 0 1 .08.01c.12.1.25.2.37.29a.08.08 0 0 1-.01.13c-.6.35-1.22.64-1.87.89a.08.08 0 0 0-.04.11c.36.7.77 1.36 1.22 2 .02.02.05.03.08.02a19.84 19.84 0 0 0 6.02-3.03.08.08 0 0 0 .03-.05c.5-5.18-.84-9.68-3.55-13.66a.06.06 0 0 0-.03-.03ZM8.02 15.33c-1.18 0-2.16-1.08-2.16-2.42 0-1.33.96-2.42 2.16-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.96 2.42-2.16 2.42Zm7.97 0c-1.18 0-2.15-1.08-2.15-2.42 0-1.33.95-2.42 2.15-2.42 1.21 0 2.18 1.1 2.16 2.42 0 1.34-.95 2.42-2.16 2.42Z"/></svg>
+      </a>
+      <button class="ld-btn ld-btn--ghost ld-btn--icon" id="theme-toggle" type="button" aria-label="Toggle light / dark theme" title="Toggle theme">
+        <svg class="ld-icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32 1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        <svg class="ld-icon-moon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79Z"/></svg>
+      </button>
+      <a class="ld-btn ld-btn--primary" href="../../../quickstart/">Get started</a>
+    </div>
+  </header>
+
+  
+  <link rel="stylesheet" href="../../../assets/contributors.css">
+  
+
+  <main class="ld-docs">
+    <button class="ld-sidenav-toggle" type="button" aria-expanded="false" aria-controls="ld-sidenav">
+      Community
+      <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+    </button>
+    <aside class="ld-sidenav" id="ld-sidenav" aria-label="Section pages">
+        
+    <a class="ld-sidenav__feature active" href="../">
+    <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="5" width="13" height="16" rx="2"/><path d="M8 3h11a2 2 0 0 1 2 2v13"/><circle cx="9.5" cy="11" r="2.2"/><path d="M6.5 17.5c.6-1.6 1.7-2.4 3-2.4s2.4.8 3 2.4"/></svg>
+    <span>Contributor Roster</span>
+    <span class="ld-sidenav__feature-arrow" aria-hidden="true">→</span>
+  </a>
+          <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Community</div>
+      
+    <a href="../../">Lance Community Governance</a>
+      
+    <a href="../../maintainers/">Maintainers</a>
+      
+    <a href="../../pmc/">PMC</a>
+      
+    <a href="../../communication/">Communication</a>
+      
+    <a href="../../voting/">Voting</a>
+      
+    <a href="../../contributing/">Contributing</a>
+      
+    <a href="../../release/">Release</a>
+  </div>
+        <div class="ld-sidenav__group">
+    <div class="ld-sidenav__label">Project Specific Guidelines</div>
+      
+    <a href="../../project-specific/">Project Specific Guidelines</a>
+      
+    <details class="ld-sidenav__sub">
+      <summary class="ld-sidenav__sub-toggle">
+        <span>Lance</span>
+        <svg class="ld-sidenav__chevron" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
+      </summary>
+      <div class="ld-sidenav__sub-items">
+        
+    <a href="../../project-specific/lance/general/">General</a>
+        
+    <a href="../../project-specific/lance/release/">Release</a>
+        
+    <a href="../../project-specific/lance/rust/">Rust</a>
+        
+    <a href="../../project-specific/lance/python/">Python</a>
+        
+    <a href="../../project-specific/lance/docs/">Docs</a>
+      </div>
+    </details>
+      
+    <a href="../../project-specific/namespace/">Lance Namespace</a>
+      
+    <a href="../../project-specific/namespace-impls/">Lance Namespace Impls</a>
+      
+    <a href="../../project-specific/ray/">Lance Ray</a>
+      
+    <a href="../../project-specific/spark/">Lance Spark</a>
+      
+    <a href="../../project-specific/trino/">Lance Trino</a>
+  </div>
+    </aside>
+
+    <div class="ld-article-col">
+      <div class="ld-crumbs">
+        <span>Docs</span>
+        <span>/</span><span>Community</span>
+        <span>/</span><span>Contributors</span>
+        <span>/</span><b>Hubert Yuan · Lance contributor No. 0093</b>
+      </div>
+
+      <article class="ld-article">
+        <h1 id="contributor-roster">Contributor Roster<a class="headerlink" href="#contributor-roster" title="Permanent link">&para;</a></h1>
+<p>Everyone who has made a contribution to Lance is a contributor, and a contribution is not limited to code:
+adopting Lance, reporting bugs, reviewing code, giving talks, organizing events, design and documentation all count.
+See <a href="../../#contributors">Lance Community Governance</a> for everything that counts, and for what each tier means.</p>
+<p>This roster has a card for every contributor on the public record: everyone who has landed a change in Lance
+or one of its <a href="../../#subprojects">subprojects</a>, and every <a href="../../maintainers/">maintainer</a> and <a href="../../pmc/">PMC member</a>,
+numbered in the order they first showed up.
+Cards are built from the public history of <a href="https://github.com/lance-format/lance">lance-format/lance</a>,
+every subproject and incubating subproject listed on the <a href="../../#subprojects">governance</a> page,
+and the Maintainer and PMC rosters, and are updated each time the site is published.
+<span data-lc-summary></span></p>
+<h2 id="roster">Roster<a class="headerlink" href="#roster" title="Permanent link">&para;</a></h2>
+<div class="lc lc-roster">
+  <div class="lc-find__controls">
+    <label class="lc-search">
+      <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+      <input type="search" placeholder="Name, handle, title or part of Lance" autocomplete="off" spellcheck="false" data-lc-query aria-label="Search contributors">
+    </label>
+    <div class="lc-chips" role="group" aria-label="Filter by tier" data-lc-tiers>
+      <button type="button" class="active" data-tier="">All</button>
+      <button type="button" data-tier="pmc">PMC</button>
+      <button type="button" data-tier="maintainer">Maintainers</button>
+      <button type="button" data-tier="contributor">Contributors</button>
+    </div>
+  </div>
+  <div class="lc-roster__bar">
+    <nav class="lc-letters" aria-label="Jump to a letter" data-lc-letters></nav>
+    <button class="lc-random" type="button" data-lc-random>Random card</button>
+  </div>
+  <p class="lc-find__count" data-lc-count></p>
+  <ol class="lc-list" data-lc-list></ol>
+  <button class="ld-btn ld-btn--outline lc-more" type="button" data-lc-more hidden></button>
+  <p class="lc-empty" data-lc-empty hidden>Nobody by that name yet.</p>
+</div>
+
+<h2 id="reading-a-card">Reading a Card<a class="headerlink" href="#reading-a-card" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Tier</strong>: contributors have a plain card, maintainers a silver-framed card,
+  and PMC members their knight across the card in purple foil.</li>
+<li><strong>Title</strong>: the part of Lance their changes land in most (see <a href="#titles">Titles</a>).</li>
+<li><strong>Columns</strong>: one column for each part of Lance, always in the same order.
+  Each column is a stack of pages, the way Lance stores data, and its height follows how many of their changes landed there.</li>
+<li><strong>Back</strong>: click a card to turn it over. The back shows the Lance Ladder (when they became a contributor, maintainer and PMC member),
+  their first change, and a bar for every release they are in.</li>
+</ul>
+<h3 id="titles">Titles<a class="headerlink" href="#titles" title="Permanent link">&para;</a></h3>
+<p>Every card carries a title for the part of Lance its owner's changes land in most.</p>
+<table>
+<thead>
+<tr>
+<th>Title</th>
+<th>Changes land mostly in</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Format Smith</td>
+<td>File and table format</td>
+</tr>
+<tr>
+<td>Index Ranger</td>
+<td>Indexes and search</td>
+</tr>
+<tr>
+<td>Encoding Alchemist</td>
+<td>Encodings</td>
+</tr>
+<tr>
+<td>Query Tactician</td>
+<td>The query engine</td>
+</tr>
+<tr>
+<td>Storage Scout</td>
+<td>Storage, namespaces and catalogs</td>
+</tr>
+<tr>
+<td>Polyglot Herald</td>
+<td>Python, Java and C++, including the C and Go bindings</td>
+</tr>
+<tr>
+<td>Envoy</td>
+<td>Integrations: Spark, Ray, DuckDB, Trino, Flink, Hugging Face and more</td>
+</tr>
+<tr>
+<td>Chronicler</td>
+<td>Documentation</td>
+</tr>
+<tr>
+<td>Armorer</td>
+<td>Build, tests and tooling</td>
+</tr>
+<tr>
+<td>Knight of the Round Table</td>
+<td>Many parts of Lance, none above the rest</td>
+</tr>
+<tr>
+<td>Banner Bearer</td>
+<td>Outside the codebase: maintainers and PMC members with no commits yet</td>
+</tr>
+</tbody>
+</table>
+<h2 id="your-card">Your Card<a class="headerlink" href="#your-card" title="Permanent link">&para;</a></h2>
+<p>Your card appears once your first change is merged, or when you join the Maintainer or PMC roster; see <a href="../../contributing/">Contributing</a> to get started.
+To correct or remove your card, <a href="https://github.com/lance-format/lance/issues/new?title=Contributor+card%3A+&amp;body=GitHub+login%3A+">open an issue</a>.</p>
+      </article>
+
+      <div class="ld-pagenav">
+        <a href="../huahuay/">
+          <div class="ld-pagenav__k">← Previous</div>
+          <div class="ld-pagenav__t">Zehua Zou · Lance contributor No. 0204</div>
+        </a>
+        <a class="next" href="../hui-zhang/">
+          <div class="ld-pagenav__k">Next →</div>
+          <div class="ld-pagenav__t">Hui Zhang · Lance contributor No. 0016</div>
+        </a>
+      </div>
+    </div>
+
+    <aside class="ld-toc" aria-label="On this page">
+      <div class="ld-toc__label">On this page</div>
+      <a class="ld-toc__h2" href="#roster">Roster</a>
+      <a class="ld-toc__h2" href="#reading-a-card">Reading a Card</a>
+      <a class="ld-toc__h3" href="#titles">Titles</a>
+      <a class="ld-toc__h2" href="#your-card">Your Card</a>
+    </aside>
+  </main>
+
+
+  <dialog class="lc-modal" data-lc-modal aria-label="Contributor card">
+    <div class="lc-modal__inner">
+      <button class="lc-modal__close" type="button" data-lc-close aria-label="Close">Esc</button>
+      <div class="lc-view" data-lc-view>
+        <button class="lc-arrow" type="button" data-lc-prev aria-label="Back to their contributor card">&larr;</button>
+        <div class="lc-stage" data-lc-stage>
+          <div class="lc-flip" data-lc-flip>
+            <canvas class="lc-face lc-face--front" data-lc-front></canvas>
+            <canvas class="lc-face lc-face--back" data-lc-back></canvas>
+          </div>
+        </div>
+        <img class="lc-collectible" data-lc-collectible alt="" hidden>
+        <button class="lc-arrow" type="button" data-lc-next aria-label="Show their PMC collectible card">&rarr;</button>
+      </div>
+      <div class="lc-modal__hint">
+        <span data-lc-hint>Click the card to turn it over</span>
+        <a href="#changes" data-lc-changes-link></a>
+      </div>
+      <div class="lc-actions">
+        <button class="ld-btn ld-btn--primary ld-btn--lg" type="button" data-lc-save>Save image</button>
+        <button class="ld-btn ld-btn--outline ld-btn--lg" type="button" data-lc-save-card hidden>Save collectible card</button>
+        <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
+        <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
+      </div>
+      <section class="lc-stats" data-lc-stats>
+        <div class="lc-tiles">
+          <div><b data-lc-stat="first"></b><span>First commit</span></div>
+          <div><b data-lc-stat="releases"></b><span>Releases</span></div>
+          <div><b data-lc-stat="commits"></b><span>Commits</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Contribution wall</h4><p>Their changes by month, one row per part of Lance.</p></div>
+          <div class="lc-wall" data-lc-wall></div>
+          <div class="lc-wall__key"><span>Less</span><i data-l="1"></i><i data-l="2"></i><i data-l="3"></i><i data-l="4"></i><span>More</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Releases</h4><p>One bar per Lance release, lit when it shipped their changes.</p></div>
+          <div class="lc-rel" data-lc-rel></div>
+          <div class="lc-rel__axis" data-lc-rel-axis></div>
+        </div>
+      </section>
+      <section class="lc-changes" id="changes">
+        <div class="lc-changes__head">
+          <h3 data-lc-changes-title></h3>
+          <a class="lc-changes__more" target="_blank" rel="noopener" data-lc-changes-more></a>
+        </div>
+        <ol data-lc-changes></ol>
+      </section>
+    </div>
+  </dialog>
+
+  <script>
+    window.LC_DATA = "../../contributors.json";
+    window.LC_LOGO = "../../../logo/wide.png";
+    window.LC_ROSTER = "../";
+    window.LC_SHARE_ROSTER = "https://lance.org/community/contributors/";
+    window.LC_CARD = "huberty";
+  </script>
+  <script src="../../../assets/contributors.js" defer></script>
+
+
+  <footer class="ld-footer">
+    <div class="ld-footer__brand">
+      <img src="../../../logo/wide.png" alt="Lance">
+      <p>Lance is an open-source columnar format for multimodal AI. Apache-2.0. © 2025 Lance Format. All rights reserved.</p>
+    </div>
+    <div class="ld-footer__cols">
+      <div class="ld-footer__col">
+        <h5>Format</h5>
+        <a href="../../../format/">Specification</a>
+        <a href="../../../format/file/">File format</a>
+        <a href="../../../format/table/">Table format</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Develop</h5>
+        <a href="../../../quickstart/">Getting started</a>
+        <a href="../../../guide/read_and_write/">User guide</a>
+        <a href="../../../sdk_docs/">SDK docs</a>
+      </div>
+      <div class="ld-footer__col">
+        <h5>Community</h5>
+        <a href="https://github.com/lance-format/lance" target="_blank" rel="noopener">GitHub</a>
+        <a href="https://discord.gg/lance" target="_blank" rel="noopener">Discord</a>
+        <a href="https://groups.google.com/a/lance.org/g/dev" target="_blank" rel="noopener">Mailing list</a>
+        <a href="../../contributing/">Contributing</a>
+      </div>
+    </div>
+  </footer>
+</div>
+
+<!-- Search overlay -->
+<div class="ld-search" id="search-overlay" hidden>
+  <div class="ld-search__scrim" data-search-close></div>
+  <div class="ld-search__panel" role="dialog" aria-label="Search documentation">
+    <div class="ld-search__bar">
+      <input class="ld-search__input" id="search-input" type="search" placeholder="Search documentation…" autocomplete="off" spellcheck="false">
+      <button class="ld-search__close" type="button" data-search-close aria-label="Close search">Esc</button>
+    </div>
+    <div class="ld-search__results" id="search-results"></div>
+  </div>
+</div>
+
+<script>window.LD_BASE = "../../..";</script>
+<script src="../../../assets/site.js" defer></script>
+</body>
+</html>

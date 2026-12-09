@@ -10,6 +10,20 @@
 <meta name="description" content="A contributor card for everyone on the Lance record, from first-time contributors to maintainers and PMC members.">
 
 <link rel="canonical" href="https://lance.org/community/contributors/">
+
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Lance">
+<meta property="og:title" content="Contributor Roster">
+<meta property="og:description" content="A contributor card for everyone on the Lance record, from first-time contributors to maintainers and PMC members.">
+<meta property="og:url" content="https://lance.org/community/contributors/">
+<meta property="og:image" content="https://lance.org/community/contributors/og.jpg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="Contributor Roster">
+<meta name="twitter:description" content="A contributor card for everyone on the Lance record, from first-time contributors to maintainers and PMC members.">
+<meta name="twitter:image" content="https://lance.org/community/contributors/og.jpg">
+
 <link rel="icon" href="../../logo/logo.png">
 <link rel="stylesheet" href="../../assets/tokens.css">
 <link rel="stylesheet" href="../../assets/site.css">
@@ -291,6 +305,23 @@ To correct or remove your card, <a href="https://github.com/lance-format/lance/i
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
       </div>
+      <section class="lc-stats" data-lc-stats>
+        <div class="lc-tiles">
+          <div><b data-lc-stat="first"></b><span>First commit</span></div>
+          <div><b data-lc-stat="releases"></b><span>Releases</span></div>
+          <div><b data-lc-stat="commits"></b><span>Commits</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Contribution wall</h4><p>Their changes by month, one row per part of Lance.</p></div>
+          <div class="lc-wall" data-lc-wall></div>
+          <div class="lc-wall__key"><span>Less</span><i data-l="1"></i><i data-l="2"></i><i data-l="3"></i><i data-l="4"></i><span>More</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Releases</h4><p>One bar per Lance release, lit when it shipped their changes.</p></div>
+          <div class="lc-rel" data-lc-rel></div>
+          <div class="lc-rel__axis" data-lc-rel-axis></div>
+        </div>
+      </section>
       <section class="lc-changes" id="changes">
         <div class="lc-changes__head">
           <h3 data-lc-changes-title></h3>
@@ -301,7 +332,13 @@ To correct or remove your card, <a href="https://github.com/lance-format/lance/i
     </div>
   </dialog>
 
-  <script>window.LC_DATA = "../contributors.json"; window.LC_LOGO = "../../logo/wide.png";</script>
+  <script>
+    window.LC_DATA = "../contributors.json";
+    window.LC_LOGO = "../../logo/wide.png";
+    window.LC_ROSTER = "./";
+    window.LC_SHARE_ROSTER = "https://lance.org/community/contributors/";
+    window.LC_CARD = "";
+  </script>
   <script src="../../assets/contributors.js" defer></script>
 
 
