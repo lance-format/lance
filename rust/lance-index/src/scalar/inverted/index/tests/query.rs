@@ -4485,13 +4485,8 @@ async fn test_bm25_search_prepared_after_different_pools_enforce_independent_bud
 }
 
 #[tokio::test]
-async fn test_bm25_search_prepared_after_cold_to_warm_race_does_not_double_reserve() {
-    // Gate 2 Step 2B R4 Finding 1: Query A sees a cold partition and reserves `8N`
-    // from an exact `8N` `pool_a`. Before Query A enters `address_projection_with_pool_reservation`,
-    // Query B on a DIFFERENT `pool_b` loads and publishes the shared address array.
-    // Query A MUST bind its already-acquired `8N` reservation to the now-warm array
-    // without calling `try_grow` a second time, succeeding on the exact `8N` budget.
-    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+async fn test_address_projection_reuses_cold_reservation_after_another_pool_warms_it() {
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryConsumer, MemoryPool};
 
     const N: usize = 128;
     let addr_bytes = N * std::mem::size_of::<u64>();
@@ -4509,85 +4504,46 @@ async fn test_bm25_search_prepared_after_cold_to_warm_race_does_not_double_reser
     write_pair_partition(&store, 0, &rows).await;
     write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
 
-    let index = Arc::new(InvertedIndex::load(store, None, &cache).await.unwrap());
-    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
-    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
-    let prepared = Arc::new(
-        crate::scalar::inverted::prepare_bm25_query(
-            std::slice::from_ref(index.as_ref()),
-            tokens,
-            &params,
-            None,
-            None,
-        )
-        .await
-        .unwrap(),
-    );
-
-    let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel::<()>();
-    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let index = InvertedIndex::load(store, None, &cache).await.unwrap();
     let docs = index.partitions[0].docs.modern().unwrap();
-    docs.set_cold_reserve_pause_hook(Some(Box::pin(async move {
-        let _ = reserved_tx.send(());
-        let _ = resume_rx.await;
-    })));
+    let pool_a: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let pool_b: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let reserve_projection = |pool: &Arc<dyn MemoryPool>| {
+        let reservation = MemoryConsumer::new("FtsSearchAfterAddressProjection").register(pool);
+        reservation.try_grow(addr_bytes).unwrap();
+        Arc::new(reservation)
+    };
 
-    // 1. Query A starts cold on an EXACT `8N` `pool_a` and pauses right after reserving `8N`.
-    let pool_a = Arc::new(GreedyMemoryPool::new(addr_bytes));
-    let index_a = index.clone();
-    let prepared_a = prepared.clone();
-    let params_a = params.clone();
-    let pool_a_task = pool_a.clone();
-    let query_a = tokio::spawn(async move {
-        index_a
-            .bm25_search_prepared_after(
-                prepared_a,
-                params_a,
-                Operator::Or,
-                Arc::new(NoFilter),
-                Arc::new(NoOpMetricsCollector),
-                None,
-                1.0,
-                None,
-                Some(pool_a_task),
-            )
-            .await
-    });
+    // The first caller sees a cold projection and reserves exactly its bytes.
+    assert!(
+        docs.acquire_resident_address_projection(Some(&pool_a))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(docs.address_projection_decode_bytes(), addr_bytes);
+    let cold_reservation = reserve_projection(&pool_a);
 
-    tokio::time::timeout(std::time::Duration::from_secs(10), reserved_rx)
-        .await
-        .expect("Query A did not reach cold-reserve pause hook")
-        .expect("reserved_tx dropped");
-    assert_eq!(pool_a.reserved(), addr_bytes);
-
-    // 2. While Query A is paused with its `8N` reservation, Query B on a DIFFERENT
-    //    `pool_b` loads and publishes the shared address array into `cache`.
-    let pool_b = Arc::new(GreedyMemoryPool::new(addr_bytes));
-    let hits_b = index
-        .bm25_search_prepared_after(
-            prepared.clone(),
-            params.clone(),
-            Operator::Or,
-            Arc::new(NoFilter),
-            Arc::new(NoOpMetricsCollector),
-            None,
-            1.0,
-            None,
-            Some(pool_b.clone()),
-        )
+    // The other pool publishes the address column before the first caller
+    // enters the load. Each pool needs its own projection reservation.
+    let (warming_projection, warming_reservation) = docs
+        .address_projection_with_pool_reservation(Some((&pool_b, reserve_projection(&pool_b))))
         .await
         .unwrap();
-    assert_eq!(hits_b.len(), 4);
-    assert_eq!(pool_b.reserved(), 0);
-    assert!(docs.resident_address_projection().is_some());
-
-    // 3. Resume Query A: it sees the now-warm shared array, binds its existing `8N`
-    //    reservation without a second `try_grow`, succeeds, and releases to 0.
-    resume_tx.send(()).unwrap();
-    let hits_a = query_a
+    let (resumed_projection, resumed_reservation) = docs
+        .address_projection_with_pool_reservation(Some((&pool_a, cold_reservation.clone())))
         .await
-        .unwrap()
-        .expect("Query A must not double-reserve 8N on cold-to-warm transition");
-    assert_eq!(hits_a.len(), 4);
+        .expect("the warm column must reuse the first caller's existing reservation");
+    let resumed_reservation = resumed_reservation.unwrap();
+    assert!(Arc::ptr_eq(&resumed_reservation, &cold_reservation));
+    assert_eq!(resumed_projection.address(DocId::new(42)), Some(42));
+    assert_eq!(warming_projection.address(DocId::new(42)), Some(42));
+
+    drop((cold_reservation, resumed_reservation, warming_reservation));
+    assert_eq!(pool_a.reserved(), addr_bytes);
+    assert_eq!(pool_b.reserved(), addr_bytes);
+    drop(resumed_projection);
     assert_eq!(pool_a.reserved(), 0);
+    assert_eq!(pool_b.reserved(), addr_bytes);
+    drop(warming_projection);
+    assert_eq!(pool_b.reserved(), 0);
 }
