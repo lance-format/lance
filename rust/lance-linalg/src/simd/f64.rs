@@ -36,6 +36,66 @@ fn reduce_min_x8_x86(values: [f64; 8]) -> f64 {
     reduce_min_x4_x86(paired)
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn reduce_sum_x4_avx(value: f64x4) -> f64 {
+    let sum = _mm256_hadd_pd(value.0, value.0);
+    let lo = _mm256_castpd256_pd128(sum);
+    let hi = _mm256_extractf128_pd(sum, 1);
+    let result = _mm_add_pd(lo, hi);
+    _mm_cvtsd_f64(result)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn reduce_sum_x8_avx(value: f64x8) -> f64 {
+    let sum = _mm256_add_pd(value.0, value.1);
+    let hi = _mm256_permute2f128_pd(sum, sum, 1);
+    let sum = _mm256_add_pd(sum, hi);
+    let sum = _mm256_hadd_pd(sum, sum);
+    _mm256_cvtsd_f64(sum)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn reduce_min_x4_avx(value: f64x4) -> f64 {
+    let hi = _mm256_permute2f128_pd(value.0, value.0, 1);
+    let min = _mm256_min_pd(value.0, hi);
+    let shuffled = _mm256_permute_pd(min, 0b0101);
+    let min = _mm256_min_pd(min, shuffled);
+    _mm256_cvtsd_f64(min)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx")]
+#[inline]
+unsafe fn reduce_min_x8_avx(value: f64x8) -> f64 {
+    let min = _mm256_min_pd(value.0, value.1);
+    let hi = _mm256_permute2f128_pd(min, min, 1);
+    let min = _mm256_min_pd(min, hi);
+    let shuffled = _mm256_permute_pd(min, 0b0101);
+    let min = _mm256_min_pd(min, shuffled);
+    _mm256_cvtsd_f64(min)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn multiply_add_x4_avx_fma(acc: &mut f64x4, a: f64x4, b: f64x4) {
+    acc.0 = _mm256_fmadd_pd(a.0, b.0, acc.0);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx,fma")]
+#[inline]
+unsafe fn multiply_add_x8_avx_fma(acc: &mut f64x8, a: f64x8, b: f64x8) {
+    acc.0 = _mm256_fmadd_pd(a.0, b.0, acc.0);
+    acc.1 = _mm256_fmadd_pd(a.1, b.1, acc.1);
+}
+
 /// 4 of 64-bit `f64` values. Uses 256-bit SIMD if possible.
 #[allow(non_camel_case_types)]
 #[cfg(target_arch = "x86_64")]
@@ -217,15 +277,7 @@ impl SIMD<f64, 4> for f64x4 {
     fn reduce_sum(&self) -> f64 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
-            unsafe {
-                // [a, b, c, d] -> hadd -> [a+b, a+b, c+d, c+d]
-                let sum = _mm256_hadd_pd(self.0, self.0);
-                // Extract low 128 and high 128, add them
-                let lo = _mm256_castpd256_pd128(sum);
-                let hi = _mm256_extractf128_pd(sum, 1);
-                let r = _mm_add_pd(lo, hi);
-                _mm_cvtsd_f64(r)
-            }
+            unsafe { reduce_sum_x4_avx(*self) }
         } else {
             self.as_array().iter().sum()
         }
@@ -247,15 +299,7 @@ impl SIMD<f64, 4> for f64x4 {
     fn reduce_min(&self) -> f64 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
-            unsafe {
-                // Swap high/low 128-bit lanes and min
-                let hi = _mm256_permute2f128_pd(self.0, self.0, 1);
-                let m = _mm256_min_pd(self.0, hi);
-                // Swap within 128-bit lane and min
-                let shuf = _mm256_permute_pd(m, 0b0101);
-                let m = _mm256_min_pd(m, shuf);
-                _mm256_cvtsd_f64(m)
-            }
+            unsafe { reduce_min_x4_avx(*self) }
         } else {
             reduce_min_x4_x86(self.as_array())
         }
@@ -320,9 +364,7 @@ impl FloatSimd<f64, 4> for f64x4 {
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
-            unsafe {
-                self.0 = _mm256_fmadd_pd(a.0, b.0, self.0);
-            }
+            unsafe { multiply_add_x4_avx_fma(self, a, b) }
         } else {
             let acc = self.as_array();
             let a = a.as_array();
@@ -716,13 +758,7 @@ impl SIMD<f64, 8> for f64x8 {
     fn reduce_sum(&self) -> f64 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
-            unsafe {
-                let sum = _mm256_add_pd(self.0, self.1);
-                let hi = _mm256_permute2f128_pd(sum, sum, 1);
-                let sum = _mm256_add_pd(sum, hi);
-                let sum = _mm256_hadd_pd(sum, sum);
-                _mm256_cvtsd_f64(sum)
-            }
+            unsafe { reduce_sum_x8_avx(*self) }
         } else {
             self.as_array().iter().sum()
         }
@@ -747,14 +783,7 @@ impl SIMD<f64, 8> for f64x8 {
     fn reduce_min(&self) -> f64 {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") {
-            unsafe {
-                let m = _mm256_min_pd(self.0, self.1);
-                let hi = _mm256_permute2f128_pd(m, m, 1);
-                let m = _mm256_min_pd(m, hi);
-                let shuf = _mm256_permute_pd(m, 0b0101);
-                let m = _mm256_min_pd(m, shuf);
-                _mm256_cvtsd_f64(m)
-            }
+            unsafe { reduce_min_x8_avx(*self) }
         } else {
             reduce_min_x8_x86(self.as_array())
         }
@@ -824,10 +853,7 @@ impl FloatSimd<f64, 8> for f64x8 {
     fn multiply_add(&mut self, a: Self, b: Self) {
         #[cfg(target_arch = "x86_64")]
         if is_x86_feature_detected!("avx") && is_x86_feature_detected!("fma") {
-            unsafe {
-                self.0 = _mm256_fmadd_pd(a.0, b.0, self.0);
-                self.1 = _mm256_fmadd_pd(a.1, b.1, self.1);
-            }
+            unsafe { multiply_add_x8_avx_fma(self, a, b) }
         } else {
             let acc = self.as_array();
             let a = a.as_array();
