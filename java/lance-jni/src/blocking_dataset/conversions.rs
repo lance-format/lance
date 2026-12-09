@@ -233,9 +233,31 @@ pub(crate) fn extract_namespace_info(
             unsafe { &*(native_handle as *const BlockingDirectoryNamespace) };
         dir_namespace_client.inner.clone()
     } else if is_rest_namespace(env, namespace_obj)? {
-        let native_handle = get_native_namespace_handle(env, namespace_obj)?;
-        let rest_namespace_client = unsafe { &*(native_handle as *const BlockingRestNamespace) };
-        rest_namespace_client.inner.clone()
+        let read_lock = env
+            .call_method(
+                namespace_obj,
+                "acquireReadLock",
+                "()Lorg/lance/LockManager$ReadLock;",
+                &[],
+            )?
+            .l()?;
+        // Validate in Rust because Arrow FFI cleanup can clear a pending Java exception.
+        let namespace = (|| -> Result<_> {
+            let native_handle = env
+                .get_field(namespace_obj, "nativeRestNamespaceHandle", "J")?
+                .j()?;
+            if native_handle == 0 {
+                return Err(Error::input_error(
+                    "RestNamespace is not initialized or has been closed".to_string(),
+                ));
+            }
+            // SAFETY: The Java read lock pins the handle until the Arc has been cloned.
+            let rest_namespace_client =
+                unsafe { &*(native_handle as *const BlockingRestNamespace) };
+            Ok(rest_namespace_client.inner.clone())
+        })();
+        env.call_method(&read_lock, "close", "()V", &[])?;
+        namespace?
     } else {
         create_java_lance_namespace(env, namespace_obj)?
     };

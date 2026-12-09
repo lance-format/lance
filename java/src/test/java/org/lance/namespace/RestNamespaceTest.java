@@ -13,6 +13,8 @@
  */
 package org.lance.namespace;
 
+import org.lance.Dataset;
+import org.lance.Fragment;
 import org.lance.namespace.model.CreateNamespaceRequest;
 import org.lance.namespace.model.CreateNamespaceResponse;
 import org.lance.namespace.model.CreateTableRequest;
@@ -54,6 +56,13 @@ import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -149,6 +158,112 @@ public class RestNamespaceTest {
   }
 
   @Test
+  void testConcurrentCloseWaitsForInFlightRequest() throws Exception {
+    namespace.close();
+    namespace = new RestNamespace();
+    CountDownLatch entered = new CountDownLatch(1);
+    CountDownLatch finishRequest = new CountDownLatch(1);
+    namespace.initialize(
+        Map.of("uri", "http://127.0.0.1:" + port),
+        allocator,
+        (operation, objectId) -> {
+          entered.countDown();
+          try {
+            if (!finishRequest.await(5, TimeUnit.SECONDS)) {
+              throw new IllegalStateException("Timed out waiting to finish namespace request");
+            }
+          } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException(e);
+          }
+          return Map.of();
+        });
+    ExecutorService executor = Executors.newFixedThreadPool(3);
+    try {
+      Future<ListNamespacesResponse> request =
+          executor.submit(() -> namespace.listNamespaces(new ListNamespacesRequest()));
+      assertTrue(entered.await(5, TimeUnit.SECONDS));
+      CountDownLatch closing = new CountDownLatch(2);
+      Runnable close =
+          () -> {
+            closing.countDown();
+            namespace.close();
+          };
+      Future<?> firstClose = executor.submit(close);
+      Future<?> secondClose = executor.submit(close);
+      assertTrue(closing.await(5, TimeUnit.SECONDS));
+      assertThrows(TimeoutException.class, () -> firstClose.get(50, TimeUnit.MILLISECONDS));
+      assertThrows(TimeoutException.class, () -> secondClose.get(50, TimeUnit.MILLISECONDS));
+      finishRequest.countDown();
+      assertNotNull(request.get(5, TimeUnit.SECONDS));
+      firstClose.get(5, TimeUnit.SECONDS);
+      secondClose.get(5, TimeUnit.SECONDS);
+      assertThrows(IllegalStateException.class, namespace::namespaceId);
+      assertThrows(
+          IllegalStateException.class, () -> namespace.describeTable(new DescribeTableRequest()));
+      assertThrows(IllegalStateException.class, namespace::retrieveOpsMetrics);
+      assertThrows(IllegalStateException.class, namespace::resetOpsMetrics);
+      assertThrows(IllegalStateException.class, namespace::getNativeHandle);
+    } finally {
+      finishRequest.countDown();
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void testConcurrentInitialize() throws Exception {
+    namespace.close();
+    namespace = new RestNamespace();
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try {
+      CountDownLatch start = new CountDownLatch(1);
+      Callable<Boolean> initialize =
+          () -> {
+            start.await();
+            try {
+              namespace.initialize(Map.of("uri", "http://127.0.0.1:" + port), allocator);
+              return true;
+            } catch (IllegalStateException e) {
+              assertEquals("RestNamespace already initialized", e.getMessage());
+              return false;
+            }
+          };
+      Future<Boolean> first = executor.submit(initialize);
+      Future<Boolean> second = executor.submit(initialize);
+      start.countDown();
+      assertNotEquals(first.get(5, TimeUnit.SECONDS), second.get(5, TimeUnit.SECONDS));
+      assertNotNull(namespace.namespaceId());
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void testClosedNamespacePassedToNativeWriter() {
+    namespace.close();
+    try (IntVector values = new IntVector("id", allocator);
+        VectorSchemaRoot root = VectorSchemaRoot.of(values)) {
+      values.allocateNew(1);
+      values.set(0, 1);
+      root.setRowCount(1);
+      IllegalArgumentException error =
+          assertThrows(
+              IllegalArgumentException.class,
+              () ->
+                  Fragment.write()
+                      .datasetUri(tempDir.resolve("closed_namespace").toString())
+                      .allocator(allocator)
+                      .data(root)
+                      .namespaceClient(namespace)
+                      .tableId(Arrays.asList("table"))
+                      .execute());
+      assertTrue(error.getMessage().contains("closed"));
+    }
+  }
+
+  @Test
   void testNamespaceId() {
     String namespaceId = namespace.namespaceId();
     assertNotNull(namespaceId);
@@ -233,6 +348,16 @@ public class RestNamespaceTest {
     assertNotNull(createResp.getLocation());
     assertTrue(createResp.getLocation().contains("test_table"));
     assertEquals(Long.valueOf(1), createResp.getVersion());
+
+    try (Dataset dataset =
+        Dataset.open()
+            .allocator(allocator)
+            .namespaceClient(namespace)
+            .tableId(createReq.getId())
+            .build()) {
+      namespace.close();
+      assertEquals(3, dataset.countRows());
+    }
   }
 
   @Test

@@ -400,9 +400,10 @@ public class Fragment {
     Preconditions.checkNotNull(allocator);
     Preconditions.checkNotNull(root);
     Preconditions.checkNotNull(params);
-    long sessionHandle = getSessionHandle(session);
-    try (ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
+    try (LockManager.ReadLock sessionLock = session == null ? null : session.acquireReadLock();
+        ArrowSchema arrowSchema = ArrowSchema.allocateNew(allocator);
         ArrowArray arrowArray = ArrowArray.allocateNew(allocator)) {
+      long sessionHandle = session == null ? 0L : session.getNativeHandle();
       Data.exportVectorSchemaRoot(allocator, root, null, arrowArray, arrowSchema);
       if (schema != null) {
         try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
@@ -477,61 +478,55 @@ public class Fragment {
     Preconditions.checkNotNull(datasetUri);
     Preconditions.checkNotNull(stream);
     Preconditions.checkNotNull(params);
-    long sessionHandle = getSessionHandle(session);
-    if (schema != null) {
-      Preconditions.checkNotNull(allocator, "allocator is required with schema");
-      try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
-        Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
-        return createWithFfiStream(
-            datasetUri,
-            stream.memoryAddress(),
-            params.getMaxRowsPerFile(),
-            params.getMaxRowsPerGroup(),
-            params.getMaxBytesPerFile(),
-            params.getMode(),
-            params.getEnableStableRowIds(),
-            params.getDataStorageVersion(),
-            params.getStorageOptions(),
-            params.getBaseStoreParams(),
-            params.getInitialBases(),
-            params.getTargetBases(),
-            namespaceClient,
-            tableId,
-            params.getAllowExternalBlobOutsideBases(),
-            params.getBlobPackFileSizeThreshold(),
-            params.getFileWriteOptions(),
-            lanceSchema.memoryAddress(),
-            sessionHandle);
+    try (LockManager.ReadLock sessionLock = session == null ? null : session.acquireReadLock()) {
+      long sessionHandle = session == null ? 0L : session.getNativeHandle();
+      if (schema != null) {
+        Preconditions.checkNotNull(allocator, "allocator is required with schema");
+        try (ArrowSchema lanceSchema = ArrowSchema.allocateNew(allocator)) {
+          Data.exportSchema(allocator, schema.asArrowSchemaWithFieldIds(), null, lanceSchema);
+          return createWithFfiStream(
+              datasetUri,
+              stream.memoryAddress(),
+              params.getMaxRowsPerFile(),
+              params.getMaxRowsPerGroup(),
+              params.getMaxBytesPerFile(),
+              params.getMode(),
+              params.getEnableStableRowIds(),
+              params.getDataStorageVersion(),
+              params.getStorageOptions(),
+              params.getBaseStoreParams(),
+              params.getInitialBases(),
+              params.getTargetBases(),
+              namespaceClient,
+              tableId,
+              params.getAllowExternalBlobOutsideBases(),
+              params.getBlobPackFileSizeThreshold(),
+              params.getFileWriteOptions(),
+              lanceSchema.memoryAddress(),
+              sessionHandle);
+        }
       }
+      return createWithFfiStream(
+          datasetUri,
+          stream.memoryAddress(),
+          params.getMaxRowsPerFile(),
+          params.getMaxRowsPerGroup(),
+          params.getMaxBytesPerFile(),
+          params.getMode(),
+          params.getEnableStableRowIds(),
+          params.getDataStorageVersion(),
+          params.getStorageOptions(),
+          params.getBaseStoreParams(),
+          params.getInitialBases(),
+          params.getTargetBases(),
+          namespaceClient,
+          tableId,
+          params.getAllowExternalBlobOutsideBases(),
+          params.getBlobPackFileSizeThreshold(),
+          params.getFileWriteOptions(),
+          0L,
+          sessionHandle);
     }
-    return createWithFfiStream(
-        datasetUri,
-        stream.memoryAddress(),
-        params.getMaxRowsPerFile(),
-        params.getMaxRowsPerGroup(),
-        params.getMaxBytesPerFile(),
-        params.getMode(),
-        params.getEnableStableRowIds(),
-        params.getDataStorageVersion(),
-        params.getStorageOptions(),
-        params.getBaseStoreParams(),
-        params.getInitialBases(),
-        params.getTargetBases(),
-        namespaceClient,
-        tableId,
-        params.getAllowExternalBlobOutsideBases(),
-        params.getBlobPackFileSizeThreshold(),
-        params.getFileWriteOptions(),
-        0L,
-        sessionHandle);
-  }
-
-  /**
-   * Resolves the native handle of an optional session. A closed session has a zero handle and is
-   * treated as absent, matching how Dataset handles closed sessions.
-   */
-  private static long getSessionHandle(Session session) {
-    return session == null ? 0L : session.getNativeHandle();
   }
 
   /** Create a fragment from the given arrow array and schema. */

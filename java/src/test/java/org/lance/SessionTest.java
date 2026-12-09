@@ -29,6 +29,12 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -218,6 +224,104 @@ public class SessionTest {
     // Calling close again should be safe
     session.close();
     assertTrue(session.isClosed());
+  }
+
+  @Test
+  void testConcurrentCloseWaitsForReaders() throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(2);
+    try (Session session = Session.builder().build()) {
+      CountDownLatch closing = new CountDownLatch(2);
+      Future<?> firstClose;
+      Future<?> secondClose;
+      try (LockManager.ReadLock readLock = session.acquireReadLock()) {
+        Runnable close =
+            () -> {
+              closing.countDown();
+              session.close();
+            };
+        firstClose = executor.submit(close);
+        secondClose = executor.submit(close);
+        assertTrue(closing.await(5, TimeUnit.SECONDS));
+        assertThrows(TimeoutException.class, () -> firstClose.get(50, TimeUnit.MILLISECONDS));
+        assertThrows(TimeoutException.class, () -> secondClose.get(50, TimeUnit.MILLISECONDS));
+        assertNotNull(session.metadataCacheStats());
+        assertNotNull(session.getIndexCacheStats());
+        assertNotNull(session.getCacheDiagnostics());
+        assertTrue(session.sizeBytes() >= 0);
+        assertTrue(session.isSameAs(session));
+      }
+      firstClose.get(5, TimeUnit.SECONDS);
+      secondClose.get(5, TimeUnit.SECONDS);
+      assertTrue(session.isClosed());
+      assertFalse(session.isSameAs(session));
+      assertEquals("Session(closed)", session.toString());
+      assertThrows(IllegalArgumentException.class, session::sizeBytes);
+      assertThrows(IllegalArgumentException.class, session::metadataCacheStats);
+      assertThrows(IllegalArgumentException.class, session::getIndexCacheStats);
+      assertThrows(IllegalArgumentException.class, session::getCacheDiagnostics);
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
+  }
+
+  @Test
+  void testCacheReadsAndComparisonsRaceWithClose() throws Exception {
+    ExecutorService executor = Executors.newFixedThreadPool(4);
+    try (Session session = Session.builder().build();
+        Session other = Session.builder().build()) {
+      CountDownLatch start = new CountDownLatch(1);
+      Future<?> reads =
+          executor.submit(
+              () -> {
+                start.await();
+                for (int i = 0; i < 100; i++) {
+                  try {
+                    session.metadataCacheStats();
+                    session.getIndexCacheStats();
+                    session.getCacheDiagnostics();
+                    session.sizeBytes();
+                  } catch (IllegalArgumentException e) {
+                    assertEquals("Session is closed", e.getMessage());
+                    assertTrue(session.isClosed());
+                  }
+                  assertFalse(session.isSameAs(other));
+                  assertNotNull(session.toString());
+                }
+                return null;
+              });
+      Future<?> comparisons =
+          executor.submit(
+              () -> {
+                start.await();
+                for (int i = 0; i < 100; i++) {
+                  assertFalse(other.isSameAs(session));
+                }
+                return null;
+              });
+      Future<?> close =
+          executor.submit(
+              () -> {
+                start.await();
+                session.close();
+                return null;
+              });
+      Future<?> closeOther =
+          executor.submit(
+              () -> {
+                start.await();
+                other.close();
+                return null;
+              });
+      start.countDown();
+      reads.get(5, TimeUnit.SECONDS);
+      comparisons.get(5, TimeUnit.SECONDS);
+      close.get(5, TimeUnit.SECONDS);
+      closeOther.get(5, TimeUnit.SECONDS);
+    } finally {
+      executor.shutdownNow();
+      assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS));
+    }
   }
 
   @Test
