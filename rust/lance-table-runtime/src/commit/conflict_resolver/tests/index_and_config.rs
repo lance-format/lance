@@ -1071,17 +1071,21 @@ fn action_table_metadata_txn(read_version: u64, key: &str) -> Transaction {
     )
 }
 
-/// An action set catching up is checked once against every commit since it
-/// read, named or not, conflicting only if one touched its key.
+/// A transaction catching up, action set or named, is checked against every
+/// commit since it read, named or not, conflicting only if one touched its key.
 #[rstest::rstest]
 #[case::one_touches_its_key(|version| action_table_metadata_txn(version, "a"), true)]
 #[case::a_named_one_touches_its_key(|version| named_table_metadata_txn(version, "a"), true)]
 #[case::all_touch_other_keys(|version| action_table_metadata_txn(version, "d"), false)]
 #[case::named_ones_touch_other_keys(|version| named_table_metadata_txn(version, "d"), false)]
 #[tokio::test]
-async fn test_an_action_catch_up_is_checked_against_every_commit(
+async fn test_a_catch_up_is_checked_against_every_commit(
     #[case] third: fn(u64) -> Transaction,
     #[case] conflicts: bool,
+    #[values(action_table_metadata_txn, named_table_metadata_txn)] ours: fn(
+        u64,
+        &str,
+    ) -> Transaction,
 ) {
     let read = test_dataset(10, 2).await;
     commit_each(
@@ -1099,13 +1103,9 @@ async fn test_an_action_catch_up_is_checked_against_every_commit(
     )
     .await
     .unwrap();
-    let mut rebase = TransactionRebase::try_new(
-        &read,
-        action_table_metadata_txn(read.manifest.version, "a"),
-        None,
-    )
-    .await
-    .unwrap();
+    let mut rebase = TransactionRebase::try_new(&read, ours(read.manifest.version, "a"), None)
+        .await
+        .unwrap();
 
     let committed: Vec<(u64, &Transaction)> = transactions
         .iter()

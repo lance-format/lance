@@ -109,8 +109,8 @@ impl<'a> TransactionRebase<'a> {
     ///
     /// An action set is checked once, against the change from `since` to
     /// `latest` (see [`Footprint`]). A named operation is checked pair by
-    /// pair, as [`Self::check_txn`] does, except that a stated one meets an
-    /// action set over the whole window, holding it to the action set's facts.
+    /// pair, as [`Self::check_txn`] does, except that a stated one meets the
+    /// action sets together, over the whole window, holding it to their facts.
     /// What the other commits changed then conflicts too, which fails safe.
     pub fn check_txns(
         &mut self,
@@ -124,11 +124,18 @@ impl<'a> TransactionRebase<'a> {
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
             return self.check_window(&pending, since, latest, committed, |_| true);
         }
+        let is_action_set = |index: usize| {
+            matches!(
+                committed[index].1.operation,
+                Operation::CompositeOperation(_)
+            )
+        };
+        let windowed = !pending.is_opaque() && (0..committed.len()).any(is_action_set);
+        if windowed {
+            self.check_window(&pending, since, latest, committed, is_action_set)?;
+        }
         for (index, &(version, transaction)) in committed.iter().enumerate() {
-            if !pending.is_opaque()
-                && matches!(transaction.operation, Operation::CompositeOperation(_))
-            {
-                self.check_window(&pending, since, latest, committed, |other| other == index)?;
+            if windowed && is_action_set(index) {
                 self.record_row_changes(transaction, version);
             } else {
                 self.check_txn(transaction, version)?;
