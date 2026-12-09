@@ -477,10 +477,9 @@ public class Dataset implements Closeable {
       effectiveSession = options.getSession().get();
     }
     Dataset dataset;
-    // Keep the session's native handle alive until the native side has taken its own reference.
-    try (LockManager.ReadLock sessionLock =
-        effectiveSession == null ? null : effectiveSession.acquireReadLock()) {
-      long sessionHandle = effectiveSession != null ? effectiveSession.getNativeHandle() : 0;
+    // Pin the session so a concurrent close() cannot free the handle during the native call.
+    try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
+      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
       dataset =
           openNative(
               path,

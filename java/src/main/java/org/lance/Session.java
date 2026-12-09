@@ -396,7 +396,8 @@ public class Session implements Closeable {
   /**
    * Returns the native session handle. Used internally for passing to JNI methods.
    *
-   * <p>The handle is only valid while the caller holds {@link #acquireReadLock()}.
+   * <p>The handle is only valid until this session is closed. Callers that pass it to native code
+   * must read it from a session returned by {@link #pin()}, which nothing else can close.
    *
    * @return the native session handle
    */
@@ -405,13 +406,19 @@ public class Session implements Closeable {
   }
 
   /**
-   * Acquires a read lock that keeps the native session handle alive. A concurrent {@link #close()}
-   * waits until the lock is released.
+   * Returns a new Session that holds its own reference to the same native session, or null if this
+   * session is closed. The caller owns the returned session and must close it.
    *
-   * @return the acquired read lock
+   * <p>Native calls use this to keep the session alive for their whole duration without holding
+   * this session's lock, so a concurrent {@link #close()} and callbacks that use this session (e.g.
+   * an input reader) are not blocked by the call.
+   *
+   * @return a session sharing the native session, or null if this session is closed
    */
-  LockManager.ReadLock acquireReadLock() {
-    return lockManager.acquireReadLock();
+  Session pin() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      return nativeSessionHandle == 0 ? null : new Session(cloneHandleNative(nativeSessionHandle));
+    }
   }
 
   /**
@@ -474,6 +481,8 @@ public class Session implements Closeable {
   private native byte[] cacheDiagnosticsNative(boolean refresh, boolean byType);
 
   private static native void releaseNative(long handle);
+
+  private static native long cloneHandleNative(long handle);
 
   private static native boolean isSameAsNative(long handle1, long handle2);
 }

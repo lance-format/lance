@@ -19,12 +19,18 @@ import org.lance.index.scalar.ScalarIndexParams;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 
+import org.apache.arrow.c.ArrowArrayStream;
+import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.ipc.ArrowReader;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -280,6 +286,76 @@ public class SessionTest {
         }
         assertTrue(session.isClosed());
         other.close();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  @Test
+  void testSessionCloseDuringStreamedWrite(@TempDir Path tempDir) throws Exception {
+    // The input reader runs on a native background thread. A write must not hold the session's
+    // lock while it reads, or a close() queued during the write blocks the reader's session calls
+    // and the write, the reader and the close wait on each other forever.
+    String datasetPath = tempDir.resolve("close_during_streamed_write").toString();
+    ExecutorService pool = Executors.newSingleThreadExecutor();
+    try (BufferAllocator allocator = new RootAllocator()) {
+      Session session = Session.builder().build();
+      CountDownLatch readerEntered = new CountDownLatch(1);
+      CountDownLatch closeStarted = new CountDownLatch(1);
+      ArrowReader reader =
+          new ArrowReader(allocator) {
+            @Override
+            protected Schema readSchema() {
+              return new Schema(
+                  Collections.singletonList(Field.nullable("x", new ArrowType.Int(32, true))));
+            }
+
+            @Override
+            public long bytesRead() {
+              return 0;
+            }
+
+            @Override
+            protected void closeReadSource() {}
+
+            @Override
+            public boolean loadNextBatch() throws IOException {
+              readerEntered.countDown();
+              try {
+                closeStarted.await();
+              } catch (InterruptedException e) {
+                throw new IOException(e);
+              }
+              session.isClosed();
+              return false;
+            }
+          };
+      try (ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+        Data.exportArrayStream(allocator, reader, stream);
+        Future<List<FragmentMetadata>> write =
+            pool.submit(
+                () ->
+                    Fragment.write()
+                        .datasetUri(datasetPath)
+                        .allocator(allocator)
+                        .data(stream)
+                        .session(session)
+                        .execute());
+        assertTrue(readerEntered.await(30, TimeUnit.SECONDS));
+
+        Thread closer = new Thread(session::close);
+        closer.start();
+        // Let close() either finish or queue for the lock before the reader continues.
+        while (closer.isAlive() && closer.getState() != Thread.State.WAITING) {
+          Thread.yield();
+        }
+        closeStarted.countDown();
+
+        assertNotNull(write.get(30, TimeUnit.SECONDS));
+        closer.join(TimeUnit.SECONDS.toMillis(30));
+        assertFalse(closer.isAlive());
+        assertTrue(session.isClosed());
       }
     } finally {
       pool.shutdownNow();
