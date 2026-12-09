@@ -468,6 +468,26 @@ def test_sharded_batch_sampler_filter_sparse_shard(tmp_path: Path, randomize):
     assert [batch["id"].to_pylist() for batch in batches] == [[1]]
 
 
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+def test_sharded_batch_sampler_with_row_id(tmp_path: Path, filter):
+    ds = lance.write_dataset(
+        pa.table({"id": range(12)}), tmp_path / "data.lance", max_rows_per_file=5
+    )
+    ds.delete("id = 3")
+    expected = ds.to_table(columns=["id"], with_row_id=True)
+    row_ids = dict(zip(expected["id"].to_pylist(), expected["_rowid"].to_pylist()))
+
+    seen = []
+    for rank in range(2):
+        sampler = ShardedBatchSampler(rank=rank, world_size=2)
+        for batch in sampler(
+            ds, columns=["id"], filter=filter, batch_size=2, with_row_id=True
+        ):
+            assert batch.schema.names == ["id", "_rowid"]
+            seen.extend(zip(batch["id"].to_pylist(), batch["_rowid"].to_pylist()))
+    assert sorted(seen) == sorted(row_ids.items())
+
+
 def test_sharded_batch_sampler_filter_one_row_fragments(tmp_path: Path):
     # One row per fragment makes every scan batch shorter than the world size, so
     # a rank's initial offset has to carry across several batches.

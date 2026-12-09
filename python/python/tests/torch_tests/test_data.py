@@ -284,8 +284,14 @@ def test_sample_batches(tmp_path: Path):
         sampler=ShardedBatchSampler(rank=1, world_size=2),
     )
 
-    all_ids = list(chain.from_iterable([batch.cpu().numpy() for batch in ds]))
+    batches = list(ds)
+    all_ids = list(
+        chain.from_iterable([batch["ids"].cpu().numpy() for batch in batches])
+    )
     assert all_ids == [i for i in range(2000) if i // 25 % 2 == 1]
+    # 100 rows per fragment, so row ID (fragment << 32) + offset.
+    row_ids = chain.from_iterable([batch["_rowid"].tolist() for batch in batches])
+    assert list(row_ids) == [((i // 100) << 32) + i % 100 for i in all_ids]
 
 
 @pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
@@ -605,7 +611,12 @@ def test_sample_batches_with_filter(tmp_path: Path):
     # - - - 16 -
     # - - - 26 -
     # ...
-    all_ids = list(chain.from_iterable([batch.cpu().numpy() for batch in ds]))
+    batches = list(ds)
+    all_ids = list(
+        chain.from_iterable([batch["id"].cpu().numpy() for batch in batches])
+    )
+    row_ids = chain.from_iterable([batch["_rowid"].tolist() for batch in batches])
+    assert list(row_ids) == [((i // 2000) << 32) + i % 2000 for i in all_ids]
     # Half of the data is filtered out, divided amongst 5 workers s
     # each should see 1/10th of the data
     assert len(all_ids) == 1000
@@ -621,7 +632,9 @@ def test_sample_batches_with_filter(tmp_path: Path):
         sampler=ShardedBatchSampler(rank=3, world_size=5, randomize=True),
     )
 
-    randomized_ids = list(chain.from_iterable([batch.cpu().numpy() for batch in ds]))
+    randomized_ids = list(
+        chain.from_iterable([batch["id"].cpu().numpy() for batch in ds])
+    )
     assert randomized_ids != all_ids
     randomized_ids.sort()
     assert randomized_ids == all_ids
@@ -670,6 +683,36 @@ def test_blob_v2_api(tmp_path: Path):
     torch_ds = LanceDataset(dataset, batch_size=4, to_tensor_fn=to_tensor_fn)
     assert len(list(torch_ds)) == 2
     assert seen == payloads
+
+
+@pytest.mark.parametrize("filter", [None, "int >= 0"])
+def test_blob_api_batch_sharding(tmp_path: Path, filter):
+    payloads = [bytes([i]) * 64 for i in range(8)]
+    tbl = pa.Table.from_arrays(
+        [pa.array(range(8), pa.int64()), lance.blob_array(payloads)],
+        schema=pa.schema([pa.field("int", pa.int64()), lance.blob_field("val")]),
+    )
+    dataset = lance.write_dataset(
+        tbl, tmp_path / "data.lance", data_storage_version="2.2"
+    )
+
+    seen = {}
+
+    def to_tensor_fn(batch, *args, **kwargs):
+        for i, blob in zip(batch["int"].to_pylist(), batch["val"]):
+            seen[i] = blob.read()
+        return torch.tensor(batch["int"].to_numpy())
+
+    for rank in range(2):
+        torch_ds = LanceDataset(
+            dataset,
+            batch_size=2,
+            filter=filter,
+            sampler=ShardedBatchSampler(rank=rank, world_size=2),
+            to_tensor_fn=to_tensor_fn,
+        )
+        list(torch_ds)
+    assert seen == dict(enumerate(payloads))
 
 
 def test_dict_columns(tmp_path: Path):

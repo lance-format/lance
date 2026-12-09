@@ -8,7 +8,6 @@ import gc
 import math
 import operator
 import random
-import warnings
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from heapq import heappush, heappushpop
@@ -569,6 +568,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
+        with_row_id: bool,
     ) -> Generator[pa.RecordBatch, None, None]:
         accumulated_batches = []
         rows_accumulated = 0
@@ -578,6 +578,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             batch_readahead=batch_readahead,
             filter=filter,
             scan_in_order=True,
+            with_row_id=with_row_id,
         ).to_batches():
             if rows_to_skip >= batch.num_rows:
                 # This batch ends before this rank's next row.
@@ -627,9 +628,10 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
         filter: str,
+        with_row_id: bool,
     ) -> Generator[pa.RecordBatch, None, None]:
         shard_scan = self._shard_scan(
-            dataset, batch_size, columns, batch_readahead, filter
+            dataset, batch_size, columns, batch_readahead, filter, with_row_id
         )
         if not self._randomize:
             yield from shard_scan
@@ -667,8 +669,13 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         batch_size: int,
         columns: Optional[List[str]],
         batch_readahead: int,
+        with_row_id: bool,
     ) -> Generator[pa.RecordBatch, None, None]:
         total = dataset.count_rows()
+        if with_row_id:
+            columns = list(columns or dataset.schema.names)
+            if "_rowid" not in columns:
+                columns.append("_rowid")
 
         starts: Union[range, List[int]] = range(
             self._rank * batch_size, total, self._world_size * batch_size
@@ -695,15 +702,14 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
+        with_row_id = bool(with_row_id)
         if filter is None:
-            if with_row_id is not None:
-                warnings.warn(
-                    "with_row_id is not supported for ShardedBatchSampler",
-                )
-            return self._sample_all(dataset, batch_size, columns, batch_readahead)
+            return self._sample_all(
+                dataset, batch_size, columns, batch_readahead, with_row_id
+            )
         else:
             return self._sample_filtered(
-                dataset, batch_size, columns, batch_readahead, filter
+                dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
 
