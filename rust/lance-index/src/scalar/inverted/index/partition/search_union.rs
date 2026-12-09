@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
-use crate::scalar::inverted::search_memory::{reserve_heap, reserve_vec, resize_reservation};
+use crate::scalar::inverted::search_memory::{reserve_heap, resize_reservation};
 
 impl InvertedPartition {
     // A governed union streams the sorted inputs through a heap. Its only

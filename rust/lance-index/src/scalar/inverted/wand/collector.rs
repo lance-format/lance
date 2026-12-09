@@ -14,7 +14,7 @@ use lance_core::{Error, Result};
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::builder::ScoredDoc;
 use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
-use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_heap, reserve_vec};
+use crate::scalar::inverted::search_memory::{reserve_heap, reserve_vec};
 
 use super::doc_source::DocCandidate;
 
