@@ -44,8 +44,6 @@ from lance_namespace import (
     RegisterTableRequest,
     TableExistsRequest,
     ThrottlingError,
-    UpdateFieldMetadataRequest,
-    UpdateFieldMetadataResponse,
     connect,
 )
 from pydantic import ConfigDict
@@ -999,24 +997,12 @@ _SPEC_OPERATIONS = {
         {"results": [{"declare_table": {"location": "db/table"}}]},
         BatchCommitTablesResponse,
     ),
-    "update_field_metadata": (
-        UpdateFieldMetadataRequest,
-        {
-            "id": ["db", "table"],
-            "updates": [
-                {"path": "embedding", "metadata": {"unit": "cosine"}, "replace": True}
-            ],
-        },
-        "/v1/table/db$table/update_field_metadata",
-        {"version": 3, "fields": {"embedding": {"unit": "cosine"}}},
-        UpdateFieldMetadataResponse,
-    ),
 }
 
 
 @pytest.mark.parametrize("operation", sorted(_SPEC_OPERATIONS))
 def test_rest_namespace_sends_a_spec_operation(capturing_server, operation):
-    """RestNamespace reaches the three spec operations the Rust client
+    """RestNamespace reaches the two batch spec operations the Rust client
     serves, instead of falling through to LanceNamespace's default, which
     raises UnsupportedOperationError."""
     request_cls, request, path, answer, response_cls = _SPEC_OPERATIONS[operation]

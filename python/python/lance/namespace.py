@@ -110,8 +110,6 @@ from lance_namespace import (
     RestoreTableResponse,
     TableExistsRequest,
     TableExistsResponse,
-    UpdateFieldMetadataRequest,
-    UpdateFieldMetadataResponse,
     UpdateTableRequest,
     UpdateTableResponse,
     UpdateTableSchemaMetadataRequest,
@@ -1457,13 +1455,6 @@ class RestNamespace(LanceNamespace):
         """Update the schema metadata of a table."""
         response_dict = self._inner.update_table_schema_metadata(request.model_dump())
         return UpdateTableSchemaMetadataResponse.from_dict(response_dict)
-
-    def update_field_metadata(
-        self, request: UpdateFieldMetadataRequest
-    ) -> UpdateFieldMetadataResponse:
-        """Update the metadata of fields of a table."""
-        response_dict = self._inner.update_field_metadata(request.model_dump())
-        return UpdateFieldMetadataResponse.from_dict(response_dict)
 
     def get_table_stats(self, request: GetTableStatsRequest) -> GetTableStatsResponse:
         """Get statistics for a table."""
