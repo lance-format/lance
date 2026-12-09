@@ -522,20 +522,25 @@ impl SharedAddressReservations {
         }
     }
 
-    fn register(
+    /// Attach an already-acquired `reservation` for `(values, pool)` if no live
+    /// reservation for `(values, pool)` exists yet; otherwise reuse the live
+    /// one (letting the caller drop its redundant `reservation`).
+    fn reuse_or_register(
         &mut self,
         values: &Arc<UInt64Array>,
         pool: &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
-        reservation: &Arc<datafusion_execution::memory_pool::MemoryReservation>,
-    ) {
+        reservation: Arc<datafusion_execution::memory_pool::MemoryReservation>,
+    ) -> Arc<datafusion_execution::memory_pool::MemoryReservation> {
         let array_ptr = Self::array_key(values);
         let pool_ptr = Self::pool_key(pool);
         self.reset_or_prune(array_ptr);
-        if let Some((_, existing)) = self.by_pool.iter_mut().find(|(k, _)| *k == pool_ptr) {
-            *existing = Arc::downgrade(reservation);
-        } else {
-            self.by_pool.push((pool_ptr, Arc::downgrade(reservation)));
+        if let Some((_, weak)) = self.by_pool.iter().find(|(k, _)| *k == pool_ptr)
+            && let Some(existing) = weak.upgrade()
+        {
+            return existing;
         }
+        self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));
+        reservation
     }
 
     fn get_or_reserve(
@@ -1472,6 +1477,19 @@ pub(super) struct PartitionDocuments {
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
     #[cfg(test)]
     live_hull_pause_hook: Arc<ReverseLookupPauseHook>,
+    #[cfg(test)]
+    cold_reserve_pause_hook: Arc<AsyncPauseHook>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct AsyncPauseHook(std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for AsyncPauseHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsyncPauseHook")
+    }
 }
 
 #[cfg(test)]
@@ -1848,6 +1866,8 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
             #[cfg(test)]
             live_hull_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
+            #[cfg(test)]
+            cold_reserve_pause_hook: Arc::new(AsyncPauseHook::default()),
         })
     }
 
@@ -1925,6 +1945,8 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
             #[cfg(test)]
             live_hull_pause_hook: self.live_hull_pause_hook.clone(),
+            #[cfg(test)]
+            cold_reserve_pause_hook: self.cold_reserve_pause_hook.clone(),
         }
     }
 
@@ -1941,6 +1963,21 @@ impl PartitionDocuments {
     #[cfg(test)]
     pub(crate) fn live_hull_pause_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.live_hull_pause_hook.0.lock().unwrap().clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_cold_reserve_pause_hook(
+        &self,
+        hook: Option<futures::future::BoxFuture<'static, ()>>,
+    ) {
+        *self.cold_reserve_pause_hook.0.lock().unwrap() = hook;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_cold_reserve_pause_hook(
+        &self,
+    ) -> Option<futures::future::BoxFuture<'static, ()>> {
+        self.cold_reserve_pause_hook.0.lock().unwrap().take()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2098,6 +2135,7 @@ impl PartitionDocuments {
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
         self.row_ids_column_with_cache_and_reservation(&self.index_cache, None)
             .await
+            .map(|(row_ids, _)| row_ids)
     }
 
     async fn row_ids_column_with_cache_and_reservation(
@@ -2105,9 +2143,12 @@ impl PartitionDocuments {
         index_cache: &WeakLanceCache,
         pool_reservation: Option<(
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
-            &Arc<datafusion_execution::memory_pool::MemoryReservation>,
+            Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
-    ) -> Result<Arc<UInt64Array>> {
+    ) -> Result<(
+        Arc<UInt64Array>,
+        Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    )> {
         let store = self.store.clone();
         let path = self.path.clone();
         let num_docs = self.num_docs;
@@ -2143,19 +2184,25 @@ impl PartitionDocuments {
             )
             .await?;
         let row_ids = cached.row_ids.clone();
-        // Register the pool-keyed reservation BEFORE publishing `shared_addresses`
-        // so any concurrent reader upgrading the weak pointer observes it.
-        if self.remapper.is_none()
-            && self.batch_remapper.is_none()
-            && let Some((pool, reservation)) = pool_reservation
-        {
-            self.shared_address_reservations
-                .lock()
-                .unwrap()
-                .register(&row_ids, pool, reservation);
-        }
+        // Bind or deduplicate the pool-keyed reservation BEFORE publishing
+        // `shared_addresses` so any concurrent reader upgrading the weak
+        // pointer observes it immediately.
+        let chosen_reservation = match pool_reservation {
+            Some((pool, reservation))
+                if self.remapper.is_none() && self.batch_remapper.is_none() =>
+            {
+                Some(
+                    self.shared_address_reservations
+                        .lock()
+                        .unwrap()
+                        .reuse_or_register(&row_ids, pool, reservation),
+                )
+            }
+            Some((_, reservation)) => Some(reservation),
+            None => None,
+        };
         self.shared_addresses.store(Arc::downgrade(&row_ids));
-        Ok(row_ids)
+        Ok((row_ids, chosen_reservation))
     }
 
     fn lengths_from_batch(&self, batch: &RecordBatch) -> Result<Arc<DocLengths>> {
@@ -2279,6 +2326,7 @@ impl PartitionDocuments {
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
         self.address_projection_with_cache_and_reservation(&self.index_cache, None)
             .await
+            .map(|(proj, _)| proj)
     }
 
     pub(crate) async fn address_projection_with_pool_reservation(
@@ -2287,7 +2335,10 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
-    ) -> Result<ResidentAddressProjection> {
+    ) -> Result<(
+        ResidentAddressProjection,
+        Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    )> {
         self.address_projection_with_cache_and_reservation(&self.index_cache, pool_reservation)
             .await
     }
@@ -2298,6 +2349,7 @@ impl PartitionDocuments {
     ) -> Result<ResidentAddressProjection> {
         self.address_projection_with_cache_and_reservation(index_cache, None)
             .await
+            .map(|(proj, _)| proj)
     }
 
     async fn address_projection_with_cache_and_reservation(
@@ -2307,18 +2359,52 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
-    ) -> Result<ResidentAddressProjection> {
-        if let Some((projection, _)) =
-            self.acquire_resident_address_projection(pool_reservation.as_ref().map(|(p, _)| *p))?
-        {
-            return Ok(projection);
+    ) -> Result<(
+        ResidentAddressProjection,
+        Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
+    )> {
+        // Re-check residency using the ALREADY-ACQUIRED `pool_reservation` so a
+        // cold-to-warm race never calls `try_grow` a second time on the same pool:
+        // if another pool warmed the array, bind our existing reservation; if the
+        // same pool warmed it, reuse its live reservation and drop our redundant one.
+        if let Some(projection) = self.projection.get().cloned() {
+            match &projection.addresses {
+                AddressValues::Owned(_) => {
+                    if let Some(proj) = projection.resident_with_reservation(None, None) {
+                        return Ok((proj, None));
+                    }
+                }
+                AddressValues::Shared { .. } => {
+                    if let Some(values) = self.shared_addresses.load().upgrade() {
+                        let chosen = match pool_reservation {
+                            Some((pool, res)) => Some(
+                                self.shared_address_reservations
+                                    .lock()
+                                    .unwrap()
+                                    .reuse_or_register(&values, pool, res),
+                            ),
+                            None => self
+                                .shared_address_reservations
+                                .lock()
+                                .unwrap()
+                                .any_live(&values),
+                        };
+                        if let Some(proj) =
+                            projection.resident_with_reservation(Some(values), chosen.clone())
+                        {
+                            return Ok((proj, chosen));
+                        }
+                        return Err(Error::internal(format!(
+                            "address projection for {} could not bind its resident ROW_ID column",
+                            self.path
+                        )));
+                    }
+                }
+            }
         }
 
-        let row_ids = self
-            .row_ids_column_with_cache_and_reservation(
-                index_cache,
-                pool_reservation.as_ref().map(|(p, r)| (*p, r)),
-            )
+        let (row_ids, chosen_reservation) = self
+            .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation)
             .await?;
         let projection = self
             .projection
@@ -2345,17 +2431,18 @@ impl PartitionDocuments {
             .await
             .cloned()?;
         let bound_reservation = match &projection.addresses {
-            AddressValues::Shared { .. } => pool_reservation.map(|(_, r)| r),
+            AddressValues::Shared { .. } => chosen_reservation.clone(),
             AddressValues::Owned(_) => None,
         };
-        projection
+        let resident = projection
             .resident_with_reservation(Some(row_ids), bound_reservation)
             .ok_or_else(|| {
                 Error::internal(format!(
                     "address projection for {} could not bind its cache-managed ROW_ID column",
                     self.path
                 ))
-            })
+            })?;
+        Ok((resident, chosen_reservation))
     }
 
     pub(crate) async fn visibility(

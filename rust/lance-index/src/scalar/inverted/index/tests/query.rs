@@ -4483,3 +4483,111 @@ async fn test_bm25_search_prepared_after_different_pools_enforce_independent_bud
     drop((proj_b2, res_b2));
     assert_eq!(pool_b2.reserved(), 0);
 }
+
+#[tokio::test]
+async fn test_bm25_search_prepared_after_cold_to_warm_race_does_not_double_reserve() {
+    // Gate 2 Step 2B R4 Finding 1: Query A sees a cold partition and reserves `8N`
+    // from an exact `8N` `pool_a`. Before Query A enters `address_projection_with_pool_reservation`,
+    // Query B on a DIFFERENT `pool_b` loads and publishes the shared address array.
+    // Query A MUST bind its already-acquired `8N` reservation to the now-warm array
+    // without calling `try_grow` a second time, succeeding on the exact `8N` budget.
+    use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+    const N: usize = 128;
+    let addr_bytes = N * std::mem::size_of::<u64>();
+
+    let object_store = Arc::new(ObjectStore::memory());
+    let cache = Arc::new(LanceCache::with_backend(Arc::new(
+        lance_core::cache::QuickCacheBackend::with_capacity(1024 * 1024),
+    )));
+    let store = Arc::new(LanceIndexStore::new(
+        object_store,
+        object_store::path::Path::from("cold_to_warm_no_double_reserve"),
+        cache.clone(),
+    ));
+    let rows: Vec<(&str, &str, u64)> = (0..N as u64).map(|r| ("alpha", "beta", r)).collect();
+    write_pair_partition(&store, 0, &rows).await;
+    write_test_metadata(&store, vec![0], InvertedIndexParams::default()).await;
+
+    let index = Arc::new(InvertedIndex::load(store, None, &cache).await.unwrap());
+    let tokens = Tokens::new(vec!["alpha".to_owned()], DocType::Text);
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(4)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query(
+            std::slice::from_ref(index.as_ref()),
+            tokens,
+            &params,
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+
+    let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let docs = index.partitions[0].docs.modern().unwrap();
+    docs.set_cold_reserve_pause_hook(Some(Box::pin(async move {
+        let _ = reserved_tx.send(());
+        let _ = resume_rx.await;
+    })));
+
+    // 1. Query A starts cold on an EXACT `8N` `pool_a` and pauses right after reserving `8N`.
+    let pool_a = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let index_a = index.clone();
+    let prepared_a = prepared.clone();
+    let params_a = params.clone();
+    let pool_a_task = pool_a.clone();
+    let query_a = tokio::spawn(async move {
+        index_a
+            .bm25_search_prepared_after(
+                prepared_a,
+                params_a,
+                Operator::Or,
+                Arc::new(NoFilter),
+                Arc::new(NoOpMetricsCollector),
+                None,
+                1.0,
+                None,
+                Some(pool_a_task),
+            )
+            .await
+    });
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), reserved_rx)
+        .await
+        .expect("Query A did not reach cold-reserve pause hook")
+        .expect("reserved_tx dropped");
+    assert_eq!(pool_a.reserved(), addr_bytes);
+
+    // 2. While Query A is paused with its `8N` reservation, Query B on a DIFFERENT
+    //    `pool_b` loads and publishes the shared address array into `cache`.
+    let pool_b = Arc::new(GreedyMemoryPool::new(addr_bytes));
+    let hits_b = index
+        .bm25_search_prepared_after(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            None,
+            1.0,
+            None,
+            Some(pool_b.clone()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hits_b.len(), 4);
+    assert_eq!(pool_b.reserved(), 0);
+    assert!(docs.resident_address_projection().is_some());
+
+    // 3. Resume Query A: it sees the now-warm shared array, binds its existing `8N`
+    //    reservation without a second `try_grow`, succeeds, and releases to 0.
+    resume_tx.send(()).unwrap();
+    let hits_a = query_a
+        .await
+        .unwrap()
+        .expect("Query A must not double-reserve 8N on cold-to-warm transition");
+    assert_eq!(hits_a.len(), 4);
+    assert_eq!(pool_a.reserved(), 0);
+}
