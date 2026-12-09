@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::MergeInsertBudget;
-use super::adaptive::{FragmentWriteCost, fixed_row_bytes};
+use super::adaptive::{FragmentWriteCost, MovePlan, fixed_row_bytes, move_plan};
 use super::analysis::AnalysisScope;
 use super::update_fragments::{PackedPatch, PatchSink};
 use crate::Dataset;
@@ -38,6 +38,18 @@ pub(super) fn count_matches(batch: &RecordBatch, counts: &mut BTreeMap<u32, usiz
         values = &values[len..];
     }
     Ok(())
+}
+
+/// How many matched rows one fragment hands to the updater at once: none when
+/// its columns are patched. A stale posting moves rows in the byte-capped input
+/// batches already, so a forced plan takes its matches at once instead of
+/// paying one read per row of a window priced for a different comparison.
+fn take_window(plan: MovePlan, matched: usize, priced: usize) -> Option<usize> {
+    match plan {
+        MovePlan::Patch => None,
+        MovePlan::Move => Some(priced),
+        MovePlan::Forced => Some(matched),
+    }
 }
 
 /// Address sorting can put the widest rows together even when every input
@@ -179,9 +191,9 @@ impl SortedFragments<'_> {
             .buffered(io_limit)
             .try_collect()
             .await?;
-        let moves_rows = self.cost.moves_rows(plans.iter().map(|(_, _, cost)| cost));
+        let plan = move_plan(plans.iter().map(|(_, _, cost)| cost));
         let mut plans = stream::iter(plans.into_iter().map(|(fragment, count, cost)| {
-            Ok::<_, Error>((fragment, count, moves_rows.then_some(cost.take)))
+            Ok::<_, Error>((fragment, count, take_window(plan, count, cost.take)))
         }));
         let mut tasks = JoinSet::new();
         let mut pending: Option<RecordBatch> = None;
@@ -466,6 +478,7 @@ async fn partial_patch(
 
 #[cfg(test)]
 mod tests {
+    use super::super::adaptive::FragmentCost;
     use super::*;
     use crate::dataset::write::InsertBuilder;
     use arrow_array::{Int32Array, StringArray};
@@ -477,8 +490,6 @@ mod tests {
     /// them pays one read per take. A dense fragment keeps its patch bytes.
     #[tokio::test]
     async fn adaptive_merge_keeps_patch_bytes_of_a_heavily_matched_fragment() {
-        use super::super::adaptive::FragmentCost;
-
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int32, false),
             Field::new("value", DataType::Int32, false),
@@ -516,10 +527,28 @@ mod tests {
             move_bytes: 100,
             patch_bytes,
         };
-        assert!(
-            !cost.moves_rows([&dense, &sparse(10_000), &sparse(10_000)]),
+        assert_eq!(
+            move_plan([&dense, &sparse(10_000), &sparse(10_000)]),
+            MovePlan::Patch,
             "two cheap patches outweigh one dense fragment's move"
         );
+    }
+
+    /// One stale posting forces every fragment to move, but only the fragment
+    /// whose window was priced may keep it: the others take their matches at
+    /// once, as the byte-capped input batches already bound the read.
+    #[test]
+    fn a_forced_move_takes_every_other_fragment_at_once() {
+        let posting = FragmentCost {
+            take: 900,
+            needs_move: true,
+            move_bytes: 0,
+            patch_bytes: 0,
+        };
+        assert_eq!(move_plan([&posting]), MovePlan::Forced);
+        assert_eq!(take_window(MovePlan::Patch, 900, 1), None);
+        assert_eq!(take_window(MovePlan::Move, 900, 64), Some(64));
+        assert_eq!(take_window(MovePlan::Forced, 900, 1), Some(900));
     }
 
     #[rstest::rstest]
@@ -574,7 +603,7 @@ mod tests {
         let budget = 12 * 1024;
         let fragment = &dataset.get_fragments()[0];
         let fragment_cost = cost.fragment_cost(fragment, 4, budget).await.unwrap();
-        let moves = cost.moves_rows([&fragment_cost]);
+        let moves = move_plan([&fragment_cost]) == MovePlan::Move;
         // Only the larger patch pays for four separate reads of variable-width values.
         if patch_width == 8 {
             assert!(!moves);

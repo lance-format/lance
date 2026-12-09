@@ -170,7 +170,7 @@ impl FragmentWriteCost {
     }
 
     /// Price one fragment under both strategies. The MERGE picks one strategy
-    /// for every fragment, see [`Self::moves_rows`].
+    /// for every fragment, see [`move_plan`].
     pub(super) async fn fragment_cost(
         &self,
         fragment: &FileFragment,
@@ -227,22 +227,38 @@ impl FragmentWriteCost {
         })
     }
 
-    /// Whether this MERGE moves its matched rows instead of patching columns.
-    ///
-    /// One strategy covers every fragment, so the commit stays a named
-    /// `Update`. Ties patch: it keeps row addresses stable.
-    pub(super) fn moves_rows<'a>(&self, costs: impl IntoIterator<Item = &'a FragmentCost>) -> bool {
-        let (mut moved, mut patched) = (0u128, 0u128);
-        for cost in costs {
-            // Withdrawing coverage cannot erase a stale posting; only a new address hides it.
-            if cost.needs_move {
-                return true;
-            }
-            moved += cost.move_bytes;
-            patched += cost.patch_bytes;
+}
+
+/// Whether this MERGE moves its matched rows instead of patching columns.
+///
+/// One strategy covers every fragment, so the commit stays a named
+/// `Update`. Ties patch: it keeps row addresses stable.
+pub(super) fn move_plan<'a>(costs: impl IntoIterator<Item = &'a FragmentCost>) -> MovePlan {
+    let (mut moved, mut patched) = (0u128, 0u128);
+    for cost in costs {
+        // Withdrawing coverage cannot erase a stale posting; only a new address hides it.
+        if cost.needs_move {
+            return MovePlan::Forced;
         }
-        moved < patched
+        moved += cost.move_bytes;
+        patched += cost.patch_bytes;
     }
+    if moved < patched {
+        MovePlan::Move
+    } else {
+        MovePlan::Patch
+    }
+}
+
+/// The strategy one MERGE applies to every matched fragment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MovePlan {
+    /// Patch the columns of every matched fragment.
+    Patch,
+    /// Move every matched fragment, in the window its own cost priced.
+    Move,
+    /// A stale posting forces every matched fragment to move.
+    Forced,
 }
 
 /// What one fragment costs under each write strategy.
