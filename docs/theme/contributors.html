@@ -53,6 +53,23 @@
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-linkedin>Share on LinkedIn</a>
         <a class="ld-btn ld-btn--outline ld-btn--lg" target="_blank" rel="noopener" data-lc-share>Share on X</a>
       </div>
+      <section class="lc-stats" data-lc-stats>
+        <div class="lc-tiles">
+          <div><b data-lc-stat="commits"></b><span>Commits</span></div>
+          <div><b data-lc-stat="releases"></b><span>Releases</span></div>
+          <div><b data-lc-stat="first"></b><span>First commit</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Contribution wall</h4><p>Their changes by month, one row per part of Lance.</p></div>
+          <div class="lc-wall" data-lc-wall></div>
+          <div class="lc-wall__key"><span>Less</span><i data-l="1"></i><i data-l="2"></i><i data-l="3"></i><i data-l="4"></i><span>More</span></div>
+        </div>
+        <div class="lc-block">
+          <div class="lc-block__head"><h4>Releases</h4><p>One bar per Lance release, lit when it shipped their changes.</p></div>
+          <div class="lc-rel" data-lc-rel></div>
+          <div class="lc-rel__axis" data-lc-rel-axis></div>
+        </div>
+      </section>
       <section class="lc-changes" id="changes">
         <div class="lc-changes__head">
           <h3 data-lc-changes-title></h3>

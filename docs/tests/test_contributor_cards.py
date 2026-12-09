@@ -129,13 +129,34 @@ class RosterTests(unittest.TestCase):
 
         self.assertEqual(set(made), {"newpmc", "founder"})
         pmc = made["newpmc"]
-        self.assertEqual((pmc["title"], pmc["commits"], pmc["changes"]), (cards.BANNER, 0, []))
+        self.assertEqual((pmc["title"], pmc["commits"], pmc["changes"], pmc["months"]), (cards.BANNER, 0, [], {}))
         self.assertEqual(pmc["first"], "2025-11-17")   # numbered by when they joined a roster
         self.assertEqual((pmc["maintainerDate"], pmc["pmcDate"]), ("NOV 2025", "NOV 2026"))
         self.assertFalse(pmc["founding"])              # founding only counts for their current tier
         self.assertEqual(pmc["roles"], "Apache Foo PMC Member")
         self.assertEqual(pmc["logo"], "cards/lancedb.svg")
         self.assertFalse(made["founder"]["founding"])  # cards.yaml opt-out
+
+
+class StatsTests(unittest.TestCase):
+    def test_months_count_changes_by_month_and_area(self):
+        history = [
+            {"date": "2025-10-03T10:00:00", "area": "docs"},
+            {"date": "2025-10-28T10:00:00", "area": "docs"},
+            {"date": "2025-10-30T10:00:00", "area": "index"},
+            {"date": "2026-01-02T10:00:00", "area": "docs"},
+        ]
+        self.assertEqual(cards.months(history), {
+            "2025-10": {"docs": 2, "index": 1},
+            "2026-01": {"docs": 1},
+        })
+        self.assertEqual(cards.months([]), {})
+
+    def test_card_view_shows_stats_above_the_changes(self):
+        template = (DOCS_DIR / "theme/contributors.html").read_text()
+        self.assertLess(template.index("data-lc-stats"), template.index('id="changes"'))
+        for hook in ('data-lc-stat="commits"', 'data-lc-stat="releases"', "data-lc-wall", "data-lc-rel"):
+            self.assertIn(hook, template)
 
 
 class RosterLinkTests(unittest.TestCase):

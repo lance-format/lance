@@ -948,6 +948,7 @@
     render($("[data-lc-front]"), card, "front", width);
     render($("[data-lc-back]"), card, "back", width);
 
+    stats(card);
     var url = cardUrl(card);
     var text = card.name + " · No. " + pad(card.no) + ", " + card.title + " · Lance contributor card";
     $("[data-lc-share]").href = "https://x.com/intent/post?text=" + encodeURIComponent(text) + "&url=" + encodeURIComponent(url);
@@ -995,6 +996,63 @@
     if (!modal.open) modal.showModal();
     modal.scrollTop = 0;
     document.title = card.name + " — Lance contributors";
+  }
+  // Counts, the contribution wall and the release bars under the card.
+  function wallLevel(n) { return n >= 10 ? 4 : n >= 4 ? 3 : n >= 2 ? 2 : 1; }
+  function stats(card) {
+    var box = $("[data-lc-stats]");
+    box.hidden = !card.commits;
+    if (!card.commits) return;
+    $('[data-lc-stat="commits"]').textContent = card.commits.toLocaleString();
+    $('[data-lc-stat="releases"]').textContent = card.releases.length;
+    $('[data-lc-stat="first"]').textContent = since(card);
+
+    // the whole life of the project, the same for everyone, so walls compare
+    function monthIdx(iso) { var d = iso.split("-"); return +d[0] * 12 + (+d[1] - 1); }
+    var endIdx = monthIdx(DATA.generated), startIdx = monthIdx(DATA.cards.reduce(function (a, c) {
+      return c.commits && c.first < a ? c.first : a;
+    }, DATA.generated));
+    var n = endIdx - startIdx + 1, months = card.months || {};
+    var wall = $("[data-lc-wall]");
+    wall.innerHTML = "";
+    wall.style.gridTemplateColumns = "max-content repeat(" + n + ", minmax(6px, 1fr))";
+    function ym(i) { return Math.floor(i / 12) + "-" + String(i % 12 + 1).padStart(2, "0"); }
+    COLS.forEach(function (col) {
+      var area = col[0];
+      wall.appendChild(el("span", "lc-wall__label", AREA[area] ? AREA[area].label : area));
+      for (var i = startIdx; i <= endIdx; i++) {
+        var key = ym(i), count = (months[key] || {})[area] || 0;
+        var cell = el("i");
+        if (count) cell.dataset.l = wallLevel(count);
+        cell.title = (AREA[area] ? AREA[area].label : area) + ", " + month(key + "-01") + ": " +
+          count + (count === 1 ? " change" : " changes");
+        wall.appendChild(cell);
+      }
+    });
+    // a year label under each January, and under the first month
+    wall.appendChild(el("span"));
+    for (var j = startIdx; j <= endIdx; j++) {
+      var label = el("span", "lc-wall__year", j === startIdx || j % 12 === 0 ? String(Math.floor(j / 12)) : "");
+      wall.appendChild(label);
+    }
+
+    var lit = {};
+    card.releases.forEach(function (i) { lit[i] = 1; });
+    var bars = $("[data-lc-rel]");
+    bars.innerHTML = "";
+    DATA.releases.forEach(function (r, i) {
+      var bar = el("i", lit[i] ? "on" : null);
+      bar.title = r.tag + " · " + r.date + (lit[i] ? " · has their changes" : "");
+      bars.appendChild(bar);
+    });
+    var rs = DATA.releases, axis = $("[data-lc-rel-axis]");
+    axis.innerHTML = "";
+    axis.appendChild(el("span", null, rs[0].tag + " · " + rs[0].date.slice(0, 7)));
+    var mid = el("span");
+    mid.appendChild(el("b", null, "In " + card.releases.length + " of " + rs.length));
+    mid.appendChild(document.createTextNode(card.releases.length ? " · first " + rs[card.releases[0]].tag : ""));
+    axis.appendChild(mid);
+    axis.appendChild(el("span", null, rs[rs.length - 1].tag + " · " + rs[rs.length - 1].date.slice(0, 7)));
   }
   function collectibleUrl(card) {
     return (window.LC_ASSETS && window.LC_ASSETS[card.collectible]) ||
