@@ -532,7 +532,7 @@ async fn indexed_data_differs<T: TableVersion>(
     after: &Snapshot<T>,
     fragment: u32,
     indexed: &HashSet<i32>,
-    allow_added_overlays: bool,
+    overlay_watermark: Option<u64>,
 ) -> Result<bool> {
     let (Some(then), Some(now)) = (before.fragment(fragment), after.fragment(fragment)) else {
         return Ok(true);
@@ -545,7 +545,9 @@ async fn indexed_data_differs<T: TableVersion>(
     let overlays_then = indexed_overlays(then, indexed, schema);
     let overlays_now = indexed_overlays(now, indexed, schema);
     if !overlays_then.is_subset(&overlays_now)
-        || (!allow_added_overlays && overlays_then.len() != overlays_now.len())
+        || overlays_now
+            .difference(&overlays_then)
+            .any(|(version, _, _)| overlay_watermark.is_none_or(|watermark| *version <= watermark))
     {
         return Ok(true);
     }
@@ -637,9 +639,10 @@ async fn unverified_coverage(
     // An unstamped index published by a newer transaction needs a freshness
     // check even if all its fragment IDs existed at the build version.
     // A restore can hide an intervening value change from endpoint checks.
-    // A standalone BTree keeps its overlay watermark, so its reader masks
-    // overlays that were only added. Merging can lose those per-input bounds.
-    let allow_added_overlays = !merging && segment_has_btree_details(segment);
+    // A standalone BTree masks overlays committed after its build. A restore
+    // can reintroduce an older overlay, and a merge can lose per-input bounds.
+    let overlay_watermark =
+        (!merging && segment_has_btree_details(segment)).then_some(segment.dataset_version);
     let mut verified = built.as_ref().map_or_else(RoaringBitmap::new, |built| {
         &coverage & built.fragment_bitmap().as_ref()
     });
@@ -665,8 +668,7 @@ async fn unverified_coverage(
             && before.manifest().version + 1 == version
         {
             for id in std::mem::take(&mut verified) {
-                if !indexed_data_differs(before, &snapshot, id, &indexed, allow_added_overlays)
-                    .await?
+                if !indexed_data_differs(before, &snapshot, id, &indexed, overlay_watermark).await?
                 {
                     verified.insert(id);
                 }
@@ -1033,7 +1035,7 @@ async fn check_staged_coverage_record(
     let mut verified = RoaringBitmap::new();
     for id in record.fragments {
         if ambiguous.contains(id)
-            && !indexed_data_differs(&built, &current, id, indexed, false).await?
+            && !indexed_data_differs(&built, &current, id, indexed, None).await?
         {
             verified.insert(id);
         }
@@ -1320,7 +1322,7 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                         Some(recorded) => match history.at(recorded).await? {
                             None => true,
                             Some(against) => {
-                                indexed_data_differs(&against, before_commit, old, &indexed, false)
+                                indexed_data_differs(&against, before_commit, old, &indexed, None)
                                     .await?
                             }
                         },
@@ -1357,7 +1359,7 @@ pub(crate) async fn fresh_fragments<T: TableVersion>(
                 Some(recorded) => match history.at(recorded).await? {
                     None => true,
                     Some(against) => {
-                        indexed_data_differs(&against, &current, fragment, &indexed, false).await?
+                        indexed_data_differs(&against, &current, fragment, &indexed, None).await?
                     }
                 },
             };

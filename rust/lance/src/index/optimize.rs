@@ -3051,25 +3051,15 @@ mod tests {
         assert!(ids_where(&restored, "value = 555").await.is_empty());
     }
 
-    #[rstest::rstest]
-    #[case::removes_overlay(false)]
-    #[case::restores_older_overlay(true)]
-    #[tokio::test]
-    async fn test_rebased_btree_withdraws_overlay_changed_by_cleaned_restore(
-        #[case] restore_older_overlay: bool,
-    ) {
-        use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
+    async fn overlay_value(dataset: &Dataset) -> Dataset {
         use crate::dataset::transaction::Transaction;
         use crate::dataset::write::CommitBuilder;
         use lance_core::{ROW_ADDR, utils::address::RowAddress};
 
-        let dir = TempStrDir::default();
-        let uri = dir.as_str();
-        let base = write_dataset(uri, 100, 50).await;
-        let value_field = base.schema().field("value").unwrap().id;
-        let fragment = base.get_fragment(1).unwrap();
+        let value_field = dataset.schema().field("value").unwrap().id;
+        let fragment = dataset.get_fragment(1).unwrap();
         let mut writer = fragment
-            .write_overlay(&base.schema().project_by_ids(&[value_field], true))
+            .write_overlay(&dataset.schema().project_by_ids(&[value_field], true))
             .await
             .unwrap();
         let overlay = RecordBatch::try_new(
@@ -3087,15 +3077,32 @@ mod tests {
         .unwrap();
         writer.write_batch(&overlay).await.unwrap();
         let group = writer.finish().await.unwrap().unwrap();
-        let overlaid = CommitBuilder::new(uri)
+        CommitBuilder::new(Arc::new(dataset.clone()))
             .execute(Transaction::new_from_version(
-                base.version_id(),
+                dataset.version_id(),
                 Operation::DataOverlay {
                     groups: vec![group],
                 },
             ))
             .await
-            .unwrap();
+            .unwrap()
+    }
+
+    #[rstest::rstest]
+    #[case::removes_overlay(false)]
+    #[case::restores_older_overlay(true)]
+    #[tokio::test]
+    async fn test_rebased_btree_withdraws_overlay_changed_by_cleaned_restore(
+        #[case] restore_older_overlay: bool,
+    ) {
+        use crate::dataset::cleanup::{CleanupPolicyBuilder, cleanup_old_versions};
+        use crate::dataset::transaction::Transaction;
+        use crate::dataset::write::CommitBuilder;
+
+        let dir = TempStrDir::default();
+        let uri = dir.as_str();
+        let base = write_dataset(uri, 100, 50).await;
+        let overlaid = overlay_value(&base).await;
         let (mut build, mut restored, build_value, restored_value) = if restore_older_overlay {
             let mut build = base;
             build.restore().await.unwrap();
@@ -3171,6 +3178,66 @@ mod tests {
             coverage(&segments(&indexed, "id_restore_idx").await),
             RoaringBitmap::from_iter([0, 1])
         );
+    }
+
+    #[rstest::rstest]
+    #[case::restores_older_overlay(true)]
+    #[case::commits_newer_overlay(false)]
+    #[tokio::test]
+    async fn test_btree_publication_from_latest_checks_overlay_watermark(
+        #[case] restore_older_overlay: bool,
+    ) {
+        use crate::dataset::transaction::Transaction;
+        use crate::dataset::write::CommitBuilder;
+
+        let dir = TempStrDir::default();
+        let mut build = write_dataset(dir.as_str(), 100, 50).await;
+        let older_overlay = if restore_older_overlay {
+            let overlaid = overlay_value(&build).await;
+            build.restore().await.unwrap();
+            Some(overlaid)
+        } else {
+            None
+        };
+        let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
+        let staged = CreateIndexBuilder::new(&mut build, &["value"], IndexType::BTree, &params)
+            .name(SCALAR_INDEX.into())
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let latest = if let Some(mut overlaid) = older_overlay {
+            overlaid.restore().await.unwrap();
+            overlaid
+        } else {
+            overlay_value(&build).await
+        };
+        let read_version = latest.version_id();
+        assert_eq!(ids_where(&latest, "value = 999").await, vec![53]);
+
+        // The transaction already reads the latest version, so rebase will
+        // not have compared it with the build snapshot.
+        let result = CommitBuilder::new(Arc::new(latest))
+            .execute(Transaction::new_from_version(
+                read_version,
+                Operation::CreateIndex {
+                    new_indices: vec![staged],
+                    removed_indices: vec![],
+                },
+            ))
+            .await;
+        if restore_older_overlay {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains("unverified coverage"), "{error}");
+        } else {
+            let indexed = result.unwrap();
+            assert_eq!(ids_where(&indexed, "value = 999").await, vec![53]);
+            assert!(ids_where(&indexed, "value = 53").await.is_empty());
+            assert_eq!(
+                coverage(&segments(&indexed, SCALAR_INDEX).await),
+                RoaringBitmap::from_iter([0, 1])
+            );
+        }
     }
 
     /// A column rewrite takes the rewritten fragment out of the segment that
