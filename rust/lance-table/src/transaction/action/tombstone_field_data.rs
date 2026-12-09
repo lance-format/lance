@@ -3,7 +3,7 @@
 
 //! Tombstone the data-file binding of committed fields within one fragment.
 
-use super::apply::{ApplyState, TOMBSTONED_FIELD};
+use super::apply::{ApplyError, ApplyResult, ApplyState, TOMBSTONED_FIELD};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -70,7 +70,7 @@ impl TombstoneFieldData {
         &self.field_ids
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if self.data_change {
             state.reject_data_change_to_rearranged(fragment_id, "TombstoneFieldData")?;
@@ -79,7 +79,7 @@ impl TombstoneFieldData {
             .field_ids
             .iter()
             .map(|field| state.resolve_schema_field(*field, "TombstoneFieldData"))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let schema_field_ids: HashSet<i32> = state
             .schema()
             .fields_pre_order()
@@ -97,13 +97,13 @@ impl TombstoneFieldData {
             // file's fields, so tombstoning one slot would decode its siblings
             // from the wrong pages. Like `DataReplacement`, a V1 file is only
             // replaced whole.
-            if file.file_version()? == ConcreteFileVersion::V1 {
+            if file.file_version().map_err(ApplyError::Unsupported)? == ConcreteFileVersion::V1 {
                 if let Some(live) = file
                     .fields
                     .iter()
                     .find(|id| !field_ids.contains(id) && schema_field_ids.contains(id))
                 {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "TombstoneFieldData for fragment {fragment_id} names fields \
                          {field_ids:?} of legacy V1 file {}, which also backs live field {live}; \
                          a V1 file's fields can only be tombstoned all together",
@@ -127,7 +127,7 @@ impl TombstoneFieldData {
             }
         }
         if let Some(field_id) = field_ids.iter().find(|id| !found.contains(*id)) {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "TombstoneFieldData names field {field_id}, which no data file in fragment \
                  {fragment_id} backs"
             )));

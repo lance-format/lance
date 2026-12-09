@@ -383,10 +383,10 @@ impl<'a> CreateIndexBuilder<'a> {
             is_builtin_vector_index(self.index_type, self.params)
                 .then(|| effective_vector_fragments(self.dataset, self.fragments.as_deref()))
                 .flatten();
-        let quantizer_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
+        let vector_minimum_rows = match self.params.as_any().downcast_ref::<VectorIndexParams>() {
             Some(params) => {
                 params.validate_quantizer_params()?;
-                super::vector::vector_quantizer_minimum_rows(&params.stages)
+                Some(super::vector::vector_training_minimum_rows(&params.stages))
             }
             None => None,
         };
@@ -394,10 +394,26 @@ impl<'a> CreateIndexBuilder<'a> {
             self.dataset,
             self.train,
             vector_fragments_for_validation.as_deref(),
-            quantizer_minimum_rows,
+            vector_minimum_rows,
             column,
         )
         .await?;
+
+        // A definition does not record supplied centroids, so deferring would
+        // silently train a different model later.
+        if !train
+            && self.train
+            && !self.dataset.table_state.fragment_bitmap.is_empty()
+            && let Some(params) = self.params.as_any().downcast_ref::<VectorIndexParams>()
+            && vector_params_have_precomputed_ivf(params)
+        {
+            return Err(Error::invalid_input(format!(
+                "column '{column}' holds too few vectors to train this index, and an \
+                 untrained index cannot keep the supplied IVF centroids; build it once \
+                 the column holds at least {} vectors",
+                super::vector::vector_training_minimum_rows(&params.stages)
+            )));
+        }
 
         if !train {
             // A partition count is not among the settings a definition records,
@@ -1205,12 +1221,13 @@ fn is_builtin_vector_index(index_type: IndexType, params: &dyn IndexParams) -> b
 /// Whether there is enough data to train, as opposed to recording the
 /// definition and training later.
 ///
-/// A quantizer needs one row per code to train at all. Below that the answer is
-/// the same as `train=false`: keep the definition, cover no rows, and leave
-/// `optimize_indices` to train it once the column fills.
+/// A quantizer needs one row per code to train at all, and IVF centroids not
+/// supplied need one vector. Below that the answer is the same as `train=false`: keep the
+/// definition, cover no rows, and leave `optimize_indices` to train it once
+/// the column fills.
 ///
-/// An index type with a quantizer is measured in non-null vectors, since a
-/// column of nulls trains nothing; every other type is satisfied by any row.
+/// A vector index is measured in non-null vectors, since a column of nulls
+/// trains nothing; every other type is satisfied by any row.
 async fn should_train_index(
     dataset: &Dataset,
     train: bool,
@@ -1234,9 +1251,9 @@ async fn should_train_index(
         return Ok(true);
     }
 
-    // Only a quantizer counts vectors; every other index type is satisfied by
-    // any row at all.
-    let Some(minimum) = minimum_rows.map(|minimum| minimum.max(1)) else {
+    // A vector index counts vectors, since rows can hold none; every other
+    // index type is satisfied by any row at all.
+    let Some(minimum) = minimum_rows else {
         return Ok(dataset.count_rows(None).await? > 0);
     };
     super::vector::has_vectors_to_train(dataset, column, minimum).await
@@ -3400,6 +3417,80 @@ mod tests {
         assert!(
             plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
             "expected LabelList scalar index query in plan: {plan}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_label_list_replacement_preserves_index_on_training_error() {
+        let dir = TempStrDir::default();
+        let labels = ListArray::from_iter_primitive::<Int64Type, _, _>([
+            Some(vec![Some(1_i64), Some(2)]),
+            Some(vec![Some(2)]),
+        ]);
+        let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as _)]).unwrap();
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let mut dataset = Dataset::write(reader, dir.as_str(), None).await.unwrap();
+        let params =
+            ScalarIndexParams::for_builtin(lance_index::scalar::BuiltinIndexType::LabelList);
+        let name = "labels_idx".to_string();
+        let index = dataset
+            .create_index(
+                &["labels"],
+                IndexType::LabelList,
+                Some(name.clone()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+        let version = dataset.version().version;
+
+        let training_batch = RecordBatch::try_from_iter([
+            ("value", batch["labels"].clone()),
+            (
+                lance_core::ROW_ADDR,
+                Arc::new(arrow_array::UInt64Array::from(vec![0, 1])),
+            ),
+        ])
+        .unwrap();
+        let schema = training_batch.schema();
+        let failing_reader = RecordBatchIterator::new(
+            [
+                Ok(training_batch),
+                Err(arrow_schema::ArrowError::ComputeError(
+                    "training source failed late".into(),
+                )),
+            ],
+            schema,
+        );
+        let error = dataset
+            .create_index_builder(&["labels"], IndexType::LabelList, &params)
+            .name(name)
+            .replace(true)
+            .preprocessed_data(Box::new(failing_reader))
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("training source failed late"),
+            "{error}"
+        );
+
+        let reopened = Dataset::open(dir.as_str()).await.unwrap();
+        assert_eq!(reopened.version().version, version);
+        let indices = reopened.load_indices().await.unwrap();
+        assert_eq!(indices.len(), 1);
+        assert_eq!(indices[0].uuid, index.uuid);
+        let predicate = "array_has_any(labels, [1])";
+        let mut scan = reopened.scan();
+        scan.filter(predicate).unwrap();
+        let plan = scan.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("ScalarIndexQuery") && plan.contains("LabelList"),
+            "{plan}"
+        );
+        assert_eq!(
+            reopened.count_rows(Some(predicate.into())).await.unwrap(),
+            1
         );
     }
 

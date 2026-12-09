@@ -4652,6 +4652,115 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
     ));
 }
 
+#[rstest]
+#[case::rq_declared_flat(true)]
+#[case::flat_declared_rq(false)]
+#[tokio::test]
+async fn test_cosine_scanner_uses_physical_index_type_for_bounds(#[case] is_rq: bool) {
+    use crate::index::vector::details::vector_index_details;
+
+    let vector = |first_coords: &[f32]| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values(first_coords.iter().flat_map(|&x| {
+                let mut v = [0.0; DIM];
+                v[0] = x;
+                v[1] = (1.0 - x * x).sqrt();
+                v
+            })),
+            DIM as i32,
+        )
+        .unwrap()
+    };
+    let rows = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int32Array::from_iter_values(0..4)) as ArrayRef,
+        ),
+        (
+            "vector",
+            Arc::new(vector(&[0.90, 0.65, 0.59, 0.40])) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vector(&[0.0]))).unwrap();
+    let mut rq = RQBuildParams::with_rotation_type(8, RQRotationType::Fast);
+    let mut rotation = RabitQuantizer::new::<Float32Type>(8, DIM as i32)
+        .metadata_ref()
+        .clone();
+    for (i, signs) in rotation
+        .fast_rotation_signs
+        .as_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        *signs = (i * 37 + 19) as u8;
+    }
+    rq.rotation = Some(rotation);
+    let rq = VectorIndexParams::with_ivf_rq_params(DistanceType::Cosine, ivf.clone(), rq);
+    let flat = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
+    let (physical, declaration) = if is_rq { (&rq, &flat) } else { (&flat, &rq) };
+    let segment = build_vector_segment(&mut dataset, physical, vec![0]).await;
+    let correct = commit_raw_index_segments(
+        &dataset,
+        vec![("vector_idx", segment.clone())],
+        vec![],
+        false,
+    )
+    .await
+    .unwrap();
+    let mut mislabeled = segment.clone();
+    mislabeled.index_details = Some(Arc::new(vector_index_details(declaration, Some(4))));
+    let mislabeled = commit_raw_index_segments(
+        &correct,
+        vec![("vector_idx", mislabeled)],
+        vec![segment],
+        false,
+    )
+    .await
+    .unwrap();
+
+    let query = vector(&[1.0]).value(0);
+    for exact in [false, true] {
+        let mut results = Vec::new();
+        for table in [&correct, &mislabeled] {
+            let mut scan = table.scan();
+            scan.nearest("vector", query.as_ref(), 3)
+                .unwrap()
+                .nprobes(1)
+                .approx_mode(ApproxMode::Accurate)
+                .distance_range(Some(0.30), Some(0.50))
+                .project(&["id"])
+                .unwrap();
+            if exact {
+                scan.refine(2);
+            }
+            assert!(scan.explain_plan(false).await.unwrap().contains("ANNIvf"));
+            results.push(scan.try_into_batch().await.unwrap());
+        }
+        assert_eq!(results[0], results[1], "exact={exact}");
+        let ids = results[1]["id"].as_primitive::<Int32Type>().values();
+        let distances = results[1][DIST_COL].as_primitive::<Float32Type>().values();
+        assert_eq!(
+            ids.as_ref(),
+            &[1, 2],
+            "exact={exact}, distances={distances:?}"
+        );
+        let tolerance = if !is_rq || exact { 1e-5 } else { 0.01 };
+        for (&distance, expected) in distances.iter().zip([0.35, 0.41]) {
+            assert!((0.30..0.50).contains(&distance));
+            assert!((distance - expected).abs() < tolerance);
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_ivf_partition_shape_per_segment_only_reads_index_file() {
     let mut dataset = write_small_vector_dataset("memory://").await;

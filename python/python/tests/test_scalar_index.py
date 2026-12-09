@@ -3402,6 +3402,26 @@ def test_bitmap_index(tmp_path: Path):
     assert indices[0].index_type == "Bitmap"
 
 
+@pytest.mark.parametrize("index_type", ["BTREE", "BITMAP"])
+def test_scalar_index_on_dictionary_column(tmp_path: Path, index_type: str):
+    values = pa.array([["a", "b", "c", None][i % 4] for i in range(100)])
+    tbl = pa.table({"cat": values.dictionary_encode(), "x": range(100)})
+    dataset = lance.write_dataset(tbl, tmp_path / "dataset")
+    dataset.create_scalar_index("cat", index_type=index_type)
+
+    indices = dataset.describe_indices()
+    assert len(indices) == 1
+    assert indices[0].field_names == ["cat"]
+
+    for predicate, expected in [
+        ("cat = 'a'", 25),
+        ("cat IN ('b', 'c')", 50),
+        ("cat IS NULL", 25),
+    ]:
+        assert "ScalarIndexQuery" in dataset.scanner(filter=predicate).explain_plan()
+        assert dataset.count_rows(predicate) == expected
+
+
 def test_bitmap_empty_range(tmp_path: Path):
     data = pa.table({"c0": pa.array([1, 2, 3], type=pa.int64())})
     dataset = lance.write_dataset(data, tmp_path / "dataset")
@@ -4038,6 +4058,55 @@ def test_json_index():
     assert ds.to_table(filter=filter) == ds.to_table(
         filter=filter, use_scalar_index=False
     )
+
+
+@pytest.mark.parametrize(
+    "target,defer_index_remap",
+    [
+        ("bitmap", False),
+        ("ngram", False),
+        ("ngram", True),
+    ],
+)
+def test_optimize_json_index_after_append(target, defer_index_remap):
+    if target == "bitmap":
+        old, new = 7, 7
+        predicate = "json_get_int(doc, 'x') = 7"
+    else:
+        old, new = "old needle", "new needle"
+        predicate = "contains(json_get_string(doc, 'x'), 'needle')"
+
+    def rows(ids, value):
+        return pa.table(
+            {
+                "id": ids,
+                "doc": pa.array([json.dumps({"x": value})] * len(ids), type=pa.json_()),
+            }
+        )
+
+    old_ids = [0, 1] if defer_index_remap else [0]
+    ds = lance.write_dataset(rows(old_ids, old), "memory://", max_rows_per_file=1)
+    ds.create_scalar_index(
+        "doc",
+        IndexConfig("json", {"target_index_type": target, "path": "x"}),
+        name="json_idx",
+    )
+    if defer_index_remap:
+        metrics = ds.optimize.compact_files(
+            target_rows_per_fragment=2, defer_index_remap=True
+        )
+        assert metrics.fragments_removed == 2
+
+    new_id = len(old_ids)
+    ds.insert(rows([new_id], new))
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 1
+
+    ds.optimize.optimize_indices()
+
+    assert ds.stats.index_stats("json_idx")["num_unindexed_rows"] == 0
+    scan = ds.scanner(columns=["id"], filter=predicate)
+    assert "ScalarIndexQuery" in scan.explain_plan()
+    assert sorted(scan.to_table()["id"].to_pylist()) == [*old_ids, new_id]
 
 
 def test_json_index_non_exact_floats():

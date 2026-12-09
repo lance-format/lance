@@ -226,7 +226,6 @@ impl FragmentWriteCost {
             patch_bytes: patch,
         })
     }
-
 }
 
 /// Whether this MERGE moves its matched rows instead of patching columns.

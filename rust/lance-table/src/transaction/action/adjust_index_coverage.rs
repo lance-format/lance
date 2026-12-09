@@ -3,7 +3,7 @@
 
 //! Adjust the fragment coverage of an index segment.
 
-use super::apply::{ApplyState, reject_frag_reuse_history};
+use super::apply::{ApplyError, ApplyResult, ApplyState, reject_frag_reuse_history};
 use super::proto::{non_empty, required};
 use super::{AddIndexSegment, Coordinate, FieldRef, Footprint, Ref};
 use crate::format::pb_actions;
@@ -109,25 +109,25 @@ impl AdjustIndexCoverage {
         self.parts
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         reject_frag_reuse_history("AdjustIndexCoverage", &self.parts.name)?;
         let added = self
             .parts
             .add_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(*fragment)?))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let removed = self
             .parts
             .remove_fragments
             .iter()
             .map(|fragment| self.coverage_id(state.resolve_fragment(Ref::Committed(*fragment))?))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let resolve = |fields: &[FieldRef]| {
             fields
                 .iter()
                 .map(|field| state.resolve_schema_field(*field, "AdjustIndexCoverage"))
-                .collect::<Result<Vec<_>>>()
+                .collect::<ApplyResult<Vec<_>>>()
         };
         let (fields, covering_fields) = AddIndexSegment::lower_covering(
             &self.parts.name,
@@ -137,7 +137,7 @@ impl AdjustIndexCoverage {
 
         let segment = state.index_segment_mut(self.parts.uuid, &self.parts.name)?;
         if segment.fields != fields || segment.covering_fields != covering_fields {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "AdjustIndexCoverage for segment {} of index '{}' declares fields {fields:?} \
                  (carried {covering_fields:?}), which does not match the segment's fields {:?} \
                  (carried {:?}); declare the segment's keyed and carried fields as an \
@@ -146,7 +146,7 @@ impl AdjustIndexCoverage {
             )));
         }
         let Some(bitmap) = segment.fragment_bitmap.as_mut() else {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "index segment {} records no fragment coverage, so there is nothing to adjust; \
                  rewrite the segment to give it coverage",
                 self.parts.uuid
@@ -161,9 +161,9 @@ impl AdjustIndexCoverage {
         Ok(())
     }
 
-    fn coverage_id(&self, fragment: u64) -> Result<u32> {
+    fn coverage_id(&self, fragment: u64) -> ApplyResult<u32> {
         u32::try_from(fragment).map_err(|_| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "AdjustIndexCoverage for segment {} names fragment {fragment}, which is beyond \
                  the largest fragment id an index can record ({})",
                 self.parts.uuid,

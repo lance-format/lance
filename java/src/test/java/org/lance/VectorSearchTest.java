@@ -64,8 +64,6 @@ import static org.junit.jupiter.api.Assertions.*;
 public class VectorSearchTest {
   @TempDir Path tempDir;
 
-  // TODO: fix in https://github.com/lancedb/lance/issues/2956
-
   @Test
   void testHybridDatasetSql() throws Exception {
     String queryVector = String.join(",", Collections.nCopies(32, "0"));

@@ -16,9 +16,9 @@ use lance::dataset::{
     index::DatasetIndexRemapperOptions,
     optimize::{
         CompactionCommitError, CompactionMetrics, CompactionMode, CompactionOptions,
-        CompactionPhaseOutcome, CompactionPlan, CompactionScope, CompactionTask,
-        CompactionTaskKind, RewriteResult, SourceBudgetMode, commit_compaction_with_outcome,
-        compact_files, plan_compaction,
+        CompactionPhaseOutcome, CompactionPlan, CompactionPlanner, CompactionScope, CompactionTask,
+        CompactionTaskKind, DefaultCompactionPlanner, RewriteResult, SourceBudgetMode,
+        commit_compaction_with_outcome, compact_files, compact_files_with_planner, plan_compaction,
     },
 };
 use pyo3::{exceptions::PyNotImplementedError, pyclass::CompareOp, types::PyTuple};
@@ -28,9 +28,10 @@ use super::*;
 fn parse_compaction_options(
     options: &Bound<'_, PyDict>,
     config: &std::collections::HashMap<String, String>,
-) -> PyResult<CompactionOptions> {
+) -> PyResult<(CompactionOptions, bool)> {
     let mut opts = CompactionOptions::from_dataset_config(config)
         .map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let mut reclaim_dead_columns = false;
 
     for (key, value) in options.into_iter() {
         let key: String = key.extract()?;
@@ -112,6 +113,9 @@ fn parse_compaction_options(
             "max_data_files_per_fragment" => {
                 opts.max_data_files_per_fragment = extract_in_range(&key, &value)?;
             }
+            "reclaim_dead_columns" => {
+                reclaim_dead_columns = extract_in_range(&key, &value)?;
+            }
             "scope" => {
                 let scope: Option<String> = extract_in_range(&key, &value)?;
                 if let Some(scope) = scope {
@@ -128,7 +132,7 @@ fn parse_compaction_options(
         }
     }
 
-    Ok(opts)
+    Ok((opts, reclaim_dead_columns))
 }
 
 pub(crate) fn unwrap_dataset(dataset: Bound<PyAny>) -> PyResult<Bound<Dataset>> {
@@ -621,10 +625,20 @@ impl PyCompaction {
         // aren't holding the GIL while blocking the thread on the operation.
         let options = options.cast::<PyDict>()?;
         let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
+        let (opts, reclaim_dead_columns) = parse_compaction_options(options, &config)?;
         let mut new_ds = dataset.ds.as_ref().clone();
-        let fut = compact_files(&mut new_ds, opts, None);
-        let result = rt().block_on(None, fut);
+        let result = if reclaim_dead_columns {
+            let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+            let planner = DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts)
+                .infer_error()?
+                .with_index_remapper(remapper.as_ref());
+            rt().block_on(
+                None,
+                compact_files_with_planner(&mut new_ds, Some(remapper), &planner),
+            )
+        } else {
+            rt().block_on(None, compact_files(&mut new_ds, opts, None))
+        };
         // A run that rewrites and repacks commits them separately. If the
         // repack commit fails or is interrupted, `new_ds` is at the rewrite's
         // version, which has landed.
@@ -659,10 +673,18 @@ impl PyCompaction {
         // aren't holding the GIL while blocking the thread on the operation.
         let options = options.cast::<PyDict>()?;
         let config = dataset.ds.manifest.config.clone();
-        let opts = parse_compaction_options(options, &config)?;
+        let (opts, reclaim_dead_columns) = parse_compaction_options(options, &config)?;
+        let planner = reclaim_dead_columns
+            .then(|| DefaultCompactionPlanner::new_with_reclaim_dead_columns(opts.clone()))
+            .transpose()
+            .infer_error()?;
         let plan = rt()
             .block_on(None, async move {
-                plan_compaction(dataset.ds.as_ref(), &opts).await
+                if let Some(planner) = planner {
+                    planner.plan(dataset.ds.as_ref()).await
+                } else {
+                    plan_compaction(dataset.ds.as_ref(), &opts).await
+                }
             })?
             .map_err(|err| PyIOError::new_err(err.to_string()))?;
         Ok(PyCompactionPlan(plan))
@@ -711,7 +733,7 @@ impl PyCompaction {
         let dataset = dataset_ref.borrow().clone();
         let config = dataset.ds.manifest.config.clone();
         let opts = match options {
-            Some(ref dict) => parse_compaction_options(dict, &config)?,
+            Some(ref dict) => parse_compaction_options(dict, &config)?.0,
             None => CompactionOptions::default(),
         };
         let rewrites: Vec<RewriteResult> = rewrites.into_iter().map(|r| r.0).collect();

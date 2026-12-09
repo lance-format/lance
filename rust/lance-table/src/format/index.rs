@@ -150,6 +150,18 @@ pub enum IndexDetailsType {
 }
 
 impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
     /// Recognize the complete case-insensitive protobuf name, including
     /// explicitly supported historical spellings.
     pub fn from_url(type_url: &str) -> Option<Self> {
@@ -862,6 +874,18 @@ impl IndexMetadata {
             ));
         }
 
+        // Zero means the segment needs nothing beyond its details type and
+        // index version. Refusing a nonzero word here rather than dropping it
+        // keeps this build from rewriting the segment without its declared
+        // requirements, should one reach it past the manifest-level fence.
+        if proto.index_feature_flags != 0 {
+            return Err(Error::not_supported(format!(
+                "index segment declares index feature flags {:#x}, which this build does not \
+                 check yet",
+                proto.index_feature_flags
+            )));
+        }
+
         Ok(Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
@@ -936,6 +960,9 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             base_id: idx.base_id,
             files,
             local_fragment_aliases: Default::default(),
+            // No segment this build produces declares requirements, and
+            // `from_manifest_proto` refuses one that does.
+            index_feature_flags: 0,
         }
     }
 }
@@ -1116,6 +1143,22 @@ mod tests {
         assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
         assert!(
             err.to_string().contains("local fragment aliases"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_index_feature_flags() {
+        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+        assert_eq!(proto.index_feature_flags, 0);
+        proto.index_feature_flags = 1;
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.index_feature_flags, 1);
+
+        let err = IndexMetadata::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("index feature flags"),
             "got: {err}"
         );
     }

@@ -763,11 +763,12 @@ public class DatasetTest {
         assertEquals(1, dataset1.version());
         Path manifestPath = datasetPath.resolve("_versions");
         try (Stream<Path> fileStream = Files.list(manifestPath)) {
-          // Ignore the version hint file, which is not a manifest.
+          // Ignore the version hint and the persistent local publication lock.
           assertEquals(
               1,
               fileStream
                   .filter(p -> !p.getFileName().toString().startsWith("latest_version_hint"))
+                  .filter(p -> !p.getFileName().toString().equals(".lancedb_v1.lock"))
                   .count());
           ByteBuffer manifestBuffer = readManifest(manifestPath.resolve("1.manifest"));
           try (Dataset dataset2 = testDataset.write(1, 5)) {

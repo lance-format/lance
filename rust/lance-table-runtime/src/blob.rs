@@ -22,7 +22,7 @@ mod write_sources;
 /// can opt into tracking their private data files during staging as well.
 pub use crate::write::StagedWriteInventory as BlobPayloadInventory;
 #[doc(hidden)]
-pub use clone::copy_blob_columns;
+pub use clone::{copy_blob_columns, copy_blob_columns_with_initial_lock};
 pub(crate) use external::ExternalBaseCandidate;
 #[doc(hidden)]
 pub use external::{

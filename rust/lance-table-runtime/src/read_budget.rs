@@ -41,7 +41,7 @@ const UNMEASURED_DECODED_PER_RAW: f64 = 4.0;
 /// Rows in the unit a reader measures first when its decoded size is unknown.
 /// It is admitted on the assumed ratio, so it is kept small: data that decodes
 /// to far more than its size on disk passes the limit by only those rows.
-const PROBE_UNIT_ROWS: u64 = 128;
+pub const PROBE_UNIT_ROWS: u64 = 128;
 
 /// A reader's first unit of unknown decoded size is measured whole, not cut
 /// to [`PROBE_UNIT_ROWS`], when its expected memory is this many times under
@@ -96,10 +96,10 @@ fn take_rows(ranges: &mut VecDeque<Range<u64>>, mut rows: u64) -> Vec<Range<u64>
     taken
 }
 
-/// The rows of a unit of about one of `scan`'s units of memory, for a read of
-/// `rows` rows loading `estimate`, assuming each row takes an even share.
-fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &ScanBudget) -> u64 {
-    let units = (scan.memory(estimate, rows) / scan.unit_bytes() as f64).ceil();
+/// The rows of a unit for `rows` rows expected to take `memory` bytes, assuming
+/// each row takes an even share.
+fn rows_per_unit_for_memory(rows: u64, memory: f64, batch_size: u64, unit_bytes: u64) -> u64 {
+    let units = (memory / unit_bytes as f64).ceil();
     let rows_per_unit = rows.div_ceil((units as u64).max(1));
     // Whole batches avoid short batches at unit ends, but a unit smaller than
     // one batch is decoded as its own smaller batch rather than rounded up past
@@ -111,8 +111,24 @@ fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &Scan
     }
 }
 
+/// The rows of a unit of about one of `scan`'s units of memory, for a read of
+/// `rows` rows loading `estimate`, assuming each row takes an even share.
+fn rows_per_unit(rows: u64, estimate: ReadEstimate, batch_size: u64, scan: &ScanBudget) -> u64 {
+    rows_per_unit_for_memory(
+        rows,
+        scan.memory(estimate, rows),
+        batch_size,
+        scan.unit_bytes(),
+    )
+}
+
 /// Splits sorted `ranges` of `reader` into units of about one of `scan`'s
 /// units of memory each, with what the scan has learned so far.
+///
+/// Before the scan has measured a batch of unknown decoded size, units are
+/// planned with the 1× decoded lower bound (`bytes + decoded_bytes`) rather
+/// than the assumed 4× ratio, so uncompressed wide-column fragments are not
+/// permanently over-split ahead of [`UnitSplitter`]'s conservative probe.
 pub async fn plan_units(
     reader: &FragmentReader,
     ranges: &[Range<u64>],
@@ -121,7 +137,17 @@ pub async fn plan_units(
 ) -> Result<Vec<ReadUnit>> {
     let estimate = reader.estimate_read(ranges.to_vec().into()).await?;
     let rows = range_rows(ranges);
-    let rows_per_unit = rows_per_unit(rows, estimate, (batch_size as u64).max(1), scan);
+    let planning_memory = if !scan.is_measured() && estimate.unknown_bytes > 0 {
+        estimate.bytes as f64 + estimate.decoded_bytes as f64
+    } else {
+        scan.memory(estimate, rows)
+    };
+    let rows_per_unit = rows_per_unit_for_memory(
+        rows,
+        planning_memory,
+        (batch_size as u64).max(1),
+        scan.unit_bytes(),
+    );
     if rows_per_unit >= rows {
         return Ok(vec![ReadUnit::new(ranges.to_vec(), estimate)]);
     }
@@ -186,10 +212,11 @@ impl UnitSplitter {
         if self.estimate.unknown_bytes > 0 {
             probe = scan.probe_or_wait().await;
         }
+        let conservative = rows_per_unit(self.rows, self.estimate, self.batch_size, scan);
         let rows = if probe.is_some() && self.cuts_probe(scan) {
-            PROBE_UNIT_ROWS
+            PROBE_UNIT_ROWS.min(conservative)
         } else {
-            rows_per_unit(self.rows, self.estimate, self.batch_size, scan)
+            conservative
         }
         .min(self.remaining_rows);
         let ranges = take_rows(&mut self.remaining, rows);
@@ -248,6 +275,8 @@ struct DecodedRatio {
     /// read loads whole chunks and dictionaries, so its decoded size per byte
     /// read understates a larger read's; its size per row does not.
     decoded_per_row: AtomicU64,
+    /// Bytes actually requested from storage per row; NaN until observed.
+    requested_per_row: AtomicU64,
     /// Whether a batch with bytes of unknown decoded size has been measured.
     measured: AtomicBool,
 }
@@ -257,6 +286,7 @@ impl DecodedRatio {
         Self {
             decoded_per_raw: AtomicU64::new(f64::NAN.to_bits()),
             decoded_per_row: AtomicU64::new(f64::NAN.to_bits()),
+            requested_per_row: AtomicU64::new(f64::NAN.to_bits()),
             measured: AtomicBool::new(false),
         }
     }
@@ -268,6 +298,20 @@ impl DecodedRatio {
     fn learned(&self) -> Option<f64> {
         let ratio = f64::from_bits(self.decoded_per_raw.load(Ordering::Relaxed));
         (!ratio.is_nan()).then_some(ratio)
+    }
+
+    fn decoded_per_row(&self) -> Option<f64> {
+        let bytes = f64::from_bits(self.decoded_per_row.load(Ordering::Relaxed));
+        (!bytes.is_nan()).then_some(bytes)
+    }
+
+    fn requested_per_row(&self) -> Option<f64> {
+        let bytes = f64::from_bits(self.requested_per_row.load(Ordering::Relaxed));
+        (!bytes.is_nan()).then_some(bytes)
+    }
+
+    fn learn_requested(&self, per_row: f64) {
+        rise_at_once_fall_slowly(&self.requested_per_row, per_row);
     }
 
     fn per_raw(&self) -> f64 {
@@ -379,11 +423,11 @@ impl StartGate {
     }
 }
 
-/// The unit a [`StartGate`] let through to be measured. Opens the gate for
-/// the reader's next unit when dropped: once measured, or if the unit is
+/// The unit the scan's start gate let through to be measured. Opens the gate
+/// for the reader's next unit when dropped: once measured, or if the unit is
 /// dropped first.
 #[derive(Debug)]
-struct GateProbe {
+pub struct GateProbe {
     gate: Arc<StartGate>,
     reader: BudgetReader,
 }
@@ -467,10 +511,43 @@ impl ScanBudget {
         estimate.bytes as f64 + self.decoded.expected(estimate, rows)
     }
 
+    /// Expected decoded bytes for `rows` loading `estimate`.
+    pub fn decoded_expected(&self, estimate: ReadEstimate, rows: u64) -> f64 {
+        self.decoded.expected(estimate, rows)
+    }
+
+    /// Whether the scan has measured a batch of unknown decoded size.
+    pub fn is_measured(&self) -> bool {
+        self.decoded.measured()
+    }
+
+    /// Learned decoded bytes per row, once a batch has been observed.
+    pub fn decoded_per_row(&self) -> Option<f64> {
+        self.decoded.decoded_per_row()
+    }
+
+    /// Learned storage bytes requested per row, once a batch has been observed.
+    pub fn requested_per_row(&self) -> Option<f64> {
+        self.decoded.requested_per_row()
+    }
+
+    /// Whether a reader's first unmeasured probe of `rows` loading `estimate`
+    /// should be cut down to [`PROBE_UNIT_ROWS`], without consuming the
+    /// one-shot probe-cut flag.
+    pub fn should_cut_probe(&self, estimate: ReadEstimate, rows: u64) -> bool {
+        let small = self.memory(estimate, rows) * WHOLE_PROBE_HEADROOM <= self.unit_bytes() as f64;
+        !small && !self.gate.probe_cut.load(Ordering::Relaxed)
+    }
+
+    /// Records that the reader has cut a live unmeasured probe unit.
+    pub fn mark_probe_cut(&self) {
+        self.gate.probe_cut.store(true, Ordering::Relaxed);
+    }
+
     /// Lets the caller's unit through to be measured, or waits until the scan
     /// has measured one and returns `None`. The wait counts as waiting for
     /// the budget.
-    async fn probe_or_wait(&self) -> Option<GateProbe> {
+    pub async fn probe_or_wait(&self) -> Option<GateProbe> {
         let _waiting = self.wait_time.timer();
         self.gate.probe_or_wait(&self.reader, &self.decoded).await
     }
@@ -503,7 +580,7 @@ impl UnitAdmission {
             .await
     }
 
-    async fn reserve_with_probe(
+    pub async fn reserve_with_probe(
         self,
         rows: u64,
         estimate: ReadEstimate,
@@ -614,6 +691,11 @@ impl UnitReservation {
         if first {
             self.reservation
                 .resize(loaded.reserved_pages + decoded as u64);
+        }
+        if self.rows > 0 && loaded.requested > 0 {
+            self.scan
+                .decoded
+                .learn_requested(loaded.requested as f64 / self.rows as f64);
         }
         if self.estimate.unknown_bytes > 0 {
             // Learned per byte actually read, so a misplaced estimate of a
@@ -972,5 +1054,44 @@ mod tests {
         assert_eq!(take_rows(&mut ranges, 9), vec![12..15]);
         assert!(ranges.is_empty());
         assert!(take_rows(&mut ranges, 1).is_empty());
+    }
+
+    /// Before measuring, `plan_units` uses the 1× decoded lower bound so
+    /// uncompressed wide columns are not over-split, while `UnitSplitter`'s
+    /// probe stays bounded by both `PROBE_UNIT_ROWS` and the conservative 4×
+    /// target.
+    #[test]
+    fn test_unmeasured_planning_and_conservative_probe_cap() {
+        let budget = Arc::new(ReadMemoryBudget::new(64 << 20)); // unit_bytes = 4 MiB
+        let scan = ScanBudget::new(budget.reader(QueryId::unique()), WaitTime::default());
+        assert_eq!(scan.unit_bytes(), 4 << 20);
+
+        // 1,024 rows × 32 KiB unknown = 32 MiB raw.
+        let whole_rows = 1024;
+        let whole_est = estimate(whole_rows * (32 << 10), 0, whole_rows * (32 << 10));
+        // Unmeasured 1× planning memory = 64 MiB -> 16 units of 64 rows.
+        let planned_rows = rows_per_unit_for_memory(
+            whole_rows,
+            whole_est.bytes as f64 + whole_est.decoded_bytes as f64,
+            512,
+            scan.unit_bytes(),
+        );
+        assert_eq!(planned_rows, 64);
+
+        // Inside UnitSplitter for the 64-row unit (2 MiB raw, 4× assumed = 10 MiB):
+        // conservative rows_per_unit = ceil(64 / ceil(10 / 4)) = ceil(64 / 3) = 22.
+        let unit_est = estimate(planned_rows * (32 << 10), 0, planned_rows * (32 << 10));
+        let conservative = rows_per_unit(planned_rows, unit_est, 512, &scan);
+        assert_eq!(conservative, 22);
+        assert_eq!(PROBE_UNIT_ROWS.min(conservative), 22);
+
+        // Once measured as 1× uncompressed (32 KiB/row), the 64-row unit stays whole.
+        scan.decoded.learn(1.0, (32 << 10) as f64);
+        scan.decoded.measured.store(true, Ordering::Release);
+        assert_eq!(rows_per_unit(planned_rows, unit_est, 512, &scan), 64);
+
+        // If instead measured as 32× compressed (1 MiB/row), units shrink to 4 rows.
+        scan.decoded.learn(32.0, (1 << 20) as f64);
+        assert!(rows_per_unit(planned_rows, unit_est, 512, &scan) <= 4);
     }
 }

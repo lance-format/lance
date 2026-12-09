@@ -224,9 +224,7 @@ async fn score_chunk(
         .into_iter()
         .map(|range| {
             let group: Vec<_> = chunk.by_ref().take(range.len()).collect();
-            let mut heap = first_heap
-                .take()
-                .unwrap_or_else(|| BinaryHeap::with_capacity(heap_capacity));
+            let mut heap = first_heap.take().unwrap_or_default();
             let scratch_pool = scratch_pool.clone();
             let metrics = metrics.clone();
             let queued = Instant::now();
@@ -440,7 +438,8 @@ pub(super) async fn search_partitions(
             .and_then(|trace| trace.chunk_bytes)
             .unwrap_or(chunk_bytes);
 
-        let mut heap = BinaryHeap::with_capacity(heap_capacity);
+        // The limit can exceed the indexed row count. Grow with actual candidates.
+        let mut heap = BinaryHeap::new();
         // Score each chunk on the CPU pool while the next chunk prepares (the
         // same overlap `search_partitions_batch` uses): `spawn_cpu` starts the
         // scoring immediately and the async task, never a CPU-pool thread, does

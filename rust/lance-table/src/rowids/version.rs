@@ -311,34 +311,73 @@ impl RowDatasetVersionSequence {
             .collect()
     }
 
-    /// Delete rows by positional offsets (e.g., from a deletion vector)
+    /// Delete rows by positional offsets (e.g., from a deletion vector).
+    ///
+    /// Version runs only record how many consecutive rows share a version, so
+    /// masking compacts each surviving run back to a plain `Range` and merges
+    /// adjacent runs with identical versions instead of materializing bitmaps.
     pub fn mask(&mut self, positions: impl IntoIterator<Item = u32>) -> Result<()> {
-        let mut local_positions: Vec<u32> = Vec::new();
         let mut positions_iter = positions.into_iter();
         let mut curr_position = positions_iter.next();
+        let mut prev_position: Option<u32> = None;
         let mut offset: usize = 0;
-        let mut cutoff: usize = 0;
+        let mut out_offset: u64 = 0;
+        let mut new_runs: Vec<RowDatasetVersionRun> = Vec::with_capacity(self.runs.len());
 
-        for run in self.runs.iter_mut() {
-            cutoff += run.span.len();
+        for run in &self.runs {
+            let run_len = run.span.len();
+            let cutoff = offset.saturating_add(run_len);
+            let mut deleted_in_run: usize = 0;
             while let Some(position) = curr_position {
-                if position as usize >= cutoff {
+                if (position as usize) >= cutoff {
                     break;
                 }
-                local_positions.push(position - offset as u32);
+                if prev_position != Some(position) {
+                    if (position as usize) >= offset {
+                        deleted_in_run += 1;
+                    }
+                    prev_position = Some(position);
+                }
                 curr_position = positions_iter.next();
             }
 
-            if !local_positions.is_empty() {
-                run.span.mask(local_positions.as_slice());
-                local_positions.clear();
+            let remaining = run_len.saturating_sub(deleted_in_run) as u64;
+            if remaining > 0 {
+                push_coalesced_version_run(&mut new_runs, &mut out_offset, remaining, run.version);
             }
             offset = cutoff;
         }
 
-        self.runs.retain(|r| !r.span.is_empty());
+        self.runs = new_runs;
         Ok(())
     }
+}
+
+#[inline]
+fn push_coalesced_version_run(
+    runs: &mut Vec<RowDatasetVersionRun>,
+    out_offset: &mut u64,
+    len: u64,
+    version: u64,
+) {
+    if len == 0 {
+        return;
+    }
+    let start = *out_offset;
+    let end = start.saturating_add(len);
+    *out_offset = end;
+    if let Some(last) = runs.last_mut()
+        && last.version == version
+        && let U64Segment::Range(range) = &mut last.span
+        && range.end == start
+    {
+        range.end = end;
+        return;
+    }
+    runs.push(RowDatasetVersionRun {
+        span: U64Segment::Range(start..end),
+        version,
+    });
 }
 
 /// Iterator over versions expanding runs lazily.
@@ -571,6 +610,7 @@ pub fn rechunk_version_sequences(
     let mut run_iter = sequences
         .into_iter()
         .flat_map(|sequence| sequence.runs.into_iter())
+        .map(|run| (run.span.len() as u64, run.version))
         .peekable();
 
     let too_few_segments_error = |chunk_index: usize, expected_chunk_size: u64, remaining: u64| {
@@ -592,12 +632,13 @@ pub fn rechunk_version_sequences(
     for (chunk_index, chunk_size) in chunk_sizes_vec.iter().enumerate() {
         let chunk_size = *chunk_size;
         let mut out_seq = RowDatasetVersionSequence::new();
+        let mut out_offset = 0_u64;
         let mut remaining = chunk_size;
 
         while remaining > 0 {
             let remaining_in_segment = run_iter
                 .peek()
-                .map_or(0, |run| run.span.len() as u64 - segment_offset);
+                .map_or(0, |&(run_len, _)| run_len - segment_offset);
 
             if remaining_in_segment == 0 {
                 if run_iter.next().is_some() {
@@ -612,26 +653,26 @@ pub fn rechunk_version_sequences(
 
             match remaining_in_segment.cmp(&remaining) {
                 std::cmp::Ordering::Greater => {
-                    let run = run_iter.peek().unwrap();
-                    let seg = run.span.slice(segment_offset as usize, remaining as usize);
-                    out_seq.runs.push(RowDatasetVersionRun {
-                        span: seg,
-                        version: run.version,
-                    });
+                    let &(_, version) = run_iter.peek().unwrap();
+                    push_coalesced_version_run(
+                        &mut out_seq.runs,
+                        &mut out_offset,
+                        remaining,
+                        version,
+                    );
                     segment_offset += remaining;
                     remaining = 0;
                 }
                 std::cmp::Ordering::Equal | std::cmp::Ordering::Less => {
-                    let run = run_iter.next().ok_or_else(|| {
+                    let (_, version) = run_iter.next().ok_or_else(|| {
                         too_few_segments_error(chunk_index, chunk_size, remaining)
                     })?;
-                    let seg = run
-                        .span
-                        .slice(segment_offset as usize, remaining_in_segment as usize);
-                    out_seq.runs.push(RowDatasetVersionRun {
-                        span: seg,
-                        version: run.version,
-                    });
+                    push_coalesced_version_run(
+                        &mut out_seq.runs,
+                        &mut out_offset,
+                        remaining_in_segment,
+                        version,
+                    );
                     segment_offset = 0;
                     remaining -= remaining_in_segment;
                 }
@@ -1158,5 +1199,65 @@ mod tests {
         let mut actual = Vec::new();
         seq.cursor().extend_range(&seq, 0..8, &mut actual).unwrap();
         assert_eq!(actual, [4, 4, 4, 4, 4, 8, 8, 8]);
+    }
+
+    #[test]
+    fn mask_keeps_version_runs_compact_and_coalesces_same_versions() {
+        // 100K uniform rows with 10% scattered deletions must collapse to one
+        // plain Range(0..90_000) instead of materializing a 12.5 KB bitmap.
+        let mut seq = RowDatasetVersionSequence::from_uniform_row_count(100_000, 1);
+        let deletions = (0..100_000u32).filter(|i| i % 100 < 10);
+        seq.mask(deletions).unwrap();
+        assert_eq!(seq.runs.len(), 1);
+        assert_eq!(seq.runs[0].span, U64Segment::Range(0..90_000));
+        assert_eq!(seq.runs[0].version, 1);
+        assert!(
+            write_dataset_versions(&seq).len() <= 32,
+            "masked uniform version sequence should stay a few bytes"
+        );
+
+        // Removing an entire middle run merges the surrounding same-version runs,
+        // and duplicate / out-of-bounds positions are ignored safely.
+        let mut multi = RowDatasetVersionSequence::from_versions(&[1, 1, 2, 2, 1, 1, 1]);
+        multi.mask([2, 2, 3, 5, 99]).unwrap();
+        assert_eq!(multi.runs.len(), 1);
+        assert_eq!(multi.runs[0].span, U64Segment::Range(0..4));
+        assert_eq!(multi.versions().collect::<Vec<_>>(), vec![1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn rechunk_version_sequences_normalizes_and_coalesces_across_fragments() {
+        let mut bitmap_span = U64Segment::Range(0..100);
+        bitmap_span.mask(&(0..100u32).filter(|i| i % 5 == 0).collect::<Vec<_>>());
+        assert!(matches!(bitmap_span, U64Segment::RangeWithBitmap { .. }));
+
+        let frag0 = RowDatasetVersionSequence {
+            runs: vec![RowDatasetVersionRun {
+                span: bitmap_span.clone(),
+                version: 1,
+            }],
+        };
+        let frag1 = RowDatasetVersionSequence {
+            runs: vec![
+                RowDatasetVersionRun {
+                    span: bitmap_span,
+                    version: 1,
+                },
+                RowDatasetVersionRun {
+                    span: U64Segment::Range(0..40),
+                    version: 5,
+                },
+            ],
+        };
+        let rechunked = rechunk_version_sequences([frag0, frag1], [100, 100], false).unwrap();
+        assert_eq!(rechunked[0].runs.len(), 1);
+        assert_eq!(rechunked[0].runs[0].span, U64Segment::Range(0..100));
+        assert_eq!(rechunked[0].runs[0].version, 1);
+
+        assert_eq!(rechunked[1].runs.len(), 2);
+        assert_eq!(rechunked[1].runs[0].span, U64Segment::Range(0..60));
+        assert_eq!(rechunked[1].runs[0].version, 1);
+        assert_eq!(rechunked[1].runs[1].span, U64Segment::Range(60..100));
+        assert_eq!(rechunked[1].runs[1].version, 5);
     }
 }

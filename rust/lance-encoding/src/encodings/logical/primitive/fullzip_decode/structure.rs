@@ -671,6 +671,7 @@ mod tests {
             bits_per_offset: 32,
             cached_state: None,
             enable_cache: false,
+            allow_simple_sharding: false,
             structural_projection: Some(projection.clone()),
             structural_cache: Some(WeakLanceCache::from(&structural_cache)),
         };
