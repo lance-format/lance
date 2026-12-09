@@ -972,10 +972,8 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         ));
     };
 
-    // Supplied artifacts only need the column's dimension and value type. A zero-row
-    // sample supplies the same shape as training, including for multivector columns.
-    // Apply the same type-changing steps to it so the artifact is validated against
-    // the type used by the quantizer.
+    // A zero-row sample gets the column's vector shape without reading any rows.
+    // Apply the type changes from training before validating the supplied artifact.
     if let Some(quantizer_params) = options.quantizer_params.as_ref()
         && quantizer_params.is_precomputed()
     {

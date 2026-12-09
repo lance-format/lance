@@ -4,6 +4,7 @@
 //! Training reusable scalar quantization models for distributed index builds.
 use super::utils::{
     get_vector_type, infer_vector_dim, maybe_sample_training_data, prepare_quantizer_training_data,
+    vector_shape_supports_metric,
 };
 use crate::Dataset;
 use arrow_array::Array;
@@ -18,7 +19,7 @@ pub use lance_index::vector::sq::builder::{SqInputSpace, SqModel};
 
 /// Train an SQ model with the same preprocessing as the IVF builder.
 /// Null and non-finite vectors are excluded. An empty usable sample is rejected.
-/// A supplied model is validated against the column and returned directly.
+/// Multivector columns require cosine. A supplied model is validated and returned directly.
 ///
 /// ```no_run
 /// # use lance::{Dataset, Result, index::DatasetIndexExt};
@@ -40,8 +41,13 @@ pub async fn build_sq_model(
     distance_type: DistanceType,
     params: &SQBuildParams,
 ) -> Result<SqModel> {
+    let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
+    if !vector_shape_supports_metric(&vector_type, distance_type) {
+        return Err(Error::invalid_input(format!(
+            "Multivector column '{column}' supports only cosine distance, got {distance_type}"
+        )));
+    }
     if let Some(model) = &params.model {
-        let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
         model.validate_for_build(
             infer_vector_dim(&vector_type)?,
             &element_type,
@@ -78,14 +84,21 @@ pub async fn build_sq_model(
 mod tests {
     use super::*;
     use crate::dataset::WriteParams;
-    use crate::index::{DatasetIndexExt, vector::VectorIndexParams};
+    use crate::index::{
+        DatasetIndexExt, loading::DatasetIndexInternalExt, vector::VectorIndexParams,
+    };
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
     use arrow_array::types::Float32Type;
-    use arrow_array::{FixedSizeListArray, Float32Array};
+    use arrow_array::{
+        FixedSizeListArray, Float32Array, ListArray, RecordBatch, RecordBatchIterator,
+    };
+    use arrow_buffer::OffsetBuffer;
+    use arrow_schema::Field;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_datagen::{ArrayGeneratorExt, BatchCount, Dimension, RowCount, array, gen_batch};
     use lance_index::{
         IndexType,
+        metrics::NoOpMetricsCollector,
         vector::{ivf::IvfBuildParams, sq::storage::ScalarQuantizationMetadata},
     };
     use std::sync::Arc;
@@ -167,11 +180,48 @@ mod tests {
         assert_eq!(sq.input_space(), input_space);
     }
 
-    #[rstest::rstest]
-    #[case::local_training(false)]
-    #[case::shared_model(true)]
     #[tokio::test]
-    async fn test_build_sq_shard_without_valid_vectors(#[case] reuse_model: bool) {
+    async fn test_sq_multivector_requires_cosine() -> Result<()> {
+        let vectors = Arc::new(FixedSizeListArray::try_new_from_values(
+            Float32Array::from(vec![3.0, 4.0, 0.0, 1.0]),
+            2,
+        )?);
+        let lists = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", vectors.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([2]),
+            vectors,
+            None,
+        ));
+        let batch = RecordBatch::try_from_iter([("vector", lists as arrow_array::ArrayRef)])?;
+        let reader = RecordBatchIterator::new([Ok(batch.clone())], batch.schema());
+        let dataset = Dataset::write(reader, "memory://", None).await?;
+        let params = SQBuildParams::default();
+        let model = build_sq_model(&dataset, "vector", DistanceType::Cosine, &params).await?;
+        assert_eq!(model.input_space(), SqInputSpace::L2Normalized);
+        let reuse_raw = SQBuildParams {
+            model: Some(SqModel::try_new(
+                model.metadata().clone(),
+                SqInputSpace::Raw,
+            )?),
+            ..Default::default()
+        };
+        for distance_type in [DistanceType::L2, DistanceType::Dot] {
+            for params in [&params, &reuse_raw] {
+                let err = build_sq_model(&dataset, "vector", distance_type, params)
+                    .await
+                    .unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }));
+                assert!(
+                    err.to_string().contains("supports only cosine distance"),
+                    "{err}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_empty_sq_shard_preserves_shared_bounds() -> Result<()> {
         let reader = gen_batch()
             .col(
                 "vector",
@@ -197,23 +247,14 @@ mod tests {
         let fragment_id = fragments[0].id() as u32;
         let centroids =
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![3.0, 4.0]), 2).unwrap();
-        let sq_params = if reuse_model {
-            let model = build_sq_model(
-                &dataset,
-                "vector",
-                DistanceType::L2,
-                &SQBuildParams::default(),
-            )
-            .await
-            .unwrap();
-            // Computing a training sample size would overflow if the model were ignored.
-            SQBuildParams {
-                sample_rate: usize::MAX,
-                model: Some(model),
-                ..Default::default()
-            }
-        } else {
-            SQBuildParams::default()
+        let metadata = ScalarQuantizationMetadata {
+            dim: 2,
+            num_bits: 8,
+            bounds: 3.0..4.0,
+        };
+        let sq_params = SQBuildParams {
+            model: Some(SqModel::try_new(metadata.clone(), SqInputSpace::Raw)?),
+            ..Default::default()
         };
         let params = VectorIndexParams::with_ivf_sq_params(
             DistanceType::L2,
@@ -227,10 +268,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            index.fragment_bitmap.unwrap().iter().collect::<Vec<_>>(),
+            index
+                .fragment_bitmap
+                .as_ref()
+                .unwrap()
+                .iter()
+                .collect::<Vec<_>>(),
             [fragment_id]
         );
-        assert_eq!(index.files.unwrap().len(), 2);
+        let segment = dataset
+            .open_vector_index_from_metadata("vector", &index, &NoOpMetricsCollector)
+            .await?;
+        let quantizer: ScalarQuantizer = segment.quantizer().try_into()?;
+        assert_eq!(quantizer.metadata(None), metadata);
+        Ok(())
     }
 
     #[rstest::rstest]

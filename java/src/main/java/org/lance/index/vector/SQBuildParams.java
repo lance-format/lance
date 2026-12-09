@@ -19,9 +19,8 @@ import java.util.Objects;
 import java.util.Optional;
 
 /**
- * SQ8 build parameters. Defaults to 8 bits and a training sample rate of 256 (up to 256 * 256
- * vectors). A supplied model skips training and must match the vector dimension, numBits, and input
- * space (normalized for cosine, raw for L2 and dot product).
+ * SQ8 build parameters. Defaults to 8 bits and a training sample rate of 256. A supplied {@link
+ * SQModel} skips SQ training and must match the column dimension, bit width, and input space.
  */
 public class SQBuildParams {
   private final short numBits;

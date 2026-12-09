@@ -405,6 +405,14 @@ pub fn get_vector_type(
     ))
 }
 
+// Multivector columns use cosine distance for training and index builds.
+pub(super) fn vector_shape_supports_metric(
+    vector_type: &DataType,
+    distance_type: DistanceType,
+) -> bool {
+    !matches!(vector_type, DataType::List(_)) || distance_type == DistanceType::Cosine
+}
+
 /// Returns the default distance type for the given vector element type.
 pub fn default_distance_type_for(element_type: &arrow_schema::DataType) -> DistanceType {
     match element_type {

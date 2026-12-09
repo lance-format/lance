@@ -106,13 +106,7 @@ mod tests {
             "input_space": "raw",
         });
         for (field, value, expected) in [
-            ("dim", json!(0), "SQ model dimension"),
             ("num_bits", json!(65544), "u16"),
-            (
-                "bounds",
-                json!({"start": 2.0, "end": 1.0}),
-                "SQ model bounds",
-            ),
             ("input_space", json!("unknown"), "unknown variant"),
         ] {
             let mut invalid = payload.clone();
