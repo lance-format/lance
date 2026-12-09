@@ -20,6 +20,7 @@ use arrow_array::{
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use futures::TryStreamExt;
 use itertools::Itertools;
 use lance_arrow::FixedSizeListArrayExt;
@@ -41,6 +42,9 @@ use crate::index::vector::details::{
     target_partition_size_from_details, vector_index_details_default,
 };
 use crate::index::vector::ivf::compatibility::{VectorQueryContract, vector_segment_contract};
+use crate::index::vector::ivf::search_memory::{
+    PartitionSearchMemory, SegmentSearchMemory, with_search_memory,
+};
 use crate::index::vector::ivf::v2::rabit_scan::RabitCacheLayout;
 use crate::index::vector::ivf::v2::{
     IVFPartitionKey, IvfFlatIndex, IvfHnswSqIndex, IvfPq, IvfStateEntryBox, PartitionEntry,
@@ -10427,7 +10431,7 @@ async fn test_request_planner_preloads_partitions(
     // Searching every partition of a freshly opened index reads each one
     // with its own request unless the reads are planned.
     let uuid = dataset.load_indices().await.unwrap()[0].uuid;
-    let search_partitions = |session: crate::session::Session| {
+    let search_partitions = |session: crate::session::Session, is_governed: bool| {
         let query_vector = query_vector.clone();
         let uri = dir.as_str().to_owned();
         async move {
@@ -10458,12 +10462,16 @@ async fn test_request_planner_preloads_partitions(
             let (partitions, q_c_dists) = index.find_partitions(&query).unwrap();
             let num_partitions = partitions.len();
             let (partitions, q_c_dists) = (Arc::new(partitions), Arc::new(q_c_dists));
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
+            let memory = is_governed
+                .then(|| PartitionSearchMemory::for_pool(&pool).unwrap())
+                .map(|memory| SegmentSearchMemory::new(memory, index.as_ref()));
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let io_stats = lance_io::scheduler::IoStats::new();
-                let results = index
-                    .clone()
-                    .search_partitions(
+                let results = with_search_memory(
+                    memory.clone(),
+                    index.clone().search_partitions(
                         query.clone(),
                         partitions.clone(),
                         q_c_dists.clone(),
@@ -10472,19 +10480,22 @@ async fn test_request_planner_preloads_partitions(
                         Arc::new(NoFilter),
                         None,
                         Arc::new(IoMetrics(io_stats.clone())),
-                    )
-                    .await
-                    .unwrap()
-                    .try_collect::<Vec<_>>()
-                    .await
-                    .unwrap();
+                    ),
+                )
+                .await
+                .unwrap()
+                .try_collect::<Vec<_>>()
+                .await
+                .unwrap();
                 runs.push((results, io_stats.snapshot()));
             }
             (num_partitions, runs)
         }
     };
-    let (num_partitions, baseline) = search_partitions(crate::session::Session::default()).await;
-    let (_, planned) = search_partitions(planned_session()).await;
+    let (num_partitions, baseline) =
+        search_partitions(crate::session::Session::default(), false).await;
+    let (_, planned) = search_partitions(planned_session(), false).await;
+    let (_, governed) = search_partitions(planned_session(), true).await;
     assert_ge!(num_partitions, NUM_PARTITIONS / 2);
     for ((baseline_results, _), (planned_results, _)) in baseline.iter().zip(&planned) {
         assert_eq!(planned_results, baseline_results);
@@ -10496,8 +10507,13 @@ async fn test_request_planner_preloads_partitions(
         baseline_cold.iops,
         "planned {planned_cold:?}, per partition {baseline_cold:?}"
     );
-    // The planned search cached every partition it loaded.
+    // Under governance the configured planner cannot preload the entire range.
+    // Individual cold loads still populate the same partition cache.
+    assert_eq!(governed[0].0, baseline[0].0);
+    assert_ge!(governed[0].1.iops, num_partitions as u64);
+    assert_eq!(governed[1].0, baseline[1].0);
     assert_eq!(planned[1].1.iops, 0, "{:?}", planned[1].1);
+    assert_eq!(governed[1].1.iops, 0, "{:?}", governed[1].1);
 }
 
 mod empty_prefilter_tests;
