@@ -464,12 +464,11 @@ public class MergeInsertParams {
    */
   public enum MergeWriteMode {
     /**
-     * Let the engine choose. A partial-schema merge is priced both ways from the stored
-     * column sizes of its matched fragments: patch columns or move the matched rows into
-     * new fragments, whichever writes fewer bytes in total (a tie patches). Inserts,
-     * stable row ids, blob columns, V1 files, and sources that name only part of a
-     * struct stay on patch. Moving gives up index coverage of the new fragments, as
-     * {@link #RewriteRows} does. Other merges rewrite whole rows.
+     * Let the engine choose. A partial-schema merge is priced both ways from the stored column
+     * sizes of its matched fragments: patch columns or move the matched rows into new fragments,
+     * whichever writes fewer bytes in total (a tie patches). Inserts, stable row ids, blob columns,
+     * V1 files, and sources that name only part of a struct stay on patch. Moving gives up index
+     * coverage of the new fragments, as {@link #RewriteRows} does. Other merges rewrite whole rows.
      */
     Auto,
 
