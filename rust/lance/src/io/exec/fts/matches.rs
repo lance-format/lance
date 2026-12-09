@@ -23,10 +23,10 @@ use lance_index::scalar::inverted::{
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
-pub(super) struct PreparedMatch {
-    pub(super) query: Arc<PreparedBm25Query>,
-    pub(super) params: Arc<FtsSearchParams>,
-    pub(super) operator: Operator,
+pub struct PreparedMatch {
+    pub query: Arc<PreparedBm25Query>,
+    pub params: Arc<FtsSearchParams>,
+    pub operator: Operator,
 }
 
 impl PreparedMatch {

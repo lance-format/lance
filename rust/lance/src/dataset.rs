@@ -83,6 +83,7 @@ pub mod optimize;
 pub(crate) mod overlay;
 pub mod progress;
 pub use lance_table_runtime::refs;
+pub mod retrieval;
 pub mod rowids;
 pub mod scanner;
 mod schema_evolution;

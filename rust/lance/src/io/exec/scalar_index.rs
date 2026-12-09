@@ -228,7 +228,7 @@ impl ScalarIndex for FragmentScopedScalarIndex {
     }
 }
 
-struct ScopedScalarIndexLoader<'a> {
+pub(crate) struct ScopedScalarIndexLoader<'a> {
     dataset: &'a Dataset,
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
@@ -236,7 +236,7 @@ struct ScopedScalarIndexLoader<'a> {
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    fn for_expr(
+    pub(crate) fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,

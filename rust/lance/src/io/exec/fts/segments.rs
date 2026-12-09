@@ -59,7 +59,7 @@ use crate::index::segment_coverage::{SegmentCoverage, SegmentRowDomain};
 /// index is a legitimate commit on its own, and only a query spanning both
 /// makes the pair wrong. Disagreement is therefore rejected here, at the one
 /// point that sees every index a query reads.
-pub(super) fn fts_segments_are_address_domain(
+pub fn fts_segments_are_address_domain(
     dataset: &Dataset,
     segments: &[IndexMetadata],
 ) -> Result<bool> {
@@ -257,7 +257,7 @@ async fn open_fts_segment_with_partitions(
 /// another segment may cover, so the old segment still lists it under its old tokens. The
 /// shared prefilter only knows the union of all segments, so each segment is restricted to
 /// the live rows currently stored in the fragments it covers.
-pub(super) async fn open_fts_segments(
+pub async fn open_fts_segments(
     dataset: &Dataset,
     column: &str,
     segments: &[IndexMetadata],
@@ -319,10 +319,7 @@ pub(super) const FTS_TIE_RERANK_BUDGET: usize = 128;
 /// The limit a search should actually run with, given the one the query asked
 /// for. Widened only for a query that re-ranks its survivors afterwards (see
 /// [`fts_completes_cutoff_ties`]), so a query that does not pays nothing.
-pub(super) fn widen_limit_for_tie_rerank(
-    limit: Option<usize>,
-    completing_ties: bool,
-) -> Option<usize> {
+pub fn widen_limit_for_tie_rerank(limit: Option<usize>, completing_ties: bool) -> Option<usize> {
     match limit {
         Some(limit) if completing_ties => Some(limit.saturating_add(FTS_TIE_RERANK_BUDGET)),
         other => other,
@@ -340,7 +337,7 @@ pub(super) fn widen_limit_for_tie_rerank(
 /// False when the search was unbounded (no cutoff exists), asked for nothing,
 /// ran out of matches before reaching its cap (nothing was cut), or returned
 /// no more than the requested limit (everything it found survives anyway).
-pub(super) fn cutoff_may_be_tied(
+pub fn cutoff_may_be_tied(
     count: usize,
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -363,7 +360,7 @@ pub(super) fn cutoff_may_be_tied(
 /// [`FTS_TIE_RERANK_BUDGET`] alone silently truncates a larger tie, and equal
 /// scores across many short documents are an ordinary FTS case, not a corner
 /// one.
-pub(super) fn cutoff_tie_unresolved(
+pub fn cutoff_tie_unresolved(
     scores: &[f32],
     requested_limit: Option<usize>,
     searched_limit: Option<usize>,
@@ -496,21 +493,12 @@ pub async fn open_fts_segments_without_coverage(
 /// The segments whose candidate search the prefilter cannot rule out, in
 /// `indices` order; `segments` is their metadata in the same order and the
 /// prefilter must be ready.
-///
-/// Corpus statistics and vocabulary expansion were done over every segment
-/// before this point and are not affected: only the candidate search of a
-/// segment the complete prefilter provably excludes is skipped. Under stable
-/// row ids a segment restricted by the opener decides through its allowed
-/// rows; otherwise its resolved query coverage (not its stored provenance)
-/// decides by fragment key. When that coverage cannot be resolved, or the
-/// inputs do not line up, every segment is kept.
-pub(super) async fn segments_the_prefilter_may_match(
+pub async fn filter_segments_for_prefilter(
     dataset: &Dataset,
     indices: &[Arc<InvertedIndex>],
     segments: &[IndexMetadata],
     pre_filter: &dyn PreFilter,
     address_domain: bool,
-    metrics: &FtsIndexMetrics,
 ) -> Vec<Arc<InvertedIndex>> {
     if indices.len() != segments.len() {
         return indices.to_vec();
@@ -530,7 +518,7 @@ pub(super) async fn segments_the_prefilter_may_match(
         None
     };
     let mask = pre_filter.mask();
-    let retained: Vec<Arc<InvertedIndex>> = indices
+    indices
         .iter()
         .enumerate()
         .filter(|(position, index)| {
@@ -542,7 +530,30 @@ pub(super) async fn segments_the_prefilter_may_match(
             )
         })
         .map(|(_, index)| index.clone())
-        .collect();
+        .collect()
+}
+
+/// The segments whose candidate search the prefilter cannot rule out, in
+/// `indices` order; `segments` is their metadata in the same order and the
+/// prefilter must be ready.
+///
+/// Corpus statistics and vocabulary expansion were done over every segment
+/// before this point and are not affected: only the candidate search of a
+/// segment the complete prefilter provably excludes is skipped. Under stable
+/// row ids a segment restricted by the opener decides through its allowed
+/// rows; otherwise its resolved query coverage (not its stored provenance)
+/// decides by fragment key. When that coverage cannot be resolved, or the
+/// inputs do not line up, every segment is kept.
+pub(super) async fn segments_the_prefilter_may_match(
+    dataset: &Dataset,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+    metrics: &FtsIndexMetrics,
+) -> Vec<Arc<InvertedIndex>> {
+    let retained =
+        filter_segments_for_prefilter(dataset, indices, segments, pre_filter, address_domain).await;
     metrics.record_segments_skipped(indices.len() - retained.len());
     retained
 }
@@ -661,11 +672,11 @@ fn merge_segment_hits(
     }
 }
 
-pub(super) async fn search_prepared_segments(
+pub async fn search_prepared_segments(
     indices: &[Arc<InvertedIndex>],
     prepared: Arc<PreparedMatch>,
     pre_filter: Arc<dyn PreFilter>,
-    metrics: Arc<FtsIndexMetrics>,
+    metrics: Arc<dyn MetricsCollector>,
     initial_score_floor: Option<f32>,
     unordered_results: bool,
 ) -> Result<Vec<ScoredDoc>> {
