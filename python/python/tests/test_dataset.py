@@ -1719,31 +1719,40 @@ def test_take_row_ids(tmp_path: Path, enable_stable_row_ids, to_input, columns):
 
 
 @pytest.mark.parametrize(
-    ("row_ids", "message"),
+    ("row_ids", "error", "message"),
     [
-        pytest.param([0, None], "position 1 is null", id="null_in_list"),
+        pytest.param([0, None], TypeError, "position 1 is null", id="null_in_list"),
         pytest.param(
             [0, pa.scalar(None, pa.uint64())],
+            TypeError,
             "position 1 is null",
             id="null_scalar_in_list",
         ),
         pytest.param(
-            pa.array([0, None], pa.uint64()), "position 1 is null", id="null_in_array"
+            pa.array([0, None], pa.uint64()),
+            TypeError,
+            "position 1 is null",
+            id="null_in_array",
         ),
         pytest.param(
             pa.chunked_array([[0], [1, None]], pa.uint64()),
+            TypeError,
             "position 2 is null",
             id="null_in_chunked_array",
         ),
         # PyArrow infers the null type for all-null input.
-        pytest.param(pa.array([None]), "position 0 is null", id="null_only_array"),
+        pytest.param(
+            pa.array([None]), TypeError, "position 0 is null", id="null_only_array"
+        ),
         pytest.param(
             pa.chunked_array([[None]]),
+            TypeError,
             "position 0 is null",
             id="null_only_chunked_array",
         ),
         pytest.param(
             _row_id_extension_array(pa.array([1, None])),
+            TypeError,
             "position 1 is null",
             id="null_in_extension_array",
         ),
@@ -1751,34 +1760,45 @@ def test_take_row_ids(tmp_path: Path, enable_stable_row_ids, to_input, columns):
             pa.chunked_array(
                 [_row_id_extension_array(pa.array(ids)) for ids in ([1], [1, None])]
             ),
+            TypeError,
             "position 2 is null",
             id="null_in_extension_chunked_array",
         ),
         pytest.param(
             [0, _row_id_extension_array(pa.array([None], pa.int64()))[0]],
+            TypeError,
             "position 1 is null",
             id="null_extension_scalar_in_list",
         ),
-        pytest.param([0, -3], "position 1 is -3", id="negative_in_list"),
+        pytest.param([0, -3], OverflowError, "position 1 is -3", id="negative_in_list"),
         pytest.param(
             [0, _IntWithOtherIndex(-3)],
+            OverflowError,
             "position 1 is -3",
             id="negative_int_subclass_in_list",
         ),
         pytest.param(
-            [0, _ReadOnceIndex()], "position 1 is -3", id="negative_read_once_in_list"
+            [0, _ReadOnceIndex()],
+            OverflowError,
+            "position 1 is -3",
+            id="negative_read_once_in_list",
         ),
-        pytest.param(pa.array([0, -3]), "position 1 is -3", id="negative_in_array"),
+        pytest.param(
+            pa.array([0, -3]), OverflowError, "position 1 is -3", id="negative_in_array"
+        ),
         pytest.param(
             pa.chunked_array([[0], [1, -3]]),
+            OverflowError,
             "position 2 is -3",
             id="negative_in_chunked_array",
         ),
     ],
 )
-def test_take_row_ids_rejects_null_and_negative(tmp_path: Path, row_ids, message):
+def test_take_row_ids_rejects_null_and_negative(
+    tmp_path: Path, row_ids, error, message
+):
     ds = lance.write_dataset(pa.table({"a": range(3)}), tmp_path)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(error, match=message):
         ds.take_row_ids(row_ids)
 
 
@@ -1806,7 +1826,7 @@ def test_take_row_ids_negative_arrow_scalar(tmp_path: Path):
     row_ids = [0, pa.scalar(-3, pa.int64())]
     # PyArrow integer scalars gained `__index__` after PyArrow 14.
     if hasattr(pa.Int64Scalar, "__index__"):
-        with pytest.raises(ValueError, match="position 1 is -3"):
+        with pytest.raises(OverflowError, match="position 1 is -3"):
             ds.take_row_ids(row_ids)
     else:
         with pytest.raises(TypeError, match="cannot be interpreted as an integer"):

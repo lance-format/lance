@@ -14,7 +14,7 @@ use arrow_data::ArrayData;
 use lance_table::format::RowIdMeta;
 use lance_table::rowids::{RowIdSequence, read_row_ids, write_row_ids};
 use pyo3::basic::CompareOp;
-use pyo3::exceptions::{PyNotImplementedError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyNotImplementedError, PyOverflowError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyInt, PyRange, PyRangeMethods, PySequence, PyString, PyTuple};
 use pyo3::{CastError, IntoPyObjectExt, PyTypeInfo, ffi, intern};
@@ -224,9 +224,9 @@ fn row_ids_from_arrow(array: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 
 /// Read the row ids passed to `take_rows`: a `pyarrow.Array` or
 /// `pyarrow.ChunkedArray` of integers, or a sequence of integers. Arrow integers
-/// are read from their buffers, without a Python call per value. Unlike
-/// [`extract_row_ids`], whose errors `RowIdSequence` exposes, a null or negative
-/// row id raises a `ValueError` naming its position.
+/// are read from their buffers, without a Python call per value. Errors match
+/// PyO3's `Vec<u64>` conversion, not [`extract_row_ids`]: a null row id raises
+/// a `TypeError` and a negative one an `OverflowError`, both with its position.
 pub(crate) fn extract_take_row_ids(ob: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
     let py = ob.py();
     let pyarrow = PyModule::import(py, "pyarrow")?;
@@ -354,13 +354,13 @@ fn append_arrow_row_ids(array: &Bound<'_, PyAny>, row_ids: &mut Vec<u64>) -> PyR
 }
 
 fn null_row_id_error(position: usize) -> PyErr {
-    PyValueError::new_err(format!(
+    PyTypeError::new_err(format!(
         "Row ids must not be null, but the row id at position {position} is null"
     ))
 }
 
 fn negative_row_id_error(position: usize, value: impl std::fmt::Display) -> PyErr {
-    PyValueError::new_err(format!(
+    PyOverflowError::new_err(format!(
         "Row ids must be non-negative, but the row id at position {position} is {value}"
     ))
 }
