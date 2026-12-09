@@ -582,13 +582,8 @@ pub async fn build_pq_model_in_fragments(
             params.num_sub_vectors,
             params.num_bits,
         )?;
-        let dt = if metric_type == MetricType::Cosine {
-            info!("Normalize training data for PQ training: Cosine");
-            MetricType::L2
-        } else {
-            metric_type
-        };
-
+        // Codes go to the nearest codeword by L2 for every metric, as with a
+        // trained codebook below; search takes the metric from the index.
         return match codebook.data_type() {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => Ok(ProductQuantizer::new(
                 params.num_sub_vectors,
@@ -598,7 +593,7 @@ pub async fn build_pq_model_in_fragments(
                     codebook.slice(0, codebook.len()),
                     dim as i32,
                 )?,
-                dt,
+                MetricType::L2,
             )),
             _ => Err(Error::index(format!(
                 "Wrong codebook data type: {:?}",
@@ -871,6 +866,35 @@ mod tests {
             .for_each(|v| {
                 assert!((99.0..121.0).contains(v));
             });
+    }
+
+    #[tokio::test]
+    async fn test_supplied_codebook_quantizes_dot_like_trained_codebook() {
+        let (dataset, vectors) = generate_dataset("memory://", -1.0..1.0).await;
+        let params = PQBuildParams {
+            max_iters: 2,
+            sample_rate: 4,
+            ..PQBuildParams::new(16, 8)
+        };
+        let trained = build_pq_model(&dataset, "vector", DIM, MetricType::Dot, &params, None)
+            .await
+            .unwrap();
+
+        let params = PQBuildParams {
+            codebook: Some(trained.codebook.values().clone()),
+            ..params
+        };
+        let supplied = build_pq_model(&dataset, "vector", DIM, MetricType::Dot, &params, None)
+            .await
+            .unwrap();
+
+        // The same codebook must encode the same codes whether it was trained
+        // here or passed in, or search on a Dot index built from a supplied
+        // codebook scores rows by the wrong codewords.
+        assert_eq!(
+            supplied.quantize(vectors.as_ref()).unwrap().as_ref(),
+            trained.quantize(vectors.as_ref()).unwrap().as_ref()
+        );
     }
 
     #[tokio::test]
