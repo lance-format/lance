@@ -58,7 +58,7 @@ use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
-    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
+    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection, is_system_column,
 };
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
@@ -3999,13 +3999,18 @@ pub fn attach_read_columns(
 impl DisplayAs for FilteredReadExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if let RowSelector::RowStream(source) = &self.input {
-            let columns = source
-                .new_fields_schema
-                .fields
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut columns = projected_column_names(&source.read_options.projection);
+            // The internal projection can include the input key for row alignment.
+            // Show the system columns from the schema of newly read fields.
+            columns.extend(
+                source
+                    .new_fields_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_system_column(field.name()))
+                    .map(|field| field.name().clone()),
+            );
+            let columns = columns.join(", ");
             let order = if self.options.unordered_row_stream {
                 ", output_order=unspecified"
             } else {
