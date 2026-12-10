@@ -25,6 +25,12 @@ use lance_io::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShardManifestRenameFailure {
+    BeforePublish,
+    AfterPublish,
+}
+
 /// Knobs controlling injected write failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
@@ -56,6 +62,9 @@ pub struct FailControls {
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
     hold_write_path: StdMutex<Option<Path>>,
+    /// Fail the atomic rename to this exact shard manifest destination.
+    manifest_rename_failure: StdMutex<Option<(Path, ShardManifestRenameFailure)>>,
+    manifest_rename_failures: AtomicUsize,
 }
 
 impl FailControls {
@@ -118,6 +127,15 @@ impl FailControls {
     /// Stop failing the writes [`Self::fail_writes_under`] targets.
     pub fn clear_write_failures(&self) {
         *self.fail_writes_under.lock().unwrap() = None;
+    }
+    pub fn fail_manifest_rename(&self, path: Path, failure: ShardManifestRenameFailure) {
+        *self.manifest_rename_failure.lock().unwrap() = Some((path, failure));
+    }
+    pub fn clear_manifest_rename_failure(&self) {
+        self.manifest_rename_failure.lock().unwrap().take();
+    }
+    pub fn manifest_rename_failures(&self) -> usize {
+        self.manifest_rename_failures.load(Ordering::SeqCst)
     }
     /// Whether a write to `location` should fail.
     fn fails_write(&self, location: &Path) -> bool {
@@ -326,7 +344,27 @@ impl OSObjectStore for FailingObjectStore {
     }
 
     async fn rename_opts(&self, from: &Path, to: &Path, opts: RenameOptions) -> OSResult<()> {
-        self.inner.rename_opts(from, to, opts).await
+        let failure = self
+            .controls
+            .manifest_rename_failure
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(path, _)| path == to)
+            .map(|(_, failure)| *failure);
+        if failure != Some(ShardManifestRenameFailure::BeforePublish) {
+            self.inner.rename_opts(from, to, opts).await?;
+        }
+        if failure.is_some() {
+            self.controls
+                .manifest_rename_failures
+                .fetch_add(1, Ordering::SeqCst);
+            return Err(object_store::Error::Generic {
+                store: "failing-test-store",
+                source: "injected shard manifest rename failure".into(),
+            });
+        }
+        Ok(())
     }
 }
 

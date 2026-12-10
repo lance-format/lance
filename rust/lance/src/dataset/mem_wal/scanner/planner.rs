@@ -507,7 +507,11 @@ impl LsmScanPlanner {
 
                 scanner.create_plan().await
             }
-            LsmDataSource::SsTable { path, .. } => {
+            LsmDataSource::SsTable {
+                path,
+                shard_id,
+                generation: generation_id,
+            } => {
                 let dataset = open_sstable(
                     path,
                     self.session.as_ref(),
@@ -565,25 +569,28 @@ impl LsmScanPlanner {
                         .filter(|nested| nested.references(expr))
                     {
                         let refine = nested.refine(expr.clone())?;
-                        let candidate = nested.equality_candidate(expr).filter(|_| {
-                            dataset.version().version == 1
-                                && NestedBTree::generation_rows(&dataset).is_some()
-                                && dataset.schema().field(nested.path()).map(|f| f.id)
-                                    == Some(nested.field_id())
-                                && !dataset
-                                    .schema()
-                                    .fields
-                                    .iter()
-                                    .any(|f| f.name == nested.path())
+                        let finalized_blob = dataset.manifest().version > 1;
+                        let candidate = nested.equality_candidate(expr).and_then(|candidate| {
+                            // A path cache may still hold a version warmed before
+                            // publish. Only the direct open saw the published head.
+                            let opened_after_publication =
+                                finalized_blob && self.sstable_cache.is_none() && {
+                                    let mut snapshots = self
+                                        .collector
+                                        .shard_snapshots()
+                                        .iter()
+                                        .filter(|snapshot| snapshot.shard_id == *shard_id);
+                                    snapshots.next().is_some_and(|snapshot| {
+                                        generation_id.as_u64() < snapshot.current_generation
+                                    }) && snapshots.next().is_none()
+                                };
+                            nested
+                                .generation_build_version(&dataset, opened_after_publication)
+                                .map(|version| (candidate, version))
                         });
-                        if let Some(candidate) = candidate {
+                        if let Some((candidate, build_version)) = candidate {
                             let indices = dataset.load_indices().await?;
-                            let mut matching =
-                                indices.iter().filter(|index| index.name == nested.name);
-                            if matching.next().is_some_and(|index| {
-                                index.dataset_version == 1
-                                    && NestedBTree::index_field(index) == Some(nested.field_id())
-                            }) && matching.next().is_none()
+                            if nested.has_generation_index(&indices, build_version, finalized_blob)
                             {
                                 scanner.with_ignored_scalar_indices(
                                     indices
