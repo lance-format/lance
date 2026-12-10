@@ -507,6 +507,10 @@ struct UntaggedReuse {
     groups: HashSet<Arc<[u64]>>,
     /// Each recorded group's output fragments, mapped to its source ids.
     sources: HashMap<u32, Arc<[u64]>>,
+    /// The reverse of `sources`: each source fragment, mapped to the outputs of
+    /// the groups that compacted it, so a move is followed without scanning
+    /// every group.
+    outputs: HashMap<u32, Vec<u32>>,
     /// The latest manifest, whose schema overlays are matched against.
     manifest: Arc<lance_table::format::Manifest>,
 }
@@ -525,17 +529,16 @@ impl UntaggedReuse {
     /// Every fragment a recorded group moved `fragment`'s rows into, through
     /// later groups that compacted those in turn.
     fn moved_to(&self, fragment: u32) -> Vec<u32> {
-        let mut reached = Vec::new();
+        let mut reached = RoaringBitmap::new();
         let mut pending = vec![fragment];
         while let Some(id) = pending.pop() {
-            for (output, sources) in &self.sources {
-                if sources.contains(&u64::from(id)) && !reached.contains(output) {
-                    reached.push(*output);
+            for output in self.outputs.get(&id).into_iter().flatten() {
+                if reached.insert(*output) {
                     pending.push(*output);
                 }
             }
         }
-        reached
+        reached.into_iter().collect()
     }
 
     fn compacted_from(&self, fragment: u32) -> RoaringBitmap {

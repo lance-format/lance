@@ -1611,6 +1611,7 @@ impl CoveringConflictSite {
                 rebase.untagged_reuse = Some(Box::new(UntaggedReuse {
                     groups: HashSet::from([Arc::from([0u64])]),
                     sources: HashMap::from([(7, Arc::from([0u64]))]),
+                    outputs: HashMap::from([(0, vec![7])]),
                     manifest: Arc::new(lance_table::format::Manifest::new(
                         schema,
                         Arc::new(vec![]),
