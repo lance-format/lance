@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures::stream::BoxStream;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
+    CopyOptions, GetOptions, GetRange, GetResult, ListResult, MultipartUpload, ObjectMeta,
     ObjectStore as OSObjectStore, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     RenameOptions, Result as OSResult,
 };
@@ -37,7 +37,14 @@ struct HeadBarrier {
     resume: oneshot::Receiver<()>,
 }
 
-/// Knobs controlling injected write failures, shared with the test.
+#[derive(Debug)]
+struct RangeBarrier {
+    start: u64,
+    started: oneshot::Sender<()>,
+    resume: oneshot::Receiver<bool>,
+}
+
+/// Knobs controlling injected failures, shared with the test.
 #[derive(Debug, Default)]
 pub struct FailControls {
     /// Hold generation writes while later flushes are queued, then fail a
@@ -65,6 +72,7 @@ pub struct FailControls {
     /// Every location read through this store.
     get_paths: StdMutex<Vec<String>>,
     next_head: StdMutex<Option<HeadBarrier>>,
+    range_barriers: StdMutex<Vec<RangeBarrier>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
     /// Hold only writes to the selected object path until released.
@@ -194,6 +202,20 @@ impl FailControls {
         let (started, entered) = oneshot::channel();
         let (release, resume) = oneshot::channel();
         *self.next_head.lock().unwrap() = Some(HeadBarrier { started, resume });
+        (entered, release)
+    }
+
+    pub(crate) fn hold_range_at(
+        &self,
+        start: u64,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<bool>) {
+        let (started, entered) = oneshot::channel();
+        let (release, resume) = oneshot::channel();
+        self.range_barriers.lock().unwrap().push(RangeBarrier {
+            start,
+            started,
+            resume,
+        });
         (entered, release)
     }
 }
@@ -328,6 +350,21 @@ impl OSObjectStore for FailingObjectStore {
             if let Some(barrier) = barrier {
                 let _ = barrier.started.send(());
                 let _ = barrier.resume.await;
+            }
+        }
+        if let Some(GetRange::Bounded(range)) = &options.range {
+            let barrier = {
+                let mut barriers = self.controls.range_barriers.lock().unwrap();
+                barriers
+                    .iter()
+                    .position(|barrier| barrier.start == range.start)
+                    .map(|position| barriers.swap_remove(position))
+            };
+            if let Some(barrier) = barrier {
+                let _ = barrier.started.send(());
+                if barrier.resume.await.unwrap_or(false) {
+                    return Err(Self::injected_error());
+                }
             }
         }
         self.inner.get_opts(location, options).await

@@ -4,8 +4,8 @@
 //! Read admission for pinned fresh-tier counts. Ordinary scans retain their
 //! existing read-ahead policy.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
@@ -49,6 +49,7 @@ pub(super) struct CountRead<'a> {
     session: &'a Session,
     params: Option<&'a ObjectStoreParams>,
     budget: Arc<CountBudget>,
+    indexes: Arc<index::CountIndexCache>,
     sources: Vec<LsmDataSource>,
     keys: &'a [String],
 }
@@ -60,12 +61,14 @@ impl<'a> CountRead<'a> {
         mut sources: Vec<LsmDataSource>,
         keys: &'a [String],
     ) -> Option<Self> {
-        let budget = CountBudget::from_session(session)?;
+        let indexes = Arc::new(index::CountIndexCache::default());
+        let budget = CountBudget::with_indexes(session, Arc::downgrade(&indexes))?;
         sources.sort_by_key(|source| (source.shard_id(), std::cmp::Reverse(source.generation())));
         Some(Self {
             session,
             params,
             budget,
+            indexes,
             sources,
             keys,
         })
@@ -108,9 +111,17 @@ impl<'a> CountRead<'a> {
                         .await?
                 }
                 LsmDataSource::SsTable { path, .. } => {
-                    let (store, base) =
-                        generation::scoped_store(path, self.session, self.params).await?;
-                    index::contains(store, &base, &keys, &self.budget).await?
+                    let index = match self.indexes.get(path) {
+                        Some(index) => index,
+                        None => {
+                            let (store, base) =
+                                generation::scoped_store(path, self.session, self.params).await?;
+                            let index = index::CountIndex::open(store, &base, &self.budget).await?;
+                            self.indexes.insert(path, index.clone());
+                            index
+                        }
+                    };
+                    index.contains(&keys).await?
                 }
                 LsmDataSource::BaseTable { .. } => {
                     return Err(Error::internal("base table in fresh count"));
@@ -323,6 +334,7 @@ struct CountBudget {
     limit: u64,
     used: AtomicU64,
     caller: Option<Arc<watch::Receiver<()>>>,
+    indexes: Weak<index::CountIndexCache>,
 }
 
 #[derive(Debug)]
@@ -332,11 +344,17 @@ struct Reservation {
 }
 
 impl CountBudget {
+    #[cfg(test)]
     fn from_session(session: &Session) -> Option<Arc<Self>> {
+        Self::with_indexes(session, Weak::new())
+    }
+
+    fn with_indexes(session: &Session, indexes: Weak<index::CountIndexCache>) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             limit: session.read_budget()?.limit(),
             used: AtomicU64::new(0),
             caller: count_caller(session),
+            indexes,
         }))
     }
 
@@ -359,20 +377,29 @@ impl CountBudget {
     /// overdraft, unlike the general session read budget.
     fn reserve(self: &Arc<Self>, bytes: u64, work: &str) -> Result<Reservation> {
         self.check_caller()?;
-        self.used
+        while let Err(used) = self
+            .used
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(bytes).filter(|&total| total <= self.limit)
             })
-            .map_err(|used| {
-                exhausted(format!(
+        {
+            if bytes > self.limit || !self.evict_index() {
+                return Err(exhausted(format!(
                     "{work} needs {bytes} bytes, with {used} of {} bytes reserved",
                     self.limit,
-                ))
-            })?;
+                )));
+            }
+        }
         Ok(Reservation {
             budget: self.clone(),
             bytes,
         })
+    }
+
+    fn evict_index(&self) -> bool {
+        self.indexes
+            .upgrade()
+            .is_some_and(|cache| cache.evict_idle())
     }
 }
 
@@ -420,9 +447,10 @@ mod tests {
     #[case::current(LanceFileVersion::V2_2)]
     #[tokio::test]
     async fn bounded_sstable_count_matches_its_membership(#[case] version: LanceFileVersion) {
-        let directory = tempfile::tempdir().unwrap();
-        let uri = directory.path().to_str().unwrap();
         let shard = Uuid::new_v4();
+        // Local table scopes may open files directly, bypassing a wrapped
+        // object store. The shared in-memory backend observes every read.
+        let uri = format!("shared-memory://sstable-count-{}/", shard.simple());
         let identity = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Utf8, false),
             Field::new("value", DataType::Utf8, false),
@@ -432,6 +460,8 @@ mod tests {
             identity.field(1).clone(),
             Field::new(TOMBSTONE, DataType::Boolean, false),
         ]));
+        let (params, controls) = crate::dataset::mem_wal::test_util::observable_store_params();
+        let groups = 1025;
         for (name, ids, values, tombstones) in [
             ("first", ["gone", "move", "keep"], ["match"; 3], [false; 3]),
             (
@@ -440,14 +470,25 @@ mod tests {
                 ["match", "other", "match"],
                 [true, false, false],
             ),
+            (
+                "third",
+                ["keep", "new", "extra"],
+                ["match", "match", "other"],
+                [false; 3],
+            ),
         ] {
-            let path = sstable_uri(uri, "count-test", &shard, name);
+            let path = sstable_uri(&uri, "count-test", &shard, name);
+            let keys = (0..groups).flat_map(|suffix| ids.map(|id| format!("{id}-{suffix}")));
             let batch = RecordBatch::try_new(
                 stored.clone(),
                 vec![
-                    Arc::new(StringArray::from(Vec::from(ids))),
-                    Arc::new(StringArray::from(Vec::from(values))),
-                    Arc::new(BooleanArray::from(Vec::from(tombstones))),
+                    Arc::new(StringArray::from_iter_values(keys)),
+                    Arc::new(StringArray::from_iter_values(
+                        values.into_iter().cycle().take(3 * groups),
+                    )),
+                    Arc::new(BooleanArray::from_iter(
+                        tombstones.into_iter().cycle().take(3 * groups).map(Some),
+                    )),
                 ],
             )
             .unwrap();
@@ -466,9 +507,10 @@ mod tests {
         }
 
         let snapshot = ShardSnapshot::new(shard)
-            .with_current_generation(3)
+            .with_current_generation(4)
             .with_sstable(1, "first".into())
-            .with_sstable(2, "second".into());
+            .with_sstable(2, "second".into())
+            .with_sstable(3, "third".into());
         let (caller, cancellation) = watch::channel(());
         let scan = |limit| {
             let cfg = datafusion::prelude::SessionConfig::new()
@@ -478,7 +520,7 @@ mod tests {
                 .with_datafusion_session(SessionContext::new_with_config(cfg));
             LsmScanner::without_base_table(
                 identity.clone(),
-                uri,
+                &uri,
                 vec![snapshot.clone()],
                 vec!["id".into()],
             )
@@ -486,30 +528,68 @@ mod tests {
             .with_fresh_tier_watermark(
                 shard,
                 FreshTierWatermark {
-                    active_generation: 3,
+                    active_generation: 4,
                     active_batch_count: 0,
                 },
             )
             .with_session(Arc::new(session))
+            .with_store_params(params.clone())
             .filter("value = 'match'")
             .unwrap()
         };
         let keys = RecordBatch::try_new(
             Arc::new(Schema::new(vec![identity.field(0).clone()])),
             vec![Arc::new(StringArray::from(vec![
-                "gone",
-                "move",
-                "keep",
+                "gone-0",
+                "move-1024",
+                "keep-50",
                 "untouched",
             ]))],
         )
         .unwrap();
         let scanner = scan(128 << 20);
-        assert_eq!(scanner.count_rows().await.unwrap(), 2);
+        let lookup = format!(
+            "/third/{}/{}",
+            crate::dataset::mem_wal::util::PK_INDEX_DIR,
+            lance_index::scalar::btree::BTREE_LOOKUP_NAME,
+        );
+        assert_eq!(scanner.count_rows().await.unwrap(), 3 * groups as u64);
+        let reads = controls.read_count_under(&lookup);
+        assert!(reads > 0, "count must consult the newest PK directory");
         assert_eq!(
             scanner.contains_pks(&keys).await.unwrap(),
             [true, true, true, false]
         );
+        assert_eq!(
+            controls.read_count_under(&lookup),
+            2 * reads,
+            "scalar count should open the lookup directory once, just like the mask"
+        );
+        let session = Session::default().with_read_memory_limit(16 << 20);
+        let cache = Arc::new(index::CountIndexCache::default());
+        let budget = CountBudget::with_indexes(&session, Arc::downgrade(&cache)).unwrap();
+        let newest = sstable_uri(&uri, "count-test", &shard, "third");
+        let (store, base) = generation::scoped_store(&newest, &session, Some(&params))
+            .await
+            .unwrap();
+        let sidecar = index::CountIndex::open(store.clone(), &base, &budget)
+            .await
+            .unwrap();
+        let keep = [ScalarValue::Utf8(Some("keep-50".into()))];
+        assert_eq!(sidecar.contains(&keep).await.unwrap(), [true]);
+        cache.insert(&newest, sidecar);
+        assert!(budget.available() < budget.limit);
+        let pressure = budget
+            .reserve(budget.limit, "next generation workspace")
+            .unwrap();
+        assert!(cache.get(&newest).is_none());
+        drop(pressure);
+        let reopened = index::CountIndex::open(store, &base, &budget)
+            .await
+            .unwrap();
+        assert_eq!(reopened.contains(&keep).await.unwrap(), [true]);
+        drop(reopened);
+        assert_eq!(budget.available(), budget.limit);
         assert!(scan(32).count_rows().await.is_err());
         drop(caller);
         assert!(
