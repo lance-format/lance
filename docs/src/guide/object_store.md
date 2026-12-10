@@ -696,7 +696,7 @@ ds = lance.dataset(
 
 ## Tencent Cloud COS Configuration
 
-[COS (Cloud Object Storage)](https://cloud.tencent.com/product/cos) credentials can be set in environment variables prefixed
+Use `cos://bucket/path` or the Hadoop-compatible `cosn://bucket/path` for Tencent Cloud [COS (Cloud Object Storage)](https://cloud.tencent.com/product/cos). Credentials can be set in environment variables prefixed
 with `COS_` or `TENCENTCLOUD_` (for example, `COS_ENDPOINT`, `COS_SECRET_ID`,
 `COS_SECRET_KEY`, `TENCENTCLOUD_REGION`, `TENCENTCLOUD_SECURITY_TOKEN`).
 Alternatively, credentials can be passed as parameters to the `storage_options`
@@ -737,9 +737,11 @@ parameter; explicit `storage_options` override environment variables:
 
 | Key | Description |
 |-----|-------------|
-| `cos_endpoint` | COS endpoint. Required (for example, `https://cos.ap-guangzhou.myqcloud.com`). Can also be set via the `COS_ENDPOINT` environment variable. |
+| `cos_endpoint` | COS endpoint (for example, `https://cos.ap-guangzhou.myqcloud.com`). Can also be set via `COS_ENDPOINT`. If omitted, a region is required. |
+| `cos_region` | COS region (for example, `ap-guangzhou`), used to construct the default endpoint. Can also be set via `COS_REGION` or `TENCENTCLOUD_REGION`. |
 | `cos_secret_id` | Secret ID used for COS authentication. Optional if credentials are provided by environment. |
 | `cos_secret_key` | Secret key used for COS authentication. Optional if credentials are provided by environment. |
+| `cos_security_token` | Session token for temporary COS credentials. Can also be supplied via `TENCENTCLOUD_SECURITY_TOKEN`. |
 | `cos_enable_versioning` | Whether to enable object versioning on the bucket. Optional. |
 
 !!! warning
@@ -751,11 +753,9 @@ parameter; explicit `storage_options` override environment variables:
     writer, or provide a custom `CommitHandler` in Rust. Reads do not require a
     commit lock.
 
-!!! note
-
-    The OpenDAL `CosConfig` currently exposes a limited set of options. Additional
-    settings such as the security token (`TENCENTCLOUD_SECURITY_TOKEN`) and region
-    (`TENCENTCLOUD_REGION`) must be configured via environment variables.
+Namespace-vended COS storage options can include the region, temporary secret
+ID/key and session token. Lance refreshes the object store when the namespace
+refreshes these credentials.
 
 ## Hugging Face Configuration
 
