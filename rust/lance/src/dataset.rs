@@ -3042,13 +3042,17 @@ impl Dataset {
                     return None;
                 }
                 let fragment_index = self.table_state.fragment_bitmap.rank(*id) as usize - 1;
-                let fragment = self.manifest.fragments.get(fragment_index)?;
-                debug_assert_eq!(
-                    fragment.id, *id as u64,
-                    "fragment_bitmap rank({id}) resolved to fragment {}, but fragment_bitmap and manifest.fragments are expected to stay in sync",
-                    fragment.id
-                );
-                Some(FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone()))
+                let fragment = self
+                    .manifest
+                    .fragments
+                    .get(fragment_index)
+                    .filter(|fragment| fragment.id == *id as u64)
+                    .or_else(|| self.manifest.fragment_by_id(*id as u64))?;
+                Some(FileFragment::from_table(
+                    dataset.clone(),
+                    table.clone(),
+                    fragment.clone(),
+                ))
             })
             .collect()
     }

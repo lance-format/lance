@@ -5678,6 +5678,63 @@ async fn test_get_fragment_on_legacy_manifest(#[case] ids: Vec<u64>) {
     assert!(dataset.get_fragment(4).is_none());
 }
 
+/// Bitmap rank is an index into `manifest.fragments`. On a legacy unsorted
+/// or duplicate-id manifest that index names a different fragment, and a
+/// release build skips the `debug_assert_eq!` that would catch it.
+#[rstest]
+#[case::unsorted(vec![3, 1, 2, 0])]
+#[case::duplicate_ids(vec![0, 0, 2, 3])]
+#[tokio::test]
+async fn test_get_frags_from_ordered_ids_returns_requested_id_on_legacy_manifest(
+    #[case] ids: Vec<u64>,
+) {
+    let data = gen_batch()
+        .col("i", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(10), BatchCount::from(4));
+    let mut dataset = Dataset::write(
+        data,
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 10,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let by_id: HashMap<u64, Fragment> = dataset
+        .manifest
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment.clone()))
+        .collect();
+    let fragments: Vec<Fragment> = ids.iter().map(|id| by_id[id].clone()).collect();
+    install_fragments(&mut dataset, fragments);
+
+    let rank_misses = ids.iter().any(|id| {
+        let index = dataset.table_state.fragment_bitmap.rank(*id as u32) as usize - 1;
+        dataset
+            .manifest
+            .fragments
+            .get(index)
+            .map(|fragment| fragment.id)
+            != Some(*id)
+    });
+    assert!(
+        rank_misses,
+        "fixture ids {ids:?} must put a requested id at a different position than bitmap rank"
+    );
+
+    let requested: Vec<u32> = ids.iter().map(|id| *id as u32).collect();
+    let resolved = dataset.get_frags_from_ordered_ids(&requested);
+    assert_eq!(resolved.len(), requested.len());
+    for (id, fragment) in requested.iter().zip(resolved) {
+        let fragment = fragment.expect("fragment id is present in the manifest");
+        assert_eq!(fragment.id(), *id as usize);
+    }
+    assert!(dataset.get_frags_from_ordered_ids(&[4])[0].is_none());
+}
+
 async fn write_tiny_dataset(uri: &str) -> Dataset {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "i",
