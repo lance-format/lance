@@ -510,6 +510,19 @@ def _coerce_query_vector(
         _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
         dim = len(first)
+        if (
+            _check_for_numpy(query)
+            and type(query) is np.ndarray
+            and query.ndim == 2
+            and query.dtype == np.float32
+            and dim > 0
+            # The Arrow cast advances its int32 offset once past the last row.
+            and query.size + dim <= np.iinfo(np.int32).max
+        ):
+            # Keep the query independent of subsequent writes to the input matrix.
+            values = pa.array(query.copy(order="C").reshape(-1), from_pandas=True)
+            vectors = pa.FixedSizeListArray.from_arrays(values, dim)
+            return vectors.cast(pa.list_(pa.float32())), dim
         multivector_query = []
         for q in query:
             if len(q) != dim:
