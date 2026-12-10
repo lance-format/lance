@@ -550,15 +550,17 @@ JSON fields nested in structs or lists. SQL predicates and aggregates use that
 text representation. Search predicates on JSON columns require
 <code>prefilter := false</code> when they cannot be pushed to Lance; they then filter the
 top-k results.</p>
-<p><code>INSERT</code> and <code>MERGE INSERT</code> do not support tables containing JSON columns.
-<code>UPDATE</code> and <code>MERGE UPDATE</code> can change other columns, but cannot assign a
-JSON-containing column. <code>DELETE</code> remains supported. JSON columns can be renamed
-or dropped, but <code>ALTER COLUMN ... TYPE</code> rejects a JSON source. To populate a
-derived text column, add the column and then use a separate <code>UPDATE</code> statement.</p>
-<p><code>COPY</code> creates datasets with its input Arrow types. To create or append native JSON, use DuckDB
-<code>JSON</code> input values with <code>arrow_lossless_conversion = true</code>. Appending ordinary
-<code>VARCHAR</code> or bytes to an existing JSON field fails Lance's schema check.
-Overwrite mode can replace the dataset schema.</p>
+<p>The same <code>VARCHAR</code> text representation is used for writes: <code>INSERT</code>, <code>UPDATE</code>,
+<code>MERGE UPDATE</code>, <code>MERGE INSERT</code> and <code>DELETE</code> all support tables with JSON
+columns. Text assigned to a JSON column must be valid JSON; Lance encodes it as
+JSONB. SQL <code>NULL</code> reads back as <code>NULL</code>, while the text <code>'null'</code> is the JSON
+null value. Invalid text (including bytes cast to <code>VARCHAR</code>) fails Lance's JSON
+encoding check and leaves the dataset unchanged. JSON columns can be renamed or
+dropped, but <code>ALTER COLUMN ... TYPE</code> rejects a JSON source.</p>
+<p><code>COPY</code> creates datasets with its input Arrow types. To create native JSON, use
+DuckDB <code>JSON</code> input values with <code>arrow_lossless_conversion = true</code>. Appending
+<code>VARCHAR</code> text to an existing JSON field encodes it as JSON under the same
+validation. Overwrite mode can replace the dataset schema.</p>
 <h2 id="blob-columns-and-write-inputs">Blob columns and write inputs<a class="headerlink" href="#blob-columns-and-write-inputs" title="Permanent link">&para;</a></h2>
 <p>SQL <code>BLOB</code> columns read and write real bytes. In addition, a write can carry
 an explicit external-reference or managed-ingest description through the

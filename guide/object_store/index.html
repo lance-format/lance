@@ -1003,7 +1003,7 @@ parameter; explicit <code>storage_options</code> override environment variables:
 </tbody>
 </table>
 <h2 id="tencent-cloud-cos-configuration">Tencent Cloud COS Configuration<a class="headerlink" href="#tencent-cloud-cos-configuration" title="Permanent link">&para;</a></h2>
-<p><a href="https://cloud.tencent.com/product/cos">COS (Cloud Object Storage)</a> credentials can be set in environment variables prefixed
+<p>Use <code>cos://bucket/path</code> or the Hadoop-compatible <code>cosn://bucket/path</code> for Tencent Cloud <a href="https://cloud.tencent.com/product/cos">COS (Cloud Object Storage)</a>. Credentials can be set in environment variables prefixed
 with <code>COS_</code> or <code>TENCENTCLOUD_</code> (for example, <code>COS_ENDPOINT</code>, <code>COS_SECRET_ID</code>,
 <code>COS_SECRET_KEY</code>, <code>TENCENTCLOUD_REGION</code>, <code>TENCENTCLOUD_SECURITY_TOKEN</code>).
 Alternatively, credentials can be passed as parameters to the <code>storage_options</code>
@@ -1050,7 +1050,11 @@ cases:</p>
 <tbody>
 <tr>
 <td><code>cos_endpoint</code></td>
-<td>COS endpoint. Required (for example, <code>https://cos.ap-guangzhou.myqcloud.com</code>). Can also be set via the <code>COS_ENDPOINT</code> environment variable.</td>
+<td>COS endpoint (for example, <code>https://cos.ap-guangzhou.myqcloud.com</code>). Can also be set via <code>COS_ENDPOINT</code>. If omitted, a region is required.</td>
+</tr>
+<tr>
+<td><code>cos_region</code></td>
+<td>COS region (for example, <code>ap-guangzhou</code>), used to construct the default endpoint. Can also be set via <code>COS_REGION</code> or <code>TENCENTCLOUD_REGION</code>.</td>
 </tr>
 <tr>
 <td><code>cos_secret_id</code></td>
@@ -1059,6 +1063,10 @@ cases:</p>
 <tr>
 <td><code>cos_secret_key</code></td>
 <td>Secret key used for COS authentication. Optional if credentials are provided by environment.</td>
+</tr>
+<tr>
+<td><code>cos_security_token</code></td>
+<td>Session token for temporary COS credentials. Can also be supplied via <code>TENCENTCLOUD_SECURITY_TOKEN</code>.</td>
 </tr>
 <tr>
 <td><code>cos_enable_versioning</code></td>
@@ -1075,12 +1083,9 @@ for COS writes. Pass the same <code>commit_lock</code> implementation to every P
 writer, or provide a custom <code>CommitHandler</code> in Rust. Reads do not require a
 commit lock.</p>
 </div>
-<div class="admonition note">
-<p class="admonition-title">Note</p>
-<p>The OpenDAL <code>CosConfig</code> currently exposes a limited set of options. Additional
-settings such as the security token (<code>TENCENTCLOUD_SECURITY_TOKEN</code>) and region
-(<code>TENCENTCLOUD_REGION</code>) must be configured via environment variables.</p>
-</div>
+<p>Namespace-vended COS storage options can include the region, temporary secret
+ID/key and session token. Lance refreshes the object store when the namespace
+refreshes these credentials.</p>
 <h2 id="hugging-face-configuration">Hugging Face Configuration<a class="headerlink" href="#hugging-face-configuration" title="Permanent link">&para;</a></h2>
 <p>Use <code>hf://datasets/&lt;owner&gt;/&lt;repo&gt;/&lt;path&gt;</code> to read a Lance dataset hosted on
 Hugging Face. Append <code>@&lt;revision&gt;</code> to the repository to pin a commit, branch,
