@@ -2630,7 +2630,7 @@ fn test_from_dataset_config() {
         ),
         (
             "lance.compaction.index_remap_mode".to_string(),
-            "compact".to_string(),
+            "direct".to_string(),
         ),
         (
             "lance.compaction.max_source_fragments".to_string(),
@@ -2663,7 +2663,7 @@ fn test_from_dataset_config() {
     assert_eq!(opts.compaction_mode, Some(CompactionMode::TryBinaryCopy));
     assert_eq!(opts.binary_copy_read_batch_bytes, Some(8_388_608));
     // A non-default value proves the config string was actually parsed.
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
     assert_eq!(opts.max_source_fragments, Some(20));
     assert_eq!(opts.max_source_rows, Some(1_000_000));
     assert_eq!(opts.max_source_bytes, Some(1_073_741_824));
@@ -2683,9 +2683,14 @@ fn test_from_dataset_config() {
         .as_object_mut()
         .unwrap()
         .remove("source_budget_mode");
+    serialized
+        .as_object_mut()
+        .unwrap()
+        .remove("index_remap_mode");
     let decoded = serde_json::from_value::<CompactionOptions>(serialized).unwrap();
     assert_eq!(decoded.min_bytes_per_file, None);
     assert_eq!(decoded.source_budget_mode, SourceBudgetMode::Hard);
+    assert_eq!(decoded.index_remap_mode, IndexRemapMode::Compact);
 }
 #[test]
 fn test_from_dataset_config_empty() {
@@ -2706,7 +2711,7 @@ fn test_from_dataset_config_empty() {
     );
     assert_eq!(opts.defer_index_remap, defaults.defer_index_remap);
     assert_eq!(opts.index_remap_mode, defaults.index_remap_mode);
-    assert_eq!(opts.index_remap_mode, IndexRemapMode::Direct);
+    assert_eq!(opts.index_remap_mode, IndexRemapMode::Compact);
     assert_eq!(opts.batch_size, defaults.batch_size);
     assert_eq!(opts.compaction_mode, defaults.compaction_mode);
     assert_eq!(
