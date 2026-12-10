@@ -361,15 +361,19 @@ fn changed<'a, T: PartialEq>(merged: &'a [T], was: &'a [T]) -> impl Iterator<Ite
     added.chain(removed)
 }
 
-/// The fields of `read` that `installed` replaces by a field of the same
-/// path with another id, as a cast does.
+/// The fields of `read` that `installed` replaces, as a cast does: every one
+/// it removes while it adds a field. Names are not matched, as a cast may
+/// rename too, so a merge that drops one field and adds another counts as
+/// replacing it.
 fn replaced_fields(read: &Schema, installed: &Schema) -> Vec<i32> {
+    let adds_field = installed
+        .fields_pre_order()
+        .any(|field| read.field_by_id(field.id).is_none());
+    if !adds_field {
+        return Vec::new();
+    }
     read.fields_pre_order()
         .filter(|field| installed.field_by_id(field.id).is_none())
-        .filter(|field| {
-            read.field_path(field.id)
-                .is_ok_and(|path| installed.field(&path).is_some())
-        })
         .map(|field| field.id)
         .collect()
 }
