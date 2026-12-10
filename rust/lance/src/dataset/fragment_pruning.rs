@@ -12,8 +12,10 @@ use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::planner::Planner;
 use lance_file::version::ConcreteFileVersion;
+use lance_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::expression::{ScalarIndexExpr, ScalarIndexSearch, create_filter_plan};
+use lance_io::scheduler::SchedulerConfig;
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::staleness::{overlaid_fragments, overlay_affects_index};
 use roaring::RoaringBitmap;
@@ -23,8 +25,8 @@ use super::Dataset;
 use super::index::IndexReadSchedulers;
 use super::scanner::{ExprFilter, TakeOperation};
 use crate::index::DatasetIndexExt;
-use crate::index::frag_reuse::resolve_query_segment_coverages;
-use crate::index::loading::ScalarIndexInfo;
+use crate::index::frag_reuse::resolve_query_segment_coverages_from_metadata;
+use crate::index::loading::{ScalarIndexInfo, load_all_indices};
 use crate::index::scalar::{
     IndexDetails, fragment_pruning_has_file_size, open_scalar_index_for_pruning,
 };
@@ -201,7 +203,9 @@ impl Dataset {
         let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
         let mut unknown = RoaringBitmap::new();
-        let coverages = resolve_query_segment_coverages(self, &segments).await?;
+        let stored = load_all_indices(self).await?;
+        let coverages =
+            resolve_query_segment_coverages_from_metadata(self, &segments, &stored).await?;
         let mut fresh_segments = Vec::with_capacity(segments.len());
         for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
             let mut fresh_coverage = coverage & all_fragments;
@@ -226,13 +230,28 @@ impl Dataset {
             }
         }
 
-        // Size probes bypass the range-read scheduler, so fall back to serial
-        // reads when a segment needs to discover its file size.
+        // Size probes and fragment-reuse reads run outside the range-read
+        // scheduler. The lite queue also has no request-count limit.
         let schedulers = IndexReadSchedulers::default();
+        let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
         let shared = (fresh_segments.len() > 1
-            && fresh_segments
+            && !stored
                 .iter()
-                .all(|(segment_idx, _)| fragment_pruning_has_file_size(segments[*segment_idx])))
+                .any(|index| index.name == FRAG_REUSE_INDEX_NAME)
+            && fresh_segments.iter().all(|(segment_idx, _)| {
+                let segment = segments[*segment_idx];
+                fragment_pruning_has_file_size(segment)
+                    && !scheduler_override.unwrap_or_else(|| match segment.base_id {
+                        None => self.table_state.object_store.prefers_lite_scheduler(),
+                        Some(base_id) => {
+                            // Check the base URI without opening it ahead of the ordered probes.
+                            self.manifest.base_paths.get(&base_id).is_none_or(|base| {
+                                url::Url::parse(&base.path)
+                                    .is_ok_and(|uri| uri.scheme() == "file+uring")
+                            })
+                        }
+                    })
+            }))
         .then_some(&schedulers);
         let segments = segments.as_slice();
         let probe = |(segment_idx, coverage)| async move {
@@ -288,11 +307,14 @@ mod tests {
     use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
+    use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
     use object_store::path::Path;
     use object_store::{
         CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
         PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
     };
+    use prost::Message;
     use rstest::rstest;
     use tokio::sync::watch;
 
@@ -300,12 +322,14 @@ mod tests {
     use crate::dataset::WriteParams;
     use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::index::frag_reuse_reader::tests::{install, persist_fixture, prepare_partition};
     use crate::session::Session;
 
     #[derive(Debug, Default)]
     struct IndexReadProbe {
         in_flight: AtomicUsize,
         peak: AtomicUsize,
+        ledger_reads: AtomicUsize,
         out_of_order_reads: Option<OutOfOrderIndexReads>,
     }
 
@@ -351,10 +375,13 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for ObservedIndexStore {
         async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
-            if !matches!(
-                path.filename(),
-                Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME)
-            ) {
+            let is_ledger = path.filename() == Some(FRAG_REUSE_DETAILS_FILE_NAME);
+            if !is_ledger
+                && !matches!(
+                    path.filename(),
+                    Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME)
+                )
+            {
                 return self.store.get_opts(path, options).await;
             }
             if let Some(reads) = &self.probe.out_of_order_reads {
@@ -380,6 +407,9 @@ mod tests {
 
             let in_flight = self.probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
             self.probe.peak.fetch_max(in_flight, Ordering::Relaxed);
+            if is_ledger && !options.head {
+                self.probe.ledger_reads.fetch_add(1, Ordering::Relaxed);
+            }
             // Keep each request pending long enough for the other cold opens to run.
             tokio::time::sleep(Duration::from_millis(20)).await;
             let result = self.store.get_opts(path, options).await;
@@ -603,12 +633,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::limited(1, 1)]
-    #[case::overlapping(8, 4)]
+    #[case::limited(1, 1, false)]
+    #[case::overlapping(8, 4, false)]
+    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
     #[tokio::test]
     async fn test_fragment_pruning_shares_index_io_budget(
         #[case] io_parallelism: usize,
         #[case] expected_peak: usize,
+        #[case] use_uring: bool,
         #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
     ) {
         let uri = TempStrDir::default();
@@ -632,19 +664,101 @@ mod tests {
         .await;
 
         let probe = Arc::new(IndexReadProbe::default());
-        let reopened = DatasetBuilder::from_uri(uri.as_str())
+        let read_uri = if use_uring {
+            format!("file+uring://{}", uri.as_str())
+        } else {
+            uri.as_str().to_owned()
+        };
+        let mut reopened = DatasetBuilder::from_uri(&read_uri)
             .with_session(Arc::new(Session::default()))
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(io_parallelism),
+                object_store_wrapper: (!use_uring).then(|| {
+                    Arc::new(IndexReadStoreWrapper(probe.clone())) as Arc<dyn WrappingObjectStore>
+                }),
+                block_size: use_uring.then_some(1024 * 1024),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        if use_uring {
+            // Small index files go through `inner`. Replacing it directly
+            // observes those reads while retaining the native scheduler preference.
+            let store = Arc::make_mut(&mut reopened.table_state.object_store);
+            assert!(store.prefers_lite_scheduler());
+            store.inner = Arc::new(ObservedIndexStore {
+                store: store.inner.clone(),
+                probe: probe.clone(),
+            });
+        }
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+    }
+
+    #[tokio::test]
+    async fn test_fragment_pruning_external_ledger_respects_io_budget() {
+        let uri = TempStrDir::default();
+        let batch = record_batch!(("id", Int32, [10, 20, 30, 40, 50, 61])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        build_segments(
+            &mut dataset,
+            "id",
+            BuiltinIndexType::ZoneMap,
+            &[&[0], &[1], &[2], &[3], &[4, 5]],
+        )
+        .await;
+
+        let (transition, rewritten) = prepare_partition(&dataset, &[4, 5], 10).await;
+        let live = dataset
+            .fragments()
+            .iter()
+            .take(4)
+            .cloned()
+            .chain(rewritten)
+            .collect();
+        let content = InlineContent {
+            legacy_versions: vec![],
+            transitions: vec![transition],
+        }
+        .encode_to_vec();
+        install(&mut dataset, content, live, true).await;
+        let stored = load_all_indices(&dataset).await.unwrap();
+        persist_fixture(&mut dataset, stored.as_ref().clone()).await;
+
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_version(dataset.version_id())
+            .with_index_cache_size_bytes(0)
+            .with_store_params(ObjectStoreParams {
+                io_parallelism: Some(1),
                 object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
                 ..Default::default()
             })
             .load()
             .await
             .unwrap();
-        assert_candidates(&reopened, "price = 30", &[2]).await;
-        assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("id = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2, 10, 11]));
+        assert!(probe.ledger_reads.load(Ordering::Relaxed) > 1);
+        assert_eq!(probe.peak.load(Ordering::Relaxed), 1);
     }
 
     #[rstest]
