@@ -108,6 +108,7 @@ class MatchQuery(FullTextQuery):
         operator: FullTextOperator = FullTextOperator.OR,
         prefix_length: int = 0,
         document_granularity: Optional[DocumentGranularity] = None,
+        json_path: Optional[str] = None,
     ):
         """
         Match query for full-text search.
@@ -144,6 +145,17 @@ class MatchQuery(FullTextQuery):
             the indexed granularity is inferred. When both granularities are indexed
             for the field, specify this or select a logical index with the scanner's
             ``index_name`` option. With no index, ``ROW`` is used.
+        json_path : str, optional
+            JSON field path to search. When set, ``query`` is literal string
+            content, so commas and semicolons do not need triplet escaping.
+            Use an empty path for a root JSON string. Requires a JSON column,
+            ``fuzziness=0``, and ``prefix_length=0``.
+
+        Examples
+        --------
+        Search a JSON key containing a comma for code containing a semicolon:
+
+        >>> query = MatchQuery("return x;", "document", json_path="a,b")
         """
         self._inner = PyFullTextQuery.match_query(
             query,
@@ -156,6 +168,7 @@ class MatchQuery(FullTextQuery):
             document_granularity=(
                 document_granularity.value if document_granularity is not None else None
             ),
+            json_path=json_path,
         )
 
     def query_type(self) -> FullTextQueryType:

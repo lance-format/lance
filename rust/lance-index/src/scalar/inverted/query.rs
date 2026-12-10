@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::inverted::DocumentGranularity;
-use crate::scalar::inverted::document_tokenizer::DocType;
+use crate::scalar::inverted::document_tokenizer::{DocType, encode_json_query};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
 use lance_core::{Error, Result};
 use serde::ser::SerializeMap;
@@ -500,6 +500,36 @@ impl MatchQuery {
     pub fn with_prefix_length(mut self, prefix_length: u32) -> Self {
         self.prefix_length = prefix_length;
         self
+    }
+
+    /// Match this query's text at a JSON path without triplet-syntax escaping.
+    ///
+    /// The path and text may contain commas, semicolons, and quotes. This form
+    /// requires exact matching (`fuzziness=Some(0)` and `prefix_length=0`) and
+    /// must target a JSON column. It uses the existing index token encoding.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::MatchQuery;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let query = MatchQuery::new("x;y".to_string())
+    ///     .with_column(Some("document".to_string()))
+    ///     .with_json_path("a,b")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_json_path(mut self, json_path: &str) -> Result<Self> {
+        if self.fuzziness != Some(0) || self.prefix_length != 0 {
+            let fuzziness = self
+                .fuzziness
+                .map_or_else(|| "None".to_string(), |distance| distance.to_string());
+            return Err(Error::invalid_input(format!(
+                "json_path requires fuzziness=0 and prefix_length=0; \
+                 got fuzziness={fuzziness}, prefix_length={}",
+                self.prefix_length
+            )));
+        }
+        self.terms = encode_json_query(json_path, &self.terms)?;
+        Ok(self)
     }
 
     pub fn with_document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {

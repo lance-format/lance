@@ -25,12 +25,14 @@ use arrow::pyarrow::*;
 use arrow_array::cast::AsArray;
 use arrow_array::{RecordBatch, RecordBatchReader, StructArray, UInt64Array, make_array};
 use arrow_data::ArrayData;
-use arrow_schema::ArrowError;
+use arrow_schema::{ArrowError, Field as ArrowField};
 use futures::{Stream, TryStreamExt};
 use lance::dataset::scanner::{
     ColumnOrdering, ExecutionSummaryCounts, QueryFilter, RowAddrTreeMap,
 };
 use lance_arrow::RecordBatchExt;
+use lance_arrow::json::JsonEncoding;
+use lance_core::datatypes::Schema as LanceSchema;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::DocumentGranularity;
 use lance_index::scalar::inverted::query::Occur;
@@ -332,12 +334,32 @@ pub fn serialize_row_addrs(py: Python<'_>, addrs: Vec<u64>) -> PyResult<Py<PyByt
 #[derive(Debug, Clone)]
 pub struct PyFullTextQuery {
     pub(crate) inner: FtsQuery,
+    pub(crate) json_path_columns: Vec<String>,
+}
+
+pub(crate) fn validate_json_query_columns(
+    schema: &LanceSchema,
+    columns: &[String],
+) -> PyResult<()> {
+    for column in columns {
+        let field = schema.field(column).ok_or_else(|| {
+            PyValueError::new_err(format!("json_path target column {column:?} does not exist"))
+        })?;
+        let field = ArrowField::from(field);
+        if JsonEncoding::of_field(&field).is_none() {
+            return Err(PyValueError::new_err(format!(
+                "json_path requires a JSON column; column {column:?} has type {}",
+                field.data_type()
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -348,7 +370,13 @@ impl PyFullTextQuery {
         operator: &str,
         prefix_length: u32,
         document_granularity: Option<&str>,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
+        let json_path_columns = if json_path.is_some() {
+            vec![column.clone()]
+        } else {
+            Vec::new()
+        };
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
             .with_boost(boost)
@@ -365,8 +393,12 @@ impl PyFullTextQuery {
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
         }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
+        }
         Ok(Self {
             inner: query.into(),
+            json_path_columns,
         })
     }
 
@@ -389,14 +421,18 @@ impl PyFullTextQuery {
         }
         Ok(Self {
             inner: query.into(),
+            json_path_columns: Vec::new(),
         })
     }
 
     #[staticmethod]
     #[pyo3(signature = (positive, negative,negative_boost=None))]
     fn boost_query(positive: Self, negative: Self, negative_boost: Option<f32>) -> PyResult<Self> {
+        let mut json_path_columns = positive.json_path_columns;
+        json_path_columns.extend(negative.json_path_columns);
         Ok(Self {
             inner: BoostQuery::new(positive.inner, negative.inner, negative_boost).into(),
+            json_path_columns,
         })
     }
 
@@ -422,6 +458,7 @@ impl PyFullTextQuery {
 
         Ok(Self {
             inner: q.with_operator(op).into(),
+            json_path_columns: Vec::new(),
         })
     }
 
@@ -447,6 +484,7 @@ impl PyFullTextQuery {
 
         Ok(Self {
             inner: q.with_operator(op).into(),
+            json_path_columns: Vec::new(),
         })
     }
 
@@ -454,14 +492,17 @@ impl PyFullTextQuery {
     #[pyo3(signature = (queries))]
     fn boolean_query(queries: Vec<(String, Self)>) -> PyResult<Self> {
         let mut sub_queries = Vec::with_capacity(queries.len());
+        let mut json_path_columns = Vec::new();
         for (occur, q) in queries {
             let occur = Occur::try_from(occur.as_str())
                 .map_err(|e| PyValueError::new_err(e.to_string()))?;
             sub_queries.push((occur, q.inner));
+            json_path_columns.extend(q.json_path_columns);
         }
 
         Ok(Self {
             inner: BooleanQuery::new(sub_queries).into(),
+            json_path_columns,
         })
     }
 }
@@ -691,6 +732,7 @@ pub(crate) fn vector_query_params_from_dict(
 pub struct PySearchFilter {
     pub(crate) inner: QueryFilter,
     pub(crate) index_name: Option<String>,
+    pub(crate) json_path_columns: Vec<String>,
 }
 
 #[pymethods]
@@ -702,6 +744,7 @@ impl PySearchFilter {
         Ok(Self {
             inner: QueryFilter::Fts(FullTextSearchQuery::new_query(query.inner.clone())),
             index_name,
+            json_path_columns: query.json_path_columns,
         })
     }
 
@@ -763,6 +806,7 @@ impl PySearchFilter {
         Ok(Self {
             inner: QueryFilter::Vector(vector_query),
             index_name: None,
+            json_path_columns: Vec::new(),
         })
     }
 }
