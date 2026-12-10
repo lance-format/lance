@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
+use lance_table::format::DeletionFile;
 
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
@@ -315,24 +316,42 @@ impl<'a> TransactionRebase<'a> {
         else {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
-        let ours = composite_operation
+        let Some(ours) = composite_operation
             .iter_actions()
             .find_map(|action| match action {
                 Action::SetDeletionFile(set)
                     if set.fragment() == ActionRef::Committed(fragment_id) =>
                 {
-                    Some(Some(set.deletion_file().clone()))
+                    Some(set)
                 }
                 _ => None,
-            });
-        let Some(ours) = ours else {
+            })
+        else {
             return Ok(());
+        };
+        // Apply stamps the file with its base; until then the action's base
+        // says where it lives.
+        let base_id = match ours.base() {
+            None => None,
+            Some(ActionRef::Committed(base_id)) => Some(
+                u32::try_from(base_id)
+                    .map_err(|_| Error::invalid_input(format!("base id {base_id} exceeds u32")))?,
+            ),
+            Some(ActionRef::Local(_)) => {
+                return Err(conflict(
+                    "its deletion file there is under a base path this transaction adds".into(),
+                ));
+            }
+        };
+        let ours = DeletionFile {
+            base_id,
+            ..ours.deletion_file().clone()
         };
         let affected = self
             .affected_rows
             .zip(u32::try_from(fragment_id).ok())
             .and_then(|(rows, id)| rows.get_fragment_bitmap(id));
-        let (Some(ours), Some(affected)) = (ours, affected) else {
+        let Some(affected) = affected else {
             return Err(conflict(
                 "the rows this transaction deletes there are not known".into(),
             ));
