@@ -639,11 +639,16 @@ impl Session {
         self.table_session.metadata_cache()
     }
 
-    /// Clone this session with both caches scoped to a snapshot identity.
+    /// Clone this session with caches and row ID preparation scoped to a snapshot identity.
     ///
-    /// Equal identities reuse entries. Distinct identities share capacity and
-    /// keep their entries separate. An unknown identity disables caching.
-    /// Scoped manifest reads require an ETag because a branch can republish a version.
+    /// A known identity extends the current namespace and shares its cache
+    /// capacity. Handles derived with the same identity from the same scope
+    /// reuse entries and active row ID preparation for a dataset. Scoped
+    /// manifest reads require an ETag because a branch can republish a version.
+    ///
+    /// An unknown identity creates fresh disabled caches and an independent
+    /// preparation registry. Clones of that handle can share active preparation
+    /// within a dataset, and child scopes inherit the disabled caches.
     /// All handles retain the original providers and runtime settings.
     ///
     /// ```
@@ -655,11 +660,14 @@ impl Session {
     /// ```
     pub fn with_cache_identity(&self, identity: Option<&str>) -> Self {
         let table_session = self.table_session.with_cache_identity(identity);
-        Self {
-            index_cache: GlobalIndexCache(table_session.index_cache().clone()),
-            table_session: Arc::new(table_session),
-            ..self.clone()
+        let mut session = self.clone();
+        session.index_cache = GlobalIndexCache(table_session.index_cache().clone());
+        session.table_session = Arc::new(table_session);
+        if identity.is_none() {
+            // Disabled caches start at the root namespace on a fresh backend.
+            session.row_id_fragment_registry = Arc::default();
         }
+        session
     }
 
     /// Get a reference to the raw metadata cache (for use in index reconstruction).
