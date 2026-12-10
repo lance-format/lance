@@ -488,6 +488,7 @@ to DuckDB, and configuring credentials and client settings via DuckDB's Secret M
 <li>Google Cloud Storage: <code>gs://...</code></li>
 <li>Azure Blob Storage: <code>az://...</code></li>
 <li>Alibaba Cloud OSS: <code>oss://...</code></li>
+<li>Tencent Cloud COS: <code>cos://...</code></li>
 <li>Hugging Face Hub (OpenDAL): <code>hf://...</code></li>
 <li>Local filesystem paths: <code>path/to/dataset.lance</code></li>
 </ul>
@@ -643,6 +644,22 @@ as scans and writes; it does not require the <code>httpfs</code> extension.</p>
 </span><span id="__span-6-7"><a id="__codelineno-6-7" name="__codelineno-6-7" href="#__codelineno-6-7"></a><span class="w">  </span><span class="n">OSS_SECRET_ACCESS_KEY</span><span class="w"> </span><span class="s1">'...'</span>
 </span><span id="__span-6-8"><a id="__codelineno-6-8" name="__codelineno-6-8" href="#__codelineno-6-8"></a><span class="p">);</span>
 </span></code></pre></div>
+<h2 id="tencent-cloud-cos-cos">Tencent Cloud COS (<code>cos://</code>)<a class="headerlink" href="#tencent-cloud-cos-cos" title="Permanent link">&para;</a></h2>
+<p>Use the Tencent COS provider in Lance. A scoped secret can configure the
+endpoint and credentials:</p>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="n">SECRET</span><span class="w"> </span><span class="p">(</span>
+</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span><span class="k">TYPE</span><span class="w"> </span><span class="n">LANCE</span><span class="p">,</span>
+</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span><span class="n">PROVIDER</span><span class="w"> </span><span class="n">config</span><span class="p">,</span>
+</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">  </span><span class="k">SCOPE</span><span class="w"> </span><span class="s1">'cos://my-bucket-appid/'</span><span class="p">,</span>
+</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="w">  </span><span class="n">COS_ENDPOINT</span><span class="w"> </span><span class="s1">'https://cos.ap-shanghai.myqcloud.com'</span><span class="p">,</span>
+</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a><span class="w">  </span><span class="n">COS_SECRET_ID</span><span class="w"> </span><span class="s1">'...'</span><span class="p">,</span>
+</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="w">  </span><span class="n">COS_SECRET_KEY</span><span class="w"> </span><span class="s1">'...'</span>
+</span><span id="__span-7-8"><a id="__codelineno-7-8" name="__codelineno-7-8" href="#__codelineno-7-8"></a><span class="p">);</span>
+</span><span id="__span-7-9"><a id="__codelineno-7-9" name="__codelineno-7-9" href="#__codelineno-7-9"></a>
+</span><span id="__span-7-10"><a id="__codelineno-7-10" name="__codelineno-7-10" href="#__codelineno-7-10"></a><span class="k">SELECT</span><span class="w"> </span><span class="o">*</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="s1">'cos://my-bucket-appid/dataset.lance'</span><span class="p">;</span>
+</span></code></pre></div>
+<p>See the <a href="https://lance.org/guide/object_store/#tencent-cloud-cos-configuration">upstream COS configuration</a>
+for supported options and write safety restrictions.</p>
 <h2 id="hugging-face-hub-hf">Hugging Face Hub (<code>hf://</code>)<a class="headerlink" href="#hugging-face-hub-hf" title="Permanent link">&para;</a></h2>
 <p>Hugging Face support is implemented via OpenDAL. URLs look like:</p>
 <ul>
@@ -655,13 +672,13 @@ as scans and writes; it does not require the <code>httpfs</code> extension.</p>
 <li><code>HF_ROOT</code>: Root prefix inside the repo.</li>
 </ul>
 <p>Example:</p>
-<div class="language-sql highlight"><pre><span></span><code><span id="__span-7-1"><a id="__codelineno-7-1" name="__codelineno-7-1" href="#__codelineno-7-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="n">SECRET</span><span class="w"> </span><span class="p">(</span>
-</span><span id="__span-7-2"><a id="__codelineno-7-2" name="__codelineno-7-2" href="#__codelineno-7-2"></a><span class="w">  </span><span class="k">TYPE</span><span class="w"> </span><span class="n">LANCE</span><span class="p">,</span>
-</span><span id="__span-7-3"><a id="__codelineno-7-3" name="__codelineno-7-3" href="#__codelineno-7-3"></a><span class="w">  </span><span class="n">PROVIDER</span><span class="w"> </span><span class="n">config</span><span class="p">,</span>
-</span><span id="__span-7-4"><a id="__codelineno-7-4" name="__codelineno-7-4" href="#__codelineno-7-4"></a><span class="w">  </span><span class="k">SCOPE</span><span class="w"> </span><span class="s1">'hf://datasets/acme/my-repo/'</span><span class="p">,</span>
-</span><span id="__span-7-5"><a id="__codelineno-7-5" name="__codelineno-7-5" href="#__codelineno-7-5"></a><span class="w">  </span><span class="n">HF_TOKEN</span><span class="w"> </span><span class="s1">'...'</span><span class="p">,</span>
-</span><span id="__span-7-6"><a id="__codelineno-7-6" name="__codelineno-7-6" href="#__codelineno-7-6"></a><span class="w">  </span><span class="n">HF_REVISION</span><span class="w"> </span><span class="s1">'main'</span>
-</span><span id="__span-7-7"><a id="__codelineno-7-7" name="__codelineno-7-7" href="#__codelineno-7-7"></a><span class="p">);</span>
+<div class="language-sql highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="k">CREATE</span><span class="w"> </span><span class="n">SECRET</span><span class="w"> </span><span class="p">(</span>
+</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="w">  </span><span class="k">TYPE</span><span class="w"> </span><span class="n">LANCE</span><span class="p">,</span>
+</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">  </span><span class="n">PROVIDER</span><span class="w"> </span><span class="n">config</span><span class="p">,</span>
+</span><span id="__span-8-4"><a id="__codelineno-8-4" name="__codelineno-8-4" href="#__codelineno-8-4"></a><span class="w">  </span><span class="k">SCOPE</span><span class="w"> </span><span class="s1">'hf://datasets/acme/my-repo/'</span><span class="p">,</span>
+</span><span id="__span-8-5"><a id="__codelineno-8-5" name="__codelineno-8-5" href="#__codelineno-8-5"></a><span class="w">  </span><span class="n">HF_TOKEN</span><span class="w"> </span><span class="s1">'...'</span><span class="p">,</span>
+</span><span id="__span-8-6"><a id="__codelineno-8-6" name="__codelineno-8-6" href="#__codelineno-8-6"></a><span class="w">  </span><span class="n">HF_REVISION</span><span class="w"> </span><span class="s1">'main'</span>
+</span><span id="__span-8-7"><a id="__codelineno-8-7" name="__codelineno-8-7" href="#__codelineno-8-7"></a><span class="p">);</span>
 </span></code></pre></div>
 <h2 id="notes-on-secret-redaction">Notes on Secret Redaction<a class="headerlink" href="#notes-on-secret-redaction" title="Permanent link">&para;</a></h2>
 <p>When listing secrets, DuckDB may redact values depending on secret display mode. Additionally, the <code>TYPE LANCE</code> secret
@@ -692,6 +709,7 @@ marks keys containing <code>secret</code>, <code>password</code>, or <code>token
       <a class="ld-toc__h2" href="#google-cloud-storage-gs">Google Cloud Storage (gs://)</a>
       <a class="ld-toc__h2" href="#azure-blob-storage-az">Azure Blob Storage (az://)</a>
       <a class="ld-toc__h2" href="#alibaba-cloud-oss-oss">Alibaba Cloud OSS (oss://)</a>
+      <a class="ld-toc__h2" href="#tencent-cloud-cos-cos">Tencent Cloud COS (cos://)</a>
       <a class="ld-toc__h2" href="#hugging-face-hub-hf">Hugging Face Hub (hf://)</a>
       <a class="ld-toc__h2" href="#notes-on-secret-redaction">Notes on Secret Redaction</a>
     </aside>
