@@ -55,6 +55,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use tracing_subscriber::Layer;
 use tracing_subscriber::filter::Targets;
 use tracing_subscriber::layer::SubscriberExt;
+use uuid::Uuid;
 
 #[cfg(feature = "metrics")]
 type Recorded = Vec<(String, Vec<(String, String)>, DebugValue)>;
