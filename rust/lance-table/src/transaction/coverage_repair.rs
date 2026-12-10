@@ -16,6 +16,8 @@
 //! and the latest. Its cost grows with the fragments the segment covers and
 //! the number of versions committed since, never with the table.
 
+use std::collections::HashSet;
+
 use lance_core::datatypes::Schema;
 
 use crate::format::overlay::staleness::{field_affects_index, overlay_affects_index};
@@ -75,7 +77,7 @@ pub fn stale_coverage(since: &CommittedSince<'_>, coverage: &NewCoverage) -> Vec
     if latest.version == since.read.version {
         return Vec::new();
     }
-    let history = History::new(since, latest);
+    let history = History::new(since, latest, coverage);
     coverage
         .fragments
         .iter()
@@ -90,11 +92,16 @@ struct History<'a> {
     manifests: Vec<&'a Manifest>,
     latest: &'a Manifest,
     schemas: [&'a Schema; 2],
+    /// The fields that are, contain, or are nested in one of the coverage's
+    /// fields in either schema. Computed once: the ancestry walk behind it is
+    /// linear in the schema, so doing it per file field per fragment would be
+    /// quadratic in the schema's width.
+    backing_fields: HashSet<i32>,
     moved_to: &'a dyn Fn(u64) -> Option<Vec<u64>>,
 }
 
 impl<'a> History<'a> {
-    fn new(since: &CommittedSince<'a>, latest: &'a Manifest) -> Self {
+    fn new(since: &CommittedSince<'a>, latest: &'a Manifest, coverage: &NewCoverage) -> Self {
         let mut manifests = vec![since.read];
         manifests.extend(
             since
@@ -103,10 +110,23 @@ impl<'a> History<'a> {
                 .copied()
                 .filter(|manifest| manifest.version > since.read.version),
         );
+        let schemas = [&since.read.schema, &latest.schema];
+        let backing_fields = schemas
+            .iter()
+            .flat_map(|schema| {
+                schema
+                    .fields_pre_order()
+                    .map(|field| field.id)
+                    .filter(|id| field_affects_index(*id, &coverage.fields, schema))
+            })
+            .chain(coverage.fields.iter().copied())
+            .filter(|id| *id >= 0)
+            .collect();
         Self {
             manifests,
             latest,
-            schemas: [&since.read.schema, &latest.schema],
+            schemas,
+            backing_fields,
             moved_to: since.moved_to,
         }
     }
@@ -121,16 +141,14 @@ impl<'a> History<'a> {
         }
         std::iter::once(fragment)
             .chain(moved_to.iter().copied())
-            .any(|reached| {
-                self.rewritten(reached, &coverage.fields) || self.folded_overlay(reached, coverage)
-            })
+            .any(|reached| self.rewritten(reached) || self.folded_overlay(reached, coverage))
     }
 
-    /// Whether the data backing `fields` in `fragment` differs between when it
-    /// was first and last seen in the window. A fragment removed since counts
-    /// too: a compaction output carries the rewritten values from the start,
-    /// so the rewrite shows only on the fragment it moved rows out of.
-    fn rewritten(&self, fragment: u64, fields: &[i32]) -> bool {
+    /// Whether the data backing the coverage in `fragment` differs between
+    /// when it was first and last seen in the window. A fragment removed since
+    /// counts too: a compaction output carries the rewritten values from the
+    /// start, so the rewrite shows only on the fragment it moved rows out of.
+    fn rewritten(&self, fragment: u64) -> bool {
         let mut appearances = self
             .manifests
             .iter()
@@ -141,7 +159,7 @@ impl<'a> History<'a> {
         let Some(last) = appearances.next_back() else {
             return false;
         };
-        self.backing(first, fields) != self.backing(last, fields)
+        self.backing(first) != self.backing(last)
     }
 
     /// Whether `fragment` left the dataset within the window carrying an
@@ -166,18 +184,13 @@ impl<'a> History<'a> {
         })
     }
 
-    /// Which data file entry backs each field in `fragment` that is, contains,
-    /// or is nested in one of `fields`: its base, path, and column in that
-    /// file. Per field rather than per file, so a sibling tombstoned out of a
-    /// shared file and rewritten elsewhere leaves the others' entries as they
-    /// were. Not the entry's position in the file list, which shifts when an
+    /// Which data file entry backs each of [`Self::backing_fields`] in
+    /// `fragment`: its base, path, and column in that file. Per field rather
+    /// than per file, so a sibling tombstoned out of a shared file and
+    /// rewritten elsewhere leaves the others' entries as they were. Not the entry's position in the file list, which shifts when an
     /// earlier entry is dropped; paths are never reused, so the same path and
     /// column hold the same values.
-    fn backing(
-        &self,
-        fragment: &Fragment,
-        fields: &[i32],
-    ) -> Vec<(i32, Option<u32>, String, Option<i32>)> {
+    fn backing(&self, fragment: &Fragment) -> Vec<(i32, Option<u32>, String, Option<i32>)> {
         let mut backing: Vec<(i32, Option<u32>, String, Option<i32>)> = fragment
             .files
             .iter()
@@ -185,13 +198,7 @@ impl<'a> History<'a> {
                 file.fields
                     .iter()
                     .enumerate()
-                    .filter(|(_, field)| {
-                        **field >= 0
-                            && self
-                                .schemas
-                                .iter()
-                                .any(|schema| field_affects_index(**field, fields, schema))
-                    })
+                    .filter(|(_, field)| self.backing_fields.contains(*field))
                     .map(move |(position, field)| {
                         (
                             *field,
