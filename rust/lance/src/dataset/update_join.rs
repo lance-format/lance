@@ -3,7 +3,7 @@
 
 //! Bounded-memory implementation of fragment column updates.
 
-mod late_materialize;
+pub(super) mod late_materialize;
 pub(super) mod skip_null;
 
 use std::collections::HashSet;

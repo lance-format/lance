@@ -49,7 +49,7 @@ from .lance import (
 )
 from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
-from .types import _coerce_reader
+from .types import _coerce_merge_reader, _coerce_reader
 from .udf import BatchUDF, normalize_transform
 from .util import _check_take_indices
 
@@ -990,7 +990,7 @@ class LanceFragment(pa.dataset.Fragment):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, schema = self._fragment.merge(reader, left_on, right_on)
         return metadata, schema
 

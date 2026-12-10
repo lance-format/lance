@@ -15,7 +15,6 @@ use crate::dataset::metadata::UpdateFieldMetadataBuilder;
 use crate::dataset::transaction::translate_schema_metadata_updates;
 use crate::session::index_caches::DSIndexCache;
 use itertools::Itertools;
-use lance_core::ROW_ADDR;
 use lance_core::datatypes::{OnMissing, OnTypeMismatch, Projectable, Projection};
 use lance_core::memory::ObservedOperation;
 use lance_core::traits::DatasetTakeRows;
@@ -78,6 +77,7 @@ pub(crate) mod fragment_slice;
 mod hash_joiner;
 pub mod index;
 pub mod mem_wal;
+mod merge_join;
 mod metadata;
 pub mod optimize;
 pub(crate) mod overlay;
@@ -156,7 +156,6 @@ pub use blob::{
     ReadBlobRangesBuilder, ReadBlobRangesStream, ReadBlobsBuilder, ReadBlobsStream,
     preserve_managed_descriptors,
 };
-use hash_joiner::HashJoiner;
 pub use lance_core::ROW_ID;
 use lance_index::scalar::BuiltinIndexType;
 use lance_index::scalar::lance_format::LanceIndexStore;
@@ -3870,67 +3869,7 @@ impl Dataset {
         left_on: &str,
         right_on: &str,
     ) -> Result<()> {
-        // Sanity check.
-        if self.schema().field(left_on).is_none() && left_on != ROW_ID && left_on != ROW_ADDR {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the left side dataset",
-                left_on
-            )));
-        };
-        let right_schema = stream.schema();
-        if right_schema.field_with_name(right_on).is_err() {
-            return Err(Error::invalid_input(format!(
-                "Column {} does not exist in the right side dataset",
-                right_on
-            )));
-        };
-        for field in right_schema.fields() {
-            if field.name() == right_on {
-                // right_on is allowed to exist in the dataset, since it may be
-                // the same as left_on.
-                continue;
-            }
-            if self.schema().field(field.name()).is_some() {
-                return Err(Error::invalid_input(format!(
-                    "Column {} exists in both sides of the dataset",
-                    field.name()
-                )));
-            }
-        }
-
-        // Hash join
-        let joiner = Arc::new(HashJoiner::try_new(stream, right_on).await?);
-        // Final schema is union of current schema, plus the RHS schema without
-        // the right_on key.
-        let mut new_schema: Schema = self.schema().merge(joiner.out_schema().as_ref())?;
-        new_schema.try_set_field_id(Some(self.manifest.max_field_id()))?;
-
-        // Write new data file to each fragment. Parallelism is done over columns,
-        // so no parallelism done at this level.
-        let updated_fragments: Vec<Fragment> = stream::iter(self.get_fragments())
-            .then(|f| {
-                let joiner = joiner.clone();
-                async move { f.merge(left_on, &joiner).await.map(Fragment::from) }
-            })
-            .try_collect::<Vec<_>>()
-            .await?;
-
-        let preserves_nullability =
-            !schema_evolution::merge_introduces_required_field(self.schema(), &new_schema);
-        let transaction = Transaction::new(
-            self.manifest.version,
-            Operation::Merge {
-                fragments: updated_fragments,
-                schema: new_schema,
-                preserves_nullability,
-            },
-            None,
-        );
-
-        self.apply_commit(transaction, &Default::default(), &Default::default())
-            .await?;
-
-        Ok(())
+        merge_join::merge_dataset(self, stream, left_on, right_on).await
     }
 
     /// Merge this dataset with another arrow Table / Dataset, and returns a new version of dataset.
@@ -3946,6 +3885,13 @@ impl Dataset {
     /// It performs a left-join on the two datasets. The right-side join column must
     /// contain unique keys, including at most one null. Duplicate right-side keys
     /// return an input error before the dataset is modified.
+    ///
+    /// Large or wide right-hand inputs automatically switch from an in-memory hash join
+    /// to a spillable external sort-merge join governed by `LANCE_MEM_POOL_SIZE` (default
+    /// 256 MiB, scaled down under constrained cgroups) and `LANCE_MAX_TEMP_DIRECTORY_SIZE`
+    /// (default 100 GiB). Merging multi-hundred-GiB or TB-scale uncompressed payloads in a
+    /// single call requires setting `LANCE_MAX_TEMP_DIRECTORY_SIZE` and local `TMPDIR`
+    /// scratch capacity to at least ~2.2× the uncompressed right-hand payload size.
     pub async fn merge(
         &mut self,
         stream: impl RecordBatchReader + Send + 'static,

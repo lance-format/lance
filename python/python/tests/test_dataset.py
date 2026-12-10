@@ -5542,6 +5542,598 @@ def test_merge_from_dataset(tmp_path: Path):
     )
 
 
+def test_merge_parquet_dataset_filtered_row_groups_partitions_and_fallback(
+    tmp_path: Path, monkeypatch
+):
+    import pyarrow.dataset as pads
+    import pyarrow.fs as pafs
+
+    # 1. Filtered pre-subsetted 2-row-group Parquet fragment
+    # (`row_group_ids=[1]` + `key >= 0`): key 0 from excluded row group 0 must
+    # remain unmatched (None).
+    pq_dir = tmp_path / "subset_pq"
+    pq_dir.mkdir()
+    pq_path = pq_dir / "part.parquet"
+    pq_schema = pa.schema([("key", pa.int64()), ("payload", pa.large_binary())])
+    with pq.ParquetWriter(pq_path, pq_schema) as writer:
+        writer.write_table(
+            pa.table(
+                {"key": [0], "payload": [b"excluded_rg0"]},
+                schema=pq_schema,
+            )
+        )
+        writer.write_table(
+            pa.table(
+                {"key": [-1, 1], "payload": [b"filtered_out", b"included_rg1"]},
+                schema=pq_schema,
+            )
+        )
+
+    sub_fs = pafs.SubTreeFileSystem(str(pq_dir), pafs.LocalFileSystem())
+    fmt = pads.ParquetFileFormat()
+    full_frag = fmt.make_fragment("part.parquet", filesystem=sub_fs)
+    rg1_frag = full_frag.subset(row_group_ids=[1])
+    filtered_ds = pads.FileSystemDataset([rg1_frag], pq_schema, fmt, sub_fs).filter(
+        pc.field("key") >= 0
+    )
+
+    seen_pq_kwargs = []
+    real_parquet_file = pq.ParquetFile
+
+    def spy_parquet_file(*args, **kwargs):
+        seen_pq_kwargs.append((args, kwargs))
+        return real_parquet_file(*args, **kwargs)
+
+    monkeypatch.setattr(pq, "ParquetFile", spy_parquet_file)
+
+    left = lance.write_dataset(
+        pa.table({"key": pa.array([0, 1, -1], type=pa.int64())}),
+        tmp_path / "ds_subset",
+    )
+    left.merge(filtered_ds, "key")
+    assert left.to_table() == pa.table(
+        {
+            "key": pa.array([0, 1, -1], type=pa.int64()),
+            "payload": pa.array([None, b"included_rg1", None], type=pa.large_binary()),
+        }
+    )
+    assert len(seen_pq_kwargs) == 1
+    assert seen_pq_kwargs[0][1]["filesystem"] == sub_fs
+    assert seen_pq_kwargs[0][1]["pre_buffer"] is False
+    assert seen_pq_kwargs[0][1]["buffer_size"] == 65536
+
+    # 2. Hive-partitioned Parquet directory + explicit `schema` cast.
+    hive_dir = tmp_path / "hive_pq"
+    (hive_dir / "part=alpha").mkdir(parents=True)
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array([0, 1], type=pa.int32()),
+                "v": pa.array([10, 20], type=pa.int32()),
+            }
+        ),
+        hive_dir / "part=alpha" / "data.parquet",
+    )
+    hive_ds = pads.dataset(hive_dir, format="parquet", partitioning="hive")
+    cast_schema = pa.schema(
+        [
+            pa.field("key", pa.int64()),
+            pa.field("v", pa.int64()),
+            pa.field("part", pa.string()),
+        ]
+    )
+    left_hive = lance.write_dataset(
+        pa.table({"key": pa.array([0, 1, 2], type=pa.int64())}),
+        tmp_path / "ds_hive",
+    )
+    left_hive.merge(hive_ds, "key", schema=cast_schema)
+    assert left_hive.to_table() == pa.table(
+        {
+            "key": pa.array([0, 1, 2], type=pa.int64()),
+            "v": pa.array([10, 20, None], type=pa.int64()),
+            "part": pa.array(["alpha", "alpha", None], type=pa.string()),
+        }
+    )
+
+    # 3. Scanner fallback (non-Parquet IPC filtered dataset) preserves dataset filter.
+    ipc_path = tmp_path / "data.ipc"
+    with pa.ipc.new_file(ipc_path, pq_schema) as ipc_writer:
+        ipc_writer.write_table(
+            pa.table({"key": [0, 1], "payload": [b"zero", b"one"]}, schema=pq_schema)
+        )
+    filtered_ipc = pads.dataset(ipc_path, format="ipc").filter(pc.field("key") >= 1)
+    left_ipc = lance.write_dataset(
+        pa.table({"key": pa.array([0, 1], type=pa.int64())}),
+        tmp_path / "ds_ipc",
+    )
+    left_ipc.merge(filtered_ipc, "key")
+    assert left_ipc.to_table() == pa.table(
+        {
+            "key": pa.array([0, 1], type=pa.int64()),
+            "payload": pa.array([None, b"one"], type=pa.large_binary()),
+        }
+    )
+
+    # 4. Native `LanceDataset` dispatch must still go through `data_obj.scanner()`.
+    rhs_lance = lance.write_dataset(
+        pa.table({"key": pa.array([0, 1], type=pa.int64()), "extra": ["a", "b"]}),
+        tmp_path / "rhs_lance",
+    )
+    scanner_called = []
+    real_scanner = rhs_lance.scanner
+
+    def spy_scanner(*args, **kwargs):
+        scanner_called.append(True)
+        return real_scanner(*args, **kwargs)
+
+    monkeypatch.setattr(rhs_lance, "scanner", spy_scanner)
+    left_lance = lance.write_dataset(
+        pa.table({"key": pa.array([0, 1], type=pa.int64())}),
+        tmp_path / "ds_lance",
+    )
+    left_lance.merge(rhs_lance, "key")
+    assert scanner_called == [True]
+    assert left_lance.to_table().column("extra").to_pylist() == ["a", "b"]
+
+
+def test_merge_parquet_dictionary_encoded_batch_cap(tmp_path: Path):
+    import pyarrow.dataset as pads
+    from lance.types import _coerce_merge_reader
+
+    pq_path = tmp_path / "dict.parquet"
+    payload_val = b"x" * (512 * 1024)
+    tbl = pa.table(
+        {
+            "key": pa.array(list(range(64)), type=pa.int64()),
+            "payload": pa.array([payload_val] * 64, type=pa.large_binary()),
+        }
+    )
+    pq.write_table(tbl, pq_path, use_dictionary=["payload"])
+    meta = pq.read_metadata(pq_path)
+    col_meta = meta.row_group(0).column(1)
+    assert col_meta.has_dictionary_page or (
+        set(col_meta.encodings) & {"PLAIN_DICTIONARY", "RLE_DICTIONARY"}
+    )
+
+    reader = _coerce_merge_reader(pads.dataset(pq_path, format="parquet"))
+    batch_sizes = [b.num_rows for b in reader]
+    assert sum(batch_sizes) == 64
+    assert max(batch_sizes) <= 16
+
+
+def test_merge_parquet_partition_precedence_and_options(tmp_path: Path):
+    import datetime
+
+    import pyarrow.dataset as pads
+    import pyarrow.fs as pafs
+
+    # 1. Conflicting partition constant vs physical column: partition must win.
+    part_root = tmp_path / "part_conflict"
+    part_dir = part_root / "part=dir"
+    part_dir.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"part": ["file"], "extra": ["from_dir_partition"]}),
+        part_dir / "data.parquet",
+    )
+    part_ds = pads.dataset(part_root, format="parquet", partitioning="hive")
+    left_part = lance.write_dataset(
+        pa.table({"part": ["dir", "file"]}), tmp_path / "left_part"
+    )
+    left_part.merge(part_ds, "part")
+    assert left_part.to_table() == pa.table(
+        {
+            "part": ["dir", "file"],
+            "extra": ["from_dir_partition", None],
+        }
+    )
+
+    # 2. Buffer-backed ParquetFileFragment (`frag.path == "<Buffer>"`).
+    buf_tbl = pa.table({"key": [0, 1], "val": [b"b0", b"b1"]})
+    sink = pa.BufferOutputStream()
+    pq.write_table(buf_tbl, sink)
+    fmt = pads.ParquetFileFormat()
+    bfrag = fmt.make_fragment(sink.getvalue())
+    bds = pads.FileSystemDataset([bfrag], buf_tbl.schema, fmt, pafs.LocalFileSystem())
+    left_buf = lance.write_dataset(pa.table({"key": [0, 1]}), tmp_path / "left_buf")
+    left_buf.merge(bds, "key")
+    assert left_buf.to_table() == buf_tbl
+
+    # 3. INT96 timestamp with `coerce_int96_timestamp_unit="us"` (year 2500).
+    int96_path = tmp_path / "int96.parquet"
+    ts_2500 = pa.scalar(16725225600000000, type=pa.timestamp("us"))
+    pq.write_table(
+        pa.table({"key": [1], "ts": pa.array([ts_2500])}),
+        int96_path,
+        use_deprecated_int96_timestamps=True,
+    )
+    int96_ds = pads.dataset(
+        int96_path, format=pads.ParquetFileFormat(coerce_int96_timestamp_unit="us")
+    )
+    left_int96 = lance.write_dataset(pa.table({"key": [1]}), tmp_path / "left_int96")
+    left_int96.merge(int96_ds, "key")
+    assert left_int96.to_table().column("ts").to_pylist() == [
+        datetime.datetime(2500, 1, 1, 0, 0)
+    ]
+
+    # 4. Non-default ParquetReadOptions (`dictionary_columns`) falls back cleanly.
+    dict_opt_path = tmp_path / "dict_opt.parquet"
+    pq.write_table(pa.table({"key": [1, 2], "tag": ["x", "y"]}), dict_opt_path)
+    dict_opt_ds = pads.dataset(
+        dict_opt_path, format=pads.ParquetFileFormat(dictionary_columns={"tag"})
+    )
+    left_dict = lance.write_dataset(pa.table({"key": [1, 2]}), tmp_path / "left_dict")
+    left_dict.merge(dict_opt_ds, "key")
+    assert left_dict.to_table().column("tag").to_pylist() == ["x", "y"]
+
+
+def test_merge_parquet_fully_filtered_rhs(tmp_path: Path):
+    import pyarrow.dataset as pads
+
+    pq_path = tmp_path / "filtered_empty.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array([1, 2, 3], type=pa.int64()),
+                "payload": pa.array(["a", "b", "c"], type=pa.string()),
+            }
+        ),
+        pq_path,
+    )
+
+    # Row-group-pruned filter AND row-level filter excluding all rows.
+    for idx, filt in enumerate(
+        [
+            pc.field("key") > 100,
+            (pc.field("key") == 2) & (pc.field("payload") == "missing"),
+        ]
+    ):
+        rhs = pads.dataset(pq_path, format="parquet").filter(filt)
+        ds = lance.write_dataset(
+            pa.table({"key": pa.array([1, 2], type=pa.int64())}),
+            tmp_path / f"ds_empty_filt_{idx}",
+        )
+        ds.merge(rhs, "key")
+        assert ds.to_table() == pa.table(
+            {
+                "key": pa.array([1, 2], type=pa.int64()),
+                "payload": pa.array([None, None], type=pa.string()),
+            }
+        )
+
+
+def test_merge_parquet_clustered_and_fixed_size_dict_batch_cap(tmp_path: Path):
+    import pyarrow.dataset as pads
+    from lance.types import _coerce_merge_reader
+
+    # 1. Clustered wide LargeBinary: 32 x 2 MiB + 4096 empty rows in one 64 MiB RG.
+    clust_path = tmp_path / "clustered.parquet"
+    vals = [b"x" * (2 * 1024 * 1024)] * 32 + [b""] * 4096
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array(range(len(vals)), type=pa.int64()),
+                "payload": pa.array(vals, type=pa.large_binary()),
+            }
+        ),
+        clust_path,
+        row_group_size=len(vals),
+        use_dictionary=False,
+        compression="NONE",
+        data_page_size=65536,
+        write_batch_size=1,
+    )
+    clust_reader = _coerce_merge_reader(pads.dataset(clust_path, format="parquet"))
+    clust_max_bytes = 0
+    clust_rows = 0
+    for batch in clust_reader:
+        clust_max_bytes = max(clust_max_bytes, batch.nbytes)
+        clust_rows += batch.num_rows
+    assert clust_rows == len(vals)
+    assert clust_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 2. Dictionary-encoded FixedSizeBinary(512 KiB) x 64 rows (32 MiB decoded).
+    fsb_path = tmp_path / "fsb_dict.parquet"
+    elem = b"z" * (512 * 1024)
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array(range(64), type=pa.int64()),
+                "payload": pa.array([elem] * 64, type=pa.binary(512 * 1024)),
+            }
+        ),
+        fsb_path,
+        row_group_size=64,
+        use_dictionary=True,
+    )
+    fsb_meta = pq.read_metadata(fsb_path).row_group(0).column(1)
+    assert fsb_meta.has_dictionary_page or (
+        set(fsb_meta.encodings) & {"PLAIN_DICTIONARY", "RLE_DICTIONARY"}
+    )
+    fsb_reader = _coerce_merge_reader(pads.dataset(fsb_path, format="parquet"))
+    fsb_max_bytes = 0
+    fsb_rows = 0
+    for batch in fsb_reader:
+        fsb_max_bytes = max(fsb_max_bytes, batch.nbytes)
+        fsb_rows += batch.num_rows
+    assert fsb_rows == 64
+    assert fsb_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 3. DELTA_BYTE_ARRAY shared-prefix 32 x 1 MiB (~1 MiB raw, 32 MiB decoded).
+    delta_path = tmp_path / "delta_byte_array.parquet"
+    prefix = b"P" * (1024 * 1024 - 16)
+    delta_vals = [prefix + f"{i:016d}".encode() for i in range(32)]
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array(range(32), type=pa.int64()),
+                "payload": pa.array(delta_vals, type=pa.large_binary()),
+            }
+        ),
+        delta_path,
+        row_group_size=32,
+        use_dictionary=False,
+        compression="NONE",
+        column_encoding={"payload": "DELTA_BYTE_ARRAY"},
+    )
+    delta_max_bytes = 0
+    delta_rows = 0
+    for batch in _coerce_merge_reader(pads.dataset(delta_path, format="parquet")):
+        delta_max_bytes = max(delta_max_bytes, batch.nbytes)
+        delta_rows += batch.num_rows
+    assert delta_rows == 32
+    assert delta_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 4. Clustered 3 x 6 MiB PLAIN values (18 MiB RG > 16 MiB target -> batch_size=1).
+    plain_path = tmp_path / "clustered_3x6m.parquet"
+    plain_vals = [b"A" * (6 * 1024 * 1024)] * 3 + [b""] * 100
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array(range(len(plain_vals)), type=pa.int64()),
+                "payload": pa.array(plain_vals, type=pa.large_binary()),
+            }
+        ),
+        plain_path,
+        row_group_size=len(plain_vals),
+        use_dictionary=False,
+        compression="NONE",
+        data_page_size=65536,
+        write_batch_size=1,
+    )
+    plain_max_bytes = 0
+    plain_rows = 0
+    for batch in _coerce_merge_reader(pads.dataset(plain_path, format="parquet")):
+        plain_max_bytes = max(plain_max_bytes, batch.nbytes)
+        plain_rows += batch.num_rows
+    assert plain_rows == len(plain_vals)
+    assert plain_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 5. Schema-evolution missing wide FixedSizeList<Float32, 4096> (16 KiB/row)
+    #    bounded on BOTH physical-col and partition-only reconstruction paths.
+    evo_dir = tmp_path / "evo_missing_vec"
+    evo_part = evo_dir / "part=1"
+    evo_part.mkdir(parents=True)
+    pq.write_table(
+        pa.table({"key": pa.array(range(1200), type=pa.int64())}),
+        evo_part / "old.parquet",
+    )
+    vec_type = pa.list_(pa.float32(), 4096)
+    part_dt = pa.dictionary(pa.int32(), pa.int32())
+    hive_part = pads.HivePartitioning(
+        pa.schema([("part", part_dt)]),
+        dictionaries={"part": pa.array([1], type=pa.int32())},
+    )
+    evo_schema = pa.schema(
+        [
+            ("key", pa.int64()),
+            ("part", part_dt),
+            ("vec", vec_type),
+        ]
+    )
+    evo_ds = pads.dataset(
+        evo_dir,
+        format="parquet",
+        schema=evo_schema,
+        partitioning=hive_part,
+    )
+    evo_max_bytes = 0
+    evo_rows = 0
+    for batch in _coerce_merge_reader(evo_ds):
+        evo_max_bytes = max(evo_max_bytes, batch.nbytes)
+        evo_rows += batch.num_rows
+        assert batch.column("part").to_pylist() == [1] * batch.num_rows
+    assert evo_rows == 1200
+    assert evo_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # Partition-only reconstruction path (no physical cols projected from file).
+    part_only_schema = pa.schema(
+        [
+            ("part", part_dt),
+            ("vec", vec_type),
+        ]
+    )
+    part_only_ds = pads.dataset(
+        evo_dir,
+        format="parquet",
+        schema=part_only_schema,
+        partitioning=hive_part,
+    )
+    po_max_bytes = 0
+    po_rows = 0
+    for batch in _coerce_merge_reader(part_only_ds):
+        po_max_bytes = max(po_max_bytes, batch.nbytes)
+        po_rows += batch.num_rows
+    assert po_rows == 1200
+    assert po_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 6. File-like fragments (`io.BytesIO`, `pa.BufferReader`) fall back cleanly.
+    import io
+
+    import pyarrow.fs as pafs
+
+    fl_tbl = pa.table({"key": [0, 1], "val": [b"x", b"y"]})
+    sink = pa.BufferOutputStream()
+    pq.write_table(fl_tbl, sink)
+    raw = sink.getvalue().to_pybytes()
+    fmt = pads.ParquetFileFormat()
+    for src in (io.BytesIO(raw), pa.BufferReader(sink.getvalue())):
+        frag = fmt.make_fragment(src)
+        fl_ds = pads.FileSystemDataset(
+            [frag], fl_tbl.schema, fmt, pafs.LocalFileSystem()
+        )
+        out_tbl = _coerce_merge_reader(fl_ds).read_all()
+        assert out_tbl.equals(fl_tbl)
+
+    # 7. Nested list<binary> dict & list<int32> RLE-null child expansion bounded.
+    lbin_path = tmp_path / "list_bin_dict.parquet"
+    elem = b"B" * (256 * 1024)
+    pq.write_table(
+        pa.table(
+            {
+                "key": pa.array(range(16), type=pa.int64()),
+                "payload": pa.array(
+                    [[elem] * 8 for _ in range(16)], type=pa.list_(pa.binary())
+                ),
+            }
+        ),
+        lbin_path,
+        row_group_size=16,
+        use_dictionary=True,
+    )
+    lbin_batches = list(_coerce_merge_reader(pads.dataset(lbin_path, format="parquet")))
+    assert sum(b.num_rows for b in lbin_batches) == 16
+    assert max(b.nbytes for b in lbin_batches) <= 16 * 1024 * 1024 + 4096
+
+    lint_path = tmp_path / "list_int_nulls.parquet"
+    offsets = pa.array([i * 64000 for i in range(81)], type=pa.int32())
+    larr = pa.ListArray.from_arrays(offsets, pa.nulls(80 * 64000, type=pa.int32()))
+    pq.write_table(
+        pa.table({"key": pa.array(range(80), type=pa.int64()), "payload": larr}),
+        lint_path,
+        row_group_size=80,
+        use_dictionary=False,
+    )
+    lint_batches = list(_coerce_merge_reader(pads.dataset(lint_path, format="parquet")))
+    assert sum(b.num_rows for b in lint_batches) == 80
+    assert max(b.nbytes for b in lint_batches) <= 16 * 1024 * 1024 + 4096
+
+    # 8. Missing FixedSizeList<string, 4096> accounts for child offsets on both paths.
+    fsl_str = pa.list_(pa.string(), 4096)
+    for evo_sub_schema in (
+        pa.schema([("key", pa.int64()), ("part", part_dt), ("fsl_str", fsl_str)]),
+        pa.schema([("part", part_dt), ("fsl_str", fsl_str)]),
+    ):
+        sub_ds = pads.dataset(
+            evo_dir,
+            format="parquet",
+            schema=evo_sub_schema,
+            partitioning=hive_part,
+        )
+        sub_max = 0
+        sub_rows = 0
+        for batch in _coerce_merge_reader(sub_ds):
+            sub_max = max(sub_max, batch.nbytes)
+            sub_rows += batch.num_rows
+        assert sub_rows == 1200
+        assert sub_max <= 16 * 1024 * 1024 + 4096
+
+    # 9. Dotted top-level column name ("event.key") maps to its Parquet leaf metadata.
+    dot_path = tmp_path / "dotted_key.parquet"
+    dot_vals = [bytes([(i % 251) + 1]) * (2 * 1024 * 1024) for i in range(16)]
+    pq.write_table(
+        pa.table(
+            {
+                "event.key": pa.array(dot_vals, type=pa.large_binary()),
+                "v": pa.array(range(16), type=pa.int64()),
+            }
+        ),
+        dot_path,
+        row_group_size=16,
+        use_dictionary=False,
+        compression="NONE",
+        data_page_size=65536,
+        write_batch_size=1,
+    )
+    dot_batches = list(_coerce_merge_reader(pads.dataset(dot_path, format="parquet")))
+    assert sum(b.num_rows for b in dot_batches) == 16
+    assert max(b.nbytes for b in dot_batches) <= 16 * 1024 * 1024 + 4096
+
+    # 10. Dotted literal column ("event.key") colliding with unprojected struct
+    #     `event { key }` must bound the RAW decoded batch inside `iter_batches`.
+    col_path = tmp_path / "dotted_collision.parquet"
+    wide_nested = [bytes([(i % 251) + 1]) * (1024 * 1024) for i in range(24)]
+    pq.write_table(
+        pa.table(
+            {
+                "id": pa.array(range(24), type=pa.int64()),
+                "event.key": pa.array([f"k{i}" for i in range(24)], type=pa.string()),
+                "event": pa.array(
+                    [{"key": v} for v in wide_nested],
+                    type=pa.struct([("key", pa.large_binary())]),
+                ),
+            }
+        ),
+        col_path,
+        row_group_size=24,
+        use_dictionary=False,
+        compression="NONE",
+        data_page_size=65536,
+        write_batch_size=1,
+    )
+    proj_schema = pa.schema([("id", pa.int64()), ("event.key", pa.string())])
+    col_ds = pads.dataset(col_path, format="parquet", schema=proj_schema)
+    raw_max_bytes = 0
+    orig_iter = pq.ParquetFile.iter_batches
+
+    def spy_iter(self, *args, **kwargs):
+        nonlocal raw_max_bytes
+        for raw_b in orig_iter(self, *args, **kwargs):
+            raw_max_bytes = max(raw_max_bytes, raw_b.nbytes)
+            yield raw_b
+
+    pq.ParquetFile.iter_batches = spy_iter
+    try:
+        col_batches = list(_coerce_merge_reader(col_ds))
+    finally:
+        pq.ParquetFile.iter_batches = orig_iter
+    assert sum(b.num_rows for b in col_batches) == 24
+    assert raw_max_bytes <= 16 * 1024 * 1024 + 4096
+
+    # 11. Deeply nested dict list<list<fixed_size_binary[16]>> must keep the
+    #     conservative calculation so inner list offsets cannot breach 16 MiB.
+    deep_path = tmp_path / "deep_nested_fsb16.parquet"
+    inner_vals = pa.array([b"0123456789abcdef"] * (512 * 2000), type=pa.binary(16))
+    inner_list = pa.ListArray.from_arrays(
+        pa.array(range(512 * 2000 + 1), type=pa.int32()), inner_vals
+    )
+    outer_list = pa.ListArray.from_arrays(
+        pa.array([i * 2000 for i in range(513)], type=pa.int32()), inner_list
+    )
+    pq.write_table(
+        pa.table({"id": pa.array(range(512), type=pa.int64()), "v": outer_list}),
+        deep_path,
+        row_group_size=512,
+        use_dictionary=True,
+    )
+    deep_raw_max = 0
+
+    def spy_deep(self, *args, **kwargs):
+        nonlocal deep_raw_max
+        for raw_b in orig_iter(self, *args, **kwargs):
+            deep_raw_max = max(deep_raw_max, raw_b.nbytes)
+            yield raw_b
+
+    pq.ParquetFile.iter_batches = spy_deep
+    try:
+        deep_batches = list(
+            _coerce_merge_reader(pads.dataset(deep_path, format="parquet"))
+        )
+    finally:
+        pq.ParquetFile.iter_batches = orig_iter
+    assert sum(b.num_rows for b in deep_batches) == 512
+    assert deep_raw_max <= 16 * 1024 * 1024 + 4096
+
+
 def test_delete_data(tmp_path: Path):
     # We pass schema explicitly since we want b to be non-nullable.
     schema = pa.schema(

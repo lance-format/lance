@@ -766,6 +766,12 @@ impl FieldEncoder for StructStructuralEncoder {
         Ok(child_tasks.into_iter().flatten().collect::<Vec<_>>())
     }
 
+    fn prepare_for_flush(&mut self) {
+        for encoder in &mut self.children {
+            encoder.prepare_for_flush();
+        }
+    }
+
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         self.children
             .iter_mut()
