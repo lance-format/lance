@@ -490,6 +490,7 @@ async fn cleanup_data_fragments_impl(
 ) {
     // A rejected conditional create proves the path belongs to another write,
     // even when this attempt generated the filename rather than reserving it.
+    // Error paths are already encoded object keys; preserve their encoding.
     let conflicting_path = write_error.and_then(|error| {
         let source: &(dyn std::error::Error + 'static) = error;
         std::iter::successors(Some(source), |error| error.source()).find_map(|error| {
@@ -497,7 +498,7 @@ async fn cleanup_data_fragments_impl(
                 Some(
                     object_store::Error::AlreadyExists { path, .. }
                     | object_store::Error::Precondition { path, .. },
-                ) => Some(Path::from(path.as_str())),
+                ) => Path::parse(path).ok(),
                 _ => None,
             }
         })
@@ -910,9 +911,9 @@ mod tests {
         #[values(false, true)] is_precondition: bool,
     ) {
         let store = Arc::new(ObjectStore::memory());
-        let base = Path::from("table");
+        let base = Path::from("table%name");
         let target_store = Arc::new(ObjectStore::memory());
-        let target_base = Path::from("target");
+        let target_base = Path::from("target%name");
         let target_bases = target_is_dataset_root.map(|is_dataset_root| {
             vec![TargetBaseInfo {
                 base_id: 1,
