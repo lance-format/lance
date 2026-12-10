@@ -4114,8 +4114,10 @@ class LanceDataset(pa.dataset.Dataset):
             * "ngram": produces character N-grams for substring search.
             * "icu": ICU dictionary-based Unicode word segmentation.
             * "icu/split": ICU segmentation with simple-style delimiter splitting.
-            * "code": splits code-like text. Requires FTS format v3 and enables
-              the code analyzer options below.
+            * "code": preserves legacy code tokenization.
+            * "code_v2": splits code-like text, including single subwords in
+              identifiers such as ``__init__``. Both code revisions require FTS
+              format v3 and enable the code analyzer options below.
         language: str, default "English"
             This is for the ``INVERTED`` index. The language for stemming
             and stop words. This is only used when `stem` or `remove_stop_words` is true
@@ -4146,11 +4148,15 @@ class LanceDataset(pa.dataset.Dataset):
         analyzer: str, optional
             This is for the ``INVERTED`` index. Selects an analyzer profile:
             ``"text"`` (the default) or ``"code"``. The ``"code"`` profile sets
-            ``base_tokenizer="code"`` and applies code-oriented defaults:
+            ``base_tokenizer="code_v2"`` and applies code-oriented defaults:
             ``split_identifiers=False``, ``split_on_numerics=True``,
             ``preserve_original=True``, ``stem=False``, and
             ``remove_stop_words=False``. If unset, the profile is inferred from
-            ``base_tokenizer="code"``. Explicit values override the profile defaults.
+            either code tokenizer name. Explicit values override the profile defaults.
+            Existing indices retain their recorded tokenizer when queried or
+            optimized. Rebuild an old ``"code"`` index with this profile to enable
+            single trimmed subwords. Older clients reject queries against
+            ``"code_v2"`` indices.
             Tokenizer options set to ``None`` use these defaults, except
             ``max_token_length=None``, which disables the length limit.
             Code analysis requires FTS format v3.

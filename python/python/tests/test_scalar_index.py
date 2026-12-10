@@ -1066,6 +1066,62 @@ def test_fts_none_options_preserve_nullable_settings(
     assert sorted(result["id"].to_pylist()) == expected_ids
 
 
+@pytest.mark.parametrize("preserve_original", [True, False])
+@pytest.mark.parametrize("creation", ["profile", "explicit", "rebuild"])
+def test_code_analyzer_single_trimmed_subword(tmp_path, preserve_original, creation):
+    documents = [
+        "__init__ next",
+        "self._cache next",
+        "_id next",
+        "foo_ next",
+        None,
+        "unrelated",
+    ]
+    ds = lance.write_dataset(
+        pa.table({"id": range(len(documents)), "code": documents}),
+        tmp_path,
+        max_rows_per_file=2,
+    )
+    assert len(ds.get_fragments()) == 3
+    options = dict(
+        split_identifiers=True,
+        preserve_original=preserve_original,
+        with_position=True,
+    )
+    if creation == "rebuild":
+        ds.create_scalar_index("code", "INVERTED", base_tokenizer="code", **options)
+        assert ds.to_table(full_text_query=MatchQuery("init", "code")).num_rows == 0
+        assert ds.to_table(full_text_query=MatchQuery("__init__", "code"))[
+            "id"
+        ].to_pylist() == [0]
+    selection = (
+        {"base_tokenizer": "code_v2"}
+        if creation == "explicit"
+        else {"analyzer": "code"}
+    )
+    ds.create_scalar_index("code", "INVERTED", **selection, **options, replace=True)
+    ds = lance.dataset(tmp_path)
+    for row_id, (identifier, subword) in enumerate(
+        [("__init__", "init"), ("_cache", "cache"), ("_id", "id"), ("foo_", "foo")]
+    ):
+        for query in [identifier, subword]:
+            result = ds.to_table(
+                columns=["id"], full_text_query=MatchQuery(query, "code")
+            )
+            assert result["id"].to_pylist() == [row_id]
+
+    ds.insert(pa.table({"id": [6, 7], "code": ["__init__ next", None]}))
+    for optimize in [False, True]:
+        if optimize:
+            ds.optimize.optimize_indices()
+            ds = lance.dataset(tmp_path)
+        for query in [MatchQuery("init", "code"), PhraseQuery("__init__ next", "code")]:
+            result = ds.to_table(columns=["id"], full_text_query=query)
+            assert sorted(result["id"].to_pylist()) == [0, 6]
+    params = ds.stats.index_stats("code_idx")["indices"][0]["params"]
+    assert params["base_tokenizer"] == "code_v2"
+
+
 @pytest.mark.parametrize("block_size", [128, 256])
 def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_size):
     table = pa.table({"code": ["GetUserName", "GetUserEmail", "user"]})
@@ -1087,7 +1143,7 @@ def test_code_analyzer_does_not_split_identifiers_by_default(tmp_path, block_siz
     stats = ds.stats.index_stats("code_idx")["indices"][0]
     params = stats["params"]
     assert "analyzer" not in params
-    assert params["base_tokenizer"] == "code"
+    assert params["base_tokenizer"] == "code_v2"
     assert params["split_identifiers"] is False
 
 
@@ -1124,7 +1180,7 @@ def test_code_analyzer_full_text_search_with_identifier_splitting(tmp_path):
     stats = ds.stats.index_stats("code_idx")["indices"][0]
     params = stats["params"]
     assert "analyzer" not in params
-    assert params["base_tokenizer"] == "code"
+    assert params["base_tokenizer"] == "code_v2"
     assert params["split_identifiers"] is True
     assert params["split_on_numerics"] is True
     assert params["preserve_original"] is True
@@ -1608,7 +1664,7 @@ def test_code_analyzer_optimize_indices_matches_full_rebuild(tmp_path, config):
         assert _paths(ds, probe) == {path}
 
     params = ds.stats.index_stats("code_idx")["indices"][0]["params"]
-    assert params["base_tokenizer"] == "code"
+    assert params["base_tokenizer"] == "code_v2"
     if "split_identifiers" in config:
         assert params["split_identifiers"] is config["split_identifiers"]
     if "preserve_original" in config:

@@ -947,7 +947,7 @@ async fn test_optimize_empty_code_fts_index_preserves_params(#[case] block_size:
         .expect("optimized FTS index should retain index details")
         .to_msg::<InvertedIndexDetails>()
         .unwrap();
-    assert_eq!(details.base_tokenizer.as_deref(), Some("code"));
+    assert_eq!(details.base_tokenizer.as_deref(), Some("code_v2"));
     assert_eq!(details.block_size, Some(block_size as u32));
     let code_config = details
         .code_config

@@ -64,14 +64,16 @@ impl FtsTokenizerOptions {
 
     pub(crate) fn apply(self, mut params: InvertedIndexParams) -> PyResult<InvertedIndexParams> {
         match (self.analyzer.as_deref(), self.base_tokenizer.as_deref()) {
-            (Some("text"), Some("code")) => {
-                return Err(PyValueError::new_err(
-                    "base_tokenizer='code' requires analyzer='code'",
-                ));
-            }
-            (Some("code"), Some(base_tokenizer)) if base_tokenizer != "code" => {
+            (Some("text"), Some(base_tokenizer @ ("code" | "code_v2"))) => {
                 return Err(PyValueError::new_err(format!(
-                    "analyzer='code' requires base_tokenizer='code', got '{base_tokenizer}'"
+                    "base_tokenizer='{base_tokenizer}' requires analyzer='code'"
+                )));
+            }
+            (Some("code"), Some(base_tokenizer))
+                if !matches!(base_tokenizer, "code" | "code_v2") =>
+            {
+                return Err(PyValueError::new_err(format!(
+                    "analyzer='code' requires base_tokenizer='code' or 'code_v2', got '{base_tokenizer}'"
                 )));
             }
             _ => {}
@@ -79,7 +81,9 @@ impl FtsTokenizerOptions {
 
         let uses_code_analyzer = match self.analyzer.as_deref() {
             Some("code") => true,
-            Some("text") | None => self.base_tokenizer.as_deref() == Some("code"),
+            Some("text") | None => {
+                matches!(self.base_tokenizer.as_deref(), Some("code" | "code_v2"))
+            }
             Some(_) => true,
         };
         if !uses_code_analyzer
@@ -180,6 +184,9 @@ impl FtsToken {
 /// This is an exclusive limit: tokens whose UTF-8 encoded length is at least the
 /// limit are removed. Returned positions are normalized to the first retained token
 /// while preserving gaps left by token filters.
+/// ``analyzer="code"`` selects ``base_tokenizer="code_v2"``, which emits single
+/// trimmed subwords such as ``init`` from ``__init__``. Select
+/// ``base_tokenizer="code"`` to reproduce legacy index tokenization.
 ///
 /// Examples
 /// --------

@@ -33,6 +33,7 @@ use lance_tokenizer::{
     AsciiFoldingFilter, CodeLexTokenizer, IcuTokenizer, LowerCaser, NgramTokenizer, RawTokenizer,
     RemoveLongFilter, SimpleTokenizer, Stemmer, StopWordFilter, TextAnalyzer, TextAnalyzerBuilder,
     Token, TokenFilter, TokenStream, Tokenizer, WhitespaceTokenizer, WordDelimiterFilter,
+    WordDelimiterVersion,
 };
 
 /// Static optional token filter combinator that avoids per-layer `BoxTokenStream`
@@ -198,7 +199,8 @@ pub struct InvertedIndexParams {
     /// - `simple`: splits tokens on whitespace and punctuation
     /// - `whitespace`: splits tokens on whitespace
     /// - `raw`: no tokenization
-    /// - `code`: code-aware lexical tokenization
+    /// - `code`: legacy code-aware lexical tokenization
+    /// - `code_v2`: code tokenization with single trimmed subwords
     /// - `icu`: ICU dictionary-based word segmentation
     /// - `icu/split`: ICU segmentation with simple-style delimiter splitting
     /// - `lindera/*`: Lindera tokenizer
@@ -376,21 +378,23 @@ impl RawInvertedIndexParams {
         ) {
             (Some(Ok(analyzer)), _) => analyzer,
             (Some(Err(err)), _) => return Err(err),
-            (None, Some("code")) => "code",
+            (None, Some("code" | "code_v2")) => "code",
             (None, _) => "text",
         };
 
-        if analyzer == "text" && self.base_tokenizer.as_deref() == Some("code") {
-            return Err(Error::invalid_input(
-                "base_tokenizer='code' requires analyzer='code'".to_string(),
-            ));
+        if analyzer == "text"
+            && let Some(base_tokenizer @ ("code" | "code_v2")) = self.base_tokenizer.as_deref()
+        {
+            return Err(Error::invalid_input(format!(
+                "base_tokenizer='{base_tokenizer}' requires analyzer='code'"
+            )));
         }
         if analyzer == "code"
             && let Some(base_tokenizer) = self.base_tokenizer.as_deref()
-            && base_tokenizer != "code"
+            && !matches!(base_tokenizer, "code" | "code_v2")
         {
             return Err(Error::invalid_input(format!(
-                "analyzer='code' requires base_tokenizer='code', got '{}'",
+                "analyzer='code' requires base_tokenizer='code' or 'code_v2', got '{}'",
                 base_tokenizer
             )));
         }
@@ -488,7 +492,7 @@ impl TryFrom<&InvertedIndexParams> for pbold::InvertedIndexDetails {
             max_ngram_length: params.max_ngram_length,
             prefix_only: params.prefix_only,
             block_size: Some(params.block_size as u32),
-            code_config: (params.base_tokenizer == "code").then_some(
+            code_config: params.is_code_tokenizer().then_some(
                 pbold::inverted_index_details::CodeTokenizerConfig {
                     split_identifiers: params.split_identifiers,
                     split_on_numerics: Some(params.split_on_numerics),
@@ -506,9 +510,11 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
     type Error = Error;
 
     fn try_from(details: &pbold::InvertedIndexDetails) -> Result<Self> {
-        if details.code_config.is_some() && details.base_tokenizer.as_deref() != Some("code") {
+        if details.code_config.is_some()
+            && !matches!(details.base_tokenizer.as_deref(), Some("code" | "code_v2"))
+        {
             return Err(Error::invalid_input(
-                "code_config requires base_tokenizer='code'".to_string(),
+                "code_config requires base_tokenizer='code' or 'code_v2'".to_string(),
             ));
         }
         if details.base_tokenizer.is_none() && details.language.is_empty() {
@@ -528,7 +534,7 @@ impl TryFrom<&pbold::InvertedIndexDetails> for InvertedIndexParams {
         }
 
         let mut params = match details.base_tokenizer.as_deref() {
-            Some("code") => Self::code(),
+            Some("code" | "code_v2") => Self::code(),
             _ => Self::default(),
         };
         params.base_tokenizer = details
@@ -695,7 +701,8 @@ impl InvertedIndexParams {
     /// - `simple`: splits tokens on whitespace and punctuation, default
     /// - `whitespace`: splits tokens on whitespace
     /// - `raw`: no tokenization
-    /// - `code`: code identifier tokenization
+    /// - `code`: legacy code identifier tokenization
+    /// - `code_v2`: code identifier tokenization with single trimmed subwords
     /// - `ngram`: N-Gram tokenizer
     /// - `icu`: ICU dictionary-based word segmentation
     /// - `icu/split`: ICU segmentation with simple-style delimiter splitting
@@ -732,7 +739,7 @@ impl InvertedIndexParams {
             covering_columns: Vec::new(),
         };
         match params.base_tokenizer.as_str() {
-            "code" => params.apply_code_defaults(),
+            "code" | "code_v2" => params.apply_code_defaults(),
             "ngram" => params.apply_ngram_defaults(),
             _ => {}
         }
@@ -752,7 +759,6 @@ impl InvertedIndexParams {
     }
 
     fn apply_code_defaults(&mut self) {
-        self.base_tokenizer = "code".to_string();
         self.split_identifiers = false;
         self.split_on_numerics = true;
         self.preserve_original = true;
@@ -769,7 +775,9 @@ impl InvertedIndexParams {
         self.remove_stop_words = false;
     }
 
-    /// Create parameters for the code analyzer profile.
+    /// Create parameters for the current code analyzer profile (`code_v2`).
+    ///
+    /// Existing indices persist `code` and keep their original splitting behavior.
     ///
     /// # Examples
     ///
@@ -780,7 +788,7 @@ impl InvertedIndexParams {
     /// assert!(tokenizer.is_ok());
     /// ```
     pub fn code() -> Self {
-        Self::new("code".to_string(), Language::English)
+        Self::new("code_v2".to_string(), Language::English)
     }
 
     /// Apply an analyzer profile to the concrete tokenizer parameters.
@@ -802,7 +810,10 @@ impl InvertedIndexParams {
     pub fn analyzer(mut self, analyzer: &str) -> Result<Self> {
         match normalize_analyzer(analyzer)? {
             "text" => self.apply_text_defaults(),
-            "code" => self.apply_code_defaults(),
+            "code" => {
+                self.base_tokenizer = "code_v2".to_string();
+                self.apply_code_defaults();
+            }
             _ => unreachable!("analyzer is normalized above"),
         }
         Ok(self)
@@ -898,7 +909,9 @@ impl InvertedIndexParams {
 
     /// Set the lexical tokenizer implementation.
     ///
-    /// Setting this to `"code"` selects the code analyzer defaults. Setting
+    /// Setting this to `"code"` selects legacy code splitting. Use `"code_v2"`
+    /// or [`Self::code`] for single trimmed subwords such as `init` in `__init__`.
+    /// Both names select the code analyzer defaults. Setting
     /// this to `"ngram"` disables stemming and stop-word removal by default so
     /// all substring tokens remain searchable.
     ///
@@ -908,14 +921,14 @@ impl InvertedIndexParams {
     /// use lance_index::scalar::InvertedIndexParams;
     ///
     /// let params = InvertedIndexParams::default()
-    ///     .base_tokenizer("code".to_string())
+    ///     .base_tokenizer("code_v2".to_string())
     ///     .split_identifiers(true);
     /// assert!(params.build().is_ok());
     /// ```
     pub fn base_tokenizer(mut self, base_tokenizer: String) -> Self {
         self.base_tokenizer = base_tokenizer;
         match self.base_tokenizer.as_str() {
-            "code" => self.apply_code_defaults(),
+            "code" | "code_v2" => self.apply_code_defaults(),
             "ngram" => self.apply_ngram_defaults(),
             _ => {}
         }
@@ -1085,7 +1098,7 @@ impl InvertedIndexParams {
     /// the configured analyzer and block size.
     pub fn resolved_format_version(&self) -> InvertedListFormatVersion {
         self.format_version.unwrap_or_else(|| {
-            if self.base_tokenizer == "code" {
+            if self.is_code_tokenizer() {
                 InvertedListFormatVersion::V3
             } else {
                 default_fts_format_version_for_block_size(self.block_size)
@@ -1099,9 +1112,10 @@ impl InvertedIndexParams {
     pub fn validate_format_version(&self) -> Result<()> {
         let format_version = self.resolved_format_version();
         validate_format_version_block_size(format_version, self.block_size)?;
-        if self.base_tokenizer == "code" && format_version != InvertedListFormatVersion::V3 {
+        if self.is_code_tokenizer() && format_version != InvertedListFormatVersion::V3 {
             return Err(Error::invalid_input(format!(
-                "base_tokenizer='code' requires FTS format_version=3, got {}",
+                "base_tokenizer='{}' requires FTS format_version=3, got {}",
+                self.base_tokenizer,
                 format_version.index_version()
             )));
         }
@@ -1221,8 +1235,7 @@ impl InvertedIndexParams {
         match self.lance_tokenizer.as_deref() {
             Some("text") | None => {
                 let mut tokenizer = TextTokenizer::new(tokenizer);
-                tokenizer.discount_overlaps =
-                    self.base_tokenizer == "code" && self.split_identifiers;
+                tokenizer.discount_overlaps = self.is_code_tokenizer() && self.split_identifiers;
                 tokenizer.has_independent_query_tokens = self.base_tokenizer == "ngram";
                 Ok(Box::new(tokenizer))
             }
@@ -1263,10 +1276,15 @@ impl InvertedIndexParams {
             "simple" => self.apply_standard_filters(SimpleTokenizer::default()),
             "whitespace" => self.apply_standard_filters(WhitespaceTokenizer::default()),
             "raw" => self.apply_standard_filters(RawTokenizer::default()),
-            "code" => {
+            "code" | "code_v2" => {
                 let base = CodeLexTokenizer::new(self.index_operators);
                 let delimiter = self.split_identifiers.then(|| {
                     WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
+                        .with_version(if self.base_tokenizer == "code" {
+                            WordDelimiterVersion::V1
+                        } else {
+                            WordDelimiterVersion::V2
+                        })
                 });
                 let stop_words = if self.remove_stop_words {
                     Some(self.stop_word_filter()?)
@@ -1338,6 +1356,10 @@ impl InvertedIndexParams {
         }
     }
 
+    fn is_code_tokenizer(&self) -> bool {
+        matches!(self.base_tokenizer.as_str(), "code" | "code_v2")
+    }
+
     fn has_code_analyzer_options(&self) -> bool {
         self.split_identifiers
             || self.split_on_numerics
@@ -1354,10 +1376,10 @@ impl InvertedIndexParams {
         // other analyzer can consume them. This is the one validation rule for
         // JSON and builder callers, applied after `analyzer` has been resolved
         // into the persisted `base_tokenizer`.
-        if self.base_tokenizer != "code" && self.has_code_analyzer_options() {
+        if !self.is_code_tokenizer() && self.has_code_analyzer_options() {
             let required = match explicit_analyzer {
                 Some("text") => "analyzer='code'",
-                _ => "base_tokenizer='code'",
+                _ => "base_tokenizer='code' or 'code_v2'",
             };
             return Err(Error::invalid_input(format!(
                 "code analyzer flags require {required}"
@@ -1371,14 +1393,18 @@ impl InvertedIndexParams {
             "simple" => Ok(TextAnalyzer::builder(SimpleTokenizer::default()).dynamic()),
             "whitespace" => Ok(TextAnalyzer::builder(WhitespaceTokenizer::default()).dynamic()),
             "raw" => Ok(TextAnalyzer::builder(RawTokenizer::default()).dynamic()),
-            "code" => {
+            "code" | "code_v2" => {
                 let mut builder =
                     TextAnalyzer::builder(CodeLexTokenizer::new(self.index_operators)).dynamic();
                 if self.split_identifiers {
-                    builder = builder.filter_dynamic(WordDelimiterFilter::new(
-                        self.preserve_original,
-                        self.split_on_numerics,
-                    ));
+                    builder = builder.filter_dynamic(
+                        WordDelimiterFilter::new(self.preserve_original, self.split_on_numerics)
+                            .with_version(if self.base_tokenizer == "code" {
+                                WordDelimiterVersion::V1
+                            } else {
+                                WordDelimiterVersion::V2
+                            }),
+                    );
                 }
                 Ok(builder)
             }
@@ -1551,7 +1577,7 @@ mod tests {
             "analyzer": "code"
         }))
         .unwrap();
-        assert_eq!(params.base_tokenizer, "code");
+        assert_eq!(params.base_tokenizer, "code_v2");
         assert!(!params.split_identifiers);
         assert!(params.split_on_numerics);
         assert!(params.preserve_original);
@@ -1593,12 +1619,12 @@ mod tests {
         }))
         .unwrap();
         let from_base_tokenizer: InvertedIndexParams = serde_json::from_value(json!({
-            "base_tokenizer": "code",
+            "base_tokenizer": "code_v2",
             "split_identifiers": true,
             "preserve_original": false
         }))
         .unwrap();
-        let from_constructor = InvertedIndexParams::new("code".to_string(), Language::English)
+        let from_constructor = InvertedIndexParams::new("code_v2".to_string(), Language::English)
             .split_identifiers(true)
             .preserve_original(false);
 
@@ -1780,6 +1806,56 @@ mod tests {
         assert_eq!(code_config.preserve_original, Some(false));
         let round_tripped = InvertedIndexParams::try_from(&details).unwrap();
         assert_eq!(round_tripped, params);
+    }
+
+    #[rstest]
+    #[case::legacy("code", vec!["__init__"])]
+    #[case::current("code_v2", vec!["init"])]
+    fn test_code_tokenizer_revision_survives_serialization(
+        #[case] base_tokenizer: &str,
+        #[case] expected: Vec<&str>,
+    ) {
+        let params = InvertedIndexParams::new(base_tokenizer.to_owned(), Language::English)
+            .split_identifiers(true)
+            .preserve_original(false);
+        let details = crate::pbold::InvertedIndexDetails::try_from(&params).unwrap();
+        assert_eq!(details.base_tokenizer.as_deref(), Some(base_tokenizer));
+        assert!(details.code_config.is_some());
+        let persisted = serde_json::to_string(&params).unwrap();
+        let training = params.to_training_json().unwrap().to_string();
+        for restored in [
+            InvertedIndexParams::try_from(&details).unwrap(),
+            serde_json::from_str::<InvertedIndexParams>(&persisted).unwrap(),
+            InvertedIndexParams::from_training_json(&training).unwrap(),
+        ] {
+            assert!(params.same_tokenization(&restored));
+            let mut tokenizer = restored.build().unwrap();
+            for is_query in [true, false] {
+                let mut stream = if is_query {
+                    tokenizer.token_stream_for_search("__init__")
+                } else {
+                    tokenizer.token_stream_for_doc("__init__")
+                };
+                let mut tokens = Vec::new();
+                stream.process(&mut |token| tokens.push(token.text.clone()));
+                assert_eq!(tokens, expected);
+            }
+        }
+        assert!(
+            !params.same_tokenization(
+                &InvertedIndexParams::new(
+                    if base_tokenizer == "code" {
+                        "code_v2"
+                    } else {
+                        "code"
+                    }
+                    .to_owned(),
+                    Language::English,
+                )
+                .split_identifiers(true)
+                .preserve_original(false)
+            )
+        );
     }
 
     #[test]
