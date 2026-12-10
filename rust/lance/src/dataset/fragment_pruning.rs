@@ -7,6 +7,7 @@ use arrow_schema::DataType;
 use async_recursion::async_recursion;
 use datafusion::common::DFSchema;
 use datafusion_expr::{Expr, ExprSchemable, Operator};
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::planner::Planner;
@@ -187,21 +188,20 @@ impl Dataset {
         search: &ScalarIndexSearch,
         indices: &[IndexMetadata],
     ) -> Result<RoaringBitmap> {
+        // Four in-flight segments overlap index I/O while bounding per-predicate work.
+        const MAX_CONCURRENT_SEGMENT_READS: usize = 4;
+
         let segments: Vec<_> = indices
             .iter()
             .filter(|index| index.name == search.index_name)
             .collect();
         let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
-        let mut covered = RoaringBitmap::new();
-        let mut hits = RoaringBitmap::new();
         let mut unknown = RoaringBitmap::new();
-        for (segment, coverage) in segments
-            .iter()
-            .zip(resolve_query_segment_coverages(self, &segments).await?)
-        {
-            let coverage = coverage & all_fragments;
-            let mut fresh_coverage = coverage;
+        let coverages = resolve_query_segment_coverages(self, &segments).await?;
+        let mut fresh_segments = Vec::with_capacity(segments.len());
+        for (segment, coverage) in segments.into_iter().zip(coverages) {
+            let mut fresh_coverage = coverage & all_fragments;
             let fields = segment.dependency_fields();
             for (&id, fragment) in &overlaid {
                 if fresh_coverage.contains(id)
@@ -218,20 +218,41 @@ impl Dataset {
                     unknown.insert(id);
                 }
             }
-            if fresh_coverage.is_empty() {
-                continue;
+            if !fresh_coverage.is_empty() {
+                fresh_segments.push((segment.uuid, fresh_coverage));
             }
+        }
+
+        let probe = |(uuid, coverage)| async move {
             let index = self
-                .open_scalar_index(&search.column, &segment.uuid, &NoOpMetricsCollector)
+                .open_scalar_index(&search.column, &uuid, &NoOpMetricsCollector)
                 .await?;
-            if let Some(matches) = index
+            index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
-                .await?
-            {
-                hits |= matches & &fresh_coverage;
-                covered |= fresh_coverage;
+                .await
+                .map(|matches| (coverage, matches))
+        };
+        let mut covered = RoaringBitmap::new();
+        let mut hits = RoaringBitmap::new();
+        let mut merge = |(coverage, matches): (RoaringBitmap, Option<RoaringBitmap>)| {
+            if let Some(matches) = matches {
+                hits |= matches & &coverage;
+                covered |= coverage;
             } else {
-                unknown |= fresh_coverage;
+                unknown |= coverage;
+            }
+        };
+
+        if fresh_segments.len() <= 1 {
+            if let Some(segment) = fresh_segments.pop() {
+                merge(probe(segment).await?);
+            }
+        } else {
+            // Yield in segment order so the first error matches serial traversal.
+            let mut results = stream::iter(fresh_segments.into_iter().map(probe))
+                .buffered(MAX_CONCURRENT_SEGMENT_READS);
+            while let Some(result) = results.try_next().await? {
+                merge(result);
             }
         }
         Ok((all_fragments - &covered) | hits | unknown)
@@ -247,13 +268,17 @@ mod tests {
         TimestampMillisecondArray, UInt64Array, record_batch,
     };
     use arrow_schema::Field;
+    use lance_core::utils::tempfile::TempStrDir;
     use lance_index::IndexType;
+    use lance_index::scalar::zonemap::ZONEMAP_INDEX_FILENAME;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use rstest::rstest;
 
     use super::*;
     use crate::dataset::WriteParams;
+    use crate::dataset::builder::DatasetBuilder;
     use crate::dataset::optimize::{CompactionOptions, compact_files};
+    use crate::session::Session;
 
     async fn write_dataset(stable_row_ids: bool) -> Dataset {
         let batch = record_batch!(
@@ -367,7 +392,7 @@ mod tests {
             &mut dataset,
             "user_id",
             BuiltinIndexType::BloomFilter,
-            &[&[1, 2]],
+            &[&[1], &[2]],
         )
         .await;
 
@@ -387,7 +412,7 @@ mod tests {
             &mut dataset,
             "price",
             BuiltinIndexType::ZoneMap,
-            &[&[0, 1, 2]],
+            &[&[0], &[1, 2]],
         )
         .await;
         let batch = record_batch!(("price", Int32, [Some(100)]), ("user_id", Int32, [3])).unwrap();
@@ -407,6 +432,13 @@ mod tests {
             .unwrap();
         assert_eq!(candidates, RoaringBitmap::from_iter([3]));
         let stats = object_store.io_stats_incremental();
+        assert!(
+            stats.requests.iter().any(|request| {
+                request.range.is_some() && request.path.filename() == Some(ZONEMAP_INDEX_FILENAME)
+            }),
+            "fragment pruning did not read a zone map: {:?}",
+            stats.requests
+        );
         for request in &stats.requests {
             assert!(
                 !request.path.parts().any(|part| part.as_ref() == "data"),
@@ -421,6 +453,58 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
         assert!(error.to_string().contains("does not return a boolean"));
+    }
+
+    #[tokio::test]
+    async fn test_fragment_pruning_propagates_missing_index_file() {
+        let uri = TempStrDir::default();
+        let batch = record_batch!(("price", Int32, [10, 20])).unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            uri.as_str(),
+            Some(WriteParams {
+                max_rows_per_file: 1,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        build_segments(
+            &mut dataset,
+            "price",
+            BuiltinIndexType::ZoneMap,
+            &[&[0], &[1]],
+        )
+        .await;
+
+        let segments = dataset.load_indices_by_name("price_index").await.unwrap();
+        assert_eq!(segments.len(), 2);
+        let segment = &segments[1];
+        let path = dataset
+            .indice_files_dir(segment)
+            .unwrap()
+            .join(segment.uuid.to_string())
+            .join(ZONEMAP_INDEX_FILENAME);
+        dataset
+            .object_store(None)
+            .await
+            .unwrap()
+            .delete(&path)
+            .await
+            .unwrap();
+
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .load()
+            .await
+            .unwrap();
+        let error = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 10".into()))
+            .await
+            .unwrap_err();
+        assert!(error.is_not_found(), "{error}");
+        assert!(error.to_string().contains(path.as_ref()), "{error}");
     }
 
     #[tokio::test]
