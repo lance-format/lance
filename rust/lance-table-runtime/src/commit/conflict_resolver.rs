@@ -27,7 +27,7 @@ use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 use lance_table::transaction::TaggedRewriteAssembly;
-use lance_table::transaction::action::{Action, Ref as ActionRef};
+use lance_table::transaction::action::{Action, CompositeOperation, Ref as ActionRef};
 use lance_table::transaction::{
     DataOverlayGroup, Operation, RewriteGroup, Transaction, UpdateMode,
 };
@@ -502,25 +502,16 @@ fn keeps_every_field_identity(
 
 /// The physical offsets of `fragment` that the overlays `operation` adds to it
 /// cover, or `None` when it adds none there.
-fn overlay_coverage(operation: &Operation, fragment: u64) -> Option<RoaringBitmap> {
-    let coverage: Vec<RoaringBitmap> = match operation {
-        Operation::DataOverlay { groups } => groups
-            .iter()
-            .filter(|group| group.fragment_id == fragment)
-            .map(overlay_group_coverage)
-            .collect(),
-        Operation::CompositeOperation(composite_operation) => composite_operation
-            .iter_actions()
-            .filter_map(|action| match action {
-                Action::AddOverlays(add) if add.fragment() == ActionRef::Committed(fragment) => {
-                    Some(overlays_coverage(add.overlays()))
-                }
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
-    coverage.into_iter().reduce(|union, more| union | more)
+fn overlay_coverage(operation: &CompositeOperation, fragment: u64) -> Option<RoaringBitmap> {
+    operation
+        .iter_actions()
+        .filter_map(|action| match action {
+            Action::AddOverlays(add) if add.fragment() == ActionRef::Committed(fragment) => {
+                Some(overlays_coverage(add.overlays()))
+            }
+            _ => None,
+        })
+        .reduce(|union, more| union | more)
 }
 
 fn wrong_operation_err(op: &Operation) -> Error {

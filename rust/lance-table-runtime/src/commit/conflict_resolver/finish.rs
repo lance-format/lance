@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::io::deletion::{inline_deletions_max_bytes, revives_rows};
-use lance_table::format::DeletionFile;
 
 impl<'a> TransactionRebase<'a> {
     /// Finish the rebase, writing merged deletion vectors when required.
@@ -299,34 +298,12 @@ impl<'a> TransactionRebase<'a> {
         let Operation::CompositeOperation(composite_operation) = &self.transaction.operation else {
             return Err(wrong_operation_err(&self.transaction.operation));
         };
-        let ours = composite_operation
-            .iter_actions()
-            .find_map(|action| match action {
-                Action::SetDeletionFile(set)
-                    if set.fragment() == ActionRef::Committed(fragment_id) =>
-                {
-                    Some(set)
-                }
-                _ => None,
-            });
-        // Apply stamps the file with its base; until then the action's base
-        // says where it lives.
-        let ours =
-            match ours.map(|set| (set, set.base())) {
-                None => None,
-                Some((set, None)) => Some(set.deletion_file().clone()),
-                Some((set, Some(ActionRef::Committed(base_id)))) => Some(DeletionFile {
-                    base_id: Some(u32::try_from(base_id).map_err(|_| {
-                        Error::invalid_input(format!("base id {base_id} exceeds u32"))
-                    })?),
-                    ..set.deletion_file().clone()
-                }),
-                Some((_, Some(ActionRef::Local(_)))) => {
-                    return Err(conflict(
-                        "its deletion file there is under a base path this transaction adds",
-                    ));
-                }
-            };
+        let ours = match composite_operation.deletion_file_on(fragment_id) {
+            None => None,
+            Some(set) => Some(set.committed_file().ok_or_else(|| {
+                conflict("its deletion file there is under a base path this transaction adds")
+            })?),
+        };
         let (current_deletions, initial_deletions, written) = futures::try_join!(
             read_fragment_deletion_bitmap(dataset, &current),
             read_fragment_deletion_bitmap(dataset, initial),
@@ -344,6 +321,7 @@ impl<'a> TransactionRebase<'a> {
             physical_rows: current.physical_rows,
             current_deletions,
             initial_deletions,
+            overlaid: overlay_coverage(composite_operation, fragment_id),
             written,
         })
     }
@@ -361,13 +339,14 @@ impl<'a> TransactionRebase<'a> {
             physical_rows,
             current_deletions,
             initial_deletions,
+            overlaid,
             written,
         } = rows;
         let conflict = |reason: String| self.preempted_on(dataset, fragment_id, reason);
         let deleted_since = &current_deletions - &initial_deletions;
 
-        if let Some(coverage) = overlay_coverage(&self.transaction.operation, fragment_id) {
-            let lost = &deleted_since & &coverage;
+        if let Some(overlaid) = overlaid {
+            let lost = &deleted_since & &overlaid;
             if !lost.is_empty() {
                 let sample: Vec<u32> = lost.iter().take(5).collect();
                 return Err(conflict(format!(
@@ -1056,6 +1035,8 @@ struct RowsToSettle {
     physical_rows: Option<usize>,
     current_deletions: RoaringBitmap,
     initial_deletions: RoaringBitmap,
+    /// The rows the action set's overlays there cover, if it adds any.
+    overlaid: Option<RoaringBitmap>,
     /// The rows the action set's own deletion file there holds, or `None` if
     /// the set gives the fragment no deletion file.
     written: Option<RoaringBitmap>,

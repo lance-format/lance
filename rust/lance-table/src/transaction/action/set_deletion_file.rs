@@ -108,6 +108,22 @@ impl SetDeletionFile {
         self.base
     }
 
+    /// The deletion file stamped with its committed base, as apply would
+    /// stamp it, so it can be read before the set applies. `None` when the
+    /// base is minted by this operation, or is too large to name a base
+    /// path, and so cannot be resolved yet.
+    pub fn committed_file(&self) -> Option<DeletionFile> {
+        let base_id = match self.base {
+            None => None,
+            Some(Ref::Committed(base_id)) => Some(u32::try_from(base_id).ok()?),
+            Some(Ref::Local(_)) => return None,
+        };
+        Some(DeletionFile {
+            base_id,
+            ..self.deletion_file.clone()
+        })
+    }
+
     pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let deletion_file = DeletionFile {
             base_id: self.base.map(|base| state.resolve_base(base)).transpose()?,
