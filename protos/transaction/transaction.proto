@@ -364,6 +364,9 @@ message Transaction {
     repeated BasePath new_bases = 1;
   }
 
+  /* A commit that changes nothing but the version. */
+  message Noop {}
+
   /* The operation of this transaction.
    *
    * Field numbers 100-199 are reserved for operations. A reader that sees a
@@ -395,6 +398,20 @@ message Transaction {
      * manifest field it ignores (#9482).
      */
     lance.transaction.CompositeOperation composite_operation = 116;
+    /* Advances the version without changing the table's logical contents:
+     * the same rows, schema, indices, config and table metadata.
+     *
+     * It does not promise the manifest bytes are identical. Committing is when
+     * Lance performs deferred metadata maintenance -- filling a fragment's
+     * physical_rows or a data file's size, repairing an index segment's
+     * fragment_bitmap -- and this arm asks for a version bump while permitting
+     * that work. Such repairs are derived from the manifest the commit actually
+     * lands on, so a rebased commit repairs the newer manifest.
+     *
+     * Before this arm existed the only way to express that was an empty
+     * `delete` with a `false` predicate, which reads as a deletion.
+     */
+    Noop noop = 117;
   }
 
   // Fields 200/202 (`blob_append` / `blob_overwrite`) previously represented blob dataset ops.

@@ -292,7 +292,8 @@ impl<'a> TransactionRebase<'a> {
                 })
             }
             // An unrecognized operation cannot be rebased: we don't know what it touches.
-            Operation::Unknown { .. } => Err(Error::not_supported(format!(
+            Operation::Noop
+            | Operation::Unknown { .. } => Err(Error::not_supported(format!(
                 "Transaction {} has an operation written by a newer version of Lance \
                  and cannot be rebased by this version",
                 transaction.uuid

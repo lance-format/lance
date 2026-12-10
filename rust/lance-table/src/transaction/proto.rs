@@ -422,6 +422,7 @@ impl TryFrom<pb::Transaction> for Transaction {
                 // than being silently treated as a no-op. Do NOT make this lenient.
                 Operation::CompositeOperation(CompositeOperation::try_from(composite_operation)?)
             }
+            Some(pb::transaction::Operation::Noop(_)) => Operation::Noop,
             // prost drops unrecognized oneof fields, so an operation from a
             // newer writer is indistinguishable from a missing one.
             None => Operation::Unknown {},
@@ -740,6 +741,7 @@ impl TryFrom<&Transaction> for pb::Transaction {
                         .collect::<Vec<pb::BasePath>>(),
                 })
             }
+            Operation::Noop => pb::transaction::Operation::Noop(pb::transaction::Noop {}),
             Operation::Unknown { .. } => {
                 return Err(Error::not_supported(format!(
                     "Transaction {} has an operation written by a newer version of Lance \

@@ -1111,6 +1111,7 @@ fn write_transaction_operation(
                 &format_optional(clone.branch_name.as_ref()),
             )
         }
+        pb::transaction::Operation::Noop(_) => write_kv(f, indent, "operation", "noop"),
         pb::transaction::Operation::UpdateBases(update_bases) => {
             write_kv(f, indent, "operation", "update_bases")?;
             write_kv(
