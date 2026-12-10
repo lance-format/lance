@@ -2,13 +2,15 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use core::slice;
+use std::any::type_name;
+use std::fmt::Display;
 
 use crate::Error;
 use crate::blocking_scanner::get_ordered_index_mode;
 use crate::error::Result;
 use crate::utils::{get_query, get_vector_index_params};
-use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString};
-use jni::sys::jobjectArray;
+use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString, JValue};
+use jni::sys::{jlong, jobjectArray};
 use jni::{JNIEnv, objects::JObject};
 use lance_index::scalar::inverted::query::{Occur, Operator};
 
@@ -52,8 +54,11 @@ pub trait JNIEnvExt {
     /// Get `Option<i64>` from Java `Optional<Long>`.
     fn get_long_opt(&mut self, obj: &JObject) -> Result<Option<i64>>;
 
-    /// Get `Option<u64>` from Java `Optional<Long>`.
+    /// Get `Option<u64>` from Java `Optional<Long>`, rejecting negative values.
     fn get_u64_opt(&mut self, obj: &JObject) -> Result<Option<u64>>;
+
+    /// Get all 64 bits from Java `Optional<Long>`; for example, `-1` becomes `u64::MAX`.
+    fn get_u64_bits_opt(&mut self, obj: &JObject) -> Result<Option<u64>>;
 
     /// Get `Option<bool>` from Java `Optional<Boolean>`.
     fn get_boolean_opt(&mut self, obj: &JObject) -> Result<Option<bool>>;
@@ -75,14 +80,18 @@ pub trait JNIEnvExt {
     fn get_vec_f32_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<Vec<f32>>;
     // Get byte array from Java Object with given method name.
     fn get_vec_u8_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<Vec<u8>>;
-    // Get int as usize from Java Object with given method name.
+    /// Get a Java int as usize, returning an input error for negative values.
     fn get_int_as_usize_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<usize>;
-    // Get u8 byte from Java Object with given method name.
+    /// Get a Java byte as u8, returning an input error for negative values.
     fn get_u8_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u8>;
-    // Get u32 int from Java Object with given method name.
+    /// Get a Java int as u32, returning an input error for negative values.
     fn get_u32_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u32>;
-    // Get u64 int from Java Object with given method name.
+    /// Get a Java long as u64, returning an input error for negative values.
     fn get_u64_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u64>;
+    /// Get all 32 bits from a Java int; for example, `-1` becomes `u32::MAX`.
+    fn get_u32_bits_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u32>;
+    /// Get all 64 bits from a Java long; for example, `-1` becomes `u64::MAX`.
+    fn get_u64_bits_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u64>;
     // Get boolean from Java Object with given method name.
     fn get_boolean_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<bool>;
     // Get Option<uszie> from Java Object Optional<Integer> with given method name.
@@ -158,6 +167,19 @@ pub trait JNIEnvExt {
     fn get_fts_operator_from_method(&mut self, obj: &JObject) -> Result<Operator>;
 
     fn get_occur_from_method(&mut self, obj: &JObject) -> Result<Occur>;
+}
+
+fn checked_integer<S, T>(value: S, method_name: &str) -> Result<T>
+where
+    S: Copy + Display,
+    T: TryFrom<S>,
+{
+    T::try_from(value).map_err(|_| {
+        Error::input_error(format!(
+            "{method_name} returned {value}, which cannot be represented as {}",
+            type_name::<T>()
+        ))
+    })
 }
 
 impl JNIEnvExt for JNIEnv<'_> {
@@ -258,9 +280,13 @@ impl JNIEnvExt for JNIEnv<'_> {
 
     fn get_u64_opt(&mut self, obj: &JObject) -> Result<Option<u64>> {
         self.get_optional(obj, |env, java_long_obj| {
-            let long_obj = env.call_method(java_long_obj, "longValue", "()J", &[])?;
-            let long_value = long_obj.j()?;
-            Ok(long_value as u64)
+            env.get_u64_from_method(&java_long_obj, "longValue")
+        })
+    }
+
+    fn get_u64_bits_opt(&mut self, obj: &JObject) -> Result<Option<u64>> {
+        self.get_optional(obj, |env, java_long_obj| {
+            env.get_u64_bits_from_method(&java_long_obj, "longValue")
         })
     }
 
@@ -341,18 +367,30 @@ impl JNIEnvExt for JNIEnv<'_> {
     }
 
     fn get_int_as_usize_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<usize> {
-        Ok(self.call_method(obj, method_name, "()I", &[])?.i()? as usize)
+        let value = self.call_method(obj, method_name, "()I", &[])?.i()?;
+        checked_integer(value, method_name)
     }
 
     fn get_u8_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u8> {
-        Ok(self.call_method(obj, method_name, "()B", &[])?.b()? as u8)
+        let value = self.call_method(obj, method_name, "()B", &[])?.b()?;
+        checked_integer(value, method_name)
     }
 
     fn get_u32_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u32> {
-        Ok(self.call_method(obj, method_name, "()I", &[])?.i()? as u32)
+        let value = self.call_method(obj, method_name, "()I", &[])?.i()?;
+        checked_integer(value, method_name)
     }
 
     fn get_u64_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u64> {
+        let value = self.call_method(obj, method_name, "()J", &[])?.j()?;
+        checked_integer(value, method_name)
+    }
+
+    fn get_u32_bits_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u32> {
+        Ok(self.call_method(obj, method_name, "()I", &[])?.i()? as u32)
+    }
+
+    fn get_u64_bits_from_method(&mut self, obj: &JObject, method_name: &str) -> Result<u64> {
         Ok(self.call_method(obj, method_name, "()J", &[])?.j()? as u64)
     }
 
@@ -401,9 +439,7 @@ impl JNIEnvExt for JNIEnv<'_> {
     {
         self.get_optional_from_method(obj, method_name, |env, inner_jobj| {
             let inner_value = env.call_method(&inner_jobj, "intValue", "()I", &[])?.i()?;
-            T::try_from(inner_value).map_err(|e| {
-                Error::input_error(format!("Failed to convert from i32 to rust type: {:?}", e))
-            })
+            checked_integer(inner_value, method_name)
         })
     }
 
@@ -434,9 +470,7 @@ impl JNIEnvExt for JNIEnv<'_> {
     {
         self.get_optional_from_method(obj, method_name, |env, inner_jobj| {
             let inner_value = env.call_method(&inner_jobj, "longValue", "()J", &[])?.j()?;
-            T::try_from(inner_value).map_err(|e| {
-                Error::input_error(format!("Failed to convert from i32 to rust type: {:?}", e))
-            })
+            checked_integer(inner_value, method_name)
         })
     }
 
@@ -485,6 +519,81 @@ impl JNIEnvExt for JNIEnv<'_> {
             Ok(None)
         }
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_test_JniTestHelper_getIntegerFromMethod<'local>(
+    mut env: JNIEnv<'local>,
+    _obj: JObject,
+    value: JObject,
+    method_name: JString,
+    target_type: JString,
+) -> JObject<'local> {
+    let method_name: String =
+        ok_or_throw!(env, env.get_string(&method_name).map_err(Error::from)).into();
+    let target_type: String =
+        ok_or_throw!(env, env.get_string(&target_type).map_err(Error::from)).into();
+    let result = match target_type.as_str() {
+        "usize" => env
+            .get_int_as_usize_from_method(&value, &method_name)
+            .map(|v| Some(v as jlong)),
+        "u8" => env
+            .get_u8_from_method(&value, &method_name)
+            .map(|v| Some(jlong::from(v))),
+        "u32" => env
+            .get_u32_from_method(&value, &method_name)
+            .map(|v| Some(jlong::from(v))),
+        "u64" => env
+            .get_u64_from_method(&value, &method_name)
+            .map(|v| Some(v as jlong)),
+        "u32_bits" => env
+            .get_u32_bits_from_method(&value, &method_name)
+            .map(|v| Some(jlong::from(v))),
+        "u64_bits" => env
+            .get_u64_bits_from_method(&value, &method_name)
+            .map(|v| Some(v as jlong)),
+        "u64_opt" | "u64_bits_opt" => {
+            let optional = ok_or_throw!(
+                env,
+                env.call_method(&value, &method_name, "()Ljava/util/Optional;", &[])
+                    .and_then(|v| v.l())
+                    .map_err(Error::from)
+            );
+            let result = if target_type == "u64_opt" {
+                env.get_u64_opt(&optional)
+            } else {
+                env.get_u64_bits_opt(&optional)
+            };
+            result.map(|v| v.map(|v| v as jlong))
+        }
+        "optional_usize" => env
+            .get_optional_usize_from_method(&value, &method_name)
+            .map(|v| v.map(|v| v as jlong)),
+        "optional_u8" => env
+            .get_optional_integer_from_method::<u8>(&value, &method_name)
+            .map(|v| v.map(jlong::from)),
+        "optional_u32" => env
+            .get_optional_u32_from_method(&value, &method_name)
+            .map(|v| v.map(jlong::from)),
+        "optional_u64" => env
+            .get_optional_u64_from_method(&value, &method_name)
+            .map(|v| v.map(|v| v as jlong)),
+        "optional_i32" => env
+            .get_optional_i32_from_method(&value, &method_name)
+            .map(|v| v.map(jlong::from)),
+        "optional_i64" => env.get_optional_i64_from_method(&value, &method_name),
+        _ => Err(Error::input_error(format!(
+            "Unknown integer helper target type: {target_type}"
+        ))),
+    };
+    let Some(value) = ok_or_throw!(env, result) else {
+        return JObject::null();
+    };
+    ok_or_throw!(
+        env,
+        env.new_object("java/lang/Long", "(J)V", &[JValue::Long(value)])
+            .map_err(Error::from)
+    )
 }
 
 #[unsafe(no_mangle)]
