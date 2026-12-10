@@ -851,8 +851,7 @@ free to pretend that the fixed-size list data type does not exist.
 ## Compression
 
 Generic block compression (including Range, MonotonicDelta, block dictionary compositions and generic
-mini-block offsets) belongs to the **Lance 2.3** file format and later. It is not part of the 2.0, 2.1 or 2.2
-contracts.
+mini-block offsets) was introduced in **Lance 2.3**. It is not part of the 2.0, 2.1 or 2.2 contracts.
 
 Once a structural encoding is chosen we must determine how to compress the data. There are various buffers that
 might be compressed (e.g. data, repetition, definition, dictionary, etc.). The available compression algorithms

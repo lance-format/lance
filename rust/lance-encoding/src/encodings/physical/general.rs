@@ -1706,7 +1706,7 @@ mod tests {
         };
         let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
             inner,
-            EncodingUtils::flat(32, None),
+            EncodingUtils::flat(32),
             CompressionConfig::new(CompressionScheme::Lz4, None),
             failing,
         )
