@@ -6,6 +6,7 @@ use crate::scalar::RowAddrTranslatorRef;
 use crate::scalar::inverted::documents::DocumentRemapping;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_index_core::metrics::{IndexTiming, LocalMetricsCollector};
 use lance_index_core::remapping::RowAddrTranslator;
 
 #[derive(Debug, Default)]
@@ -1453,19 +1454,64 @@ impl InvertedIndex {
         }
     }
     /// Search docs match the input tokens.
-    async fn do_search(&self, tokens: Tokens) -> Result<RecordBatch> {
+    async fn do_search(
+        &self,
+        tokens: Tokens,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RecordBatch> {
+        struct ScopedMetricsCollector {
+            local: LocalMetricsCollector,
+            io_stats: Option<lance_io::scheduler::IoStats>,
+        }
+
+        impl MetricsCollector for ScopedMetricsCollector {
+            fn record_parts_loaded(&self, num_parts: usize) {
+                self.local.record_parts_loaded(num_parts);
+            }
+            fn record_index_loads(&self, num_indexes: usize) {
+                self.local.record_index_loads(num_indexes);
+            }
+            fn record_comparisons(&self, num_comparisons: usize) {
+                self.local.record_comparisons(num_comparisons);
+            }
+            fn record_timing(&self, stage: IndexTiming, elapsed: std::time::Duration) {
+                self.local.record_timing(stage, elapsed);
+            }
+            fn record_index_cache_hits(&self, num_hits: usize) {
+                self.local.record_index_cache_hits(num_hits);
+            }
+            fn record_index_cache_misses(&self, num_misses: usize) {
+                self.local.record_index_cache_misses(num_misses);
+            }
+            fn record_batch_reads(&self, num_reads: usize) {
+                self.local.record_batch_reads(num_reads);
+            }
+            fn record_single_page_reads(&self, num_reads: usize) {
+                self.local.record_single_page_reads(num_reads);
+            }
+            fn io_stats(&self) -> Option<lance_io::scheduler::IoStats> {
+                self.io_stats.clone()
+            }
+        }
+
+        let scoped = Arc::new(ScopedMetricsCollector {
+            local: LocalMetricsCollector::default(),
+            io_stats: metrics.io_stats(),
+        });
         let params = FtsSearchParams::new();
-        let (doc_ids, _) = self
+        let res = self
             .bm25_search(
                 Arc::new(tokens),
                 params.into(),
                 Operator::And,
                 Arc::new(NoFilter),
-                Arc::new(NoOpMetricsCollector),
+                scoped.clone(),
                 None,
             )
             .boxed()
-            .await?;
+            .await;
+        scoped.local.record_into(metrics);
+        let (doc_ids, _) = res?;
 
         Ok(RecordBatch::try_new(
             ROW_ID_SCHEMA.clone(),
@@ -1499,7 +1545,7 @@ impl ScalarIndex for InvertedIndex {
     async fn search(
         &self,
         query: &dyn AnyQuery,
-        _metrics: &dyn MetricsCollector,
+        metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
         let query = query.as_any().downcast_ref::<TokenQuery>().unwrap();
 
@@ -1512,7 +1558,7 @@ impl ScalarIndex for InvertedIndex {
                 if tokens.is_empty() {
                     return Ok(SearchResult::at_least(RowAddrTreeMap::new()));
                 }
-                let records = self.do_search(tokens).await?;
+                let records = self.do_search(tokens, metrics).await?;
                 let row_ids = records
                     .column(0)
                     .as_any()

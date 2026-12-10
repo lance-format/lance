@@ -178,7 +178,8 @@ impl InvertedIndex {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(u64, usize, Vec<usize>)> {
-        let (total_tokens, num_docs) = self.aggregate_corpus_stats().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let (total_tokens, num_docs) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
         if terms.is_empty() {
             return Ok((total_tokens, num_docs, Vec::new()));
         }
@@ -394,7 +395,8 @@ impl InvertedIndex {
             return self.bm25_stats_for_terms(terms, metrics).await;
         }
 
-        let (total_tokens, _) = self.aggregate_corpus_stats().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let (total_tokens, _) = self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
         let io_parallelism = self.store.io_parallelism();
         let futures = self
             .partitions
@@ -426,6 +428,13 @@ impl InvertedIndex {
     /// read both values from the already-opened docs footer; older partitioned
     /// files scan `_num_tokens` once as a compatibility fallback.
     pub(super) async fn aggregate_corpus_stats(&self) -> Result<(u64, usize)> {
+        self.aggregate_corpus_stats_with_io_stats(None).await
+    }
+
+    pub(super) async fn aggregate_corpus_stats_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<(u64, usize)> {
         self.corpus_stats
             .get_or_try_init(|| async {
                 let io_parallelism = self.store.io_parallelism();
@@ -434,7 +443,8 @@ impl InvertedIndex {
                     .iter()
                     .map(|p| {
                         let part = p.clone();
-                        async move { part.docs.stats().await }
+                        let io_stats = io_stats.clone();
+                        async move { part.docs.stats_with_io_stats(io_stats).await }
                     })
                     .collect::<Vec<_>>();
                 let stats = stream::iter(futures)
@@ -864,7 +874,8 @@ impl InvertedIndex {
             params = Arc::new(params.as_ref().clone().with_phrase_slop(None));
         }
         if !self.has_resident_document_projections() && self.corpus_stats.get().is_none() {
-            self.aggregate_corpus_stats().await?;
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
+            self.aggregate_corpus_stats_with_io_stats(io_stats).await?;
         }
         let term_ids = prepared
             .term_ids()
@@ -1043,8 +1054,13 @@ impl InvertedIndex {
                                 Some(proj) => (proj, addr_reservation),
                                 None => {
                                     let pool_res = memory_pool.as_ref().zip(addr_reservation);
+                                    let doc_io_stats =
+                                        metrics.io_stats().map(|stats| stats.recorder());
                                     documents
-                                        .address_projection_with_pool_reservation(pool_res)
+                                        .address_projection_with_pool_reservation(
+                                            pool_res,
+                                            doc_io_stats,
+                                        )
                                         .await?
                                 }
                             };
@@ -1079,7 +1095,15 @@ impl InvertedIndex {
                                 async {
                                     match documents.cached_lengths() {
                                         Some(lengths) => Ok(lengths),
-                                        None => documents.lengths().await,
+                                        None => {
+                                            documents
+                                                .lengths_with_io_stats(
+                                                    metrics
+                                                        .io_stats()
+                                                        .map(|stats| stats.recorder()),
+                                                )
+                                                .await
+                                        }
                                     }
                                 },
                             )?;
@@ -1528,13 +1552,14 @@ impl InvertedIndex {
         request: ModernSearchRequest<'_>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         let memory = request.memory.clone();
+        let io_stats = request.metrics.io_stats().map(|s| s.recorder());
         let ranked = self.bm25_search_modern_candidates(request).await?;
         if let Some(result) = self.resolve_resident_modern_candidates(&ranked, memory.as_deref())? {
             return Ok(result);
         }
         self.document_projections_resident
             .store(false, Ordering::Release);
-        self.resolve_deferred_modern_candidates(ranked, memory.as_deref())
+        self.resolve_deferred_modern_candidates(ranked, memory.as_deref(), io_stats)
             .await
     }
 
@@ -1542,13 +1567,15 @@ impl InvertedIndex {
         &self,
         request: ModernSearchRequest<'_>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        let io_stats = request.metrics.io_stats().map(|s| s.recorder());
         // Old partitioned files without persisted stats populate their
         // fallback stats before deferred candidate orchestration.  A resident
         // search can skip this full-index synchronization: standard prewarm
         // has already initialized it, while any independently resident
         // partition loads its lengths before constructing a local scorer.
         if self.corpus_stats.get().is_none() {
-            self.aggregate_corpus_stats().await?;
+            self.aggregate_corpus_stats_with_io_stats(io_stats.clone())
+                .await?;
         }
         // Document lengths are fetched concurrently with postings inside
         // `bm25_search_modern_candidates` after visibility checks, avoiding an
@@ -1556,7 +1583,7 @@ impl InvertedIndex {
         // partitions.
         let memory = request.memory.clone();
         let ranked = self.bm25_search_modern_candidates(request).await?;
-        self.resolve_deferred_modern_candidates(ranked, memory.as_deref())
+        self.resolve_deferred_modern_candidates(ranked, memory.as_deref(), io_stats)
             .await
     }
 
@@ -1665,7 +1692,11 @@ impl InvertedIndex {
                                 Some(visibility) => visibility,
                                 None => {
                                     documents
-                                        .visibility(mask.clone(), materialize_selected)
+                                        .visibility_with_io_stats(
+                                            mask.clone(),
+                                            materialize_selected,
+                                            metrics.io_stats().map(|stats| stats.recorder()),
+                                        )
                                         .await?
                                 }
                             };
@@ -1685,7 +1716,15 @@ impl InvertedIndex {
                                 async {
                                     match documents.cached_lengths() {
                                         Some(lengths) => Ok(lengths),
-                                        None => documents.lengths().await,
+                                        None => {
+                                            documents
+                                                .lengths_with_io_stats(
+                                                    metrics
+                                                        .io_stats()
+                                                        .map(|stats| stats.recorder()),
+                                                )
+                                                .await
+                                        }
                                     }
                                 }
                             )?;
@@ -1870,6 +1909,7 @@ impl InvertedIndex {
         &self,
         ranked: FtsSearchResults<Reverse<ScoredPartitionDoc>>,
         memory: Option<&FtsSearchMemory>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         let resolved_documents = FtsSearchResults::collect(
             ranked
@@ -1898,8 +1938,9 @@ impl InvertedIndex {
                 FtsSearchResults::collect(entries.iter().map(|(_, doc_id)| *doc_id), memory)?;
             largest_read_bytes =
                 largest_read_bytes.max(documents.estimated_address_read_bytes(&doc_ids));
+            let io_stats = io_stats.clone();
             address_reads.push(async move {
-                let resolved = documents.resolve_document_keys(&doc_ids).await?;
+                let resolved = documents.resolve_document_keys(&doc_ids, io_stats).await?;
                 let read_memory = memory.map(FtsSearchMemory::reservation);
                 reserve_bytes(
                     read_memory.as_ref(),

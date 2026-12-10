@@ -781,7 +781,8 @@ impl InvertedPartition {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(usize, Vec<usize>)> {
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let num_rows = docs.num_distinct_rows();
         let one_document_per_row = num_rows == docs.len();
         let is_legacy = self.is_legacy();
@@ -837,7 +838,8 @@ impl InvertedPartition {
                     .to_string(),
             ));
         };
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let mut total_tokens = 0u64;
         let mut stale = RoaringTreemap::new();
         for address in addresses {
@@ -1586,10 +1588,11 @@ impl InvertedPartition {
         // Only AND and phrase merge same-position postings; OR scores each
         // expansion separately and never needs union lengths.
         let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
-                    LoadedDocLengths::Modern(documents.lengths().await?)
+                    LoadedDocLengths::Modern(documents.lengths_with_io_stats(io_stats).await?)
                 }
             })
         } else {
