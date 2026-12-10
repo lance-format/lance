@@ -295,7 +295,13 @@ impl BTreeIndex {
                 .pages_eq(&OrderableScalarValue(value.clone()))
                 .map(ValuePages::Matched),
             SargableQuery::Range(start, end) if !is_null_bound(start) && !is_null_bound(end) => {
-                ValuePages::between(lookup, start.as_ref(), end.as_ref())
+                if super::matching::is_plain_float_type(lookup.0.batch.column(0).data_type()) {
+                    let eff_start = super::matching::normalize_lower_float_zero_scalar(start);
+                    let eff_end = super::matching::normalize_upper_float_zero_scalar(end);
+                    ValuePages::between(lookup, eff_start.as_ref(), eff_end.as_ref())
+                } else {
+                    ValuePages::between(lookup, start.as_ref(), end.as_ref())
+                }
             }
             SargableQuery::IsIn(values) => lookup
                 .0
@@ -490,8 +496,14 @@ impl ValuePages {
             let compare = make_comparator(column, &value, STORED_ORDER)?;
             Ok::<_, Error>(partition_point(start, end, |row| !holds(compare(row, 0))))
         };
+        let min_nulls = mins.logical_nulls();
         let (rows_start, covered_start) = match lower {
-            Bound::Unbounded => (start, partition_point(start, end, |row| mins.is_null(row))),
+            Bound::Unbounded => (
+                start,
+                partition_point(start, end, |row| {
+                    min_nulls.as_ref().is_some_and(|n| n.is_null(row))
+                }),
+            ),
             Bound::Included(value) => (
                 first_row(maxs, value, Ordering::is_ge)?,
                 first_row(mins, value, Ordering::is_ge)?,

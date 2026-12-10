@@ -8,7 +8,7 @@ use lance_index_core::scalar::OrderedScalarIndex;
 use std::{
     any::Any,
     cmp::Ordering,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fmt::{Debug, Display},
     ops::Bound,
     sync::{Arc, OnceLock},
@@ -93,11 +93,14 @@ pub mod arrow_row;
 mod flat;
 pub mod key;
 mod lookup;
+mod matching;
 mod merge;
 mod ordered;
 mod page_reader;
 mod result_cache;
 mod sorted_col;
+#[cfg(test)]
+mod three_vl_tests;
 
 use lookup::LookupPage;
 use page_reader::LazyIndexReader;
@@ -819,20 +822,27 @@ impl DeepSizeOf for NullPageSet {
 }
 
 /// Searches the `page_lookup.lance` batch for pages whose value ranges can
-/// match a query. The directory is sorted by `min` with NULLs first.
+/// match a query. The directory is normally sorted by `min` with NULLs first
+/// and non-overlapping `max[i-1] <= min[i]`; legacy or range-partitioned
+/// directories that violate that order automatically fall back to linear scan.
 #[derive(Debug, DeepSizeOf)]
 pub struct BTreeLookup {
-    /// One row per page (`min | max | null_count | page_idx`), sorted by `min`.
+    /// One row per page (`min | max | null_count | page_idx`).
     batch: RecordBatch,
     /// Pages with at least one null value (does not include `all_null_pages`).
     null_pages: Vec<u32>,
-    /// Pages that are entirely null.
+    /// Pages that are proven entirely null (`min IS NULL AND max IS NULL`).
     all_null_pages: Vec<u32>,
     /// Bitmap membership index over `null_pages ∪ all_null_pages`.
     null_page_set: NullPageSet,
-    /// Index of the first row whose `max` is non-null. Entirely-null pages sort to
+    /// Index of the first non-all-null row. Entirely-null pages normally sort to
     /// the front (NULLs first) and are skipped when searching value ranges.
     search_start: usize,
+    /// True iff all-null pages strictly precede `search_start`, no row has
+    /// `!min.is_null && max.is_null`, at most one partial-null page appears at
+    /// `search_start`, every value page satisfies `min <= max`, and every
+    /// adjacent value page pair satisfies `max[i-1] <= min[i]`.
+    is_directory_ordered: bool,
     page_order: ordered::PageOrderVerdict,
 }
 
@@ -846,10 +856,17 @@ impl PartialEq for BTreeLookup {
 enum Matches {
     Some(u32),
     All(u32),
+    /// Every row on the page evaluates to SQL `UNKNOWN` (NULL) with zero `TRUE` rows.
+    AllUnknown(u32),
 }
 
 fn dedup_matches(pages: &mut Vec<Matches>) {
-    pages.sort_unstable_by_key(|m| (m.page_id(), matches!(m, Matches::Some(_))));
+    let rank = |m: Matches| match m {
+        Matches::All(_) => 0u8,
+        Matches::Some(_) => 1u8,
+        Matches::AllUnknown(_) => 2u8,
+    };
+    pages.sort_unstable_by_key(|m| (m.page_id(), rank(*m)));
     pages.dedup_by_key(|m| m.page_id());
 }
 
@@ -862,6 +879,7 @@ impl PageQuery for Matches {
         match self {
             Self::Some(page_id) => *page_id,
             Self::All(page_id) => *page_id,
+            Self::AllUnknown(page_id) => *page_id,
         }
     }
 }
@@ -879,10 +897,15 @@ impl BTreeLookup {
         let mut null_pages = Vec::new();
         let mut all_null_pages = Vec::new();
         let mut null_page_set = RoaringBitmap::new();
-        let mut search_start = batch.num_rows();
+        let num_rows = batch.num_rows();
+        let mut search_start = num_rows;
+        let mut is_directory_ordered = true;
 
-        if batch.num_rows() > 0 {
+        if num_rows > 0 {
+            let mins = batch.column(0);
             let maxs = batch.column(1);
+            let min_nulls = mins.logical_nulls();
+            let max_nulls = maxs.logical_nulls();
             let null_counts = batch
                 .column(2)
                 .as_any()
@@ -894,20 +917,56 @@ impl BTreeLookup {
                 .downcast_ref::<UInt32Array>()
                 .ok_or_else(|| Error::internal("BTree lookup page_idx column must be UInt32"))?;
 
-            for idx in 0..batch.num_rows() {
+            for idx in 0..num_rows {
                 let page_number = page_numbers.values()[idx];
-                // An entirely-null page has a null `max`; it is never searched by value.
-                if maxs.is_null(idx) {
+                let min_is_null = min_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+                let max_is_null = max_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+                // Only pages with BOTH `min` and `max` NULL are proven all-null.
+                // Legacy mixed pages like `[8, 9, NULL, NULL]` record `min = 8, max = NULL`
+                // and must remain searchable as `null_pages` / `Matches::Some`.
+                if min_is_null && max_is_null {
                     all_null_pages.push(page_number);
                     null_page_set.insert(page_number);
+                    if search_start < num_rows {
+                        is_directory_ordered = false;
+                    }
                     continue;
                 }
-                if search_start == batch.num_rows() {
+                if search_start == num_rows {
                     search_start = idx;
                 }
-                if null_counts.values()[idx] > 0 {
+                if max_is_null {
                     null_pages.push(page_number);
                     null_page_set.insert(page_number);
+                    is_directory_ordered = false;
+                    continue;
+                }
+                if min_is_null && idx > search_start {
+                    is_directory_ordered = false;
+                }
+                if null_counts.values()[idx] > 0 || min_is_null {
+                    null_pages.push(page_number);
+                    null_page_set.insert(page_number);
+                }
+            }
+
+            if is_directory_ordered && search_start < num_rows {
+                let opts = SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                };
+                let cmp_min_max = make_comparator(mins.as_ref(), maxs.as_ref(), opts)?;
+                let cmp_max_min = make_comparator(maxs.as_ref(), mins.as_ref(), opts)?;
+                for idx in search_start..num_rows {
+                    let min_is_null = min_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+                    if !min_is_null && cmp_min_max(idx, idx) == Ordering::Greater {
+                        is_directory_ordered = false;
+                        break;
+                    }
+                    if idx > search_start && cmp_max_min(idx - 1, idx) == Ordering::Greater {
+                        is_directory_ordered = false;
+                        break;
+                    }
                 }
             }
         } else {
@@ -920,6 +979,7 @@ impl BTreeLookup {
             all_null_pages,
             null_page_set: NullPageSet(null_page_set),
             search_start,
+            is_directory_ordered,
             page_order: Default::default(),
         })
     }
@@ -932,22 +992,104 @@ impl BTreeLookup {
         !self.null_page_set.0.contains(page_id)
     }
 
+    fn all_page_ids(&self) -> Result<Vec<u32>> {
+        let mut ids = self.page_numbers()?.values().to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn non_all_null_page_ids(&self) -> Result<Vec<u32>> {
+        let mins = self.batch.column(0);
+        let maxs = self.batch.column(1);
+        let min_nulls = mins.logical_nulls();
+        let max_nulls = maxs.logical_nulls();
+        let page_numbers = self.page_numbers()?.values();
+        let mut ids = Vec::with_capacity(self.batch.num_rows());
+        for (idx, &page_id) in page_numbers.iter().enumerate() {
+            let min_is_null = min_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            let max_is_null = max_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            if !(min_is_null && max_is_null) {
+                ids.push(page_id);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
     fn value_bounds(&self) -> Result<(Option<ScalarValue>, Option<ScalarValue>)> {
         let num_pages = self.batch.num_rows();
         if self.search_start >= num_pages {
             return Ok((None, None));
         }
-        // Value pages are sorted by minimum, with all-null pages first.
-        Ok((
-            Some(ScalarValue::try_from_array(
-                self.batch.column(0),
-                self.search_start,
-            )?),
-            Some(ScalarValue::try_from_array(
-                self.batch.column(1),
-                num_pages - 1,
-            )?),
-        ))
+        let mins = self.batch.column(0);
+        let maxs = self.batch.column(1);
+        if self.is_directory_ordered {
+            // Value pages are sorted by minimum, with all-null pages first.
+            return Ok((
+                Some(ScalarValue::try_from_array(mins, self.search_start)?),
+                Some(ScalarValue::try_from_array(maxs, num_pages - 1)?),
+            ));
+        }
+
+        // Unordered, overlapping, or legacy mixed directory: aggregate provable
+        // bounds across all non-all-null pages and return `None` whenever any page
+        // leaves a bound unprovable (null min/max or inverted min > max).
+        let min_nulls = mins.logical_nulls();
+        let max_nulls = maxs.logical_nulls();
+        let opts = SortOptions {
+            descending: false,
+            nulls_first: true,
+        };
+        let cmp_min = make_comparator(mins.as_ref(), mins.as_ref(), opts)?;
+        let cmp_max = make_comparator(maxs.as_ref(), maxs.as_ref(), opts)?;
+        let cmp_min_max = make_comparator(mins.as_ref(), maxs.as_ref(), opts)?;
+        let mut best_min: Option<usize> = None;
+        let mut best_max: Option<usize> = None;
+        let mut min_unprovable = false;
+        let mut max_unprovable = false;
+        for idx in 0..num_pages {
+            let min_is_null = min_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            let max_is_null = max_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            if min_is_null && max_is_null {
+                continue;
+            }
+            if !min_is_null && !max_is_null && cmp_min_max(idx, idx) == Ordering::Greater {
+                min_unprovable = true;
+                max_unprovable = true;
+                break;
+            }
+            if min_is_null {
+                min_unprovable = true;
+            } else if !min_unprovable
+                && best_min.is_none_or(|cur| cmp_min(idx, cur) == Ordering::Less)
+            {
+                best_min = Some(idx);
+            }
+            if max_is_null {
+                max_unprovable = true;
+            } else if !max_unprovable
+                && best_max.is_none_or(|cur| cmp_max(idx, cur) == Ordering::Greater)
+            {
+                best_max = Some(idx);
+            }
+        }
+        let min = if min_unprovable {
+            None
+        } else {
+            best_min
+                .map(|idx| ScalarValue::try_from_array(mins, idx))
+                .transpose()?
+        };
+        let max = if max_unprovable {
+            None
+        } else {
+            best_max
+                .map(|idx| ScalarValue::try_from_array(maxs, idx))
+                .transpose()?
+        };
+        Ok((min, max))
     }
 
     fn page_numbers(&self) -> Result<&UInt32Array> {
@@ -966,8 +1108,9 @@ impl BTreeLookup {
         let mins = self.batch.column(0).as_ref();
         let maxs = self.batch.column(1).as_ref();
         let page_ids = self.page_numbers()?.values();
-        if let Some(matches) =
-            sorted_col::pages_eq_sorted(mins, maxs, page_ids, self.search_start, &query.0)
+        if self.is_directory_ordered
+            && let Some(matches) =
+                sorted_col::pages_eq_sorted(mins, maxs, page_ids, self.search_start, &query.0)
         {
             return Ok(matches);
         }
@@ -1081,6 +1224,7 @@ impl BTreeLookup {
             &query,
             page_ids,
             true,
+            |idx| mins.is_null(idx),
             |idx| maxs.is_null(idx),
             primitive_cmp(&mins, &query),
             primitive_cmp(&maxs, &query),
@@ -1102,6 +1246,7 @@ impl BTreeLookup {
             &query,
             page_ids,
             false,
+            |idx| mins.is_null(idx),
             |idx| maxs.is_null(idx),
             primitive_float_cmp(&mins, &query),
             primitive_float_cmp(&maxs, &query),
@@ -1118,6 +1263,7 @@ impl BTreeLookup {
             &query,
             page_ids,
             true,
+            |idx| mins.is_null(idx),
             |idx| maxs.is_null(idx),
             accessor_cmp(mins, query),
             accessor_cmp(maxs, query),
@@ -1139,11 +1285,14 @@ impl BTreeLookup {
         let cmp_min = make_comparator(mins, query, opts)?;
         let cmp_max = make_comparator(maxs, query, opts)?;
         let cmp_min_min = make_comparator(mins, mins, opts)?;
+        let min_nulls = mins.logical_nulls();
+        let max_nulls = maxs.logical_nulls();
         Ok(self.scan_equality_pages(
             query,
             page_ids,
             true,
-            |idx| maxs.is_null(idx),
+            |idx| min_nulls.as_ref().is_some_and(|n| n.is_null(idx)),
+            |idx| max_nulls.as_ref().is_some_and(|n| n.is_null(idx)),
             cmp_min,
             cmp_max,
             cmp_min_min,
@@ -1156,14 +1305,69 @@ impl BTreeLookup {
         query: &dyn Array,
         page_ids: &[u32],
         allow_all: bool,
+        min_is_null: impl Fn(usize) -> bool,
         max_is_null: impl Fn(usize) -> bool,
         cmp_min: impl Fn(usize, usize) -> Ordering,
         cmp_max: impl Fn(usize, usize) -> Ordering,
         cmp_min_min: impl Fn(usize, usize) -> Ordering,
     ) -> Vec<Matches> {
         let num_rows = self.batch.num_rows();
-        let mut pages = Vec::with_capacity(query.len());
+        let mut pages = Vec::with_capacity(query.len().min(num_rows));
         let nulls = query.logical_nulls();
+        if !self.is_directory_ordered {
+            // Unordered, overlapping, or legacy `min != NULL, max == NULL` directory:
+            // iterate page-first so temporary matches are bounded by O(num_rows) even
+            // for large IN lists, and short-circuit each page on its highest match tier.
+            for (idx, &page_id) in page_ids.iter().enumerate() {
+                let min_null = min_is_null(idx);
+                let max_null = max_is_null(idx);
+                if min_null && max_null {
+                    continue;
+                }
+                if max_null {
+                    pages.push(Matches::Some(page_id));
+                    continue;
+                }
+                if min_null {
+                    for j in 0..query.len() {
+                        if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
+                            continue;
+                        }
+                        if cmp_max(idx, j) != Ordering::Less {
+                            pages.push(Matches::Some(page_id));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                for j in 0..query.len() {
+                    if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
+                        continue;
+                    }
+                    let c_min = cmp_min(idx, j);
+                    if c_min == Ordering::Greater {
+                        continue;
+                    }
+                    let c_max = cmp_max(idx, j);
+                    if c_max == Ordering::Less {
+                        continue;
+                    }
+                    if allow_all && c_min == Ordering::Equal && c_max == Ordering::Equal {
+                        pages.push(Matches::All(page_id));
+                    } else {
+                        // Since `min <= q[j] <= max` and not (`min == q[j] == max`),
+                        // either `!allow_all` or `min < max`, so no other query value
+                        // can upgrade this page to `Matches::All`.
+                        pages.push(Matches::Some(page_id));
+                    }
+                    break;
+                }
+            }
+            dedup_matches(&mut pages);
+            return pages;
+        }
+
+        let compact_threshold = num_rows.saturating_mul(2).max(256);
         for j in 0..query.len() {
             if nulls.as_ref().is_some_and(|nulls| nulls.is_null(j)) {
                 continue;
@@ -1197,6 +1401,9 @@ impl BTreeLookup {
                     pages.push(Matches::Some(page_id));
                 }
             }
+            if pages.len() >= compact_threshold {
+                dedup_matches(&mut pages);
+            }
         }
 
         dedup_matches(&mut pages);
@@ -1227,14 +1434,16 @@ impl BTreeLookup {
             Bound::Included(v) => Bound::Included(&v.0),
             Bound::Excluded(v) => Bound::Excluded(&v.0),
         };
-        if let Some(matches) = sorted_col::pages_between_sorted(
-            mins,
-            maxs,
-            page_numbers.values(),
-            self.search_start,
-            lower_scalar,
-            upper_scalar,
-        ) {
+        if self.is_directory_ordered
+            && let Some(matches) = sorted_col::pages_between_sorted(
+                mins,
+                maxs,
+                page_numbers.values(),
+                self.search_start,
+                lower_scalar,
+                upper_scalar,
+            )
+        {
             return Ok(matches);
         }
 
@@ -1271,36 +1480,41 @@ impl BTreeLookup {
             Bound::Included(v) | Bound::Excluded(v) => Some(bound_array(v)?),
         };
 
-        // Start row: peek a little to the left of the lower bound. A query for 7
-        // must still reach a page like [5, 10], so we include every page whose
-        // `min` equals the largest `min` strictly less than the lower bound.
-        let start = match &lower_arr {
-            None => self.search_start,
-            Some(lower) => {
-                let cmp = make_comparator(mins, lower.as_ref(), opts)?;
-                // first row with min >= lower
-                let p = partition_point(0, num_rows, |i| cmp(i, 0) == Ordering::Less);
-                if p == 0 {
-                    self.search_start
-                } else {
-                    // first row sharing the straddling page's `min`
-                    let straddle = mins.slice(p - 1, 1);
-                    let cmp = make_comparator(mins, straddle.as_ref(), opts)?;
-                    partition_point(0, p, |i| cmp(i, 0) == Ordering::Less)
+        let (start, end) = if self.is_directory_ordered {
+            // Start row: peek a little to the left of the lower bound. A query for 7
+            // must still reach a page like [5, 10], so we include every page whose
+            // `min` equals the largest `min` strictly less than the lower bound.
+            let start = match &lower_arr {
+                None => self.search_start,
+                Some(lower) => {
+                    let cmp = make_comparator(mins, lower.as_ref(), opts)?;
+                    // first row with min >= lower
+                    let p = partition_point(0, num_rows, |i| cmp(i, 0) == Ordering::Less);
+                    if p == 0 {
+                        self.search_start
+                    } else {
+                        // first row sharing the straddling page's `min`
+                        let straddle = mins.slice(p - 1, 1);
+                        let cmp = make_comparator(mins, straddle.as_ref(), opts)?;
+                        partition_point(0, p, |i| cmp(i, 0) == Ordering::Less)
+                    }
                 }
             }
-        }
-        .max(self.search_start);
+            .max(self.search_start);
 
-        // End row: pages whose `min` exceeds the upper bound cannot match. The
-        // upper bound is treated as inclusive even when the query bound is
-        // exclusive, so an [x, x) query still reaches a page whose `min` == x.
-        let end = match &upper_arr {
-            None => num_rows,
-            Some(upper) => {
-                let cmp = make_comparator(mins, upper.as_ref(), opts)?;
-                partition_point(start, num_rows, |i| cmp(i, 0) != Ordering::Greater)
-            }
+            // End row: pages whose `min` exceeds the upper bound cannot match. The
+            // upper bound is treated as inclusive even when the query bound is
+            // exclusive, so an [x, x) query still reaches a page whose `min` == x.
+            let end = match &upper_arr {
+                None => num_rows,
+                Some(upper) => {
+                    let cmp = make_comparator(mins, upper.as_ref(), opts)?;
+                    partition_point(start, num_rows, |i| cmp(i, 0) != Ordering::Greater)
+                }
+            };
+            (start, end)
+        } else {
+            (0, num_rows)
         };
 
         if start >= end {
@@ -1316,19 +1530,33 @@ impl BTreeLookup {
             .as_ref()
             .map(|l| make_comparator(mins, l.as_ref(), opts))
             .transpose()?;
+        let cmp_min_upper = upper_arr
+            .as_ref()
+            .map(|u| make_comparator(mins, u.as_ref(), opts))
+            .transpose()?;
         let cmp_max_upper = upper_arr
             .as_ref()
             .map(|u| make_comparator(maxs, u.as_ref(), opts))
             .transpose()?;
 
+        let min_nulls = mins.logical_nulls();
+        let max_nulls = maxs.logical_nulls();
         let mut matches = Vec::new();
         for idx in start..end {
-            // All-null pages are only matched by IS NULL queries.
-            if maxs.is_null(idx) {
+            let min_is_null = min_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            let max_is_null = max_nulls.as_ref().is_some_and(|n| n.is_null(idx));
+            // Proven all-null pages are only matched by IS NULL / unbounded-true queries.
+            if min_is_null && max_is_null {
+                continue;
+            }
+            let page_number = page_numbers.values()[idx];
+            // Legacy mixed page (`min != NULL, max == NULL`): cannot upper-bound values.
+            if max_is_null {
+                matches.push(Matches::Some(page_number));
                 continue;
             }
 
-            // Candidate filter: the page's `max` reaches the lower bound.
+            // Candidate filter: the page's `max` reaches the lower bound and `min` reaches upper.
             let lower_ok = match (range.0, &cmp_max_lower) {
                 (Bound::Unbounded, _) => true,
                 (Bound::Included(_), Some(cmp)) => cmp(idx, 0) != Ordering::Less, // max >= lower
@@ -1338,12 +1566,21 @@ impl BTreeLookup {
             if !lower_ok {
                 continue;
             }
-
-            let page_number = page_numbers.values()[idx];
+            if !min_is_null {
+                let upper_ok = match (range.1, &cmp_min_upper) {
+                    (Bound::Unbounded, _) => true,
+                    (Bound::Included(_), Some(cmp)) => cmp(idx, 0) != Ordering::Greater,
+                    (Bound::Excluded(_), Some(cmp)) => cmp(idx, 0) != Ordering::Greater,
+                    _ => unreachable!("upper bound and its comparator are constructed together"),
+                };
+                if !upper_ok {
+                    continue;
+                }
+            }
 
             // A page with a null `min` straddles the NULL/non-NULL boundary, so it
             // is only ever a partial match.
-            if mins.is_null(idx) {
+            if min_is_null {
                 matches.push(Matches::Some(page_number));
                 continue;
             }
@@ -1368,6 +1605,9 @@ impl BTreeLookup {
             }
         }
 
+        if !self.is_directory_ordered {
+            dedup_matches(&mut matches);
+        }
         Ok(matches)
     }
 
@@ -1961,7 +2201,7 @@ impl BTreeIndex {
         results_are_row_addresses: bool,
         result_cache: Arc<ResultCacheState>,
     ) -> Self {
-        let regular_u64_pages = if results_are_row_addresses {
+        let regular_u64_pages = if results_are_row_addresses && page_lookup.is_directory_ordered {
             lookup::RegularU64Pages::try_new(&page_lookup.batch, page_lookup.search_start)
         } else {
             None
@@ -2483,8 +2723,12 @@ impl BTreeIndex {
     ) -> Result<PageMatches> {
         match matches {
             Matches::Some(_) => subindex.search_prepared_matches(prepared, track_nulls, metrics),
+            Matches::AllUnknown(_) => Ok(subindex.all_as_nulls_matches()),
             Matches::All(_) => match query {
-                SargableQuery::IsNull() => Ok(subindex.all_ignore_nulls_matches()),
+                SargableQuery::IsNull()
+                | SargableQuery::Range(Bound::Unbounded, Bound::Unbounded) => {
+                    Ok(subindex.all_ignore_nulls_matches())
+                }
                 _ if track_nulls => subindex.all_matches(),
                 _ => subindex.all_non_null_matches(),
             },
@@ -2919,94 +3163,6 @@ impl BTreeIndex {
 }
 
 impl BTreeIndex {
-    fn matching_pages(
-        &self,
-        query: &SargableQuery,
-        options: SearchOptions,
-    ) -> Result<Vec<Matches>> {
-        let mut pages = match query {
-            SargableQuery::Equals(val) => self
-                .page_lookup
-                .pages_eq(&OrderableScalarValue(val.clone())),
-            SargableQuery::Range(start, end) => self
-                .page_lookup
-                .pages_between((wrap_bound(start).as_ref(), wrap_bound(end).as_ref())),
-            SargableQuery::IsIn(values) => self.page_lookup.pages_in(values.as_ref()),
-            SargableQuery::FullTextSearch(_) => {
-                return Err(Error::invalid_input(
-                    "full text search is not supported for BTree index, build a inverted index for it",
-                ));
-            }
-            SargableQuery::IsNull() => Ok(self.page_lookup.pages_null()),
-            SargableQuery::LikePrefix(prefix) => {
-                // Convert LikePrefix to a range query: [prefix, next_prefix)
-                match prefix {
-                    ScalarValue::Utf8(Some(s)) => {
-                        let start = Bound::Included(OrderableScalarValue(prefix.clone()));
-                        let end = match compute_next_prefix(s) {
-                            Some(next) => {
-                                Bound::Excluded(OrderableScalarValue(ScalarValue::Utf8(Some(next))))
-                            }
-                            None => Bound::Unbounded,
-                        };
-                        self.page_lookup
-                            .pages_between((start.as_ref(), end.as_ref()))
-                    }
-                    ScalarValue::LargeUtf8(Some(s)) => {
-                        let start = Bound::Included(OrderableScalarValue(prefix.clone()));
-                        let end = match compute_next_prefix(s) {
-                            Some(next) => Bound::Excluded(OrderableScalarValue(
-                                ScalarValue::LargeUtf8(Some(next)),
-                            )),
-                            None => Bound::Unbounded,
-                        };
-                        self.page_lookup
-                            .pages_between((start.as_ref(), end.as_ref()))
-                    }
-                    _ => {
-                        // Conservative: return all pages for non-string types
-                        // This is consistent with ZoneMap behavior
-                        self.page_lookup
-                            .pages_between((Bound::Unbounded, Bound::Unbounded))
-                    }
-                }
-            }
-        }?;
-
-        // For non-IsNull queries, also include null pages so that null row IDs
-        // are tracked in the result. Any comparison with NULL yields NULL, and
-        // we need this information for correct three-valued logic (e.g. NOT,
-        // OR). Without this, a query like `NOT(x = 0)` on data where 0 doesn't
-        // exist would incorrectly include NULL rows.
-        //
-        // We add them as Matches::Some (not Matches::All) so that
-        // FlatIndex::search() evaluates the predicate and correctly marks
-        // the rows as NULL rather than TRUE.
-        //
-        // TODO: the lookup batch retains a per-page `null_count`. A fully-covered
-        // page with zero nulls is a true Matches::All, while one with nulls needs
-        // Matches::Some only to track the null rows; surfacing `null_count` here
-        // could refine that classification (see #6802).
-        if options.track_nulls()
-            && !matches!(query, SargableQuery::IsNull())
-            && self.page_lookup.has_any_nulls()
-        {
-            let existing: HashSet<u32> = pages.iter().map(|m| m.page_id()).collect();
-            for &page_id in self
-                .page_lookup
-                .null_pages
-                .iter()
-                .chain(self.page_lookup.all_null_pages.iter())
-            {
-                if !existing.contains(&page_id) {
-                    pages.push(Matches::Some(page_id));
-                }
-            }
-        }
-
-        Ok(pages)
-    }
-
     async fn search_pages(
         &self,
         query: &SargableQuery,
@@ -3020,6 +3176,10 @@ impl BTreeIndex {
 
         let track_nulls = options.track_nulls();
         let cache_enabled = self.cache_enabled();
+        let all_pages_include_nulls = matches!(
+            query,
+            SargableQuery::Range(Bound::Unbounded, Bound::Unbounded)
+        );
         let can_project_all_ids = !cache_enabled
             && self.frag_reuse_index.is_none()
             && self.batch_remapper.is_none()
@@ -3047,17 +3207,17 @@ impl BTreeIndex {
                 .into_row_addr_set();
             }
             let page_reader = self.page_reader();
-            if can_project_all_ids
-                && matches!(m, Matches::All(_))
-                && self.page_lookup.page_has_no_nulls(page_id)
-            {
-                let mut ids_results = page_reader::read_ids_only_pages(
-                    &page_reader,
-                    &[page_id],
-                    self.batch_size,
-                    metrics,
-                )
-                .await?;
+            let single_ids_only = match m {
+                Matches::AllUnknown(_) => true,
+                Matches::All(_) => {
+                    all_pages_include_nulls || self.page_lookup.page_has_no_nulls(page_id)
+                }
+                Matches::Some(_) => false,
+            };
+            if can_project_all_ids && single_ids_only {
+                let mut ids_results =
+                    page_reader::read_ids_only_pages(&page_reader, &[m], self.batch_size, metrics)
+                        .await?;
                 return ids_results
                     .pop()
                     .unwrap_or_else(PageMatches::empty)
@@ -3106,9 +3266,11 @@ impl BTreeIndex {
             missing.push(m);
         }
 
-        let (missing_ids_only, missing_full) = self
-            .page_lookup
-            .split_ids_only_pages(missing, can_project_all_ids);
+        let (missing_ids_only, missing_full) = self.page_lookup.split_ids_only_pages(
+            missing,
+            can_project_all_ids,
+            all_pages_include_nulls,
+        );
 
         if !missing_ids_only.is_empty() || !missing_full.is_empty() {
             let page_reader = self.page_reader();
@@ -3352,7 +3514,7 @@ fn analyze_batch(batch: &RecordBatch) -> Result<BatchStats> {
     Ok(BatchStats {
         min,
         max,
-        null_count: values.null_count() as u32,
+        null_count: values.logical_null_count() as u32,
     })
 }
 
@@ -4100,7 +4262,7 @@ async fn merge_pages(
 
         let min_val = ScalarValue::try_from_array(batch.column(0), 0)?;
         let max_val = ScalarValue::try_from_array(batch.column(0), batch.num_rows() - 1)?;
-        let null_count = batch.column(0).null_count() as u32;
+        let null_count = batch.column(0).logical_null_count() as u32;
 
         lookup_entries.push((min_val, max_val, null_count, page_idx));
         page_idx += 1;
@@ -7560,16 +7722,17 @@ mod tests {
             Arc::new(LanceCache::no_cache()),
         ));
 
-        // Create data with 80% nulls so that training produces separate
-        // all-null pages (which are not in the BTree map). Non-null values
-        // are all in [100, 5099], so value 0 never appears.
+        // Create sorted (nulls-first) data with 80% nulls and batch_size = 1000 so
+        // training produces genuine all-null pages (pages 0..3) and a non-null page
+        // (page 4: [100, 1099]), where value 0 never appears.
         let num_rows = 5000u64;
+        let null_rows = 4000u64;
         let values: Int32Array = (0..num_rows)
             .map(|i| {
-                if i % 5 != 0 {
-                    None // 80% null
+                if i < null_rows {
+                    None // 80% null -> 4 full all-null pages of 1000 rows each
                 } else {
-                    Some(100 + i as i32) // non-null values in [100, 5099]
+                    Some(100 + (i - null_rows) as i32) // non-null values in [100, 1099]
                 }
             })
             .collect();
@@ -7585,7 +7748,7 @@ mod tests {
             schema,
             stream::iter(vec![Ok(data)]),
         ));
-        train_btree_index(stream, test_store.as_ref(), num_rows, None, None)
+        train_btree_index(stream, test_store.as_ref(), 1000, None, None)
             .await
             .unwrap();
 
