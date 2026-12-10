@@ -533,12 +533,12 @@ scans rather than being loaded into memory first.</p>
 <tr>
 <td><code>SQL_MEMORY_LIMIT_BYTES</code></td>
 <td>25% of the effective memory limit</td>
-<td>Memory pool shared by all queries. Operators that can spill do so at the limit; others fail with <code>resources_exhausted</code>.</td>
+<td>Memory pool shared by all queries. Operators that can spill do so before they take its last eighth, which stays for those that cannot (see <strong>Memory</strong> below); others fail with <code>resources_exhausted</code> at the limit.</td>
 </tr>
 <tr>
 <td><code>SQL_QUERY_MEMORY_LIMIT_BYTES</code></td>
 <td><code>0</code> (the whole pool)</td>
-<td>Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; it spills, or fails with <code>resources_exhausted</code>, at this limit too.</td>
+<td>Memory one query may hold in this node's DataFusion pool, shared by its coordinator and all worker tasks on the node; within it, too, operators that can spill leave the last eighth to those that cannot, and the query fails with <code>resources_exhausted</code> at the limit.</td>
 </tr>
 <tr>
 <td><code>SQL_NATIVE_MEMORY_LIMIT_BYTES</code></td>
@@ -700,6 +700,19 @@ scans, caches and the allocator need room besides. That is why the default
 pool is a quarter of the memory limit. A hash join's build side cannot spill:
 a query whose build sides together exceed the pool fails with
 <code>resources_exhausted</code>, while aggregations and sorts spill to <code>SQL_SPILL_DIR</code>.</p>
+<p>Operators that can spill (sorts, aggregations, repartitions), once they hold
+memory, spill before they take the last eighth of the pool, or of a query's
+<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>. That eighth stays for reservations that cannot
+spill: a sort's merge before it spills, hash join build sides, and the buffers
+of a distributed query's exchanges, of which each worker connection holds at
+most a sixteenth of the query's memory (<code>SQL_EXCHANGE_BUFFER_BYTES</code>). Without
+it, a sort could hold the whole limit just when an exchange buffer of the same
+query needs more, and the query would fail although the sort could have
+spilled. An operator that holds nothing still takes whatever fits, so it can
+always make progress. Reservations that cannot spill and need more than the
+eighth while spilling operators hold the rest still fail the query. With
+spilling disabled (<code>SQL_SPILL_LIMIT_BYTES</code> set to <code>0</code>), spilling operators fail
+instead of spilling, so they may use the whole limit.</p>
 <p>A sort can still fail with <code>resources_exhausted</code> instead of spilling. Before
 each spill, a sorting partition merges the runs it buffered, and that merge
 cannot spill: it holds a batch of every run along with that batch's sort keys.
@@ -710,12 +723,13 @@ rows, the keys take more memory in DataFusion's row format than the rows
 themselves, so the merge needs more than the runs held: with keys a fifth
 larger than the rows, a partition that buffered roughly 100 MiB before
 spilling fails even alone. Other spilling operators on the node, such as the
-query's other sorting partitions, can also take what a merge needs, or the
-10 MiB a partition sets aside again after spilling. The pool's equal shares
-among spilling operators limit how much one partition takes.
-<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code> defaults to <code>0</code>, the whole pool; set below the
-pool, it has no shares of its own, so within it one sorting partition can take
-all that another's merge needs.</p>
+query's other sorting partitions, can also take what a merge needs beyond the
+eighth they leave, or the 10 MiB a partition sets aside again after spilling.
+The pool's equal shares among spilling operators limit how much one partition
+takes. <code>SQL_QUERY_MEMORY_LIMIT_BYTES</code> defaults to <code>0</code>, the whole pool; set
+below the pool, it has no shares of its own, so within it one sorting
+partition can take all but the last eighth, which can be less than another's
+merge needs.</p>
 <p>On Linux, the effective limit is the smaller of physical memory and the
 process's cgroup memory limits. The engine resolves the process's cgroup
 from <code>/proc/self/cgroup</code> and its mounts, and includes enforced limits of
@@ -1042,7 +1056,7 @@ references immediately. Existing partition streams retain their own references.<
 <tr>
 <td><code>SQL_EXCHANGE_BUFFER_BYTES</code></td>
 <td>64 MiB</td>
-<td>Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted.</td>
+<td>Bytes the reader of a stage's tasks buffers per worker connection before it stops pulling from that worker; a soft limit, since one larger message is still admitted. A query's connections buffer at most a sixteenth of the memory the query may hold on the node (its <code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>, or the pool), half the eighth that spilling operators leave (see <strong>Memory</strong>), and at least one byte.</td>
 </tr>
 <tr>
 <td><code>SQL_BROADCAST_JOINS</code></td>
@@ -2920,7 +2934,9 @@ estimates hold; queries that hold no such state, such as scans, filters and
 aggregations, which spill, never wait for memory. The last eighth of the pool
 stays for the operators that spill, which need memory to spill too (an
 aggregation sorts its state before writing it out), and for estimates that
-fall short. The first heavy query waiting for memory holds its place:
+fall short. (While queries run, the pool also keeps an eighth the other way:
+operators that spill leave it to reservations that cannot; see <strong>Memory</strong>.)
+The first heavy query waiting for memory holds its place:
 interactive queries are admitted next to it only within what it leaves. A
 query estimated to need more than those seven eighths runs when nothing else
 does. Estimates can be wrong, so the pool itself still enforces its limit, and
