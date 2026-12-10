@@ -538,6 +538,29 @@ mod tests {
         assert_eq!(Case::new(vec![committed], &["a"]).stale(), vec![1]);
     }
 
+    /// Normalization drops a file entry once all its fields are tombstoned, and
+    /// a column drop removes its file outright. Either shifts the entries after
+    /// it without touching what they hold.
+    #[test]
+    fn test_an_earlier_file_entry_removed_keeps_coverage() {
+        let read = read();
+        let mut rewritten = rewrite(&read.fragments, 1, "a");
+        for fragment in &mut rewritten {
+            fragment
+                .files
+                .retain(|file| file.fields.iter().any(|field| *field != -2));
+        }
+        let committed = manifest(2, rewritten);
+        assert!(Case::new(vec![committed], &["c"]).stale().is_empty());
+
+        let mut dropped = read.fragments.as_ref().clone();
+        for fragment in &mut dropped {
+            fragment.files.remove(0);
+        }
+        let committed = manifest(2, dropped);
+        assert!(Case::new(vec![committed], &["c"]).stale().is_empty());
+    }
+
     /// A re-encode swaps the files without changing the values. Nothing in
     /// the manifest tells it apart from a rewrite, so it costs the coverage.
     #[test]
