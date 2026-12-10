@@ -519,10 +519,11 @@ and are read only when named:</p>
 </span><span id="__span-3-3"><a id="__codelineno-3-3" name="__codelineno-3-3" href="#__codelineno-3-3"></a><span class="k">WHERE</span><span class="w"> </span><span class="n">_row_last_updated_at_version</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">12</span><span class="p">;</span>
 </span></code></pre></div>
 <p>Predicates on these columns are evaluated by DuckDB after the scan; they are not pushed to Lance. They
-are available when scanning a dataset path, including the <code>&lt;name&gt;.lance</code> directory of a table in an
-attached directory namespace, but not on a name bound through <code>ATTACH</code> (<code>_rowid</code> is also path-only;
-<code>rowid</code> is the attached-table equivalent) or on tables read through a REST namespace <code>query_table</code>
-endpoint.</p>
+are available when scanning a dataset path (including the <code>&lt;name&gt;.lance</code> directory of a table in an
+attached directory namespace) as well as on attached namespace tables (<code>rowid</code> remains available as
+the signed 64-bit DuckDB equivalent). On tables read through a REST namespace <code>query_table</code>
+endpoint, <code>_rowid</code> is available while the row address and lineage columns (<code>_rowaddr</code>,
+<code>_row_created_at_version</code>, <code>_row_last_updated_at_version</code>) are not.</p>
 <h3 id="aggregate-memory">Aggregate memory<a class="headerlink" href="#aggregate-memory" title="Permanent link">&para;</a></h3>
 <p>A pushed aggregate runs in two phases. Lance aggregates the rows of each scan
 partition, and DuckDB's own aggregate combines those partial results per group
@@ -785,9 +786,9 @@ nested blob columns.</p>
 - <code>filter</code> (VARCHAR, optional): Filter expression for an attached Lance table. An explicit <code>filter</code> and pushed <code>WHERE</code> predicates combine with <code>AND</code>.</p>
 <p>Output:
 - Dataset columns plus <code>_distance</code> (smaller is closer).
-- <code>_rowid</code>, a virtual column as in a table scan: the row id of each hit, equal to the row id a
-  scan of the same dataset version returns (<code>_rowid</code> on a dataset path, <code>rowid</code> on an attached
-  table; the physical row address unless the dataset enables stable row ids). Select or filter it
+- <code>_rowid</code>, a virtual column as in a table scan: the row id of each hit, equal to the <code>_rowid</code> a
+  scan of the same dataset version returns (or <code>rowid</code> as the signed 64-bit DuckDB equivalent;
+  the physical row address unless the dataset enables stable row ids). Select or filter it
   by name; <code>SELECT *</code> leaves it out, so alias it to keep it in written results, for example
   <code>SELECT *, _rowid AS hit_rowid</code>. An explicit <code>version</code> returns row IDs from the selected snapshot.
   Inside a <code>DELETE</code>, an unversioned search of the attached target table reads
@@ -1109,6 +1110,14 @@ source rows match it.</p>
 </span><span id="__span-24-2"><a id="__codelineno-24-2" name="__codelineno-24-2" href="#__codelineno-24-2"></a><span class="k">UPDATE</span><span class="w"> </span><span class="n">ns</span><span class="p">.</span><span class="n">main</span><span class="p">.</span><span class="n">my_table</span><span class="w"> </span><span class="k">SET</span><span class="w"> </span><span class="n">s</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="k">upper</span><span class="p">(</span><span class="n">s</span><span class="p">)</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="w"> </span><span class="n">RETURNING</span><span class="w"> </span><span class="o">*</span><span class="p">;</span>
 </span><span id="__span-24-3"><a id="__codelineno-24-3" name="__codelineno-24-3" href="#__codelineno-24-3"></a><span class="k">DELETE</span><span class="w"> </span><span class="k">FROM</span><span class="w"> </span><span class="n">ns</span><span class="p">.</span><span class="n">main</span><span class="p">.</span><span class="n">my_table</span><span class="w"> </span><span class="k">WHERE</span><span class="w"> </span><span class="n">id</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">5</span><span class="w"> </span><span class="n">RETURNING</span><span class="w"> </span><span class="n">id</span><span class="p">,</span><span class="w"> </span><span class="n">s</span><span class="p">;</span>
 </span></code></pre></div>
+<p>For <code>DELETE ... RETURNING</code>, ordinary columns and DuckDB's signed <code>rowid</code> are
+supported, including aliases and expressions. References to the unsigned Lance
+virtual columns (<code>_rowid</code>, <code>_rowaddr</code>, <code>_row_created_at_version</code>, and
+<code>_row_last_updated_at_version</code>) are rejected during binding, before deletion.
+This also applies when a macro expansion or lambda capture references one of
+these columns. A physical column named <code>rowid</code> follows normal DuckDB shadowing
+rules. The unsigned virtual columns remain available in table scans and DELETE
+predicates. <code>RETURNING *</code> expands ordinary columns.</p>
 <p>Returned rows have no guaranteed order. They describe the statement's affected
 rows; inside an explicit transaction they do not imply that <code>COMMIT</code> has
 succeeded. The existing <a href="#transactions">transaction restrictions</a> still apply.</p>
