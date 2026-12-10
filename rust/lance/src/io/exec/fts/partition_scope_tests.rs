@@ -4,10 +4,14 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array};
+use arrow_array::cast::AsArray;
+use arrow_array::types::UInt64Type;
+use arrow_array::{
+    Array, Int32Array, RecordBatch, RecordBatchIterator, StringArray, UInt64Array, record_batch,
+};
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::{ExecutionPlan, collect};
+use datafusion::physical_plan::{ExecutionPlan, collect, empty::EmptyExec};
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::tempfile::TempStrDir;
 use lance_core::{ROW_ADDR, ROW_ID};
@@ -16,24 +20,30 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::optimize::OptimizeOptions;
 use lance_index::scalar::InvertedIndexParams as ScalarInvertedIndexParams;
 use lance_index::scalar::inverted::query::{
-    BooleanQuery, BoostQuery, FtsQuery, FtsSearchParams, MatchQuery, Occur, Operator, PhraseQuery,
-    try_collect_query_tokens,
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery, Occur,
+    Operator, PhraseQuery, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexParams, MemBM25Scorer,
-    SCORE_COL, build_global_bm25_scorer, prepare_bm25_query_with_operator,
+    DocumentGranularity, FTS_SCHEMA, INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexParams,
+    MemBM25Scorer, SCORE_COL, build_global_bm25_scorer, prepare_bm25_query_with_operator,
 };
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
 use crate::dataset::optimize::{CompactionOptions, compact_files};
 use crate::dataset::{
-    Dataset, MergeInsertBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
+    Dataset, MergeInsertBuilder, UpdateBuilder, WhenMatched, WhenNotMatched, WriteMode, WriteParams,
 };
 use crate::index::DatasetIndexExt;
 use crate::index::scalar::{load_segments, open_inverted_index_partitions};
-use crate::io::exec::PreFilterSource;
-use crate::io::exec::fts::{CompoundQueryExec, MatchQueryExec, PhraseQueryExec};
+use crate::io::exec::{AddRowIdExec, PreFilterSource};
+
+use super::segments::FTS_TIE_RERANK_BUDGET;
+use super::tests::candidate_input;
+use super::{
+    BooleanQueryExec, BoostQueryExec, CombinedFieldsQueryExec, CompoundQueryExec,
+    CrossColumnCompoundQueryExec, HybridCompoundQueryExec, MatchQueryExec, PhraseQueryExec,
+};
 
 /// The `(identity, score)` pairs an FTS exec emits. These tests drive the exec
 /// nodes directly rather than through the scanner, so the identity is the
@@ -65,6 +75,255 @@ fn extract_scored_rows(batches: &[RecordBatch]) -> Vec<(u64, f32)> {
 async fn run_exec(plan: Arc<dyn ExecutionPlan>) -> datafusion::error::Result<Vec<(u64, f32)>> {
     let batches = collect(plan, Arc::new(TaskContext::default())).await?;
     Ok(extract_scored_rows(&batches))
+}
+
+async fn dataset_with_moved_stable_row(num_rows: i32) -> Dataset {
+    let row_count = num_rows as usize;
+    let batch = record_batch!(
+        ("id", Int32, (0..num_rows).collect::<Vec<_>>()),
+        ("text", Utf8, vec!["quick fox"; row_count]),
+        ("other", Utf8, vec!["quick fox"; row_count])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            enable_stable_row_ids: true,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let updated = UpdateBuilder::new(Arc::new(dataset))
+        .update_where("id = 0")
+        .unwrap()
+        .set("text", "'quick fox'")
+        .unwrap()
+        .build()
+        .unwrap()
+        .execute()
+        .await
+        .unwrap();
+    updated.new_dataset.as_ref().clone()
+}
+
+async fn legacy_output_ids(dataset: &Arc<Dataset>, plan: Arc<dyn ExecutionPlan>) -> Vec<u64> {
+    assert_eq!(plan.schema(), FTS_SCHEMA.clone());
+    let mapped = Arc::new(AddRowIdExec::try_new(plan, dataset.clone(), 2).unwrap());
+    let batches = collect(mapped, Arc::new(TaskContext::default()))
+        .await
+        .unwrap();
+    let mut ids = Vec::new();
+    for batch in batches {
+        let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+        assert_eq!(row_ids.null_count(), 0);
+        ids.extend_from_slice(row_ids.values());
+    }
+    ids
+}
+
+#[rstest::rstest]
+#[case::two_rows(2, false)]
+#[case::tie_exceeding_widened_cutoff(FTS_TIE_RERANK_BUDGET as i32 + 4, true)]
+#[tokio::test]
+async fn test_stable_row_id_tiebreak_keeps_legacy_page_prefix(
+    #[case] num_rows: i32,
+    #[case] multiple_segments: bool,
+) {
+    let mut dataset = dataset_with_moved_stable_row(num_rows).await;
+    let params = InvertedIndexParams::default().with_position(true);
+    let prefilter = if multiple_segments {
+        let mut segments = Vec::new();
+        for fragment in dataset.get_fragments() {
+            let mut builder = dataset
+                .create_index_builder(&["text"], IndexType::Inverted, &params)
+                .name("text_idx".into())
+                .fragments(vec![fragment.id() as u32]);
+            segments.push(builder.execute_uncommitted().await.unwrap());
+        }
+        assert_eq!(segments.len(), 2);
+        dataset
+            .commit_existing_index_segments("text_idx", "text", segments)
+            .await
+            .unwrap();
+        candidate_input(
+            (0..num_rows as u64).filter(|&row_id| row_id != 1).collect(),
+            false,
+        )
+    } else {
+        dataset
+            .create_index(&["text"], IndexType::Inverted, None, &params, false)
+            .await
+            .unwrap();
+        PreFilterSource::None
+    };
+    let mut segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    // Put the moved row's segment last so the widened merge can discard it.
+    segments.sort_by_key(|segment| segment.fragment_bitmap.as_ref().and_then(|mask| mask.min()));
+    let uuids: Vec<_> = segments.iter().map(|segment| segment.uuid).collect();
+    let dataset = Arc::new(dataset);
+    let query = MatchQuery::new("quick".into())
+        .with_column(Some("text".into()))
+        .with_fuzziness(Some(0));
+    let exec = MatchQueryExec::new_with_segment_uuids_and_document_granularity(
+        dataset.clone(),
+        query,
+        FtsSearchParams::default().with_limit(Some(1)),
+        prefilter.clone(),
+        uuids.clone(),
+        DocumentGranularity::Row,
+    );
+    let second_row = if multiple_segments { 2 } else { 1 };
+    assert_eq!(
+        legacy_output_ids(&dataset, Arc::new(exec.clone())).await,
+        [second_row]
+    );
+    if !multiple_segments {
+        // This is the QN's tie sort followed by OFFSET 1 on its two candidates.
+        let mut candidates = legacy_output_ids(&dataset, Arc::new(exec.with_limit(2))).await;
+        candidates.sort_unstable();
+        assert_eq!(candidates[1], second_row);
+    }
+
+    let exec = exec.with_stable_row_id_tiebreak();
+    let phrase = PhraseQuery::new("quick fox".into()).with_column(Some("text".into()));
+    let expected = [0, second_row];
+    for limit in [1, 2] {
+        let phrase = PhraseQueryExec::new_with_segment_uuids_and_document_granularity(
+            dataset.clone(),
+            phrase.clone(),
+            FtsSearchParams::default().with_limit(Some(limit)),
+            prefilter.clone(),
+            uuids.clone(),
+            DocumentGranularity::Row,
+        )
+        .with_stable_row_id_tiebreak();
+        for plan in [
+            Arc::new(exec.with_limit(limit)) as Arc<dyn ExecutionPlan>,
+            Arc::new(phrase),
+        ] {
+            let ids = legacy_output_ids(&dataset, plan.clone()).await;
+            assert_eq!(ids, expected[..limit], "{} limit {limit}", plan.name());
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_stable_row_id_tiebreak_at_compound_cutoffs() {
+    let mut dataset = dataset_with_moved_stable_row(2).await;
+    let index_params = InvertedIndexParams::default();
+    for column in ["text", "other"] {
+        dataset
+            .create_index(&[column], IndexType::Inverted, None, &index_params, false)
+            .await
+            .unwrap();
+    }
+    let dataset = Arc::new(dataset);
+    let text_segments = load_segments(&dataset, "text", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let other_segments = load_segments(&dataset, "other", DocumentGranularity::Row)
+        .await
+        .unwrap()
+        .unwrap();
+    let match_query = |column: &str| {
+        MatchQuery::new("quick".into())
+            .with_column(Some(column.into()))
+            .with_fuzziness(Some(0))
+    };
+    let text_query = FtsQuery::Match(match_query("text"));
+    let boolean = BooleanQuery::new([(Occur::Should, text_query.clone())]);
+    let cross_column = BooleanQuery::new([
+        (Occur::Must, text_query.clone()),
+        (Occur::Must, match_query("other").into()),
+    ]);
+    let combined =
+        CombinedFieldsQuery::try_new("quick".into(), vec!["text".into(), "other".into()]).unwrap();
+    let params = FtsSearchParams::default().with_limit(Some(1));
+    let child = Arc::new(MatchQueryExec::new_with_document_granularity(
+        dataset.clone(),
+        match_query("text"),
+        FtsSearchParams::default(),
+        PreFilterSource::None,
+        DocumentGranularity::Row,
+    ));
+    let empty = Arc::new(EmptyExec::new(FTS_SCHEMA.clone()));
+    let empty_corpus = Arc::new(EmptyExec::new(Arc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        lance_core::ROW_ADDR_FIELD.clone(),
+    ]))));
+    let plans: Vec<Arc<dyn ExecutionPlan>> = vec![
+        Arc::new(
+            CompoundQueryExec::new_with_segments(
+                dataset.clone(),
+                boolean.clone().into(),
+                params.clone(),
+                PreFilterSource::None,
+                text_segments.clone(),
+            )
+            .with_stable_row_id_tiebreak(),
+        ),
+        Arc::new(
+            CrossColumnCompoundQueryExec::new_with_segments(
+                dataset.clone(),
+                cross_column.into(),
+                params.clone(),
+                PreFilterSource::None,
+                vec![
+                    ("text".into(), text_segments.clone()),
+                    ("other".into(), other_segments),
+                ],
+            )
+            .unwrap()
+            .with_stable_row_id_tiebreak(),
+        ),
+        Arc::new(
+            CombinedFieldsQueryExec::new(
+                dataset.clone(),
+                combined,
+                params.clone(),
+                PreFilterSource::None,
+            )
+            .with_stable_row_id_tiebreak(),
+        ),
+        Arc::new(
+            HybridCompoundQueryExec::new(
+                dataset.clone(),
+                text_query.clone(),
+                params.clone(),
+                "text".into(),
+                text_segments,
+                empty_corpus,
+            )
+            .with_stable_row_id_tiebreak(),
+        ),
+        Arc::new(
+            BooleanQueryExec::new(boolean, params.clone(), child.clone(), None, empty.clone())
+                .with_stable_row_id_tiebreak(dataset.clone()),
+        ),
+        Arc::new(
+            BoostQueryExec::new(
+                BoostQuery::new(text_query, match_query("text").into(), None),
+                params,
+                child,
+                empty,
+            )
+            .with_stable_row_id_tiebreak(dataset.clone()),
+        ),
+    ];
+    for plan in plans {
+        assert_eq!(
+            legacy_output_ids(&dataset, plan.clone()).await,
+            [0],
+            "{}",
+            plan.name()
+        );
+    }
 }
 
 fn sort_final_order(rows: &mut [(u64, f32)]) {

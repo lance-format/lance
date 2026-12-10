@@ -23,16 +23,19 @@ use lance_core::{Error, Result};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::{
     DocumentGranularity, FtsIdentityDomain, FtsSearchMemory, FtsSearchResults, InvertedIndex,
-    builder::ScoredDoc, fts_schema,
+    builder::ScoredDoc, fts_schema, normalize_fts_score,
 };
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
+
+use crate::Dataset;
 
 use super::{
     FlatMatchQueryExec, MatchQueryExec, SharedFtsScorerExec,
     matches::{
         PreparedMatch, build_reserved_documents_batch, build_scored_documents_batch,
         finalize_scored_documents, reserved_rank_order, reserved_scalar_buffer,
+        stable_row_id_rank_order,
     },
     segments::{SegmentSearch, merge_segment_results},
     selection::FtsIndexMetrics,
@@ -233,15 +236,24 @@ pub(super) async fn search_with_locations(
     .await
 }
 
-pub(super) fn located_documents_batch(
+pub(super) async fn located_documents_batch(
     mut hits: FtsSearchResults<LocatedMatch>,
     boost: f32,
     completing_ties: bool,
     limit: Option<usize>,
     memory: Option<&FtsSearchMemory>,
+    stable_row_id_dataset: Option<&Dataset>,
 ) -> Result<RecordBatch> {
     for hit in &mut hits.rows {
         hit.document.score.0 *= boost;
+    }
+    if let Some(dataset) = stable_row_id_dataset {
+        let order = stable_row_id_rank_order(dataset, &hits.rows, limit, memory, |hit| {
+            let doc = &hit.document;
+            (doc.row_id, normalize_fts_score(doc.score.0), &doc.doc_index)
+        })
+        .await?;
+        return build_located_batch(order.iter().map(|&(index, _)| &hits[index]), memory);
     }
     if let Some(memory) = memory
         && completing_ties

@@ -38,12 +38,14 @@ use lance_index::scalar::inverted::query::{
 };
 use lance_index::scalar::inverted::{
     CombinedCorpusStats, CombinedFieldColumn, CombinedFieldsBM25Scorer, DocumentGranularity,
-    FTS_SCHEMA, InvertedIndexParams, build_combined_bm25_scorer, combined_fields_search,
+    FTS_SCHEMA, FtsSearchMemory, InvertedIndexParams, build_combined_bm25_scorer,
+    combined_fields_search,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::corpus::SharedFtsScorer;
+use super::matches::native_search_error;
 use super::query_tokens::{TokenizedQuery, fmt_tokenized_query, record_tokenized_query};
 use super::segments::{
     combined_columns_the_prefilter_may_match, cutoff_tie_unresolved, finalize_row_addrs_and_scores,
@@ -100,6 +102,7 @@ pub struct CombinedFieldsQueryExec {
     /// requires them to share a tokenizer, so the scan tokenizes once.
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// When set, `execute()` skips `build_combined_bm25_scorer` and threads this
     /// blended scorer down to the merged scan (distributed corpus-global stats).
@@ -162,6 +165,7 @@ impl CombinedFieldsQueryExec {
             index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             base_scorer: None,
             shared_scorer: None,
@@ -171,6 +175,13 @@ impl CombinedFieldsQueryExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         }
+    }
+
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`super::MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
     }
 
     /// See [`super::MatchQueryExec::with_external_mask`].
@@ -295,6 +306,7 @@ impl CombinedFieldsQueryExec {
             index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             prefilter_source,
             base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
@@ -625,6 +637,7 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
         let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         let ds = self.dataset.clone();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
@@ -811,8 +824,19 @@ impl ExecutionPlan for CombinedFieldsQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&ds_for_scope, doc_ids, scores).await?
             };
-            let (doc_ids, scores) =
-                finalize_row_addrs_and_scores(doc_ids, scores, completing_ties, params.limit);
+            let memory = stable_row_id_tiebreak
+                .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+                .flatten();
+            let (doc_ids, scores) = finalize_row_addrs_and_scores(
+                doc_ids,
+                scores,
+                completing_ties,
+                params.limit,
+                stable_row_id_tiebreak.then_some(ds_for_scope.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(doc_ids.len());
 
             let batch = RecordBatch::try_new(

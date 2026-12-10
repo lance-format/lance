@@ -34,7 +34,7 @@ use lance_index::vector::graph::OrderedFloat;
 use lance_table::format::IndexMetadata;
 use uuid::Uuid;
 
-use super::matches::PreparedMatch;
+use super::matches::{PreparedMatch, stable_row_id_rank_order};
 use super::selection::FtsIndexMetrics;
 use crate::Dataset;
 use crate::index::prefilter::prefilter_may_match_segment;
@@ -452,8 +452,7 @@ pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
     dataset.manifest.uses_stable_row_ids()
 }
 
-/// Put a final `(row_addrs, scores)` pair into the order the plan above emits
-/// in -- `(score DESC, _rowaddr ASC)` -- and apply `limit` to it.
+/// Apply the final limit after ordering score ties by the requested identity.
 ///
 /// `rerank` is [`fts_completes_cutoff_ties`]' answer for the query. When it is
 /// false the search ran at the caller's own limit and nothing was held back,
@@ -461,7 +460,7 @@ pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
 ///
 /// When it is true the search ran [`FTS_TIE_RERANK_BUDGET`] candidates wide
 /// (see [`widen_limit_for_tie_rerank`]), which holds a tie group at the cutoff
-/// whole; ordering those survivors by address and then truncating picks the
+/// whole; sorting those survivors by the requested key and truncating picks the
 /// rows the plan's own sort would have picked, so paging through the tie
 /// neither skips nor repeats.
 ///
@@ -469,16 +468,25 @@ pub fn fts_completes_cutoff_ties(dataset: &Dataset) -> bool {
 /// pruning is only sound because a candidate that ties the threshold arrives
 /// after -- and so loses to -- every incumbent, which is a statement about the
 /// order candidates are *discovered* in, not the order they are emitted in.
-pub(super) fn finalize_row_addrs_and_scores(
+pub(super) async fn finalize_row_addrs_and_scores(
     row_addrs: Vec<u64>,
     scores: Vec<f32>,
     rerank: bool,
     limit: Option<usize>,
-) -> (Vec<u64>, Vec<f32>) {
+    stable_row_id_dataset: Option<&Dataset>,
+    memory: Option<&FtsSearchMemory>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
     if !rerank {
-        return (row_addrs, scores);
+        return Ok((row_addrs, scores));
     }
     let mut ranked = row_addrs.into_iter().zip(scores).collect::<Vec<_>>();
+    if let Some(dataset) = stable_row_id_dataset {
+        let order = stable_row_id_rank_order(dataset, &ranked, limit, memory, |&(addr, score)| {
+            (addr, score, &[])
+        })
+        .await?;
+        return Ok(order.iter().map(|&(index, _)| ranked[index]).unzip());
+    }
     ranked.sort_by(|(left_addr, left_score), (right_addr, right_score)| {
         right_score
             .partial_cmp(left_score)
@@ -488,7 +496,7 @@ pub(super) fn finalize_row_addrs_and_scores(
     if let Some(limit) = limit {
         ranked.truncate(limit);
     }
-    ranked.into_iter().unzip()
+    Ok(ranked.into_iter().unzip())
 }
 
 /// Open all committed FTS segments without resolving live-row coverage.

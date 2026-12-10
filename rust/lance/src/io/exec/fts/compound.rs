@@ -43,19 +43,21 @@ use lance_index::scalar::inverted::query::{
     FtsQuery, FtsQueryNode, FtsSearchParams, Tokens, try_collect_query_tokens,
 };
 use lance_index::scalar::inverted::{
-    DocumentGranularity, FTS_SCHEMA, InvertedIndex, MemBM25Scorer, PreparedBm25Query, SCORE_COL,
-    Scorer, build_global_bm25_scorer, compound_search, compound_search_prepared_leaves,
-    compound_search_prepared_match, compound_search_prepared_match_with_score_floor,
-    compound_search_with_base_scorer, cross_column_compound_search, exclusive_scaled_score_floor,
-    materialized_compound_top_k,
+    DocumentGranularity, FTS_SCHEMA, FtsSearchMemory, InvertedIndex, MemBM25Scorer,
+    PreparedBm25Query, SCORE_COL, Scorer, build_global_bm25_scorer, compound_search,
+    compound_search_prepared_leaves, compound_search_prepared_match,
+    compound_search_prepared_match_with_score_floor, compound_search_with_base_scorer,
+    cross_column_compound_search, exclusive_scaled_score_floor, materialized_compound_top_k,
+    materialized_compound_top_k_with_tiebreak,
 };
 use tracing::instrument;
 use uuid::Uuid;
 
 use super::match_query::MatchQueryExec;
 use super::matches::{
-    PreparedMatch, compound_leaf_columns, compound_query_uses_fuzzy_expansion, count_fts_leaves,
-    scored_documents_batch,
+    PreparedMatch, build_scored_documents_batch, compound_leaf_columns,
+    compound_query_uses_fuzzy_expansion, count_fts_leaves, native_search_error,
+    scored_documents_batch, stable_row_id_lookup, stable_row_id_rank_order,
 };
 use super::query_tokens::{
     TokenizedCompoundQuery, fmt_tokenized_compound_query, tokenize_compound_query,
@@ -128,6 +130,7 @@ pub struct CompoundQueryExec {
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     /// When set, leaf scorers use this instead of building one from the
     /// searched segments — see [`MatchQueryExec::with_base_scorer`].
@@ -145,6 +148,13 @@ pub struct CompoundQueryExec {
 }
 
 impl CompoundQueryExec {
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
+    }
+
     /// Pin the logical FTS index without changing the explicit segment scope.
     ///
     /// UUID selections are checked against this name when the stream is polled.
@@ -235,6 +245,7 @@ impl CompoundQueryExec {
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             base_scorer: None,
             prepared_override: None,
@@ -361,6 +372,7 @@ impl CompoundQueryExec {
             tokenized_query: self.tokenized_query.clone(),
             params,
             prefilter_source: self.prefilter_source.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             base_scorer: self.base_scorer.clone(),
             prepared_override: self.prepared_override.clone(),
             segment_selection: self.segment_selection.clone(),
@@ -549,6 +561,7 @@ pub struct HybridCompoundQueryExec {
     dataset: Arc<Dataset>,
     query: FtsQuery,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     column: String,
     index_name: Option<String>,
     segments: Arc<[IndexMetadata]>,
@@ -559,6 +572,15 @@ pub struct HybridCompoundQueryExec {
 }
 
 impl HybridCompoundQueryExec {
+    /// Break score ties by stable row ID in both arms before applying the limit.
+    /// If an external indexed input supplies bounded candidates, it must select
+    /// those candidates using the same tie order. See [`Self::with_indexed_input`]
+    /// and [`MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
+    }
+
     /// Assert the logical index used by both indexed and residual execution.
     ///
     /// The supplied metadata remains the execution scope and must agree with
@@ -601,6 +623,7 @@ impl HybridCompoundQueryExec {
             dataset,
             query,
             params,
+            stable_row_id_tiebreak: false,
             column,
             index_name: None,
             segments: Arc::from(segments),
@@ -645,8 +668,9 @@ impl HybridCompoundQueryExec {
     /// `input` must search exactly [`Self::segments`] with the complete query
     /// and the supplied corpus-wide committed-index scorer. It must produce
     /// at most [`FtsSearchParams::limit`] rows, ordered by score descending and
-    /// row ID ascending. The residual arm extends the same scorer with its
-    /// query-local statistics, preserving the mixed-search scoring contract.
+    /// physical row address ascending. With [`Self::with_stable_row_id_tiebreak`],
+    /// the input must instead select ties by stable row ID. The residual arm
+    /// extends the same scorer with its query-local statistics.
     ///
     /// A distributed planner can merge bounded per-worker [`CompoundQueryExec`]
     /// results before passing that single-partition input to this method.
@@ -687,6 +711,7 @@ impl HybridCompoundQueryExec {
             self.residual_input.clone(),
         );
         result.index_name = self.index_name.clone();
+        result.stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         result.indexed_input = Some((input, committed_scorer));
         Ok(result)
     }
@@ -795,6 +820,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
             residual_input,
         );
         result.index_name = self.index_name.clone();
+        result.stable_row_id_tiebreak = self.stable_row_id_tiebreak;
         match (indexed_input, &self.indexed_input) {
             (Some(input), Some((_, scorer))) => {
                 Ok(Arc::new(result.with_indexed_input(input, scorer.clone())?))
@@ -812,6 +838,10 @@ impl ExecutionPlan for HybridCompoundQueryExec {
         let dataset = self.dataset.clone();
         let query = self.query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
+        let memory = stable_row_id_tiebreak
+            .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+            .flatten();
         let column = self.column.clone();
         let segments = self.segments.clone();
         let residual_input = self.residual_input.clone();
@@ -907,7 +937,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 )
             })?;
 
-            let ds_for_translate = dataset.clone();
+            let stable_row_id_dataset = stable_row_id_tiebreak.then_some(dataset.as_ref());
             let indexed_search = async {
                 if let Some((input, _)) = &indexed_input {
                     let stream = input.execute(0, context.clone())?;
@@ -917,7 +947,7 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     context,
                     partition,
                     &PreFilterSource::None,
-                    dataset,
+                    dataset.clone(),
                     &segments,
                     PreFilterMasks {
                         overlay_block: None,
@@ -962,16 +992,20 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 let (row_ids, scores) = if address_domain {
                     (row_ids, scores)
                 } else {
-                    translate_legacy_row_ids_and_scores(&ds_for_translate, row_ids, scores)
+                    translate_legacy_row_ids_and_scores(&dataset, row_ids, scores)
                         .await
                         .map_err(DataFusionError::from)?
                 };
-                DataFusionResult::Ok(finalize_row_addrs_and_scores(
+                finalize_row_addrs_and_scores(
                     row_ids,
                     scores,
                     completing_ties,
                     requested_limit,
-                ))
+                    stable_row_id_dataset,
+                    memory.as_deref(),
+                )
+                .await
+                .map_err(native_search_error)
             };
             let residual_query = query.clone();
             let residual_search = async move {
@@ -981,8 +1015,29 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                     residual_scorer,
                 )
                 .await?;
+                let stable_row_ids = if let Some(dataset) = stable_row_id_dataset {
+                    let row_addrs = residual_leaves.iter().flatten().map(|&(addr, _)| addr);
+                    Some(stable_row_id_lookup(dataset, row_addrs).await?)
+                } else {
+                    None
+                };
                 spawn_cpu(move || {
-                    materialized_compound_top_k(&residual_query, residual_leaves, limit)
+                    if let Some(lookup) = stable_row_ids {
+                        materialized_compound_top_k_with_tiebreak(
+                            &residual_query,
+                            residual_leaves,
+                            limit,
+                            |addr| {
+                                lookup(addr).ok_or_else(|| {
+                                    Error::invalid_input(format!(
+                                        "hybrid FTS residual row address {addr} has no live stable row ID"
+                                    ))
+                                })
+                            },
+                        )
+                    } else {
+                        materialized_compound_top_k(&residual_query, residual_leaves, limit)
+                    }
                 })
                 .await
                 .map_err(DataFusionError::from)
@@ -996,6 +1051,22 @@ impl ExecutionPlan for HybridCompoundQueryExec {
                 .chain(residual_row_ids.into_iter().zip(residual_scores))
                 .map(|(row_id, score)| ScoredDoc::new(row_id, score))
                 .collect::<Vec<_>>();
+            if let Some(dataset) = stable_row_id_dataset {
+                let order = stable_row_id_rank_order(
+                    dataset,
+                    &documents,
+                    requested_limit,
+                    memory.as_deref(),
+                    |doc| (doc.row_id, doc.score.0, &doc.doc_index),
+                )
+                .await
+                .map_err(native_search_error)?;
+                metrics.baseline_metrics.record_output(order.len());
+                return Ok(build_scored_documents_batch(
+                    schema,
+                    order.iter().map(|&(index, _)| &documents[index]),
+                )?);
+            }
             documents.sort_unstable_by(|left, right| {
                 right
                     .score
@@ -1216,6 +1287,7 @@ impl ExecutionPlan for CompoundQueryExec {
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             prefilter_source,
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             base_scorer: self.base_scorer.clone(),
             prepared_override: self.prepared_override.clone(),
             segment_selection: self.segment_selection.clone(),
@@ -1235,6 +1307,10 @@ impl ExecutionPlan for CompoundQueryExec {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
+        let memory = stable_row_id_tiebreak
+            .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+            .flatten();
         let prefilter_source = self.prefilter_source.clone();
         let preset_base_scorer = self.base_scorer.clone();
         let preset_prepared_override = self.prepared_override.clone();
@@ -1307,9 +1383,8 @@ impl ExecutionPlan for CompoundQueryExec {
             .await?;
             let address_domain = fts_segments_are_address_domain(&dataset_for_scope, &segments)?;
             let completing_ties = fts_completes_cutoff_ties(&dataset_for_scope);
-            // Hold a tie group at the cutoff whole so the survivors can be
-            // ordered on the `_rowaddr` the plan sorts by; replay exhaustively
-            // only when a tie group fills the widened cap.
+            // Hold cutoff ties for the final order. Replay exhaustively only
+            // when a tie at the requested limit reaches the widened cutoff.
             let requested_limit = params.limit;
             let params = match widen_limit_for_tie_rerank(requested_limit, completing_ties) {
                 widened if widened != requested_limit => {
@@ -1705,8 +1780,16 @@ impl ExecutionPlan for CompoundQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&dataset_for_scope, row_ids, scores).await?
             };
-            let (row_ids, scores) =
-                finalize_row_addrs_and_scores(row_ids, scores, completing_ties, requested_limit);
+            let (row_ids, scores) = finalize_row_addrs_and_scores(
+                row_ids,
+                scores,
+                completing_ties,
+                requested_limit,
+                stable_row_id_tiebreak.then_some(dataset_for_scope.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(row_ids.len());
             Ok::<_, DataFusionError>(RecordBatch::try_new(
                 FTS_SCHEMA.clone(),
@@ -1752,6 +1835,7 @@ pub struct CrossColumnCompoundQueryExec {
     query: FtsQuery,
     tokenized_query: Arc<OnceLock<TokenizedCompoundQuery>>,
     params: FtsSearchParams,
+    stable_row_id_tiebreak: bool,
     prefilter_source: PreFilterSource,
     columns: Arc<[CompoundColumnSelection]>,
     /// Combined into the prefilter so only masked rows are scored (see
@@ -1762,6 +1846,13 @@ pub struct CrossColumnCompoundQueryExec {
 }
 
 impl CrossColumnCompoundQueryExec {
+    /// Break score ties by stable row ID before applying the limit.
+    /// See [`MatchQueryExec::with_stable_row_id_tiebreak`].
+    pub fn with_stable_row_id_tiebreak(mut self) -> Self {
+        self.stable_row_id_tiebreak = self.dataset.manifest.uses_stable_row_ids();
+        self
+    }
+
     pub fn new_with_segments(
         dataset: Arc<Dataset>,
         query: FtsQuery,
@@ -1831,6 +1922,7 @@ impl CrossColumnCompoundQueryExec {
             query,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
+            stable_row_id_tiebreak: false,
             prefilter_source,
             columns: Arc::from(columns),
             external_mask: None,
@@ -1916,6 +2008,7 @@ impl CrossColumnCompoundQueryExec {
             tokenized_query: self.tokenized_query.clone(),
             params,
             prefilter_source: self.prefilter_source.clone(),
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             columns: self.columns.clone(),
             external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
@@ -1989,6 +2082,7 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             prefilter_source,
+            stable_row_id_tiebreak: self.stable_row_id_tiebreak,
             columns: self.columns.clone(),
             external_mask: self.external_mask.clone(),
             properties: self.properties.clone(),
@@ -2010,6 +2104,10 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
         let query = self.query.clone();
         let tokenized_query = self.tokenized_query.clone();
         let params = self.params.clone();
+        let stable_row_id_tiebreak = self.stable_row_id_tiebreak;
+        let memory = stable_row_id_tiebreak
+            .then(|| FtsSearchMemory::for_pool(context.memory_pool()))
+            .flatten();
         let prefilter_source = self.prefilter_source.clone();
         let columns = self.columns.clone();
         let external_mask = self.external_mask.clone();
@@ -2165,8 +2263,16 @@ impl ExecutionPlan for CrossColumnCompoundQueryExec {
             } else {
                 translate_legacy_row_ids_and_scores(&dataset, row_ids, scores).await?
             };
-            let (row_ids, scores) =
-                finalize_row_addrs_and_scores(row_ids, scores, completing_ties, requested_limit);
+            let (row_ids, scores) = finalize_row_addrs_and_scores(
+                row_ids,
+                scores,
+                completing_ties,
+                requested_limit,
+                stable_row_id_tiebreak.then_some(dataset.as_ref()),
+                memory.as_deref(),
+            )
+            .await
+            .map_err(native_search_error)?;
             metrics.baseline_metrics.record_output(row_ids.len());
             Ok::<_, DataFusionError>(RecordBatch::try_new(
                 FTS_SCHEMA.clone(),

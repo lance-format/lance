@@ -2262,6 +2262,34 @@ pub fn materialized_compound_top_k(
     leaves: Vec<Vec<(u64, f32)>>,
     limit: usize,
 ) -> Result<(Vec<u64>, Vec<f32>)> {
+    let rows = collect_materialized_compound(query, leaves, limit, Ok)?;
+    Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
+}
+
+/// Evaluate materialized leaves, using the caller's key to break score ties.
+/// The leaf keys still identify documents and are returned with the scores.
+#[doc(hidden)]
+pub fn materialized_compound_top_k_with_tiebreak(
+    query: &FtsQuery,
+    leaves: Vec<Vec<(u64, f32)>>,
+    limit: usize,
+    mut tiebreak: impl FnMut(u64) -> Result<u64>,
+) -> Result<(Vec<u64>, Vec<f32>)> {
+    let rows = collect_materialized_compound(query, leaves, limit, |document| {
+        Ok((tiebreak(document)?, document))
+    })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.row_id.1, row.score))
+        .unzip())
+}
+
+fn collect_materialized_compound<K: Copy + Ord>(
+    query: &FtsQuery,
+    leaves: Vec<Vec<(u64, f32)>>,
+    limit: usize,
+    rank_key: impl FnMut(u64) -> Result<K>,
+) -> Result<Vec<ScoredRow<K>>> {
     let mut leaf_count = 0;
     let plan = CompoundScorerPlan::from_query(query, &mut leaf_count)?;
     if leaf_count != leaves.len() {
@@ -2281,8 +2309,9 @@ pub fn materialized_compound_top_k(
         })
         .collect::<Result<Vec<_>>>()?;
     let mut scorer = plan.build(&mut scorers)?;
-    let rows = TopKCollector::new(limit).collect(scorer.as_mut())?;
-    Ok(rows.into_iter().map(|row| (row.row_id, row.score)).unzip())
+    let mut collector = TopKCollector::new(limit);
+    collector.collect_mapped(scorer.as_mut(), rank_key)?;
+    Ok(collector.into_rows())
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4839,15 +4868,16 @@ mod tests {
                 MatchQuery::new("alpha".to_string()).with_column(Some("text".to_string())),
             ],
         });
-        let (row_ids, scores) = materialized_compound_top_k(
-            &query,
-            vec![vec![(7, 1.0), (3, 2.0)], vec![(7, 3.0), (5, 3.0)]],
-            2,
-        )
-        .unwrap();
-
+        let leaves = vec![vec![(7, 1.0), (3, 2.0)], vec![(7, 3.0), (5, 3.0)]];
+        let (row_ids, scores) = materialized_compound_top_k(&query, leaves.clone(), 2).unwrap();
         assert_eq!(row_ids, vec![5, 7]);
         assert_eq!(scores, vec![3.0, 3.0]);
+
+        let (row_ids, scores) =
+            materialized_compound_top_k_with_tiebreak(&query, leaves, 1, |addr| Ok(7 - addr))
+                .unwrap();
+        assert_eq!(row_ids, vec![7]);
+        assert_eq!(scores, vec![3.0]);
     }
 
     fn zero_weight_wand<'a>(
