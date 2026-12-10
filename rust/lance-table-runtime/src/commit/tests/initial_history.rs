@@ -5,11 +5,12 @@ use std::fs::{self, File};
 use std::path::{Path as FsPath, PathBuf};
 use std::process::{Child, Command};
 
+use lance_io::object_store::ObjectStoreParams;
 use lance_table::io::commit::InitialManifestPublication;
 
 use super::publication::{PauseNewHistory, create_local, initial_batch};
 use super::*;
-use crate::{InsertBuilder, WriteMode, WriteParams};
+use crate::{InsertBuilder, TableBuilder, WriteMode, WriteParams};
 
 async fn wait_until(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -37,6 +38,11 @@ fn attached_manifest_count(path: &FsPath) -> usize {
 
 async fn read_winner(uri: &str, version: u64, expected: &[i32]) -> Table {
     let table = Table::open(uri).await.unwrap();
+    assert_winner(&table, version, expected).await;
+    table
+}
+
+async fn assert_winner(table: &Table, version: u64, expected: &[i32]) {
     assert_eq!(table.version_id(), version);
     assert_eq!(table.count_rows().await.unwrap(), expected.len());
     let indices = (0..expected.len() as u64).collect::<Vec<_>>();
@@ -48,7 +54,6 @@ async fn read_winner(uri: &str, version: u64, expected: &[i32]) -> Table {
         .downcast_ref::<Int32Array>()
         .unwrap();
     assert_eq!(column.values().as_ref(), expected);
-    table
 }
 
 #[rstest::rstest]
@@ -217,7 +222,12 @@ async fn local_initial_history_can_begin_at_clone_version(#[case] clone_wins: bo
     if clone_wins {
         clone_process.finish("published 2");
         create_process.finish("conflict");
-        read_winner(uri, 2, &[11, 22]).await;
+        let winner = TableBuilder::from_uri(uri)
+            .with_base_store_params(source_uri, ObjectStoreParams::default())
+            .load()
+            .await
+            .unwrap();
+        assert_winner(&winner, 2, &[11, 22]).await;
     } else {
         create_process.finish("published 1");
         clone_process.finish("conflict");
