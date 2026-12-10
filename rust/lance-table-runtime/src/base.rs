@@ -151,11 +151,8 @@ impl TableView<'_> {
         }
     }
 
-    async fn base_object_store(&self, base_id: u32) -> Result<Arc<ObjectStore>> {
-        let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
-            Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
-        })?;
-        if base_path.path == self.state.uri
+    fn base_uses_primary_store(&self, base_id: u32, base_path: &BasePath) -> bool {
+        base_path.path == self.state.uri
             && !self
                 .state
                 .base_store_params
@@ -164,7 +161,13 @@ impl TableView<'_> {
             && self.state.store_params.as_ref().is_none_or(|params| {
                 matches!(params.scoped_to_base(Some(base_id)), Cow::Borrowed(_))
             })
-        {
+    }
+
+    async fn base_object_store(&self, base_id: u32) -> Result<Arc<ObjectStore>> {
+        let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
+            Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
+        })?;
+        if self.base_uses_primary_store(base_id, base_path) {
             return Ok(self.state.object_store.clone());
         }
         let store_params = self.state.store_params_for_base(Some(base_path));
@@ -278,6 +281,34 @@ impl TableView<'_> {
             Some(base_id) => self.base_object_store(base_id).await,
             None => Ok(self.state.object_store.clone()),
         }
+    }
+
+    /// Return the current storage binding if it has already been resolved.
+    /// The primary store is available immediately. An additional base returns
+    /// `None` until its store is ready, so this lookup performs no provider I/O.
+    ///
+    /// ```
+    /// # use lance_table_runtime::TableView;
+    /// # fn inspect(view: &TableView<'_>, base_id: u32) -> Option<usize> {
+    /// let store = view.resolved_object_store(Some(base_id))?;
+    /// Some(store.io_parallelism())
+    /// # }
+    /// ```
+    pub fn resolved_object_store(&self, base_id: Option<u32>) -> Option<Arc<ObjectStore>> {
+        let Some(base_id) = base_id else {
+            return Some(self.state.object_store.clone());
+        };
+        let base_path = self.manifest.base_paths.get(&base_id)?;
+        if self.base_uses_primary_store(base_id, base_path) {
+            return Some(self.state.object_store.clone());
+        }
+        self.state
+            .base_object_stores
+            .lock()
+            .ok()?
+            .get(&(base_id, base_path.path.clone()))?
+            .get()
+            .cloned()
     }
 
     /// Clone this dataset with extra object store wrappers applied to all read stores.

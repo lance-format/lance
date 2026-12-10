@@ -234,6 +234,7 @@ impl Dataset {
         // scheduler. The lite queue also has no request-count limit.
         let schedulers = IndexReadSchedulers::default();
         let scheduler_override = SchedulerConfig::new(0).use_lite_scheduler;
+        let table = self.table_view();
         let shared = (fresh_segments.len() > 1
             && !stored
                 .iter()
@@ -241,15 +242,9 @@ impl Dataset {
             && fresh_segments.iter().all(|(segment_idx, _)| {
                 let segment = segments[*segment_idx];
                 fragment_pruning_has_file_size(segment)
-                    && !scheduler_override.unwrap_or_else(|| match segment.base_id {
-                        None => self.table_state.object_store.prefers_lite_scheduler(),
-                        Some(base_id) => {
-                            // Check the base URI without opening it ahead of the ordered probes.
-                            self.manifest.base_paths.get(&base_id).is_none_or(|base| {
-                                url::Url::parse(&base.path)
-                                    .is_ok_and(|uri| uri.scheme() == "file+uring")
-                            })
-                        }
+                    // An unresolved base must be opened in traversal order.
+                    && table.resolved_object_store(segment.base_id).is_some_and(|store| {
+                        !scheduler_override.unwrap_or_else(|| store.prefers_lite_scheduler())
                     })
             }))
         .then_some(&schedulers);
@@ -632,22 +627,11 @@ mod tests {
         assert!(error.to_string().contains("does not return a boolean"));
     }
 
-    #[rstest]
-    #[case::limited(1, 1, false)]
-    #[case::overlapping(8, 4, false)]
-    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
-    #[tokio::test]
-    async fn test_fragment_pruning_shares_index_io_budget(
-        #[case] io_parallelism: usize,
-        #[case] expected_peak: usize,
-        #[case] use_uring: bool,
-        #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
-    ) {
-        let uri = TempStrDir::default();
+    async fn write_budget_fixture(uri: &str, kind: BuiltinIndexType) -> Dataset {
         let batch = record_batch!(("price", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
         let mut dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
-            uri.as_str(),
+            uri,
             Some(WriteParams {
                 max_rows_per_file: 1,
                 ..Default::default()
@@ -662,7 +646,22 @@ mod tests {
             &[&[0], &[1], &[2], &[3], &[4], &[5]],
         )
         .await;
+        dataset
+    }
 
+    #[rstest]
+    #[case::limited(1, 1, false)]
+    #[case::overlapping(8, 4, false)]
+    #[cfg_attr(target_os = "linux", case::uring(1, 1, true))]
+    #[tokio::test]
+    async fn test_fragment_pruning_shares_index_io_budget(
+        #[case] io_parallelism: usize,
+        #[case] expected_peak: usize,
+        #[case] use_uring: bool,
+        #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
+    ) {
+        let uri = TempStrDir::default();
+        let dataset = write_budget_fixture(uri.as_str(), kind).await;
         let probe = Arc::new(IndexReadProbe::default());
         let read_uri = if use_uring {
             format!("file+uring://{}", uri.as_str())
@@ -694,6 +693,105 @@ mod tests {
             });
         }
         let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[derive(Debug)]
+    struct PruningAliasProvider(lance_io::object_store::ObjectStore);
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl lance_io::object_store::ObjectStoreProvider for PruningAliasProvider {
+        async fn new_store(
+            &self,
+            _: url::Url,
+            _: &ObjectStoreParams,
+        ) -> Result<lance_io::object_store::ObjectStore> {
+            Ok(self.0.clone())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[rstest]
+    #[case::unresolved_lite(true, false, 1)]
+    #[case::resolved_lite(true, true, 1)]
+    #[case::resolved_standard(false, true, 4)]
+    #[tokio::test]
+    async fn test_fragment_pruning_shallow_clone_resolves_scheduler(
+        #[case] use_uring: bool,
+        #[case] resolve_base: bool,
+        #[case] expected_peak: usize,
+    ) {
+        let source_dir = TempStrDir::default();
+        let clone_dir = TempStrDir::default();
+        let dataset = write_budget_fixture(source_dir.as_str(), BuiltinIndexType::ZoneMap).await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let session = Arc::new(Session::default());
+        let scheme = if use_uring { "file+uring" } else { "file" };
+        let io_parallelism = if use_uring { 1 } else { 8 };
+        let physical_uri = format!("{scheme}://{}", source_dir.as_str());
+        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
+            session.store_registry(),
+            &physical_uri,
+            &ObjectStoreParams {
+                io_parallelism: Some(io_parallelism),
+                block_size: Some(1024 * 1024),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut store = store.as_ref().clone();
+        store.inner = Arc::new(ObservedIndexStore {
+            store: store.inner.clone(),
+            probe: probe.clone(),
+        });
+        assert_eq!(store.prefers_lite_scheduler(), use_uring);
+        session
+            .store_registry()
+            .insert("pruning-alias", Arc::new(PruningAliasProvider(store)));
+
+        let source_uri = format!("pruning-alias://{}", source_dir.as_str());
+        let mut source = DatasetBuilder::from_uri(&source_uri)
+            .with_session(session.clone())
+            .with_version(dataset.version_id())
+            .load()
+            .await
+            .unwrap();
+        let source_version = source.version_id();
+        source
+            .shallow_clone(clone_dir.as_str(), source_version, None)
+            .await
+            .unwrap();
+        let clone = DatasetBuilder::from_uri(clone_dir.as_str())
+            .with_session(session)
+            .load()
+            .await
+            .unwrap();
+        let segments = clone.load_indices_by_name("price_index").await.unwrap();
+        assert_eq!(segments.len(), 6);
+        let base_id = segments[0].base_id.unwrap();
+        assert!(segments.iter().all(|index| index.base_id == Some(base_id)));
+        assert_eq!(clone.manifest.base_paths[&base_id].path, source_uri);
+        assert!(
+            clone
+                .table_view()
+                .resolved_object_store(Some(base_id))
+                .is_none()
+        );
+        if resolve_base {
+            let base_store = clone.object_store(Some(base_id)).await.unwrap();
+            assert_eq!(base_store.prefers_lite_scheduler(), use_uring);
+            assert_eq!(base_store.io_parallelism(), io_parallelism);
+        }
+
+        probe.peak.store(0, Ordering::Relaxed);
+        let candidates = clone
             .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
             .await
             .unwrap();
