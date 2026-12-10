@@ -75,6 +75,23 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("column", ["my vector", "vector-1"])
+def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
+    values = np.random.default_rng(0).standard_normal(600 * 8).astype(np.float32)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values), 8)
+    ds = lance.write_dataset(pa.table({column: vectors}), tmp_path / "source")
+    assert ds.schema.field(column).nullable
+
+    # 600 rows exceed the 2 * 256 training sample, so training samples them.
+    _, kmeans = train_ivf_centroids_on_accelerator(
+        ds, column, 2, metric_type="L2", accelerator=torch.device("cpu"), max_iters=2
+    )
+    partitions = compute_partitions(
+        ds, column, kmeans, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assert lance.dataset(partitions).count_rows() == 600
+
+
 def test_sampled_partitions_keep_source_row_ids(tmp_path):
     centroids = torch.arange(6, dtype=torch.float32).reshape(-1, 1)
     vectors = pa.FixedSizeListArray.from_arrays(centroids.flatten().numpy(), 1)
