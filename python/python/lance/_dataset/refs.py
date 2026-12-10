@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict
+from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, TypedDict, cast
 
 if TYPE_CHECKING:
     from ..lance import _Dataset
@@ -41,17 +41,20 @@ class Version(TypedDict):
     manifest_size: int | None
 
 
-def _convert_version_timestamp(version: Version) -> Version:
+def _timestamp_from_nanos(ts_nanos: int) -> datetime:
     # TODO: python datetime supports only microsecond precision. When a
     # separate Version object is implemented, expose the precise timestamp
     # (ns) to python. delta() treats this floored value as the microsecond
     # boundary, so passing it back still names this version.
-    ts_nanos = version["timestamp"]
     # replace() keeps the fold that marks the second pass through a repeated
     # local hour, which adding a timedelta would reset.
-    version["timestamp"] = datetime.fromtimestamp(ts_nanos // 1_000_000_000).replace(
+    return datetime.fromtimestamp(ts_nanos // 1_000_000_000).replace(
         microsecond=ts_nanos % 1_000_000_000 // 1_000
     )
+
+
+def _convert_version_timestamp(version: Version) -> Version:
+    version["timestamp"] = _timestamp_from_nanos(cast("int", version["timestamp"]))
     return version
 
 

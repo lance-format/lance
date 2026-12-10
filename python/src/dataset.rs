@@ -2377,6 +2377,25 @@ impl Dataset {
         Ok(pyvers)
     }
 
+    fn _version_as_of(
+        &self,
+        py: Python<'_>,
+        matches_timestamp: Py<PyAny>,
+    ) -> PyResult<Option<u64>> {
+        let lookup = self.ds.version_as_of_matching(move |timestamp| {
+            // A comparison can run Python code, including calls back into Lance.
+            tokio::task::block_in_place(|| {
+                Python::attach(|py| {
+                    matches_timestamp
+                        .bind(py)
+                        .call1((timestamp.timestamp_nanos_opt().unwrap_or_default(),))?
+                        .is_truthy()
+                })
+            })
+        });
+        rt().block_on(Some(py), lookup)?.infer_error()?
+    }
+
     fn count_versions(self_: PyRef<'_, Self>) -> PyResult<u64> {
         rt().block_on(Some(self_.py()), self_.ds.count_versions())?
             .infer_error()

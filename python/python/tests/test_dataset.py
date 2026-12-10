@@ -39,7 +39,7 @@ import pyarrow.parquet as pq
 import pytest
 from helper import ProgressForTest
 from lance._dataset.optimize import AutoCleanupConfig
-from lance._dataset.refs import _convert_version_timestamp
+from lance._dataset.refs import _timestamp_from_nanos
 from lance._dataset.scanner import ScannerBuilder
 from lance._dataset.sharded_batch_iterator import ShardedBatchIterator
 from lance.bitmap import Bitmap
@@ -917,96 +917,31 @@ def test_asof_preserves_iterator_scan_scope(tmp_path: Path, scope: str):
     assert historical.to_table() == expected
 
 
-def test_asof_recent_cutoff_does_not_list_every_version(tmp_path: Path, monkeypatch):
-    base_dir = tmp_path / "test"
-    table = pa.table({"a": [1]})
-    lance.write_dataset(table, base_dir)
-    for _ in range(39):
-        lance.write_dataset(table, base_dir, mode="append")
-    cutoff = datetime.now() + timedelta(days=1)
+def test_asof_checkout_beyond_recent_history(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"a": [1]}), tmp_path)
+    for value in range(2, 19):
+        ds = lance.write_dataset(pa.table({"a": [value]}), tmp_path, mode="append")
 
-    requested = []
-    original = lance.LanceDataset.versions
-
-    def spy(self, *args, **kwargs):
-        versions = original(self, *args, **kwargs)
-        requested.append(len(versions))
-        return versions
-
-    monkeypatch.setattr(lance.LanceDataset, "versions", spy)
-
-    assert lance.dataset(base_dir, asof=cutoff).version == 40
-    assert sum(requested) <= 16
-
-    # A cutoff older than the newest page falls back to one full listing.
-    first_ts = original(lance.dataset(base_dir), limit=1)[0]["timestamp"]
-    assert (
-        lance.dataset(base_dir, asof=first_ts + timedelta(microseconds=1)).version == 1
-    )
+    first, second = ds.versions(limit=2)
+    historical = lance.dataset(tmp_path, asof=second["timestamp"])
+    assert historical.version == 1
+    assert historical.to_table() == pa.table({"a": [1]})
     with pytest.raises(ValueError, match="earlier than the first version"):
-        lance.dataset(base_dir, asof=first_ts)
+        lance.dataset(tmp_path, asof=first["timestamp"])
 
 
-class _FakeVersions:
-    """A history whose commit timestamps are out of order, like versions()."""
+def test_asof_preserves_comparison_exception(tmp_path: Path):
+    ds = lance.write_dataset(pa.table({"x": [1]}), tmp_path)
+    comparison_error = ValueError("as-of comparison failed")
 
-    def __init__(self, stamps):
-        self.stamps = stamps  # stamps[i] is the timestamp of version i + 1
+    class Cutoff(datetime):
+        def __gt__(self, other):
+            assert ds.count_rows() == 1
+            raise comparison_error
 
-    def versions(self, limit=None, descending=False):
-        rows = [{"version": i + 1, "timestamp": ts} for i, ts in enumerate(self.stamps)]
-        rows.sort(key=lambda v: v["version"], reverse=descending)
-        return rows[:limit]
-
-
-@pytest.mark.parametrize("aware", [False, True], ids=["naive", "aware"])
-def test_asof_latest_version_before_matches_full_scan(aware):
-    from lance import _latest_version_before
-
-    base = datetime(2026, 1, 1)
-    # 100 versions with scrambled commit times, beyond the newest page.
-    offsets = [(i * 37) % 100 for i in range(100)]
-    stamps = [base + timedelta(minutes=m) for m in offsets]
-
-    for cutoff_minutes in (-1, 0, 1, 50, 99, 100, 1000):
-        cutoff = base + timedelta(minutes=cutoff_minutes)
-        if aware:
-            cutoff = cutoff.astimezone(timezone.utc)
-        fake = _FakeVersions(list(stamps))
-        expected = max(
-            (
-                i + 1
-                for i, ts in enumerate(stamps)
-                if (ts.astimezone() if aware else ts) < cutoff
-            ),
-            default=None,
-        )
-        assert _latest_version_before(fake, cutoff, aware) == expected
-
-
-def test_asof_cleanup_between_listings_keeps_newest_retained(
-    tmp_path: Path, monkeypatch
-):
-    table = pa.table({"x": [1]})
-    ds = lance.write_dataset(table, tmp_path)
-    for _ in range(39):
-        ds = lance.write_dataset(table, tmp_path, mode="append")
-    original = lance.LanceDataset.versions
-    cutoff = original(ds)[19]["timestamp"] + timedelta(microseconds=1)
-
-    calls = []
-
-    def versions(self, **kwargs):
-        calls.append(kwargs)
-        result = original(self, **kwargs)
-        if len(calls) == 1:
-            # Cleanup lands after the newest page was read.
-            ds.cleanup_old_versions(versions=list(range(25, 31)))
-        return result
-
-    monkeypatch.setattr(lance.LanceDataset, "versions", versions)
-    assert lance.dataset(tmp_path, asof=cutoff).version == 20
-    assert {18, 20}.issubset(v["version"] for v in original(ds))
+    with pytest.raises(ValueError, match="as-of comparison failed") as exc:
+        lance.dataset(tmp_path, asof=Cutoff(2026, 1, 1))
+    assert exc.value is comparison_error
 
 
 class _NoOffsetTzInfo(tzinfo):
@@ -1076,37 +1011,43 @@ def test_asof_checkout_after_cleanup(tmp_path: Path, cleanup):
 
 
 @pytest.mark.skipif(not hasattr(time, "tzset"), reason="time.tzset is Unix-only")
-def test_asof_aware_cutoff_in_repeated_local_hour(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize(
+    ("cutoff", "expected"),
+    [
+        pytest.param(datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc), 2, id="aware"),
+        pytest.param(datetime(2026, 11, 1, 1, 30), 1, id="naive-equal"),
+        pytest.param(datetime(2026, 11, 1, 1, 30, 0, 1), 3, id="naive-after"),
+    ],
+)
+def test_asof_cutoff_in_repeated_local_hour(
+    tmp_path: Path, monkeypatch, cutoff, expected
+):
     # In New York, 05:30Z and 06:30Z are both 01:30 local time on 2026-11-01.
     monkeypatch.setenv("TZ", "America/New_York")
     time.tzset()
     try:
-        lance.write_dataset(pa.table({"x": [1]}), tmp_path)
+        ds = lance.write_dataset(pa.table({"x": [1]}), tmp_path)
         for x in (2, 3):
-            lance.write_dataset(pa.table({"x": [x]}), tmp_path, mode="append")
-        versions = [
-            _convert_version_timestamp(
-                {"version": version, "timestamp": int(instant.timestamp()) * 10**9}
-            )
-            for version, instant in enumerate(
-                [
-                    datetime(2026, 11, 1, 5, 0, tzinfo=timezone.utc),
-                    datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc),
-                    datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
-                ],
-                start=1,
-            )
-        ]
+            ds = lance.write_dataset(pa.table({"x": [x]}), tmp_path, mode="append")
+        instants = (
+            datetime(2026, 11, 1, 5, 0, tzinfo=timezone.utc),
+            datetime(2026, 11, 1, 5, 30, tzinfo=timezone.utc),
+            datetime(2026, 11, 1, 6, 30, tzinfo=timezone.utc),
+        )
+        # Use fixed instants for conversion while the binding reads real manifests.
+        stamps = {
+            version["timestamp"]: int(instant.timestamp()) * 10**9 + 999
+            for version, instant in zip(ds._ds.versions(), instants, strict=True)
+        }
         monkeypatch.setattr(
-            lance.LanceDataset,
-            "versions",
-            lambda self, offset=None, limit=None, descending=False: (
-                versions[::-1] if descending else versions
-            )[offset or 0 :][:limit],
+            lance,
+            "_timestamp_from_nanos",
+            lambda nanos: _timestamp_from_nanos(stamps[nanos]),
         )
 
-        cutoff = datetime(2026, 11, 1, 5, 45, tzinfo=timezone.utc)
-        assert lance.dataset(tmp_path, asof=cutoff).version == 2
+        historical = lance.dataset(tmp_path, asof=cutoff)
+        assert historical.version == expected
+        assert historical.to_table()["x"].to_pylist() == list(range(1, expected + 1))
     finally:
         monkeypatch.undo()
         time.tzset()
