@@ -38,9 +38,9 @@ use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 use super::vector::ivf::{
-    IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, index_type_for_segmented_optimize,
-    optimize_vector_indices, select_steady_state_rebalance, trailing_shared_model_segments,
-    vector_segment_compatibility,
+    IVFIndex, SteadyStateRebalance, VectorSegmentCompatibility, check_legacy_segment_readable,
+    index_type_for_segmented_optimize, optimize_vector_indices, select_steady_state_rebalance,
+    trailing_shared_model_segments, vector_segment_compatibility,
 };
 use super::vector::{LogicalVectorIndex, VectorIndexParams, details, fresh_vector_segment_params};
 use super::{CreateIndexBuilder, loading::DatasetIndexInternalExt};
@@ -49,7 +49,6 @@ use crate::dataset::index::LanceIndexStoreExt;
 use crate::dataset::overlay::{collect_overlay_stale_rows_for_segment, overlaid_fragments};
 use crate::dataset::rowids::{load_row_id_sequences, translate_addr_treemap_to_row_ids};
 use crate::index::frag_reuse::{MergeClaim, tagged_merge_claim};
-use crate::index::scalar::segment_merge::open_source;
 use crate::index::scalar::zonemap;
 use crate::index::scalar::{
     IndexDetails, TrainingRows, TrainingScanOptions, fetch_index_details, label_list, list_element,
@@ -1560,7 +1559,7 @@ fn has_legacy_row_id_domain(index_type: IndexType) -> bool {
     // `row_id_domain_version` to relabel a new segment with: MinHash LSH
     // never writes its row-id-domain layout at all, and Inverted's legacy
     // version depends on posting format and document granularity (see
-    // `InvertedIndexPlugin::relabel_as_row_id_domain`).
+    // `InvertedIndexPlugin::legacy_index_version`).
     matches!(index_type, IndexType::MinHashLsh | IndexType::Inverted)
         || super::scalar::row_id_domain_version(&index_type.to_string()).is_some()
 }
@@ -1899,7 +1898,18 @@ pub fn partition_dormant_vector_segments<'a>(
 
 /// Merge a list of provided unindexed data, with a specific number of previous indices
 /// into a new index, to improve the query performance.
-pub async fn merge_indices_with_unindexed_frags<'a>(
+pub fn merge_indices_with_unindexed_frags<'call, 'index: 'call>(
+    dataset: Arc<Dataset>,
+    old_indices: &'call [&'index IndexMetadata],
+    unindexed: &'call [Fragment],
+    options: &'call OptimizeOptions,
+) -> futures::future::BoxFuture<'call, Result<Option<IndexMergeResults<'index>>>> {
+    // The caller can drive this on a JVM thread. Keep the combined scalar and
+    // vector merge state out of the enclosing optimize task's poll frame.
+    merge_indices_impl(dataset, old_indices, unindexed, options).boxed()
+}
+
+async fn merge_indices_impl<'a>(
     dataset: Arc<Dataset>,
     old_indices: &[&'a IndexMetadata],
     unindexed: &[Fragment],
@@ -1948,12 +1958,12 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             if !dormant_segments.is_empty() && !live_segments.is_empty() && !options.retrain {
                 // Optimize the live segments as usual; the dormant segments
                 // are superseded by whatever that produces.
-                let mut merged = Box::pin(merge_indices_with_unindexed_frags(
+                let mut merged = merge_indices_with_unindexed_frags(
                     dataset.clone(),
                     &live_segments,
                     unindexed,
                     options,
-                ))
+                )
                 .await?;
                 if let Some(results) = merged.as_mut() {
                     results.removed_indices.extend(dormant_segments);
@@ -2047,6 +2057,13 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             let ivf_view = logical_index.as_ivf()?;
             let compatibility =
                 vector_segment_compatibility(&ivf_view, "optimizing logical vector index")?;
+            // New rows would be indexed next to every segment, and the index
+            // cannot be searched while one of them is unreadable.
+            if !unindexed.is_empty() {
+                for (_, index) in logical_index.iter() {
+                    check_legacy_segment_readable(index.as_ref())?;
+                }
+            }
             let explicit_append = options.num_indices_to_merge == Some(0);
             // A rebalancing append weighs the newest segments that share a
             // model; if their partitions need no adjustment it still appends.
@@ -2313,9 +2330,9 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
             }
             let params = super::scalar::load_scalar_segment_params(&dataset, reference).await?;
             let fts_params = serde_json::from_str(params.params.as_deref().unwrap_or("{}"))?;
-            // Every Inverted build now trains on row addresses; without
-            // stable row ids `build_scalar_index` relabels the result to a
-            // legacy version, where the two domains coincide anyway.
+            // Every Inverted build trains on row addresses. Without stable
+            // row ids the writer uses the legacy version and column name,
+            // since row ids and addresses coincide.
             let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
             let data = load_fts_training_data(
                 &dataset,
@@ -2399,21 +2416,36 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         .first()
                         .copied()
                         .unwrap_or(old_indices[old_indices.len() - 1]);
-                    let reference_index = dataset
-                        .open_scalar_index_for_maintenance(
-                            &field_path,
-                            &reference_idx.uuid,
-                            &NoOpMetricsCollector,
-                        )
-                        .await
-                        .map_err(|err| open_error(reference_idx, err))?;
-                    let update_criteria = reference_index.update_criteria();
-                    let reference_inverted_index = reference_index
-                        .as_any()
-                        .downcast_ref::<InvertedIndex>()
-                        .ok_or_else(|| {
-                            Error::index("expected inverted index training parameters")
-                        })?;
+                    // Extract owned params/criteria in a short scope so the
+                    // single-partition reference handle (and its TokenSet) is
+                    // dropped before any rebuild, declined-merge reopen, or
+                    // streaming merge begins.
+                    let (mut reference_params, mut derived_params, mut update_criteria) = {
+                        let reference_index =
+                            super::scalar::inverted::open_fts_segment_for_reference(
+                                dataset.as_ref(),
+                                &field_path,
+                                reference_idx,
+                                &NoOpMetricsCollector,
+                            )
+                            .await
+                            .map_err(|err| open_error(reference_idx, err))?;
+                        let update_criteria = reference_index.update_criteria();
+                        let reference_params = reference_index
+                            .as_any()
+                            .downcast_ref::<InvertedIndex>()
+                            .ok_or_else(|| {
+                                Error::index("expected inverted index training parameters")
+                            })?
+                            .params()
+                            .clone();
+                        let derived_params = super::scalar::inverted::covering_training_params(
+                            &dataset,
+                            reference_index.derive_index_params()?,
+                            &reference_idx.covering_fields,
+                        )?;
+                        (reference_params, derived_params, update_criteria)
+                    };
                     // A segment persisted before `INVERTED_ROW_ADDR_DOMAIN_VERSION`
                     // stores row ids directly. On a stable-row-id dataset those
                     // differ from the row addresses a fresh scan now yields, so
@@ -2429,7 +2461,6 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             .iter()
                             .any(|segment| !segment.results_are_row_addrs());
                     if update_criteria.requires_old_data || legacy_domain_mismatch {
-                        let params = reference_index.derive_index_params()?;
                         let resolved = resolved_fts.as_ref().ok_or_else(|| {
                             Error::internal(
                                 "Inverted index metadata did not resolve an FTS field".to_string(),
@@ -2442,7 +2473,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             None,
                             true,
                             None,
-                            reference_inverted_index.params(),
+                            &reference_params,
                         )
                         .await?;
                         let new_uuid = Uuid::new_v4();
@@ -2450,7 +2481,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             dataset.as_ref(),
                             &resolved.canonical_path,
                             new_uuid,
-                            &params,
+                            &derived_params,
                             true,
                             None,
                             Some((new_data_stream, update_criteria.data_criteria.clone())),
@@ -2495,30 +2526,36 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         }
                     };
                     // A declined selection reads its params from the last old
-                    // index, exactly as append mode does.
-                    let (reference_index, update_criteria) = if selected_old_indices.is_empty()
+                    // index, exactly as append mode does. The first reference
+                    // handle was already dropped above, and this handle is
+                    // dropped at the end of the block before indexing begins.
+                    if selected_old_indices.is_empty()
                         && reference_idx.uuid != old_indices[old_indices.len() - 1].uuid
                     {
                         let last = old_indices[old_indices.len() - 1];
-                        let index = dataset
-                            .open_scalar_index_for_maintenance(
-                                &field_path,
-                                &last.uuid,
-                                &NoOpMetricsCollector,
-                            )
-                            .await
-                            .map_err(|err| open_error(last, err))?;
-                        let criteria = index.update_criteria();
-                        (index, criteria)
-                    } else {
-                        (reference_index, update_criteria)
-                    };
-                    let reference_inverted_index = reference_index
-                        .as_any()
-                        .downcast_ref::<InvertedIndex>()
-                        .ok_or_else(|| {
-                            Error::index("expected inverted index training parameters")
-                        })?;
+                        let index = super::scalar::inverted::open_fts_segment_for_reference(
+                            dataset.as_ref(),
+                            &field_path,
+                            last,
+                            &NoOpMetricsCollector,
+                        )
+                        .await
+                        .map_err(|err| open_error(last, err))?;
+                        update_criteria = index.update_criteria();
+                        reference_params = index
+                            .as_any()
+                            .downcast_ref::<InvertedIndex>()
+                            .ok_or_else(|| {
+                                Error::index("expected inverted index training parameters")
+                            })?
+                            .params()
+                            .clone();
+                        derived_params = super::scalar::inverted::covering_training_params(
+                            &dataset,
+                            index.derive_index_params()?,
+                            &last.covering_fields,
+                        )?;
+                    }
 
                     let fragments = Some(unindexed.to_vec());
                     let resolved = resolved_fts.as_ref().ok_or_else(|| {
@@ -2533,7 +2570,7 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                         fragments,
                         true,
                         None,
-                        reference_inverted_index.params(),
+                        &reference_params,
                     )
                     .await?;
 
@@ -2583,14 +2620,13 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                     }
 
                     let new_uuid = Uuid::new_v4();
-                    let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
                     let (created_index, new_dataset_version) = if selected_old_indices.is_empty() {
                         (
                             super::scalar::build_scalar_index(
                                 dataset.as_ref(),
                                 &resolved.canonical_path,
                                 new_uuid,
-                                &reference_index.derive_index_params()?,
+                                &derived_params,
                                 true,
                                 None,
                                 Some((new_data_stream, update_criteria.data_criteria.clone())),
@@ -2600,27 +2636,26 @@ pub async fn merge_indices_with_unindexed_frags<'a>(
                             dataset.manifest.version,
                         )
                     } else {
+                        let new_store = LanceIndexStore::from_dataset_for_new(&dataset, &new_uuid)?;
+                        let new_store = super::scalar::inverted::bind_document_columns(
+                            &dataset,
+                            new_store,
+                            &reference_idx.covering_fields,
+                        )
+                        .await?;
                         (
                             InvertedIndex::merge_source_stream(
-                                stream::iter(
-                                    selected_old_indices.iter().copied().zip(old_data_filters),
-                                )
-                                .then(|(idx, filter)| {
-                                    let open = open_source::<InvertedIndex>(
-                                        &dataset,
-                                        &field_path,
-                                        idx,
-                                        None,
-                                        "Inverted",
-                                    );
-                                    async move {
-                                        Ok((
-                                            open.await.map_err(|err| open_error(idx, err))?,
-                                            filter,
-                                        ))
-                                    }
-                                })
-                                .boxed(),
+                                super::scalar::inverted::stream_fts_source_partitions(
+                                    dataset.as_ref(),
+                                    &field_path,
+                                    selected_old_indices
+                                        .iter()
+                                        .copied()
+                                        .zip(old_data_filters)
+                                        .collect(),
+                                    None,
+                                    open_error,
+                                ),
                                 None,
                                 new_data_stream,
                                 &new_store,

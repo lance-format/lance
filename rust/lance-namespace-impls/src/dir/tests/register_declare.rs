@@ -30,15 +30,22 @@ async fn test_describe_table_registered_snapshot() {
         .build()
         .await
         .unwrap();
+    let root_path = uri_to_url(main.uri()).unwrap().to_file_path().unwrap();
     let branch_path = uri_to_url(dev.uri()).unwrap().to_file_path().unwrap();
     let id = Some(vec!["registered".into()]);
-    catalog
-        .register_table(RegisterTableRequest {
-            id: id.clone(),
-            ..RegisterTableRequest::new("source.lance/tree/dev".into())
-        })
-        .await
-        .unwrap();
+    let physical_id = Some(vec!["physical_branch".into()]);
+    for (id, location) in [
+        (id.clone(), "source.lance"),
+        (physical_id.clone(), "source.lance/tree/dev"),
+    ] {
+        catalog
+            .register_table(RegisterTableRequest {
+                id,
+                ..RegisterTableRequest::new(location.into())
+            })
+            .await
+            .unwrap();
+    }
     let selected = DescribeTableRequest {
         id,
         tag: Some("release".into()),
@@ -62,7 +69,7 @@ async fn test_describe_table_registered_snapshot() {
             .unwrap()
             .to_file_path()
             .unwrap(),
-        branch_path
+        root_path
     );
     let manifest = catalog.manifest_ns_for_read().unwrap();
     let direct = manifest.describe_table(selected.clone()).await.unwrap();
@@ -76,30 +83,51 @@ async fn test_describe_table_registered_snapshot() {
         .await
         .unwrap();
     assert!(private.storage_options.is_none());
-    let error = catalog
+    let physical = catalog
         .describe_table(DescribeTableRequest {
-            tag: Some("main-tag".into()),
-            ..selected.clone()
-        })
-        .await
-        .unwrap_err();
-    assert_eq!(mutation_error_code(error), ErrorCode::Unsupported);
-
-    append_unreadable_manifest(&catalog, &dev).await;
-    // A direct registration needs a readable local manifest to locate the owner of a tag.
-    let error = catalog.describe_table(selected.clone()).await.unwrap_err();
-    assert_eq!(mutation_error_code(error), ErrorCode::Unsupported);
-    let pinned = catalog
-        .describe_table(DescribeTableRequest {
-            tag: None,
-            branch: Some("dev".into()),
-            version: Some(1),
-            ..selected
+            id: physical_id.clone(),
+            ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(pinned.schema.unwrap().fields[0].name, "id");
-    assert_eq!(pinned.version, Some(1));
+    assert_eq!(
+        uri_to_url(&physical.location.unwrap())
+            .unwrap()
+            .to_file_path()
+            .unwrap(),
+        branch_path
+    );
+    for tag in ["release", "main-tag"] {
+        let error = catalog
+            .describe_table(DescribeTableRequest {
+                id: physical_id.clone(),
+                tag: Some(tag.into()),
+                ..selected.clone()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(mutation_error_code(error), ErrorCode::TableTagNotFound);
+    }
+
+    append_unreadable_manifest(&catalog, &dev).await;
+    let branch = DescribeTableRequest {
+        tag: None,
+        branch: Some("dev".into()),
+        ..selected.clone()
+    };
+    let error = catalog.describe_table(branch.clone()).await.unwrap_err();
+    assert_eq!(mutation_error_code(error), ErrorCode::Unsupported);
+    for request in [
+        selected,
+        DescribeTableRequest {
+            version: Some(1),
+            ..branch
+        },
+    ] {
+        let pinned = catalog.describe_table(request).await.unwrap();
+        assert_eq!(pinned.schema.unwrap().fields[0].name, "id");
+        assert_eq!(pinned.version, Some(1));
+    }
 }
 
 #[tokio::test]

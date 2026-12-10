@@ -707,7 +707,7 @@ fn inner_checkout_ref<'local>(
         .l()?;
 
     let branch_opt = env.get_string_opt(&branch_opt_obj)?;
-    let version_opt = env.get_u64_opt(&version_opt_obj)?;
+    let version_opt = env.get_u64_bits_opt(&version_opt_obj)?;
     let tag_opt = env.get_string_opt(&tag_opt_obj)?;
 
     let new_dataset = {

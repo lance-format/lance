@@ -59,12 +59,13 @@ use lance_io::stream::RecordBatchStream;
 use tracing::instrument;
 
 use crate::datatypes::Schema;
+use crate::index::fts_covering::FtsCoveringExec;
 use crate::io::exec::filtered_read::{FilteredReadExec, filter_read_columns};
 use crate::io::exec::knn::{ANNIvfSubIndexExec, AnnTopK, QUERY_INDEX_COL, query_index_field};
 use crate::io::exec::{
     AddRowOffsetExec, FilterPlan as ExprFilterPlan, LanceScanExec, Planner, get_physical_optimizer,
 };
-use crate::{Error, Result};
+use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
 use super::source::TakeOperation;
@@ -810,9 +811,12 @@ impl Scanner {
         }
 
         if self.physical_row_addr_prefilter.is_some() {
-            if self.nearest.is_some() || self.full_text_query.is_some() {
+            if self.nearest.is_some()
+                || self.full_text_query.is_some()
+                || self.minhash_query.is_some()
+            {
                 return Err(Error::not_supported(
-                    "with_physical_row_addr_prefilter is not supported for vector or full-text search",
+                    "with_physical_row_addr_prefilter is not supported for vector, full-text or MinHash search",
                 ));
             }
             if self
@@ -1188,13 +1192,18 @@ impl Scanner {
         }
 
         let (ordered_read, ordered_index_decline) = match self.ordering.as_deref() {
-            Some(ordering) => match self.try_ordered_read(ordering, &mut filter_plan).await {
-                Ok(ordered_read) => (Some(ordered_read), None),
-                Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
-                    return Err(Error::invalid_input_source(decline.into()));
+            Some(ordering) => {
+                match self
+                    .try_ordered_read(ordering, &mut filter_plan, session)
+                    .await
+                {
+                    Ok(ordered_read) => (Some(ordered_read), None),
+                    Err(decline) if self.ordered_index == OrderedIndexMode::Required => {
+                        return Err(Error::invalid_input_source(decline.into()));
+                    }
+                    Err(decline) => (None, Some(decline)),
                 }
-                Err(decline) => (None, Some(decline)),
-            },
+            }
             None => (None, None),
         };
         let mut use_limit_node = true;
@@ -1371,9 +1380,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if has_deferred_filter {
-                pre_filter_projection =
-                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+                // The deferred predicate can reference columns the early read
+                // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
+                pre_filter_projection = pre_filter_projection
+                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
+                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
@@ -1399,6 +1411,9 @@ impl Scanner {
             };
             plan = self.take(plan, agg_projection)?;
             plan = self.apply_aggregate(plan, agg).await?;
+            if self.decoded_column_widths.is_some() {
+                plan = self.apply_read_widths(plan).await;
+            }
 
             let optimizer = get_physical_optimizer();
             let mut options = ConfigOptions::default();
@@ -1423,6 +1438,29 @@ impl Scanner {
             plan = self.limit_node(plan);
         }
 
+        let projection = &self.projection_plan.physical_projection;
+        if let Some(query) = &full_text_query
+            && fts_document_granularity == Some(DocumentGranularity::Row)
+            && projection.has_data_fields()
+            && !projection.with_row_addr
+            && !projection.with_row_last_updated_at_version
+            && !projection.with_row_created_at_version
+            && !self.projection_plan.must_add_row_offset
+            && !self.include_deleted_rows
+            && self.ordering.is_none()
+            && self.filter.query_filter.is_none()
+            && !filter_plan.expr_filter_plan.has_refine()
+        {
+            plan = FtsCoveringExec::plan(
+                self.dataset.clone(),
+                plan,
+                projection,
+                query,
+                self.fts_index_name(),
+                |input, field| self.take(input, field),
+            )
+            .await?;
+        }
         // Take remaining columns required for projection
         let page = plan;
         plan = self.take(
@@ -1470,7 +1508,7 @@ impl Scanner {
 
         // Fold in measured widths before any rule reads statistics off the plan.
         // Done here because resolving them is async and building a node is not.
-        plan = self.fold_in_measured_widths(plan).await;
+        plan = self.apply_read_widths(plan).await;
 
         let optimizer = get_physical_optimizer();
         let mut options = ConfigOptions::default();
@@ -1517,12 +1555,9 @@ impl Scanner {
         Ok((plan, ordered_index_decline))
     }
 
-    /// Replaces the Lance read nodes in `plan` with ones that know the widths
-    /// earlier scans measured for this dataset version.
-    async fn fold_in_measured_widths(
-        &self,
-        plan: Arc<dyn ExecutionPlan>,
-    ) -> Arc<dyn ExecutionPlan> {
+    /// Pass planner statistics and caller-supplied budget estimates to reads
+    /// of the scanner's dataset.
+    async fn apply_read_widths(&self, plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
         use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 
         use crate::io::exec::column_width;
@@ -1547,21 +1582,44 @@ impl Scanner {
             fields.iter().map(|field| field.as_ref()),
         )
         .await;
-        if measured.is_empty() {
+        if measured.is_empty() && self.decoded_column_widths.is_none() {
             return plan;
         }
 
         let original = plan.clone();
+        let widths_for = |dataset: &Dataset| {
+            self.decoded_column_widths
+                .as_ref()
+                .filter(|_| {
+                    dataset.uri() == self.dataset.uri()
+                        && dataset.manifest().version == self.dataset.manifest().version
+                })
+                .cloned()
+        };
         plan.transform_up(|node| {
             if let Some(scan) = node.downcast_ref::<LanceScanExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    scan.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(scan.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = scan.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             if let Some(read) = node.downcast_ref::<FilteredReadExec>() {
-                return Ok(Transformed::yes(Arc::new(
-                    read.with_measured_widths(&measured),
-                )));
+                let widths = widths_for(read.dataset());
+                if measured.is_empty() && widths.is_none() {
+                    return Ok(Transformed::no(node));
+                }
+                let rebuilt = read.with_measured_widths(&measured);
+                let rebuilt = match widths {
+                    Some(widths) => rebuilt.with_decoded_column_widths(widths),
+                    None => rebuilt,
+                };
+                return Ok(Transformed::yes(Arc::new(rebuilt)));
             }
             // `TakeExec` is excluded on purpose: it carries payload columns it
             // does not declare, so a width over its output schema under-reports.

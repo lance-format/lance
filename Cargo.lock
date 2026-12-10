@@ -5442,6 +5442,7 @@ dependencies = [
  "chrono",
  "criterion",
  "futures",
+ "hex",
  "lance-arrow",
  "lance-core",
  "lance-datagen",

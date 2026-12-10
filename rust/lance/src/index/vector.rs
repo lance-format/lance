@@ -19,6 +19,7 @@ pub(super) mod hnsw_statistics;
 pub mod ivf;
 mod partition_artifact;
 pub mod pq;
+pub mod sq;
 pub mod utils;
 
 #[cfg(test)]
@@ -818,7 +819,7 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
 pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
     let learns = stages.iter().any(|stage| match stage {
         StageParams::Ivf(ivf) => ivf.centroids.is_none(),
-        StageParams::SQ(_) => true,
+        StageParams::SQ(sq) => sq.model.is_none(),
         _ => false,
     });
     vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
@@ -883,9 +884,7 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(format!(
             "{mode}: multivector type supports only cosine distance"
         )));
@@ -2086,9 +2085,7 @@ pub(crate) async fn build_vector_index_incremental(
     };
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(
             "Build Vector Index: multivector type supports only cosine distance".to_string(),
         ));
@@ -2434,6 +2431,11 @@ pub(crate) async fn build_empty_vector_index(
             "precomputed_partition_artifact_uri requires building an index with rows",
         ));
     }
+    if matches!(params.stages.last(), Some(StageParams::SQ(sq)) if sq.model.is_some()) {
+        return Err(Error::invalid_input(
+            "A shared SQ model requires a data build",
+        ));
+    }
     Ok(Vec::new())
 }
 
@@ -2490,6 +2492,7 @@ pub(crate) async fn open_vector_index(
     uuid: &Uuid,
     vec_idx: &lance_index::pb::VectorIndex,
     reader: Arc<dyn Reader>,
+    metadata_offset: usize,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
 ) -> Result<Arc<dyn VectorIndex>> {
     let metric_type = pb::VectorMetricType::try_from(vec_idx.metric_type)?.into();
@@ -2536,11 +2539,23 @@ pub(crate) async fn open_vector_index(
                     )));
                 };
                 let pq = ProductQuantizer::from_proto(pq_proto, metric_type)?;
-                last_stage = Some(Arc::new(PQIndex::new(
-                    pq,
-                    metric_type,
-                    frag_reuse_index.clone(),
-                )));
+                let num_rows = vec_idx
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match stage.stage.as_ref() {
+                        Some(Stage::Ivf(ivf)) => Some(ivf.lengths.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|len| *len as usize)
+                    .sum();
+                let is_packed = pq::stores_packed_codes(&pq, num_rows, metadata_offset);
+                let pq_index = PQIndex::new(pq, metric_type, frag_reuse_index.clone());
+                last_stage = Some(Arc::new(if is_packed {
+                    pq_index
+                } else {
+                    pq_index.with_unpacked_codes()
+                }));
             }
             Some(Stage::Diskann(_)) => {
                 return Err(Error::index(
@@ -2931,7 +2946,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
 fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
-        sample_rate: 256, // Default
+        ..Default::default()
     }
 }
 

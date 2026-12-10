@@ -972,14 +972,8 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         ));
     };
 
-    // A precomputed artifact (e.g. a PQ codebook) makes `Q::build` ignore its data, so skip
-    // the sample scan, normalization, finite filter and residuals. Same idea as `train_ivf`
-    // with supplied centroids. `Q::build` still validates the artifact against the column's
-    // dimension and value type, so give it the empty `FixedSizeList` that a zero-row sample
-    // returns, which is also the shape a multivector column's sample has. Run that empty
-    // sample through the same type-changing steps as the training path below (cosine
-    // normalization, then the float conversion residuals apply to `Int8` data) so `Q::build`
-    // validates against the type it would have seen there, and rejects the same columns.
+    // A zero-row sample gets the column's vector shape without reading any rows.
+    // Apply the type changes from training before validating the supplied artifact.
     if let Some(quantizer_params) = options.quantizer_params.as_ref()
         && quantizer_params.is_precomputed()
     {
@@ -1004,7 +998,7 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         } else {
             empty_sample
         };
-        return Q::build(&empty_sample, DistanceType::L2, quantizer_params);
+        return Q::build_precomputed(&empty_sample, options.distance_type, quantizer_params);
     }
 
     let requested_sample_size = match &options.quantizer_params {
@@ -1041,16 +1035,8 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         start.elapsed().as_secs_f32()
     );
 
-    // If metric type is cosine, normalize the training data, and after this point,
-    // treat the metric type as L2.
-    let training_data = if options.distance_type == DistanceType::Cosine {
-        lance_linalg::kernels::normalize_fsl_owned(training_data)?
-    } else {
-        training_data
-    };
-
-    // we filtered out nulls when sampling, but we still need to filter out NaNs and INFs here
-    let training_data = utils::filter_finite_training_data(training_data)?;
+    let training_data =
+        utils::prepare_quantizer_training_data(training_data, options.distance_type)?;
 
     let training_data = if Q::use_residual(options.distance_type) {
         let centroids = ivf
@@ -1675,6 +1661,11 @@ mod tests {
     use lance_index::vector::flat::index::{FlatIndex, FlatQuantizer};
     use lance_index::vector::hnsw::builder::HnswBuildParams;
     use lance_index::vector::pq::ProductQuantizer;
+    use lance_index::vector::sq::{
+        ScalarQuantizer,
+        builder::{SQBuildParams, SqInputSpace, SqModel},
+        storage::ScalarQuantizationMetadata,
+    };
     use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::Notify;
@@ -2609,14 +2600,14 @@ mod tests {
     #[tokio::test]
     async fn join_preserves_quantized_storage_fields(#[case] rq: bool) -> Result<()> {
         if rq {
-            check_join_storage::<HNSW, _>(
+            Box::pin(check_join_storage::<HNSW, _>(
                 lance_index::vector::bq::builder::RabitQuantizer::new_with_rotation::<Float32Type>(
                     3,
                     8,
                     lance_index::vector::bq::RQRotationType::Fast,
                 ),
                 HnswBuildParams::default().num_edges(4).ef_construction(8),
-            )
+            ))
             .await
         } else {
             check_join_storage::<FlatIndex, _>(
@@ -3606,6 +3597,49 @@ mod tests {
         assert_eq!(pq.dimension, dim as usize);
         assert_eq!(pq.num_sub_vectors, 16);
         assert_eq!(pq.num_bits, 4);
+        Ok(())
+    }
+
+    #[rstest::rstest]
+    #[case::normalized(SqInputSpace::L2Normalized, true)]
+    #[case::raw(SqInputSpace::Raw, false)]
+    #[tokio::test]
+    async fn test_supplied_sq_model_uses_index_input_space(
+        #[case] input_space: SqInputSpace,
+        #[case] compatible: bool,
+    ) -> Result<()> {
+        let metadata = ScalarQuantizationMetadata {
+            dim: 1,
+            num_bits: 8,
+            bounds: 0.25..1.0,
+        };
+        let params = SQBuildParams {
+            sample_rate: usize::MAX,
+            model: Some(SqModel::try_new(metadata.clone(), input_space)?),
+            ..Default::default()
+        };
+        let options = BuildOptions::<FlatIndex, ScalarQuantizer>::new(
+            dataset().await,
+            "vec".into(),
+            Path::from("idx"),
+            DistanceType::Cosine,
+            None,
+            None,
+            Some(&params),
+            (),
+            None,
+        );
+        let result = train_quantizer(&options, &model()).await;
+        if compatible {
+            assert_eq!(result?.metadata(None), metadata);
+        } else {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("cannot encode vectors")
+            );
+        }
         Ok(())
     }
 

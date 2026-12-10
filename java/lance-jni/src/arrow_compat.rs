@@ -9,26 +9,100 @@
 //! the boundary is therefore widened to `Decimal128` on the way to Java and
 //! rejected on the way in. Schemas alone carry no buffers and pass unchanged.
 //!
-//! TODO(<https://github.com/lance-format/lance/issues/11681>): accept Decimal128
-//! input for Decimal32/Decimal64 columns, and drop the widening once Arrow Java
-//! supports these widths (<https://github.com/apache/arrow-java/issues/1228>).
+//! Supported writes into existing top-level Decimal32 or Decimal64 columns
+//! accept `Decimal128` data and cast it to the column type. See
+//! [`narrow_reader_for_lance`].
+//!
+//! TODO(<https://github.com/lance-format/lance/issues/11681>): drop the widening and
+//! the narrowing once Arrow Java supports these widths
+//! (<https://github.com/apache/arrow-java/issues/1228>).
 
+use std::collections::HashMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use arrow::compute::cast;
+use arrow::compute::{CastOptions, cast, cast_with_options};
 use arrow::ipc::convert::{fb_to_schema, try_schema_from_ipc_buffer};
 use arrow::ipc::reader::{FileReader, StreamReader};
 use arrow::ipc::writer::{FileWriter, StreamWriter};
 use arrow::ipc::{Block, Footer, Message, MessageHeader, root_as_footer, root_as_message};
 use arrow::record_batch::RecordBatchReader;
 use arrow_array::RecordBatch;
-use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
+use arrow_array::cast::AsArray;
+use arrow_array::types::Decimal128Type;
+use arrow_schema::{
+    ArrowError, DECIMAL128_MAX_PRECISION, DataType, Field, FieldRef, Schema, SchemaRef,
+};
 use futures::StreamExt;
 use futures::stream::BoxStream;
+use lance::Error as LanceError;
 use lance_io::stream::{RecordBatchStream, RecordBatchStreamAdapter};
 
 use crate::error::{Error, Result};
+
+/// The type a Decimal128 `source` column is cast to so it matches a Decimal32 or
+/// Decimal64 `target` column, or `None` when `source` is not such a column.
+///
+/// The scales must be equal. A cast would round silently when the scale shrinks,
+/// so a scale mismatch is left to the write to reject as a schema mismatch.
+fn narrowed_type_for_lance(source: &DataType, target: &DataType) -> Option<DataType> {
+    match (source, target) {
+        (DataType::Decimal128(_, source_scale), DataType::Decimal32(_, target_scale))
+        | (DataType::Decimal128(_, source_scale), DataType::Decimal64(_, target_scale))
+            if source_scale == target_scale =>
+        {
+            Some(target.clone())
+        }
+        _ => None,
+    }
+}
+
+/// `source` with its top-level Decimal128 fields retyped to the Decimal32/Decimal64
+/// field of the same name in `target`, or `None` when no field changes. Field order,
+/// nullability and metadata stay those of `source`, which may cover only some of
+/// `target`'s columns in any order.
+fn narrowed_schema_for_lance(source: &Schema, target: &Schema) -> Option<SchemaRef> {
+    if !source
+        .fields()
+        .iter()
+        .any(|field| matches!(field.data_type(), DataType::Decimal128(..)))
+    {
+        return None;
+    }
+    let target_decimals: HashMap<_, _> = target
+        .fields()
+        .iter()
+        .filter(|field| {
+            matches!(
+                field.data_type(),
+                DataType::Decimal32(..) | DataType::Decimal64(..)
+            )
+        })
+        .map(|field| (field.name(), field.data_type()))
+        .collect();
+
+    if target_decimals.is_empty() {
+        return None;
+    }
+    let mut changed = false;
+    let fields: Vec<FieldRef> = source
+        .fields()
+        .iter()
+        .map(|field| {
+            let target_type = target_decimals
+                .get(field.name())
+                .and_then(|target_type| narrowed_type_for_lance(field.data_type(), target_type));
+            match target_type {
+                Some(data_type) => {
+                    changed = true;
+                    Arc::new(field.as_ref().clone().with_data_type(data_type))
+                }
+                None => field.clone(),
+            }
+        })
+        .collect();
+    changed.then(|| Arc::new(Schema::new_with_metadata(fields, source.metadata().clone())))
+}
 
 /// The type Java receives for `data_type`, or `None` when it needs no change.
 fn widened_type(data_type: &DataType) -> Option<DataType> {
@@ -146,6 +220,59 @@ fn widen_batch(
     RecordBatch::try_new(target.clone(), columns)
 }
 
+/// Casts the columns of `batch` whose type differs from `schema`, which comes from
+/// [`narrowed_schema_for_lance`]. A value that does not fit the narrower precision is
+/// an error: a safe cast would turn it into null.
+fn narrow_batch_for_lance(
+    batch: RecordBatch,
+    schema: &SchemaRef,
+) -> std::result::Result<RecordBatch, ArrowError> {
+    if batch.num_columns() != schema.fields().len() {
+        return Err(ArrowError::SchemaError(format!(
+            "A batch with {} columns does not match its schema with {} fields",
+            batch.num_columns(),
+            schema.fields().len()
+        )));
+    }
+    let options = CastOptions {
+        safe: false,
+        ..Default::default()
+    };
+    let columns = batch
+        .columns()
+        .iter()
+        .zip(schema.fields())
+        .map(|(column, field)| {
+            if column.data_type() == field.data_type() {
+                return Ok(column.clone());
+            }
+            let decimal = column.as_primitive_opt::<Decimal128Type>().ok_or_else(|| {
+                ArrowError::SchemaError(format!(
+                    "Column '{}' has type {}, expected Decimal128 to narrow to {}",
+                    field.name(),
+                    column.data_type(),
+                    field.data_type()
+                ))
+            })?;
+            // Arrow trusts the declared precision when it fits the target and
+            // even casts values behind nulls in that fast path. Retag the
+            // shared buffers so the checked cast visits only non-null values.
+            let decimal = decimal
+                .clone()
+                .with_precision_and_scale(DECIMAL128_MAX_PRECISION, decimal.scale())?;
+            cast_with_options(&decimal, field.data_type(), &options).map_err(|err| {
+                ArrowError::from(LanceError::invalid_input(format!(
+                    "Column '{}' cannot be narrowed from {} to {} for Lance: {err}",
+                    field.name(),
+                    column.data_type(),
+                    field.data_type()
+                )))
+            })
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    RecordBatch::try_new(schema.clone(), columns)
+}
+
 /// Widens the stream's Decimal32/Decimal64 columns before it is exported to Java.
 pub(crate) fn widen_stream_for_java(
     stream: impl RecordBatchStream + Unpin + 'static,
@@ -184,6 +311,48 @@ impl RecordBatchReader for WidenedReader {
     fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
+}
+
+struct NarrowedReader {
+    inner: Box<dyn RecordBatchReader + Send>,
+    schema: SchemaRef,
+}
+
+impl Iterator for NarrowedReader {
+    type Item = std::result::Result<RecordBatch, ArrowError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.inner
+            .next()
+            .map(|batch| batch.and_then(|batch| narrow_batch_for_lance(batch, &self.schema)))
+    }
+}
+
+impl RecordBatchReader for NarrowedReader {
+    fn schema(&self) -> SchemaRef {
+        self.schema.clone()
+    }
+}
+
+/// Prepares Java data for a write into the existing columns of `target`.
+///
+/// A Decimal128 column that `target` stores as Decimal32 or Decimal64 is cast to
+/// that type, and a value that does not fit its precision fails the write. Any
+/// other column passes through. Data that itself declares a Decimal32 or Decimal64
+/// field is rejected like [`reject_java_narrow_decimals`] does.
+pub(crate) fn narrow_reader_for_lance(
+    reader: Box<dyn RecordBatchReader + Send>,
+    target: &Schema,
+) -> Result<Box<dyn RecordBatchReader + Send>> {
+    let source = reader.schema();
+    reject_java_narrow_decimals(&source)?;
+    Ok(match narrowed_schema_for_lance(&source, target) {
+        Some(schema) => Box::new(NarrowedReader {
+            inner: reader,
+            schema,
+        }),
+        None => reader,
+    })
 }
 
 /// Widens the reader's Decimal32/Decimal64 columns before it is exported to Java.
@@ -522,15 +691,15 @@ pub(crate) fn reject_java_narrow_decimals_in_ipc(bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::buffer::NullBuffer;
     use arrow::ipc::CompressionType;
     use arrow::ipc::reader::StreamReader;
     use arrow::ipc::writer::IpcWriteOptions;
     use arrow_array::cast::AsArray;
-    use arrow_array::types::Decimal128Type;
     use arrow_array::types::Int32Type;
     use arrow_array::{
-        Array, Decimal32Array, Decimal64Array, DictionaryArray, Int32Array, RecordBatchIterator,
-        record_batch,
+        Array, ArrayRef, Decimal32Array, Decimal64Array, Decimal128Array, DictionaryArray,
+        Int32Array, RecordBatchIterator, record_batch,
     };
     use futures::TryStreamExt;
 
@@ -1322,5 +1491,152 @@ mod tests {
         assert!(message.contains("issues/11681"), "{message}");
         assert!(message.contains("Decimal32(9, 2)"), "{message}");
         assert!(message.contains("Decimal128"), "{message}");
+    }
+
+    fn decimal128_column(precision: u8, scale: i8, values: Vec<Option<i128>>) -> ArrayRef {
+        Arc::new(
+            Decimal128Array::from(values)
+                .with_precision_and_scale(precision, scale)
+                .unwrap(),
+        )
+    }
+
+    fn reader_of(batch: RecordBatch) -> Box<dyn RecordBatchReader + Send> {
+        let schema = batch.schema();
+        Box::new(RecordBatchIterator::new(vec![Ok(batch)], schema))
+    }
+
+    #[rstest::rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2))]
+    #[case::decimal64(DataType::Decimal64(18, 2))]
+    fn narrows_decimal128_to_the_column_type(#[case] column_type: DataType) {
+        let values = decimal128_column(38, 2, vec![Some(12345), None, Some(-250)]);
+        let batch = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![1, 2, 3])) as ArrayRef),
+            ("d", values.clone()),
+        ])
+        .unwrap();
+        let target = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("d", column_type.clone(), true),
+        ]);
+
+        let reader = narrow_reader_for_lance(reader_of(batch), &target).unwrap();
+        assert_eq!(reader.schema().field(0).data_type(), &DataType::Int32);
+        assert_eq!(reader.schema().field(1).data_type(), &column_type);
+        let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches[0].column(1).data_type(), &column_type);
+        let round_trip = cast(batches[0].column(1), &DataType::Decimal128(38, 2)).unwrap();
+        assert_eq!(&round_trip, &values);
+    }
+
+    #[rstest::rstest]
+    #[case::decimal32(DataType::Decimal32(9, 0), 38, 1_000_000_000)]
+    #[case::decimal64(DataType::Decimal64(18, 0), 38, 1_000_000_000_000_000_000)]
+    #[case::narrow_source(DataType::Decimal32(9, 0), 9, 1_000_000_000)]
+    fn rejects_a_value_that_overflows_the_column_precision(
+        #[case] column_type: DataType,
+        #[case] source_precision: u8,
+        #[case] overflowing: i128,
+    ) {
+        let batch = RecordBatch::try_from_iter([(
+            "d",
+            decimal128_column(source_precision, 0, vec![Some(1), Some(overflowing)]),
+        )])
+        .unwrap();
+        let target = Schema::new(vec![Field::new("d", column_type, true)]);
+
+        let mut reader = narrow_reader_for_lance(reader_of(batch), &target).unwrap();
+        let error = lance::Error::from(reader.next().unwrap().unwrap_err());
+        assert!(
+            matches!(error, lance::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        let error = error.to_string();
+        assert!(error.contains("Column 'd' cannot be narrowed"), "{error}");
+        assert!(error.contains("for Lance"), "{error}");
+    }
+
+    #[test]
+    fn ignores_values_behind_decimal128_nulls_when_narrowing() {
+        let nulls = NullBuffer::from(vec![true, false, true]);
+        let values = Decimal128Array::new(vec![7, 3_000_000_000, -8].into(), Some(nulls))
+            .with_precision_and_scale(9, -2)
+            .unwrap();
+        let batch = RecordBatch::try_from_iter([("d", Arc::new(values) as ArrayRef)]).unwrap();
+        let target = Schema::new(vec![Field::new("d", DataType::Decimal32(9, -2), true)]);
+
+        let mut reader = narrow_reader_for_lance(reader_of(batch), &target).unwrap();
+        let batch = reader.next().unwrap().unwrap();
+        let expected = Decimal32Array::from(vec![Some(7), None, Some(-8)])
+            .with_precision_and_scale(9, -2)
+            .unwrap();
+        assert_eq!(batch.column(0).as_ref(), &expected);
+    }
+
+    #[test]
+    fn narrows_the_columns_a_partial_reordered_source_shares_with_the_target() {
+        let source = Arc::new(Schema::new(vec![
+            Field::new("d", DataType::Decimal128(38, 2), false),
+            Field::new("extra", DataType::Int32, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            source,
+            vec![
+                decimal128_column(38, 2, vec![Some(7), Some(8)]),
+                Arc::new(Int32Array::from(vec![10, 20])),
+            ],
+        )
+        .unwrap();
+        let target = Schema::new(vec![
+            Field::new("id", DataType::Int32, true),
+            Field::new("extra", DataType::Int32, true),
+            Field::new("d", DataType::Decimal64(18, 2), true),
+        ]);
+
+        let reader = narrow_reader_for_lance(reader_of(batch), &target).unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.fields().len(), 2);
+        assert_eq!(schema.field(0).name(), "d");
+        assert_eq!(schema.field(0).data_type(), &DataType::Decimal64(18, 2));
+        assert!(!schema.field(0).is_nullable());
+        assert_eq!(schema.field(1).data_type(), &DataType::Int32);
+        let batches = reader.collect::<std::result::Result<Vec<_>, _>>().unwrap();
+        assert_eq!(batches[0].schema(), schema);
+        assert_eq!(
+            batches[0].column(1).as_primitive::<Int32Type>().value(1),
+            20
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::scale_mismatch(DataType::Decimal128(38, 3), "d", DataType::Decimal32(9, 2))]
+    #[case::absent_from_target(DataType::Decimal128(38, 2), "other", DataType::Decimal32(9, 2))]
+    #[case::target_is_decimal128(DataType::Decimal128(38, 2), "d", DataType::Decimal128(20, 2))]
+    #[case::target_is_not_decimal(DataType::Decimal128(38, 2), "d", DataType::Int32)]
+    fn leaves_decimal128_alone_unless_the_target_is_a_matching_narrow_decimal(
+        #[case] source_type: DataType,
+        #[case] target_name: &str,
+        #[case] target_type: DataType,
+    ) {
+        let source = Arc::new(Schema::new(vec![Field::new("d", source_type, true)]));
+        let batch = RecordBatch::new_empty(source.clone());
+        let target = Schema::new(vec![Field::new(target_name, target_type, true)]);
+
+        let reader = narrow_reader_for_lance(reader_of(batch), &target).unwrap();
+        assert_eq!(reader.schema(), source);
+    }
+
+    #[test]
+    fn rejects_narrow_decimals_in_the_source_even_with_a_narrow_target() {
+        let batch = decimal_batch();
+        let target = Schema::new(vec![Field::new("d32", DataType::Decimal32(9, 2), true)]);
+
+        let error = narrow_reader_for_lance(reader_of(batch), &target)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("Column 'd32'"), "{error}");
+        assert!(error.contains("issues/11681"), "{error}");
     }
 }

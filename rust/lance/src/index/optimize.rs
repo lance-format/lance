@@ -79,9 +79,10 @@
 //! ```
 //!
 //! A split build skips, with a warning, what its merge cannot handle: a table
-//! with a tagged fragment reuse history, a legacy (v1) vector index and a
-//! scalar index that must be rebuilt from the whole column. Naming such an
-//! index in `OptimizeOptions::index_names` refuses instead.
+//! with a tagged fragment reuse history, a legacy (v1) vector index, new rows
+//! for a vector index with a segment search cannot read, and a scalar index
+//! that must be rebuilt from the whole column. Naming such an index in
+//! `OptimizeOptions::index_names` refuses instead.
 //!
 //! An unfiltered pass also skips an entire index when a segment cannot be
 //! translated through tagged fragment reuse, or its rebuilt coverage would need
@@ -138,8 +139,8 @@ use super::segment::{
 };
 use super::vector::details::{vector_index_details, vector_params_from_details};
 use super::vector::ivf::{
-    IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, optimize_vector_indices,
-    select_steady_state_rebalance, vector_segment_compatibility,
+    IVFIndex as LegacyIvfIndex, VectorSegmentCompatibility, check_legacy_segment_readable,
+    optimize_vector_indices, select_steady_state_rebalance, vector_segment_compatibility,
 };
 use super::vector::{
     LogicalVectorIndex, VectorIndexParams, build_vector_model_segment, fresh_vector_segment_params,
@@ -222,10 +223,9 @@ pub(crate) fn optimizable_indices<'a>(
         // A caller that listed this index in `index_names` asked for it
         // specifically, so refuse out loud. The loop is already filtered by
         // that list, so reaching here with it set means this group was named.
-        if let Some(covered) = deltas
-            .iter()
-            .find(|index| !index.covering_fields.is_empty())
-        {
+        if let Some(covered) = deltas.iter().find(|index| {
+            !index.covering_fields.is_empty() && super::fts_covering::stored_fields(index).is_none()
+        }) {
             if options.index_names.is_none() {
                 log::warn!(
                     "Skipping index '{}': it declares covering fields {:?}, \
@@ -279,6 +279,9 @@ pub(crate) fn optimizable_indices<'a>(
             && !deltas
                 .iter()
                 .any(|index| dataset.legacy_json_requires_query_verification(index))
+            && !deltas
+                .iter()
+                .any(|s| super::fts_covering::needs_rescan(dataset, s))
             && index_group_has_no_unindexed(dataset, &deltas)
         {
             continue;
@@ -792,6 +795,7 @@ pub(crate) async fn plan_optimize_indices_or_skip(
         // it is none. Inverted stays unsplit under stable row ids until its
         // merge drops stale postings (issue #8085).
         let split = bounded
+            && !segments.iter().any(|s| super::fts_covering::needs_rescan(dataset, s))
             && !consolidate::is_consolidation(options)
             && segment_has_merge_primitive(last)
             && label_list_compatible
@@ -944,7 +948,11 @@ async fn unsplit_index_needs_rewrite(
     unindexed: &[Fragment],
     options: &OptimizeOptions,
 ) -> Result<bool> {
-    if !unindexed.is_empty() {
+    if !unindexed.is_empty()
+        || segments
+            .iter()
+            .any(|s| super::fts_covering::needs_rescan(dataset, s))
+    {
         return Ok(true);
     }
     let last = *segments.last().expect("an index has at least one segment");
@@ -1051,6 +1059,21 @@ async fn plan_split_vector_index(
             "the index uses the legacy v1 file format, which the split merge cannot read; \
              set retrain to rebuild it in the current format",
         );
+    }
+    // New rows would be indexed next to every live segment, and the index
+    // cannot be searched while one of them is unreadable.
+    if !fragments.is_empty() {
+        for (metadata, index) in logical_index.iter() {
+            if !live.iter().any(|segment| segment.uuid == metadata.uuid) {
+                continue;
+            }
+            match check_legacy_segment_readable(index.as_ref()) {
+                Err(Error::NotSupported { source, .. }) => {
+                    return skip_unless_named(name, named, &source.to_string());
+                }
+                other => other?,
+            }
+        }
     }
 
     // Unset, `num_indices_to_merge` appends a delta, as the single-process
@@ -1538,6 +1561,63 @@ impl OptimizeIndexTask {
             super::provenance::normalize_optimize_source_coverage(&dataset, &mut source_segments)
                 .await?;
             let candidates: Vec<_> = source_segments.iter().collect();
+            // A delta containing a withdrawn live fragment can reuse stable or physical
+            // row IDs still present in its former owner's posting lists. Rebuild those
+            // owners from this snapshot before publishing another segment for the rows.
+            let stale: Vec<_> = candidates
+                .iter()
+                .copied()
+                .filter(|s| super::fts_covering::needs_rescan(&dataset, s))
+                .collect();
+            if !self.old_segments.is_empty() && !stale.is_empty() {
+                let tagged = tagged_segment_coverage(&dataset, &candidates, None)
+                    .await?
+                    .is_some();
+                // Rebuilding writes addresses for stable-row-id tables, so any
+                // older row-id candidates must be replaced in the same commit.
+                let migrate = dataset.manifest.uses_stable_row_ids()
+                    && candidates
+                        .iter()
+                        .any(|segment| !segment.results_are_row_addrs());
+                let selected = if tagged || migrate {
+                    candidates
+                } else {
+                    let mut selected = select_segments_to_merge(&dataset, &candidates, &options);
+                    for old in stale {
+                        if !selected.iter().any(|s| s.uuid == old.uuid) {
+                            selected.push(old);
+                        }
+                    }
+                    selected
+                };
+                let mut bitmap: RoaringBitmap = self.fragments.iter().copied().collect();
+                if tagged {
+                    // Several source fragments can map into one destination. A tagged
+                    // rebuild reads the current live fragments exactly once.
+                    bitmap = dataset.fragment_bitmap().as_ref().clone();
+                } else {
+                    for old in &selected {
+                        bitmap |= old.fragment_bitmap.as_ref().ok_or_else(|| {
+                            Error::index("covered FTS segment missing fragment coverage")
+                        })?;
+                    }
+                    bitmap &= dataset.fragment_bitmap().as_ref();
+                }
+                let segment = super::fts_covering::rebuild_segment(
+                    &dataset,
+                    &self.reference,
+                    bitmap,
+                    options.progress.clone(),
+                )
+                .await?;
+                return Ok(Some(IndexSegmentResult {
+                    plan_id: self.plan_id,
+                    read_version: self.read_version,
+                    group: self.group,
+                    replaces: selected.into_iter().map(|segment| segment.uuid).collect(),
+                    segment,
+                }));
+            }
             merge_indices_with_unindexed_frags(dataset.clone(), &candidates, &fragments, &options)
                 .await?
         };
@@ -1549,7 +1629,8 @@ impl OptimizeIndexTask {
             .iter()
             .map(|segment| segment.uuid)
             .collect();
-        let segment = results.into_metadata(&self.reference);
+        let mut segment = results.into_metadata(&self.reference);
+        super::fts_covering::record_population(&mut segment, &dataset);
         super::provenance::record_written_coverage(&dataset, &segment).await?;
         Ok(Some(IndexSegmentResult {
             plan_id: self.plan_id,

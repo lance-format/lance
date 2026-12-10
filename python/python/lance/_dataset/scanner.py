@@ -28,10 +28,10 @@ import pyarrow as pa
 import pyarrow.compute as pc
 from pyarrow import RecordBatch, Schema
 
-from ..dependencies import _check_for_numpy
+from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
-from ..fragment import LanceFragment
+from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
     ScanStatistics,
@@ -41,7 +41,7 @@ from ..lance import (
     _serialize_row_addrs,
 )
 from ..query import FullTextQuery, MinHashQuery
-from ..types import _coerce_source, _WriteSource
+from ..types import _cast_source, _coerce_source, _WriteSource
 from ..util import _normalize_index_segment_ids
 
 if TYPE_CHECKING:
@@ -500,16 +500,16 @@ def _coerce_query_vector(
         return query.cast(query_type), dim
 
     # Convert nested Python inputs to a ListArray.
-    if (
-        hasattr(query, "__getitem__")
-        and hasattr(query, "__len__")
-        and len(query)
-        and (
-            isinstance(query[0], (list, tuple, pa.Array))
-            or (_check_for_numpy(query[0]) and isinstance(query[0], np.ndarray))
-        )
+    first = None
+    if hasattr(query, "__getitem__") and hasattr(query, "__len__") and len(query):
+        if _check_for_pandas(query) and isinstance(query, pd.Series):
+            first = query.iloc[0]
+        else:
+            first = query[0]
+    if isinstance(first, (list, tuple, pa.Array)) or (
+        _check_for_numpy(first) and isinstance(first, np.ndarray)
     ):
-        dim = len(query[0])
+        dim = len(first)
         multivector_query = []
         for q in query:
             if len(q) != dim:
@@ -847,6 +847,7 @@ class ScannerBuilder:
         self._fragment_readahead: Optional[int] = None
         self._scan_in_order = True
         self._fragments: Optional[list[LanceFragment]] = None
+        self._fragment_slices: Optional[list[FragmentSlice]] = None
         self._index_segments = None
         self._with_row_id = False
         self._with_row_address = False
@@ -868,6 +869,9 @@ class ScannerBuilder:
         for key, value in default_opts.items():
             if key == "fragments":
                 self.with_fragments(value)
+                continue
+            if key == "fragment_slices":
+                self.with_fragment_slices(value)
                 continue
             if key == "index_segments":
                 self.with_index_segments(value)
@@ -1212,6 +1216,24 @@ class ScannerBuilder:
                     f"Got {type(fragment)} instead."
                 )
         self._fragments = scope
+        return self
+
+    def with_fragment_slices(
+        self, fragment_slices: Optional[Iterable[FragmentSlice]]
+    ) -> ScannerBuilder:
+        """Restrict the scan to physical row ranges, or clear them with None.
+
+        An empty iterable yields no rows. See ``fragment_slices`` in
+        :meth:`LanceDataset.scanner` for the semantics.
+        """
+        slices = None if fragment_slices is None else list(fragment_slices)
+        for fragment_slice in slices or ():
+            if not isinstance(fragment_slice, FragmentSlice):
+                raise TypeError(
+                    f"fragment_slices must be an iterable of FragmentSlice. "
+                    f"Got {type(fragment_slice)} instead."
+                )
+        self._fragment_slices = slices
         return self
 
     def with_index_segments(
@@ -1588,6 +1610,14 @@ class ScannerBuilder:
             if self._fragments is None
             else [fragment._fragment for fragment in self._fragments]
         )
+        fragment_slices = (
+            None
+            if self._fragment_slices is None
+            else [
+                (s.fragment_id, s.row_offset, s.row_count)
+                for s in self._fragment_slices
+            ]
+        )
         scanner = dataset._ds.scanner(
             self._columns,
             self._columns_with_transform,
@@ -1626,6 +1656,7 @@ class ScannerBuilder:
             self._minhash_query,
             self._ordered_results,
             self._ordered_index,
+            fragment_slices,
         )
         return LanceScanner(scanner, dataset, _snapshot_scanner_builder(self))
 
@@ -2033,6 +2064,10 @@ class VectorSearchQuery:
 
 @_coerce_source.register(LanceScanner)
 def _lance_scanner_source(data_obj: LanceScanner, schema=None) -> _WriteSource:
+    return _cast_source(_lance_scanner_source_uncast(data_obj), schema)
+
+
+def _lance_scanner_source_uncast(data_obj: LanceScanner) -> _WriteSource:
     if type(data_obj) is not LanceScanner:
         return _WriteSource.from_reader(data_obj.to_reader())
     snapshot = data_obj._snapshot

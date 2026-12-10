@@ -157,7 +157,9 @@ impl AnnIndexMetrics {
 /// wakeup latency (~200-600us on large multi-core hosts).
 const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
 
-async fn find_partitions_on_cpu(
+/// Find IVF partitions for `query`, running inline when the centroid work is small
+/// and offloading to the CPU pool otherwise.
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
@@ -171,10 +173,23 @@ async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
+/// Apply Lance's adaptive probe policy to `query` given ranked centroid distances.
+pub async fn apply_auto_probe_policy(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    segment_prefilter: &dyn PreFilter,
+    centroid_distances: &[f32],
+) -> DataFusionResult<()> {
+    let policy = AutoProbePolicy::from_env(query, index, prefilter, segment_prefilter).await?;
+    policy.apply(query, centroid_distances, index.metric_type());
+    Ok(())
+}
+
 /// Holds the segments of one search to the contract of the first one opened:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
-fn check_segment_contract(
+pub fn check_segment_contract(
     first: &mut Option<(Uuid, VectorQueryContract)>,
     uuid: Uuid,
     contract: VectorQueryContract,
@@ -193,7 +208,9 @@ fn check_segment_contract(
     }
 }
 
-fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+/// Normalize a single query vector for a cosine index, returning `query` unchanged
+/// for other metrics.
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
@@ -240,7 +257,7 @@ pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<d
 /// would divide every vector by a single global norm that depends on the other
 /// queries in the batch, corrupting per-query cosine distances. Returns the
 /// query unchanged for non-cosine metrics.
-fn normalize_batch_query_for_index(
+pub fn normalize_batch_query_for_index(
     index: &dyn VectorIndex,
     mut query: Query,
     query_count: usize,
@@ -1958,19 +1975,35 @@ struct LatePartitionSearchControl {
 /// The shared dataset prefilter covers the union of every segment.  When an in-place
 /// update removes a fragment from an older segment's metadata, this additional mask
 /// keeps that segment's stale physical rows out of its local top-k.
-struct SegmentPreFilter {
+pub struct SegmentPreFilter {
     base: Arc<DatasetPreFilter>,
     ownership_mask: Arc<RowAddrMask>,
+    always_intersect: bool,
     final_mask: Mutex<Option<Arc<RowAddrMask>>>,
     lookup_mask: OnceLock<PreparedRowAddrMask>,
     probed_rows: AtomicUsize,
 }
 
 impl SegmentPreFilter {
-    fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+    pub fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
         Self {
             base,
             ownership_mask,
+            always_intersect: false,
+            final_mask: Mutex::new(None),
+            lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
+        }
+    }
+
+    /// Always intersect `base` with `ownership_mask`, even when `base.only_deletions()`
+    /// is true (e.g., when `base` restricts to an explicit fragment subset that may be
+    /// narrower than the segment's owned fragments).
+    pub fn with_mask(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            base,
+            ownership_mask,
+            always_intersect: true,
             final_mask: Mutex::new(None),
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
@@ -2005,7 +2038,7 @@ impl PreFilter for SegmentPreFilter {
             // fragments at the dataset's current version, all of which a deletions-only
             // base also selects, so the intersection is the ownership mask itself.
             // Reusing it avoids copying the dataset-wide mask for every segment.
-            if self.base.only_deletions() {
+            if !self.always_intersect && self.base.only_deletions() {
                 return self.ownership_mask.clone();
             }
             let base_mask = self.base.mask();
@@ -2036,15 +2069,17 @@ impl PreFilter for SegmentPreFilter {
     // `wait_for_ready`), so a partition the ownership mask fully selects can still
     // take the no-filter fast path.
     fn needs_partition_row_ids(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn deletions_only(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn is_empty_for(&self, rows: &RowAddrTreeMap) -> bool {
-        self.base.only_deletions() && self.ownership_mask.selects_all(rows)
+        !self.always_intersect
+            && self.base.only_deletions()
+            && self.ownership_mask.selects_all(rows)
     }
 
     fn mask(&self) -> Arc<RowAddrMask> {
@@ -2079,7 +2114,7 @@ impl PreFilter for SegmentPreFilter {
 
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
-async fn segment_ownership_mask(
+pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {

@@ -5,6 +5,7 @@
 //! the inner-window completion kernel.
 
 use arrow_array::Array;
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::Result;
 use smallvec::SmallVec;
 
@@ -13,9 +14,13 @@ use crate::scalar::inverted::builder::{BLOCK_SIZE, ScoredDoc};
 use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
 use crate::scalar::inverted::query::FtsSearchParams;
 use crate::scalar::inverted::scorer::{Scorer, bm25_doc_weight_with_norm};
-use crate::scalar::inverted::{DocInfo, PostingList, RawDocInfo};
+use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
 
-use super::bounds::{CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound_factor};
+use super::bounds::{
+    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
+    score_sum_upper_bound_factor,
+};
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
 use super::posting::PostingIterator;
@@ -39,7 +44,7 @@ impl PostingIterator {
         scorer: &S,
         norm_k: Option<(&[u8], &[f32; 256])>,
         acc: &mut WindowAccumulator,
-    ) {
+    ) -> Result<()> {
         if self.doc().is_some_and(|doc| doc.doc_id() < window_min) {
             self.next(window_min);
         }
@@ -80,7 +85,7 @@ impl PostingIterator {
                         };
                         let score = self.query_weight * doc_weight;
                         let slot = (u64::from(doc_id) - window_min) as usize;
-                        acc.add(clause_idx, slot, score, freq);
+                        acc.add(clause_idx, slot, score, freq)?;
                     }
                     // Block exhausted: step into the next block (or finish).
                     let next_start = (block_idx + 1) << shift;
@@ -107,11 +112,12 @@ impl PostingIterator {
                     let doc_length = docs.doc_length(&doc);
                     let score = self.score(scorer, doc.frequency(), doc_length);
                     let slot = (doc_id - window_min) as usize;
-                    acc.add(clause_idx, slot, score, doc.frequency());
+                    acc.add(clause_idx, slot, score, doc.frequency())?;
                     self.next(doc_id + 1);
                 }
             }
         }
+        Ok(())
     }
 }
 
@@ -138,21 +144,27 @@ struct WindowAccumulator {
     overflow_freqs: SmallVec<[(usize, u32); 4]>,
     words: Vec<u64>,
     num_clauses: usize,
+    memory: Option<MemoryReservation>,
 }
 
 impl WindowAccumulator {
-    fn new(num_clauses: usize) -> Self {
-        Self {
+    fn new(num_clauses: usize, memory: Option<&FtsSearchMemory>) -> Result<Self> {
+        let memory = memory.map(FtsSearchMemory::reservation);
+        let bytes = MAXSCORE_INNER_WINDOW * (size_of::<f32>() + num_clauses * size_of::<u16>())
+            + MAXSCORE_INNER_WINDOW / 64 * size_of::<u64>();
+        reserve_bytes(memory.as_ref(), bytes)?;
+        Ok(Self {
             scores: vec![0.0; MAXSCORE_INNER_WINDOW],
             freqs: vec![0; num_clauses * MAXSCORE_INNER_WINDOW],
             overflow_freqs: SmallVec::new(),
             words: vec![0; MAXSCORE_INNER_WINDOW / 64],
             num_clauses,
-        }
+            memory,
+        })
     }
 
     #[inline]
-    fn add(&mut self, clause_idx: usize, slot: usize, score: f32, freq: u32) {
+    fn add(&mut self, clause_idx: usize, slot: usize, score: f32, freq: u32) -> Result<()> {
         self.scores[slot] += score;
         // Doc-major layout: one slot's clause frequencies share a cache line.
         let idx = slot * self.num_clauses + clause_idx;
@@ -160,9 +172,11 @@ impl WindowAccumulator {
             self.freqs[idx] = freq as u16;
         } else {
             self.freqs[idx] = u16::MAX;
+            reserve_smallvec(&mut self.overflow_freqs, 1, self.memory.as_ref())?;
             self.overflow_freqs.push((idx, freq));
         }
         self.words[slot >> 6] |= 1u64 << (slot & 63);
+        Ok(())
     }
 
     #[inline]
@@ -209,6 +223,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
+        let head_bytes = self.head.capacity() * size_of::<super::HeadPosting>();
         let mut clauses = std::mem::take(&mut self.head)
             .into_vec()
             .into_iter()
@@ -232,7 +247,23 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         let mut acc: Option<WindowAccumulator> = None;
         let mut essential_chunk = Vec::with_capacity(MAX_POSTING_BLOCK_SIZE);
         let mut soa_scratch = MaxScoreSoaScratch::new();
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        let workspace_memory = self.memory.map(FtsSearchMemory::reservation);
+        if let Some(scratch) = &self.scratch {
+            scratch.shrink(head_bytes);
+        }
+        reserve_bytes(
+            workspace_memory.as_ref(),
+            clauses.capacity() * size_of::<MaxScoreClause>()
+                + essential_chunk.capacity() * size_of::<(u64, u32)>()
+                + soa_scratch.retained_bytes(),
+        )?;
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+            self.memory,
+            self.candidate_memory,
+        );
         let norm_k = self.norm_k_cache();
         let norm_k_ref = norm_k
             .as_ref()
@@ -307,7 +338,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .all(|window| window[0].query_rank <= window[1].query_rank);
                 for (i, clause) in clauses.iter_mut().enumerate() {
                     let next_prefix = prefix + f64::from(clause.bound);
-                    let widened = next_prefix * score_sum_upper_bound_factor(i + 1);
+                    let widened = f64::from(score_sum_upper_bound(
+                        0.0,
+                        next_prefix,
+                        score_sum_upper_bound_factor(i + 1),
+                    ));
                     if !self.floor_mode.rejects_upper_bound(widened, self.threshold) {
                         break;
                     }
@@ -524,9 +559,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                             .into_iter()
                                             .fold(0.0_f32, |sum, contribution| sum + contribution)
                                     };
-                                    if self
-                                        .floor_mode
-                                        .accepts_score(canonical_score, self.threshold)
+                                    if self.threshold <= 0.0
+                                        || self
+                                            .floor_mode
+                                            .accepts_score(canonical_score, self.threshold)
                                     {
                                         let doc_length =
                                             self.documents.scoring_num_tokens(doc as u32);
@@ -721,7 +757,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
                 let inner_max =
                     window_max.min(inner_min.saturating_add(MAXSCORE_INNER_WINDOW as u64 - 1));
-                let acc = acc.get_or_insert_with(|| WindowAccumulator::new(clauses.len()));
+                if acc.is_none() {
+                    acc = Some(WindowAccumulator::new(clauses.len(), self.memory)?);
+                }
+                let acc = acc
+                    .as_mut()
+                    .ok_or_else(|| lance_core::Error::internal("missing MAXSCORE accumulator"))?;
 
                 for (clause_idx, clause) in clauses.iter_mut().enumerate().skip(first_essential) {
                     clause.posting.collect_window_scores(
@@ -732,7 +773,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         &self.scorer,
                         norm_k_ref,
                         acc,
-                    );
+                    )?;
                 }
 
                 // Drain candidates in doc order, completing them with the
@@ -855,7 +896,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                                     .iter()
                                     .fold(0.0_f32, |sum, contribution| sum + contribution)
                             };
-                            if !self.floor_mode.accepts_score(score, self.threshold) {
+                            if self.threshold > 0.0
+                                && !self.floor_mode.accepts_score(score, self.threshold)
+                            {
                                 acc.clear_slot(slot);
                                 continue;
                             }
@@ -975,6 +1018,19 @@ pub(super) struct MaxScoreSoaScratch {
 }
 
 impl MaxScoreSoaScratch {
+    fn retained_bytes(&self) -> usize {
+        self.docs.capacity() * size_of::<u64>()
+            + (self.ess_scores.capacity()
+                + self.ess_freqs.capacity()
+                + self.raw_scores.capacity()
+                + self.opt_scores.capacity()
+                + self.opt_freqs.capacity()
+                + self.partial.capacity()
+                + self.opt_s.iter().map(Vec::capacity).sum::<usize>()
+                + self.opt_f.iter().map(Vec::capacity).sum::<usize>())
+                * size_of::<u32>()
+    }
+
     pub(super) fn new() -> Self {
         // One decompressed posting block is the largest chunk
         // `take_docs_one_block_upto` can hand over, so sizing to it keeps the
@@ -1215,7 +1271,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         essential_chunk: &mut Vec<(u64, u32)>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {
@@ -1336,7 +1392,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         total_sum_upper_bound_factor: f64,
         norm_k_ref: Option<(&[u8], &[f32; 256])>,
         scratch: &mut MaxScoreSoaScratch,
-        candidates: &mut TopKCollector,
+        candidates: &mut TopKCollector<'_>,
         num_comparisons: &mut usize,
         wand_factor: f32,
     ) -> Result<()> {
@@ -1560,7 +1616,8 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 let canonical = by_rank
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution);
-                if !self.floor_mode.accepts_score(canonical, self.threshold)
+                if (self.threshold > 0.0
+                    && !self.floor_mode.accepts_score(canonical, self.threshold))
                     || candidates.rejects_score(canonical)
                 {
                     continue;
@@ -1610,7 +1667,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     .into_iter()
                     .fold(0.0_f32, |sum, contribution| sum + contribution)
             };
-            if !self.floor_mode.accepts_score(canonical, self.threshold)
+            if (self.threshold > 0.0 && !self.floor_mode.accepts_score(canonical, self.threshold))
                 || candidates.rejects_score(canonical)
             {
                 continue;

@@ -735,7 +735,9 @@ mod tests {
         let scheme = if use_uring { "file+uring" } else { "file" };
         let io_parallelism = if use_uring { 1 } else { 8 };
         let physical_uri = format!("{scheme}://{}", source_dir.as_str());
-        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params(
+        // Install the native table scope before the small-file read probe so
+        // the alias retains the same native reader and scheduler preference.
+        let (store, _) = lance_io::object_store::ObjectStore::from_uri_and_params_for_table(
             session.store_registry(),
             &physical_uri,
             &ObjectStoreParams {
@@ -770,6 +772,7 @@ mod tests {
             .unwrap();
         let clone = DatasetBuilder::from_uri(clone_dir.as_str())
             .with_session(session)
+            .with_base_store_params(&source_uri, ObjectStoreParams::default())
             .load()
             .await
             .unwrap();
