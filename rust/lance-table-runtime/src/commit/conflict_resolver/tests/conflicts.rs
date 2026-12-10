@@ -2585,3 +2585,95 @@ async fn test_an_action_delete_under_another_base_merges_concurrent_deletions() 
         RoaringBitmap::from_iter([0u32, 1])
     );
 }
+
+/// How merging an action set's deletions with a concurrent delete of the same
+/// fragment settles: what the set overlays must survive, its file must add
+/// exactly the rows it deletes, and a fragment left with no rows is removed.
+#[tokio::test]
+#[rstest::rstest]
+#[case::overlaid_row_deleted(Some(3), vec![1], vec![1], vec![3], Some("deleted or moved overlaid rows"))]
+#[case::file_adds_other_rows(None, vec![0, 1], vec![0], vec![2], Some("does not add exactly"))]
+#[case::every_row_deleted(None, vec![0, 1], vec![0, 1], vec![2, 3, 4], None)]
+async fn test_settling_an_action_delete_against_a_concurrent_delete(
+    #[case] overlaid_row: Option<u32>,
+    #[case] ours_file_rows: Vec<u32>,
+    #[case] ours_affected: Vec<u64>,
+    #[case] theirs_rows: Vec<u32>,
+    #[case] expected_conflict: Option<&str>,
+) {
+    use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
+    use lance_table::transaction::action::{
+        Action as TxnAction, AddOverlays, CompositeOperation, Ref as ActionRef, SetDeletionFile,
+        UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let mut ours_fragment = dataset.fragments()[0].clone();
+    let ours_deleted = apply_deletion(&ours_file_rows, &mut ours_fragment, &dataset).await;
+    let mut actions = vec![TxnAction::SetDeletionFile(
+        SetDeletionFile::try_new_unchecked(
+            ActionRef::Committed(0),
+            ours_deleted.deletion_file.unwrap(),
+            None,
+            true,
+        )
+        .unwrap(),
+    )];
+    if let Some(row) = overlaid_row {
+        let data_file = Fragment::new(0)
+            .with_file(
+                "overlay.lance",
+                vec![0],
+                vec![0],
+                LanceFileVersion::Stable.resolve(),
+                NonZero::new(1),
+            )
+            .files
+            .remove(0);
+        actions.push(TxnAction::AddOverlays(AddOverlays::new_unchecked(
+            ActionRef::Committed(0),
+            vec![DataOverlayFile {
+                data_file,
+                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([row])),
+                committed_version: 0,
+            }],
+        )));
+    }
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete", actions,
+        )])),
+    );
+
+    let mut theirs_fragment = dataset.fragments()[0].clone();
+    let theirs_deleted = apply_deletion(&theirs_rows, &mut theirs_fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs_deleted],
+                deleted_fragment_ids: vec![],
+                predicate: "theirs".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let result = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter(ours_affected))
+        .execute(ours)
+        .await;
+    match expected_conflict {
+        Some(reason) => assert!(
+            matches!(&result, Err(Error::RetryableCommitConflict { source, .. })
+                if source.to_string().contains(reason)),
+            "expected a retryable conflict naming {reason:?}, got {result:?}"
+        ),
+        None => assert!(
+            result.unwrap().fragments().is_empty(),
+            "a fragment with every row deleted is removed"
+        ),
+    }
+}

@@ -307,7 +307,7 @@ impl<'a> TransactionRebase<'a> {
             if !lost.is_empty() {
                 let sample: Vec<u32> = lost.iter().take(5).collect();
                 return Err(conflict(format!(
-                    "a concurrent update moved overlaid rows at offsets {sample:?}"
+                    "a concurrent transaction deleted or moved overlaid rows at offsets {sample:?}"
                 )));
             }
         }
