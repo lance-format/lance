@@ -942,7 +942,7 @@ fn deletions_merge(fragment: u64) -> Outcome {
     Lands,
     Conflicts
 )]
-// Named operations: post-images are read whole.
+// Named operations: post-images are read whole, except added deletions, which merge.
 #[case::a_legacy_delete_and_a_delete(
     legacy_delete(),
     delete_rows(0),
