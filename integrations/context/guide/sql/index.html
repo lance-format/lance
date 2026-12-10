@@ -2871,8 +2871,11 @@ Inactive records are pruned on admission, reads, and finalization by age,
 count and bytes. Only this store's validated record/temporary names are
 managed. Corrupt records and unsupported format versions fail explicitly;
 they are not silently treated as missing queries.</p>
-<p>With history enabled, successful JSON or NDJSON completion waits for a
-durable snapshot, within the query deadline and a five-second I/O wait bound.
+<p>With history enabled, submitting a query also waits for its first durable
+record (a synced catalog update and a synced record), and successful JSON or
+NDJSON completion waits for a durable snapshot; each wait is within the query
+deadline and a five-second I/O wait bound. The first record's wait is part of
+the submit request: the query's <code>queued_ms</code> starts after it.
 Recording failure prevents a successful result completion; an NDJSON stream
 ends with <code>error</code>, even if rows have already been sent. A storage failure also
 makes readiness return 503 with <code>history: "unavailable"</code> and refuses new SQL
