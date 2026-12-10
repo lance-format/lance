@@ -1122,6 +1122,7 @@ async fn test_history_is_needed_only_for_committed_coverage(
                 covering_fields: vec![],
                 index_details: None,
                 index_version: 1,
+                minor_version: 0,
                 covered_fragments: Some(vec![covered]),
                 files: vec![],
                 base: None,
