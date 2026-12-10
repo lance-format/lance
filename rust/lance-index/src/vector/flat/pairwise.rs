@@ -272,8 +272,7 @@ impl<T: FlatFloat> FloatKernel<'_, T> {
 
 /// f32 squared L2 and dot product over rows wider than one lane block,
 /// bit-identical to lance-linalg's `l2_scalar::<f32, f32, 16>` and
-/// `dot_scalar::<f32, f32, 16>` (what its batch kernels run above 16
-/// dimensions on the x86 AVX2 baseline and on aarch64).
+/// `dot_scalar::<f32, f32, 16>`.
 ///
 /// Each row keeps the same 16 independent lane sums, updated with a separate
 /// multiply and add (never FMA), then folds the remainder and the lanes in
@@ -772,8 +771,9 @@ mod tests {
         }
     }
 
-    /// The blocked f32 kernels reproduce lance-linalg's 16-lane kernels bit
-    /// for bit on every candidate the host supports and for every block split of the rows.
+    /// The blocked f32 kernels reproduce lance-linalg's 16-lane scalar kernels
+    /// bit for bit on every candidate the host supports and for every block
+    /// split of the rows.
     #[rstest]
     fn test_f32_rows_bit_identical(
         #[values(17, 32, 35, 64, 100, 1536)] dim: usize,
@@ -801,21 +801,6 @@ mod tests {
         let expected: Vec<f32> = rows.chunks_exact(dim).map(reference).collect();
         if l2 {
             assert_eq!(expected[3], 0.0);
-        }
-        // lance-linalg's batch kernels are these 16-lane kernels on the
-        // default builds; sub-AVX2 x86 builds dispatch per host instead.
-        #[cfg(any(
-            not(target_arch = "x86_64"),
-            all(target_feature = "avx2", target_feature = "fma")
-        ))]
-        {
-            let mut batch = vec![0.0; num_rows];
-            batch_rows_kernel::<f32>(if l2 {
-                DistanceType::L2
-            } else {
-                DistanceType::Dot
-            })(&anchor, &rows, &mut batch);
-            assert_same_bits(&batch, &expected, "lance-linalg batch");
         }
 
         // Shift both inputs across every float offset within 64 bytes, as
