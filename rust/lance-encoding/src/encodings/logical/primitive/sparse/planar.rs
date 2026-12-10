@@ -759,8 +759,7 @@ impl PlanarSparseScheduler {
                             v.compression.as_ref().unwrap(),
                             u64::from(bits),
                         )?;
-                        let expected_bytes = v
-                            .num_items
+                        let expected_bytes = u64::from(v.num_items)
                             .checked_mul(u64::from(bits / 8))
                             .ok_or_else(|| Error::invalid_input("Zipped byte count overflows"))?;
                         if buffers[0].1 != expected_bytes {
@@ -772,10 +771,7 @@ impl PlanarSparseScheduler {
                     Some(pb23::zipped_values::Addressing::BitsPerOffset(bits))
                         if [8, 16, 32, 64].contains(&bits) =>
                     {
-                        let n = v
-                            .num_items
-                            .checked_add(1)
-                            .ok_or_else(|| Error::invalid_input("Zipped offset count overflows"))?;
+                        let n = u64::from(v.num_items) + 1;
                         if !buffers[1].1.is_multiple_of(n)
                             || ![1, 2, 4, 8].contains(&(buffers[1].1 / n))
                         {
@@ -789,14 +785,14 @@ impl PlanarSparseScheduler {
                 let mut scheduler = FullZipScheduler::try_new(
                     buffers,
                     page.priority,
-                    v.num_items,
+                    u64::from(v.num_items),
                     &v.full_zip(vec![metadata::RepDefLayer::RepdefAllValidItem as i32], None)?,
                     decompressors,
                 )?;
                 scheduler.enable_cache = true;
                 ValueStorage::Zipped {
                     scheduler,
-                    num_values: v.num_items,
+                    num_values: u64::from(v.num_items),
                 }
             }
             pb23::value_plane::Codec::Constant(v) => {
@@ -2756,14 +2752,14 @@ mod tests {
         let mut buffers = page.buffer_offsets_and_sizes.to_vec();
         if mutation == "index" {
             indexed.indices = Some(crate::format::EncodingUtils::constant(Some(
-                Bytes::copy_from_slice(&(num_items as u32).to_le_bytes()),
+                Bytes::copy_from_slice(&num_items.to_le_bytes()),
             )));
             buffers[0].1 = 0;
         } else if mutation == "length" {
             buffers[2].1 -= 1;
         } else {
             let (start, size) = buffers[2];
-            let width = (size / (num_items + 1)) as usize;
+            let width = (size / (u64::from(num_items) + 1)) as usize;
             let (position, value) = match mutation {
                 "first" => (0, 1),
                 "decreasing" => (2, 0),

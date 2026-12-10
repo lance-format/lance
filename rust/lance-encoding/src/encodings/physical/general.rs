@@ -1013,7 +1013,7 @@ mod tests {
                 assert!(cm.values.is_some());
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmZstd
+                    metadata::CompressionScheme::Zstd
                 );
                 assert_eq!(cm.compression.as_ref().unwrap().level, Some(3));
 
@@ -1116,7 +1116,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {
@@ -1175,7 +1175,7 @@ mod tests {
                 // Check compression is LZ4
                 assert_eq!(
                     cm.compression.as_ref().unwrap().scheme(),
-                    metadata::CompressionScheme::CompressionAlgorithmLz4
+                    metadata::CompressionScheme::Lz4
                 );
             }
             Some(Compression::Rle(_)) => {

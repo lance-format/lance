@@ -4020,13 +4020,12 @@ mod tests {
                         .map(|pair| &values[pair[0] as usize..pair[1] as usize])
                         .collect::<Vec<_>>();
                     values = binary_value_buffer(&slices, bits_per_offset as u8);
-                    (None, EncodingUtils::flat(bits_per_offset, None))
+                    (None, EncodingUtils::flat(bits_per_offset))
                 } else {
                     (None, EncodingUtils::range(bits_per_offset, 0, 3))
                 };
                 value_encoding = Some(metadata::Variable {
                     offsets: Some(Box::new(encoding)),
-                    values: None,
                 });
                 let mut sections = Vec::new();
                 if nullable {
@@ -4056,7 +4055,6 @@ mod tests {
                 def_decompressor: nullable.then(|| {
                     Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                         bits_per_value: 16,
-                        data: None,
                     })) as Arc<dyn BlockDecompressor>
                 }),
                 value_decompressor: Arc::new(
@@ -4193,9 +4191,8 @@ mod tests {
                     } else if generic {
                         EncodingUtils::range(bits_per_offset, 0, value_length as u64)
                     } else {
-                        EncodingUtils::flat(bits_per_offset, None)
+                        EncodingUtils::flat(bits_per_offset)
                     })),
-                    values: None,
                 })
                 .unwrap(),
             ),
@@ -4350,7 +4347,7 @@ mod tests {
         let data = miniblock_chunk(&bound.to_le_bytes(), false);
         let encoding = EncodingUtils::wrapped(
             CompressionConfig::new(CompressionScheme::Zstd, None),
-            EncodingUtils::variable(EncodingUtils::flat(u64::from(bits_per_offset), None), None),
+            EncodingUtils::variable(EncodingUtils::flat(u64::from(bits_per_offset))),
         )
         .unwrap();
         let strategy = DefaultDecompressionStrategy::default();
@@ -4594,7 +4591,7 @@ mod tests {
             .iter()
             .map(|chunk| chunk.data.len() as u64)
             .collect::<Vec<_>>();
-        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96, None), vec![32, 64]);
+        let encoding = EncodingUtils::packed_struct(EncodingUtils::flat(96), vec![32, 64]);
         let strategy = DefaultDecompressionStrategy::default();
         let mut decoder = MiniBlockDecoder {
             structural_projection: None,
@@ -4702,12 +4699,10 @@ mod tests {
             def_decompressor: is_nullable.then(|| {
                 Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                     bits_per_value: 16,
-                    data: None,
                 })) as Arc<dyn BlockDecompressor>
             }),
             value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value: 32,
-                data: None,
             })),
             def_meaning: Arc::from([if is_nullable {
                 DefinitionInterpretation::NullableItem
@@ -5662,10 +5657,7 @@ mod tests {
             block_info: BlockInfo::new(),
         }));
         let def_decomp: Arc<dyn crate::compression::BlockDecompressor> = Arc::new(
-            ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-                bits_per_value: 16,
-                data: None,
-            }),
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 16 }),
         );
 
         let make_task = |decompressor: Arc<dyn MiniBlockDecompressor>| DecodeMiniBlockTask {
@@ -5810,10 +5802,8 @@ mod tests {
         });
         let val_enc = ValueEncoder::default();
         let (val_comp, _) = MiniBlockCompressor::compress(&val_enc, ctx, val_block).unwrap();
-        let val_dec = ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-            bits_per_value: 64,
-            data: None,
-        });
+        let val_dec =
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 64 });
         for range in [0..0, 5..6, 60..75, 0..128] {
             let sub = val_dec
                 .decompress_range(val_comp.data.clone(), 128, range.clone())
@@ -6762,7 +6752,7 @@ mod tests {
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: unique_values,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -6800,11 +6790,11 @@ mod tests {
         // contributing the same single dictionary value into one page).  The
         // reader must accept the same encoding the writer emits.
         let dictionary_encoding =
-            EncodingUtils::rle(EncodingUtils::flat(64, None), EncodingUtils::flat(8, None));
+            EncodingUtils::rle(EncodingUtils::flat(64), EncodingUtils::flat(8));
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: 1,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -6845,7 +6835,7 @@ mod tests {
         let layout = metadata::MiniBlockLayout {
             rep_compression: None,
             def_compression: None,
-            value_compression: Some(EncodingUtils::flat(64, None)),
+            value_compression: Some(EncodingUtils::flat(64)),
             dictionary: Some(dictionary_encoding),
             num_dictionary_items: 3,
             layers: vec![metadata::RepDefLayer::RepdefAllValidItem as i32],
@@ -6897,10 +6887,7 @@ mod tests {
         let rep_frame = encoded_u16_frame(&levels, RunLengthWidth::U8);
         let rep_decompressor = RleDecompressor::new(16);
         let def_frame = LanceBuffer::reinterpret_slice(Arc::from(levels.clone()));
-        let def_decompressor = ValueDecompressor::from_flat(&metadata::Flat {
-            bits_per_value: 16,
-            data: None,
-        });
+        let def_decompressor = ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 16 });
 
         let num_levels = DecodeMiniBlockTask::resolve_num_levels(
             Some(&rep_decompressor),
@@ -7026,7 +7013,6 @@ mod tests {
                 def_decompressor: Some(codec),
                 value_decompressor: Arc::new(ValueDecompressor::from_flat(&metadata::Flat {
                     bits_per_value: 16,
-                    data: None,
                 })),
                 dictionary_data: None,
                 def_meaning: Arc::from([

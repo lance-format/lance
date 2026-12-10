@@ -89,8 +89,8 @@ impl TryFrom<CompressionScheme> for metadata::CompressionScheme {
 
     fn try_from(scheme: CompressionScheme) -> Result<Self> {
         match scheme {
-            CompressionScheme::Lz4 => Ok(Self::CompressionAlgorithmLz4),
-            CompressionScheme::Zstd => Ok(Self::CompressionAlgorithmZstd),
+            CompressionScheme::Lz4 => Ok(Self::Lz4),
+            CompressionScheme::Zstd => Ok(Self::Zstd),
             _ => Err(Error::invalid_input(format!(
                 "Unsupported compression scheme: {:?}",
                 scheme
@@ -104,8 +104,8 @@ impl TryFrom<metadata::CompressionScheme> for CompressionScheme {
 
     fn try_from(scheme: metadata::CompressionScheme) -> Result<Self> {
         match scheme {
-            metadata::CompressionScheme::CompressionAlgorithmLz4 => Ok(Self::Lz4),
-            metadata::CompressionScheme::CompressionAlgorithmZstd => Ok(Self::Zstd),
+            metadata::CompressionScheme::Lz4 => Ok(Self::Lz4),
+            metadata::CompressionScheme::Zstd => Ok(Self::Zstd),
             _ => Err(Error::invalid_input(format!(
                 "Unsupported compression scheme: {:?}",
                 scheme
@@ -871,7 +871,7 @@ impl CompressedBufferEncoder {
         // TODO: Support underlying compression of data (e.g. defer to binary encoding for offset bitpacking)
         EncodingUtils::wrapped(
             self.compressor.config(),
-            EncodingUtils::variable(EncodingUtils::flat(bits_per_offset as u64, None), None),
+            EncodingUtils::variable(EncodingUtils::flat(bits_per_offset as u64)),
         )
     }
 
@@ -1381,7 +1381,7 @@ impl BlockCompressor for CompressedBufferEncoder {
         let (encoded, inner_encoding) = match data {
             DataBlock::FixedWidth(fixed_width) => (
                 fixed_width.data,
-                EncodingUtils::flat(fixed_width.bits_per_value, None),
+                EncodingUtils::flat(fixed_width.bits_per_value),
             ),
             DataBlock::VariableWidth(variable_width) => {
                 // Wrap VariableEncoder to handle the encoding

@@ -111,9 +111,14 @@ impl ::prost::Name for ValuePlane {
     }
 }
 /// Sparse value slots reference independently addressable dictionary items.
-/// Buffers are: one encoded UInt32 index buffer (empty for a metadata-only codec), then the zipped item buffers.
-/// Index cardinality is the sparse leaf-slot domain; each index is less than
-/// items.num_items. Item values have no dense levels or nested dictionary.
+/// Buffers are: one encoded UInt32 index buffer (empty for a metadata-only codec),
+/// followed by exactly two zipped item buffers (zipped value buffer and item
+/// byte-offset table with num_items + 1 little-endian entries of 1, 2, 4, or 8
+/// bytes each, width derived from buffer length). Index cardinality is the sparse
+/// leaf-slot domain; each index is less than items.num_items. Only binary/string
+/// leaves are supported: items must use variable-width ZippedValues with
+/// bits_per_offset equal to 32 or 64 (the per-value length-prefix width), positive
+/// num_items == num_visible_items, and no dense levels or nested dictionary.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct IndexedValues {
     #[prost(message, optional, tag = "1")]
@@ -135,20 +140,20 @@ impl ::prost::Name for IndexedValues {
 pub struct ChunkedValues {
     #[prost(message, optional, tag = "1")]
     pub compression: ::core::option::Option<CompressiveEncoding>,
-    /// Present only with dense structure. Sparse chunks have a zero level count
-    /// and contain only independently compressed value buffers.
+    /// Required with dense structure; absent with sparse structure. Sparse chunks
+    /// have a zero level count and contain only independently compressed value buffers.
     #[prost(message, optional, tag = "2")]
     pub levels: ::core::option::Option<DenseChunkLevels>,
     /// Present when the value chunks share a page dictionary.
     #[prost(message, optional, tag = "3")]
     pub dictionary: ::core::option::Option<ChunkedDictionary>,
     /// Number of value buffers per chunk, excluding repetition and definition.
-    #[prost(uint64, tag = "5")]
+    #[prost(uint64, tag = "4")]
     pub num_buffers: u64,
     /// Number of dense value-plane slots, including visible nulls. A fixed-size
     /// list in the value plane occupies one slot. Must be zero for sparse
     /// structure, which supplies the terminal slot count including nulls.
-    #[prost(uint64, tag = "6")]
+    #[prost(uint64, tag = "5")]
     pub num_items: u64,
 }
 impl ::prost::Name for ChunkedValues {
@@ -211,17 +216,17 @@ impl ::prost::Name for DenseChunkLevels {
 pub struct ZippedValues {
     #[prost(message, optional, tag = "1")]
     pub compression: ::core::option::Option<CompressiveEncoding>,
-    /// Present only with dense structure; sparse values contain no control words.
+    /// Required with dense structure; absent with sparse structure (no control words).
     #[prost(message, optional, tag = "2")]
     pub levels: ::core::option::Option<DenseZipLevels>,
     /// Dense control event count, or sparse materialized value count.
-    #[prost(uint64, tag = "5")]
-    pub num_items: u64,
+    #[prost(uint32, tag = "5")]
+    pub num_items: u32,
     /// Visible value-plane slots (including visible nulls) for dense structure.
-    /// For sparse structure, both counts are the number of materialized slots.
-    /// A value-plane fixed-size list occupies one slot regardless of its shape.
-    #[prost(uint64, tag = "6")]
-    pub num_visible_items: u64,
+    /// For sparse structure, both counts must be equal to the number of materialized
+    /// slots. A value-plane fixed-size list occupies one slot regardless of its shape.
+    #[prost(uint32, tag = "6")]
+    pub num_visible_items: u32,
     #[prost(oneof = "zipped_values::Addressing", tags = "3, 4")]
     pub addressing: ::core::option::Option<zipped_values::Addressing>,
 }
@@ -251,6 +256,10 @@ impl ::prost::Name for ZippedValues {
         "/lance.encodings23.ZippedValues".into()
     }
 }
+/// Dense control-word widths for ZippedValues. Each width is in 0..=16.
+/// Control words occupy 0, 1, 2, or 4 bytes per event (smallest power-of-two
+/// byte width covering bits_repetition + bits_definition), stored little-endian
+/// with definition bits in the low bits and repetition bits above them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct DenseZipLevels {
     #[prost(uint32, tag = "1")]
@@ -270,7 +279,8 @@ impl ::prost::Name for DenseZipLevels {
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ConstantValue {
-    /// Exactly one non-null fixed-width scalar, at most 32 bytes. Boolean uses one byte.
+    /// Exactly one non-null fixed-width scalar, 1..=32 bytes. Boolean uses one
+    /// byte: 2.3 writers emit 0x00 (false) or 0x01 (true); readers inspect bit 0.
     #[prost(bytes = "bytes", tag = "1")]
     pub scalar: ::prost::bytes::Bytes,
 }
@@ -301,7 +311,8 @@ impl ::prost::Name for NoValues {
 /// layer's child domain is the next layer's parent domain, and the terminal child
 /// domain contains the leaf value slots. Parent sizes are derived from the page row count
 /// and preceding layers, not stored in each layer. The outer size is the page row count
-/// divided exactly by the product of all fixed-size-list dimensions, including those below lists.
+/// divided exactly by the product of structural-plane SparseFixedSizeListLayer
+/// dimensions (including those below lists, excluding value-plane FixedSizeList layers).
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SparseStructuralLayer {
     /// Exactly one layer kind is required.
@@ -438,21 +449,12 @@ impl ::prost::Name for SparseValiditySet {
         "/lance.encodings23.SparseValiditySet".into()
     }
 }
-/// Compression applied to a single buffer of data
+/// General compression configuration used by `General`.
 ///
-/// A buffer is the leaf of the compression tree.  Unlike data blocks, which can
-/// be further compressed with a variety of techniques, a buffer cannot be understood
-/// in any particular way.
-///
-/// A general compression scheme may be applied to a buffer.  This is something like
-/// zstd, lz4, etc.  The entire buffer is compressed as a single unit.  If this happens
-/// then any parent encoding becomes opaque, even if it would normally be transparent.
-///
-/// BufferCompression is valid only where the enclosing codec permits it. In
-/// mini-block positions, Flat.data, InlineBitpacking.values, and Variable.values
-/// must be absent. General provides wrapper compression as described below.
-///
-/// This is a leaf, no further compression is applied to the data.
+/// Wire framing is defined under General in the file encoding specification:
+/// LZ4 prepends a 4-byte little-endian uncompressed length to a raw LZ4 block;
+/// Zstd writers prepend an 8-byte little-endian uncompressed length to a
+/// standard Zstd frame (readers also accept legacy raw Zstd frames).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct BufferCompression {
     /// A general compression scheme to apply to the buffer
@@ -477,11 +479,10 @@ impl ::prost::Name for BufferCompression {
         "/lance.encodings23.BufferCompression".into()
     }
 }
-/// Fixed width items placed contiguously in a single buffer
+/// Fixed width items placed contiguously in a single buffer.
 ///
-/// This is a leaf encoding, transparent when data is absent.
-///
-/// In mini-block and generic unsigned block positions, data must be absent.
+/// This is a transparent leaf encoding. To apply general compression, wrap the
+/// encoding in `General` at a permitted position.
 ///
 /// The input is a fixed-width data block.
 /// The output is a single buffer.
@@ -491,9 +492,6 @@ pub struct Flat {
     /// not need to be a multiple of 8
     #[prost(uint64, tag = "1")]
     pub bits_per_value: u64,
-    /// Buffer compression; must be absent in mini-block and generic unsigned block positions.
-    #[prost(message, optional, tag = "2")]
-    pub data: ::core::option::Option<BufferCompression>,
 }
 impl ::prost::Name for Flat {
     const NAME: &'static str = "Flat";
@@ -514,18 +512,19 @@ impl ::prost::Name for Flat {
 /// This is a transparent encoding by definition.
 ///
 /// In buffer-backed block and variable-width Zipped value positions, offsets
-/// must be Flat with bits_per_value equal to 32 or 64 and Flat.data absent.
+/// must be Flat with bits_per_value equal to 32 or 64. Buffer-backed blocks
+/// begin with two little-endian offset-width integers (bits_per_offset, matching
+/// Flat.bits_per_value, and bytes_start_offset), followed by offsets and values.
 /// In fixed-width Zipped value positions (top-level or as a fixed-width
 /// VariablePackedStruct field), offsets must be Range with
 /// uncompressed_bits_per_value equal to 32 or 64, start equal to 0, and
 /// positive step L (storing L raw bytes per value with no length prefix,
-/// bits_per_value = L * 8). In all of these positions, values must be absent.
+/// bits_per_value = L * 8).
 ///
-/// In mini-block positions, values must be absent. Offsets use plain 32/64-bit
-/// Flat for the interleaved layout, or a non-Flat generic unsigned block codec
-/// for separate chunk-relative offsets and value buffers. Beyond fixed-width
-/// per-value Range offsets above, generic unsigned block offsets are supported
-/// only in mini-block positions.
+/// In mini-block positions, offsets use plain 32/64-bit Flat for the interleaved
+/// layout, or a non-Flat generic unsigned block codec for separate chunk-relative
+/// offsets and value buffers. Beyond fixed-width per-value Range offsets above,
+/// generic unsigned block offsets are supported only in mini-block positions.
 ///
 /// The input is a variable-width data block.
 /// The output is a single fixed-width data block (the offsets) and
@@ -535,10 +534,6 @@ pub struct Variable {
     /// Describes how the offsets data block is compressed
     #[prost(message, optional, boxed, tag = "1")]
     pub offsets: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
-    /// Buffer compression; must be absent in mini-block, buffer-backed block,
-    /// and Zipped value positions.
-    #[prost(message, optional, tag = "2")]
-    pub values: ::core::option::Option<BufferCompression>,
 }
 impl ::prost::Name for Variable {
     const NAME: &'static str = "Variable";
@@ -562,9 +557,10 @@ pub struct Constant {
     /// In fixed per-value positions (top-level ZippedValues or a
     /// VariablePackedStruct child with bits_per_value = 0), value must be
     /// present and holds the scalar bytes (matching the leaf byte width for
-    /// fixed-width scalars, one byte for Boolean, or raw bytes including an
-    /// empty byte string when appropriate for binary/UTF-8 types); readers
-    /// reject an absent value.
+    /// fixed-width scalars, one byte for Boolean where 2.3 writers emit 0x00 or
+    /// 0x01 and readers treat any nonzero byte as true, or raw bytes including an
+    /// empty byte string when appropriate for binary/UTF-8 types); readers reject
+    /// an absent value.
     ///
     /// For all-null leaves in FixedSizeList encodings (and generic block
     /// all-null positions), writers omit the field and readers use Constant
@@ -664,7 +660,7 @@ pub struct OutOfLineBitpacking {
     #[prost(uint64, tag = "1")]
     pub uncompressed_bits_per_value: u64,
     /// Required packed width shared by all blocks. Set to zero for all-zero values.
-    #[prost(uint64, optional, tag = "3")]
+    #[prost(uint64, optional, tag = "2")]
     pub compressed_bits_per_value: ::core::option::Option<u64>,
 }
 impl ::prost::Name for OutOfLineBitpacking {
@@ -685,8 +681,8 @@ impl ::prost::Name for OutOfLineBitpacking {
 /// This is an opaque encoding.
 ///
 /// In mini-block positions, uncompressed_bits_per_value must be 8, 16, 32, 64,
-/// or 128. In mini-block and generic unsigned block positions, values must be
-/// absent.
+/// or 128. In generic unsigned block positions, it must be 32 or 64 (matching
+/// the container's unsigned sequence width).
 ///
 /// The input is a fixed-width data block.
 /// The output is a single buffer.
@@ -695,9 +691,6 @@ pub struct InlineBitpacking {
     /// the number of bits of the uncompressed value. e.g. for a u32, this will be 32
     #[prost(uint64, tag = "1")]
     pub uncompressed_bits_per_value: u64,
-    /// Buffer compression; must be absent in mini-block and generic unsigned block positions.
-    #[prost(message, optional, tag = "2")]
-    pub values: ::core::option::Option<BufferCompression>,
 }
 impl ::prost::Name for InlineBitpacking {
     const NAME: &'static str = "InlineBitpacking";
@@ -711,9 +704,9 @@ impl ::prost::Name for InlineBitpacking {
 }
 /// A compression scheme for variable-width data
 ///
-/// A small dictionary (referred to as a "symbol table") is used to compress the values.
-/// In this scheme there is a single symbol table for the entire page and it is stored in the
-/// encoding description itself.
+/// A single 2,312-byte Lance FSST symbol table for the page is stored in
+/// symbol_table (see Fsst in the file encoding specification for its exact
+/// little-endian layout and disabled-compression flag).
 ///
 /// This is a transparent encoding.
 ///
@@ -721,7 +714,7 @@ impl ::prost::Name for InlineBitpacking {
 /// The output is a single variable-width data block.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct Fsst {
-    /// The FSST symbol table
+    /// The 2,312-byte Lance FSST symbol table.
     #[prost(bytes = "bytes", tag = "1")]
     pub symbol_table: ::prost::bytes::Bytes,
     /// The compression used to store the compressed values data block
@@ -743,7 +736,9 @@ impl ::prost::Name for Fsst {
 ///
 /// This is an opaque encoding unless the dictionary is considered metadata.
 ///
-/// The input is a any kind of data block.
+/// In generic unsigned blocks, num_dictionary_items must be in 1..=4096.
+///
+/// The input is any kind of data block.
 /// There are two outputs:
 /// - A data block of the same kind as the input (the dictionary)
 /// - A fixed-width data block containing the indices into the dictionary.
@@ -755,7 +750,7 @@ pub struct Dictionary {
     /// The compression used to store the dictionary items data block
     #[prost(message, optional, boxed, tag = "2")]
     pub items: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
-    /// The number of items in the dictionary
+    /// The number of items in the dictionary (1..=4096 in generic unsigned blocks).
     #[prost(uint32, tag = "3")]
     pub num_dictionary_items: u32,
 }
@@ -824,12 +819,12 @@ pub struct FixedSizeList {
     /// The positive number of children per value at this layer.
     #[prost(uint64, tag = "1")]
     pub items_per_value: u64,
-    /// Whether this layer stores a validity bitmap for its children.
-    #[prost(bool, tag = "3")]
-    pub has_validity: bool,
     /// The next FixedSizeList layer or the flattened leaf codec.
     #[prost(message, optional, boxed, tag = "2")]
     pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
+    /// Whether this layer stores a validity bitmap for its children.
+    #[prost(bool, tag = "3")]
+    pub has_validity: bool,
 }
 impl ::prost::Name for FixedSizeList {
     const NAME: &'static str = "FixedSizeList";
@@ -841,16 +836,21 @@ impl ::prost::Name for FixedSizeList {
         "/lance.encodings23.FixedSizeList".into()
     }
 }
-/// Packs a struct containing only fixed-width children into a single fixed-width data block
+/// Packs a non-empty struct containing only fixed-width children into a single
+/// fixed-width data block.
 ///
-/// The children are concatenated row by row and stored as a single fixed-width buffer. This is
-/// the fixed-width packed struct representation.
+/// Each child width must be byte-aligned (and positive in mini-block positions;
+/// fixed-width Zipped positions allow zero-width children such as
+/// FixedSizeBinary(0) when total row width is positive). The children are
+/// concatenated row by row and stored in a single buffer described by `values`,
+/// which must be a plain Flat encoding whose bits_per_value equals the sum of
+/// bits_per_value.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PackedStruct {
-    /// The number of bits contributed by each child field in the packed row
+    /// Byte-aligned bit width contributed by each child field in struct order (positive in mini-block).
     #[prost(uint64, repeated, tag = "1")]
     pub bits_per_value: ::prost::alloc::vec::Vec<u64>,
-    /// The compression used to store the packed fixed-width values
+    /// Plain Flat encoding whose bits_per_value equals the sum of bits_per_value.
     #[prost(message, optional, boxed, tag = "2")]
     pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
 }
@@ -928,9 +928,10 @@ impl ::prost::Name for VariablePackedStruct {
         "/lance.encodings23.VariablePackedStruct".into()
     }
 }
-/// A compression scheme that wraps the underlying data with general compression
+/// A compression scheme that wraps the underlying data with general compression.
 ///
-/// Compression is applied to the output of the inner encoding. Its scope depends
+/// Compression is applied to the output of the inner encoding using the framing
+/// defined under General in the file encoding specification. Its scope depends
 /// on the layout:
 /// - Mini-block: when wrapping the whole mini-block codec, values must be a valid
 ///    mini-block codec. Compress only the first buffer of each chunk, independently.
@@ -939,14 +940,10 @@ impl ::prost::Name for VariablePackedStruct {
 ///    the entire chunk only for single-buffer codecs.
 /// - Full-zip: compress each value individually.
 /// - Generic unsigned block: allowed only at the root, wrapping plain Flat of the
-///    sequence width, without Flat.data compression.
+///    sequence width.
 ///
 /// Within mini-block Rle, values and run_lengths may each independently use
 /// General(Flat), compressing their respective child buffers.
-///
-/// A General wrapper does not permit leaf BufferCompression in mini-block
-/// Flat.data, InlineBitpacking.values, or Variable.values. Variable offsets must
-/// still follow their interleaved or generic unsigned block contract.
 ///
 /// The input is a single data block of any kind.
 /// The output is a single data block of the same kind as the input.
@@ -956,7 +953,7 @@ pub struct General {
     #[prost(message, optional, tag = "1")]
     pub compression: ::core::option::Option<BufferCompression>,
     /// The compression used to store the output data block
-    #[prost(message, optional, boxed, tag = "3")]
+    #[prost(message, optional, boxed, tag = "2")]
     pub values: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
 }
 impl ::prost::Name for General {
@@ -1215,9 +1212,9 @@ impl RepDefLayer {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
 pub enum CompressionScheme {
-    CompressionAlgorithmUnspecified = 0,
-    CompressionAlgorithmLz4 = 1,
-    CompressionAlgorithmZstd = 2,
+    Unspecified = 0,
+    Lz4 = 1,
+    Zstd = 2,
 }
 impl CompressionScheme {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1226,17 +1223,17 @@ impl CompressionScheme {
     /// (if the ProtoBuf definition does not change) and safe for programmatic use.
     pub fn as_str_name(&self) -> &'static str {
         match self {
-            Self::CompressionAlgorithmUnspecified => "COMPRESSION_ALGORITHM_UNSPECIFIED",
-            Self::CompressionAlgorithmLz4 => "COMPRESSION_ALGORITHM_LZ4",
-            Self::CompressionAlgorithmZstd => "COMPRESSION_ALGORITHM_ZSTD",
+            Self::Unspecified => "COMPRESSION_SCHEME_UNSPECIFIED",
+            Self::Lz4 => "COMPRESSION_SCHEME_LZ4",
+            Self::Zstd => "COMPRESSION_SCHEME_ZSTD",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
     pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
         match value {
-            "COMPRESSION_ALGORITHM_UNSPECIFIED" => Some(Self::CompressionAlgorithmUnspecified),
-            "COMPRESSION_ALGORITHM_LZ4" => Some(Self::CompressionAlgorithmLz4),
-            "COMPRESSION_ALGORITHM_ZSTD" => Some(Self::CompressionAlgorithmZstd),
+            "COMPRESSION_SCHEME_UNSPECIFIED" => Some(Self::Unspecified),
+            "COMPRESSION_SCHEME_LZ4" => Some(Self::Lz4),
+            "COMPRESSION_SCHEME_ZSTD" => Some(Self::Zstd),
             _ => None,
         }
     }

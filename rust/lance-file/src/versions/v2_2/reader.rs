@@ -36,17 +36,40 @@ fn reject_wide_bitpacking(uncompressed_bits_per_value: u64) -> Result<()> {
     Ok(())
 }
 
-fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result<()> {
+fn validate_compressive_encoding(
+    encoding: &pb21::CompressiveEncoding,
+    in_miniblock: bool,
+) -> Result<()> {
     use pb21::compressive_encoding::Compression;
 
     match encoding.compression.as_ref() {
-        Some(Compression::Flat(_)) | Some(Compression::Constant(_)) => Ok(()),
+        Some(Compression::Flat(flat)) => {
+            if in_miniblock && flat.data.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.2 Flat mini-block encoding cannot contain leaf buffer compression"
+                        .into(),
+                ));
+            }
+            Ok(())
+        }
+        Some(Compression::Constant(_)) => Ok(()),
         Some(Compression::InlineBitpacking(bitpacking)) => {
+            if bitpacking.values.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.2 InlineBitpacking cannot contain leaf buffer compression".into(),
+                ));
+            }
             reject_wide_bitpacking(bitpacking.uncompressed_bits_per_value)
         }
         Some(Compression::Variable(variable)) => {
+            if in_miniblock && variable.values.is_some() {
+                return Err(Error::invalid_input_source(
+                    "Lance v2.2 Variable mini-block encoding cannot contain leaf buffer compression"
+                        .into(),
+                ));
+            }
             let offsets = required(variable.offsets.as_deref(), "variable offsets")?;
-            validate_compressive_encoding(offsets)?;
+            validate_compressive_encoding(offsets, in_miniblock)?;
             if !matches!(offsets.compression.as_ref(), Some(Compression::Flat(_))) {
                 return Err(Error::invalid_input_source(
                     "Generic variable offsets require Lance v2.3; stable formats require Flat offsets".into(),
@@ -56,23 +79,27 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
         }
         Some(Compression::OutOfLineBitpacking(bitpacking)) => {
             reject_wide_bitpacking(bitpacking.uncompressed_bits_per_value)?;
-            validate_compressive_encoding(required(
-                bitpacking.values.as_deref(),
-                "out-of-line bitpacking values",
-            )?)
+            validate_compressive_encoding(
+                required(
+                    bitpacking.values.as_deref(),
+                    "out-of-line bitpacking values",
+                )?,
+                in_miniblock,
+            )
         }
-        Some(Compression::Fsst(fsst)) => {
-            validate_compressive_encoding(required(fsst.values.as_deref(), "FSST values")?)
-        }
+        Some(Compression::Fsst(fsst)) => validate_compressive_encoding(
+            required(fsst.values.as_deref(), "FSST values")?,
+            in_miniblock,
+        ),
         Some(Compression::Dictionary(dictionary)) => {
-            validate_compressive_encoding(required(
-                dictionary.indices.as_deref(),
-                "dictionary indices",
-            )?)?;
-            validate_compressive_encoding(required(
-                dictionary.items.as_deref(),
-                "dictionary items",
-            )?)
+            validate_compressive_encoding(
+                required(dictionary.indices.as_deref(), "dictionary indices")?,
+                in_miniblock,
+            )?;
+            validate_compressive_encoding(
+                required(dictionary.items.as_deref(), "dictionary items")?,
+                in_miniblock,
+            )
         }
         Some(Compression::Rle(rle)) => {
             let values = required(rle.values.as_deref(), "RLE values")?;
@@ -95,25 +122,25 @@ fn validate_compressive_encoding(encoding: &pb21::CompressiveEncoding) -> Result
             }
             Ok(())
         }
-        Some(Compression::ByteStreamSplit(split)) => validate_compressive_encoding(required(
-            split.values.as_deref(),
-            "byte-stream-split values",
-        )?),
-        Some(Compression::General(general)) => validate_compressive_encoding(required(
-            general.values.as_deref(),
-            "general-compression values",
-        )?),
+        Some(Compression::ByteStreamSplit(split)) => validate_compressive_encoding(
+            required(split.values.as_deref(), "byte-stream-split values")?,
+            in_miniblock,
+        ),
+        Some(Compression::General(general)) => validate_compressive_encoding(
+            required(general.values.as_deref(), "general-compression values")?,
+            in_miniblock,
+        ),
         Some(Compression::FixedSizeList(list)) => structural::validate_stable_fsl(list),
-        Some(Compression::PackedStruct(packed)) => validate_compressive_encoding(required(
-            packed.values.as_deref(),
-            "packed-struct values",
-        )?),
+        Some(Compression::PackedStruct(packed)) => validate_compressive_encoding(
+            required(packed.values.as_deref(), "packed-struct values")?,
+            in_miniblock,
+        ),
         Some(Compression::VariablePackedStruct(packed)) => {
             for field in &packed.fields {
-                validate_compressive_encoding(required(
-                    field.value.as_ref(),
-                    "variable packed-struct field",
-                )?)?;
+                validate_compressive_encoding(
+                    required(field.value.as_ref(), "variable packed-struct field")?,
+                    in_miniblock,
+                )?;
             }
             Ok(())
         }
@@ -134,30 +161,30 @@ fn validate_page_layout(layout: &pb21::PageLayout) -> Result<()> {
                 ));
             }
             if let Some(rep) = miniblock.rep_compression.as_ref() {
-                validate_compressive_encoding(rep)?;
+                validate_compressive_encoding(rep, false)?;
             }
             if let Some(def) = miniblock.def_compression.as_ref() {
-                validate_compressive_encoding(def)?;
+                validate_compressive_encoding(def, false)?;
             }
-            validate_compressive_encoding(required(
-                miniblock.value_compression.as_ref(),
-                "miniblock values",
-            )?)?;
+            validate_compressive_encoding(
+                required(miniblock.value_compression.as_ref(), "miniblock values")?,
+                true,
+            )?;
             if let Some(dictionary) = miniblock.dictionary.as_ref() {
-                validate_compressive_encoding(dictionary)?;
+                validate_compressive_encoding(dictionary, false)?;
             }
             Ok(())
         }
-        Some(Layout::FullZipLayout(fullzip)) => validate_compressive_encoding(required(
-            fullzip.value_compression.as_ref(),
-            "full-zip values",
-        )?),
+        Some(Layout::FullZipLayout(fullzip)) => validate_compressive_encoding(
+            required(fullzip.value_compression.as_ref(), "full-zip values")?,
+            false,
+        ),
         Some(Layout::ConstantLayout(constant)) => {
             if let Some(rep) = constant.rep_compression.as_ref() {
-                validate_compressive_encoding(rep)?;
+                validate_compressive_encoding(rep, false)?;
             }
             if let Some(def) = constant.def_compression.as_ref() {
-                validate_compressive_encoding(def)?;
+                validate_compressive_encoding(def, false)?;
             }
             Ok(())
         }
@@ -334,7 +361,7 @@ mod grammar_tests {
         let encoding = CompressiveEncoding {
             compression: Some(compression),
         };
-        let error = validate_compressive_encoding(&encoding).unwrap_err();
+        let error = validate_compressive_encoding(&encoding, true).unwrap_err();
         assert!(matches!(&error, Error::InvalidInput { .. }));
         assert!(
             error
@@ -357,7 +384,7 @@ mod grammar_tests {
         let encoding = CompressiveEncoding {
             compression: Some(compression),
         };
-        validate_compressive_encoding(&encoding).unwrap();
+        validate_compressive_encoding(&encoding, true).unwrap();
     }
 
     #[rstest::rstest]
@@ -366,7 +393,7 @@ mod grammar_tests {
     fn rejects_unknown_compression(#[case] bytes: &[u8]) {
         use prost::Message;
         let encoding = CompressiveEncoding::decode(bytes).unwrap();
-        let error = validate_compressive_encoding(&encoding).unwrap_err();
+        let error = validate_compressive_encoding(&encoding, true).unwrap_err();
         assert!(
             error
                 .to_string()
@@ -390,12 +417,81 @@ mod grammar_tests {
                 values: None,
             }))),
         };
-        let error = validate_compressive_encoding(&variable).unwrap_err();
+        let error = validate_compressive_encoding(&variable, true).unwrap_err();
         assert!(matches!(&error, Error::InvalidInput { .. }));
         assert!(
             error
                 .to_string()
                 .contains("Generic variable offsets require Lance v2.3")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::miniblock_flat_data(
+        Compression::Flat(pb21::Flat {
+            bits_per_value: 32,
+            data: Some(pb21::BufferCompression::default()),
+        }),
+        true,
+        false
+    )]
+    #[case::fullzip_flat_data(
+        Compression::Flat(pb21::Flat {
+            bits_per_value: 32,
+            data: Some(pb21::BufferCompression::default()),
+        }),
+        false,
+        true
+    )]
+    #[case::miniblock_variable_values(
+        Compression::Variable(Box::new(pb21::Variable {
+            offsets: Some(Box::new(flat(32))),
+            values: Some(pb21::BufferCompression::default()),
+        })),
+        true,
+        false
+    )]
+    #[case::fullzip_variable_values(
+        Compression::Variable(Box::new(pb21::Variable {
+            offsets: Some(Box::new(flat(32))),
+            values: Some(pb21::BufferCompression::default()),
+        })),
+        false,
+        true
+    )]
+    #[case::inline_bitpacking_values(
+        Compression::InlineBitpacking(pb21::InlineBitpacking {
+            uncompressed_bits_per_value: 32,
+            values: Some(pb21::BufferCompression::default()),
+        }),
+        false,
+        false
+    )]
+    #[case::fsl_flat_data(
+        Compression::FixedSizeList(Box::new(pb21::FixedSizeList {
+            items_per_value: 4,
+            has_validity: false,
+            values: Some(Box::new(CompressiveEncoding {
+                compression: Some(Compression::Flat(pb21::Flat {
+                    bits_per_value: 32,
+                    data: Some(pb21::BufferCompression::default()),
+                })),
+            })),
+        })),
+        false,
+        false
+    )]
+    fn preserves_stable_leaf_buffer_compression_contract(
+        #[case] compression: Compression,
+        #[case] in_miniblock: bool,
+        #[case] accepted: bool,
+    ) {
+        let encoding = CompressiveEncoding {
+            compression: Some(compression),
+        };
+        assert_eq!(
+            validate_compressive_encoding(&encoding, in_miniblock).is_ok(),
+            accepted
         );
     }
 }

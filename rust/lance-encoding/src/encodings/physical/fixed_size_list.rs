@@ -319,9 +319,9 @@ impl MiniBlockLeaf {
             #[cfg(feature = "bitpacking")]
             Compression::InlineBitpacking(description) => {
                 let width = description.uncompressed_bits_per_value;
-                if !matches!(width, 8 | 16 | 32 | 64) || description.values.is_some() {
+                if !matches!(width, 8 | 16 | 32 | 64) {
                     return Err(Error::invalid_input(
-                        "FSL inline bitpacking requires an 8, 16, 32, or 64-bit width and no child encoding",
+                        "FSL inline bitpacking requires an 8, 16, 32, or 64-bit width",
                     ));
                 }
                 Ok(Self::Inline(
@@ -718,7 +718,7 @@ mod tests {
         let rows = 11;
         let dimension = dimensions.iter().map(|&dim| dim as u64).product::<u64>();
         let num_items = rows * dimension;
-        let mut encoding = EncodingUtils::flat(32, None);
+        let mut encoding = EncodingUtils::flat(32);
         let mut data_type = DataType::UInt32;
         for (index, &dimension) in dimensions.iter().enumerate().rev() {
             let nullable_child = has_validity && index + 1 == dimensions.len();
@@ -749,10 +749,7 @@ mod tests {
         let expected = make_array(full.into_arrow(data_type.clone(), true).unwrap());
         let selected = 5..8;
         decoder.leaf = MiniBlockLeaf::Codec(Box::new(RangeCheckingLeaf {
-            flat: ValueDecompressor::from_flat(&metadata::Flat {
-                bits_per_value: 32,
-                data: None,
-            }),
+            flat: ValueDecompressor::from_flat(&metadata::Flat { bits_per_value: 32 }),
             num_items,
             expected_range: (!has_validity)
                 .then_some(selected.start * dimension..selected.end * dimension),

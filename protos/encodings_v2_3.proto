@@ -41,9 +41,14 @@ message ValuePlane {
 }
 
 /* Sparse value slots reference independently addressable dictionary items.
- * Buffers are: one encoded UInt32 index buffer (empty for a metadata-only codec), then the zipped item buffers.
- * Index cardinality is the sparse leaf-slot domain; each index is less than
- * items.num_items. Item values have no dense levels or nested dictionary.
+ * Buffers are: one encoded UInt32 index buffer (empty for a metadata-only codec),
+ * followed by exactly two zipped item buffers (zipped value buffer and item
+ * byte-offset table with num_items + 1 little-endian entries of 1, 2, 4, or 8
+ * bytes each, width derived from buffer length). Index cardinality is the sparse
+ * leaf-slot domain; each index is less than items.num_items. Only binary/string
+ * leaves are supported: items must use variable-width ZippedValues with
+ * bits_per_offset equal to 32 or 64 (the per-value length-prefix width), positive
+ * num_items == num_visible_items, and no dense levels or nested dictionary.
  */
 message IndexedValues {
   CompressiveEncoding indices = 1;
@@ -52,19 +57,19 @@ message IndexedValues {
 
 message ChunkedValues {
   CompressiveEncoding compression = 1;
-  /* Present only with dense structure. Sparse chunks have a zero level count
-   * and contain only independently compressed value buffers.
+  /* Required with dense structure; absent with sparse structure. Sparse chunks
+   * have a zero level count and contain only independently compressed value buffers.
    */
   DenseChunkLevels levels = 2;
   // Present when the value chunks share a page dictionary.
   ChunkedDictionary dictionary = 3;
   // Number of value buffers per chunk, excluding repetition and definition.
-  uint64 num_buffers = 5;
+  uint64 num_buffers = 4;
   /* Number of dense value-plane slots, including visible nulls. A fixed-size
    * list in the value plane occupies one slot. Must be zero for sparse
    * structure, which supplies the terminal slot count including nulls.
    */
-  uint64 num_items = 6;
+  uint64 num_items = 5;
 }
 
 message ChunkedDictionary {
@@ -90,7 +95,7 @@ message DenseChunkLevels {
 
 message ZippedValues {
   CompressiveEncoding compression = 1;
-  // Present only with dense structure; sparse values contain no control words.
+  // Required with dense structure; absent with sparse structure (no control words).
   DenseZipLevels levels = 2;
   oneof addressing {
     /* Width in bits of one fixed-width value frame, excluding dense control
@@ -104,21 +109,28 @@ message ZippedValues {
     uint32 bits_per_offset = 4;
   }
   // Dense control event count, or sparse materialized value count.
-  uint64 num_items = 5;
+  uint32 num_items = 5;
   /* Visible value-plane slots (including visible nulls) for dense structure.
-   * For sparse structure, both counts are the number of materialized slots.
-   * A value-plane fixed-size list occupies one slot regardless of its shape.
+   * For sparse structure, both counts must be equal to the number of materialized
+   * slots. A value-plane fixed-size list occupies one slot regardless of its shape.
    */
-  uint64 num_visible_items = 6;
+  uint32 num_visible_items = 6;
 }
 
+/* Dense control-word widths for ZippedValues. Each width is in 0..=16.
+ * Control words occupy 0, 1, 2, or 4 bytes per event (smallest power-of-two
+ * byte width covering bits_repetition + bits_definition), stored little-endian
+ * with definition bits in the low bits and repetition bits above them.
+ */
 message DenseZipLevels {
   uint32 bits_repetition = 1;
   uint32 bits_definition = 2;
 }
 
 message ConstantValue {
-  // Exactly one non-null fixed-width scalar, at most 32 bytes. Boolean uses one byte.
+  /* Exactly one non-null fixed-width scalar, 1..=32 bytes. Boolean uses one
+   * byte: 2.3 writers emit 0x00 (false) or 0x01 (true); readers inspect bit 0.
+   */
   bytes scalar = 1;
 }
 
@@ -129,7 +141,8 @@ message NoValues {}
  * layer's child domain is the next layer's parent domain, and the terminal child
  * domain contains the leaf value slots. Parent sizes are derived from the page row count
  * and preceding layers, not stored in each layer. The outer size is the page row count
- * divided exactly by the product of all fixed-size-list dimensions, including those below lists.
+ * divided exactly by the product of structural-plane SparseFixedSizeListLayer
+ * dimensions (including those below lists, excluding value-plane FixedSizeList layers).
  */
 message SparseStructuralLayer {
   // Exactly one layer kind is required.
@@ -200,26 +213,17 @@ enum RepDefLayer {
 }
 
 enum CompressionScheme {
-  COMPRESSION_ALGORITHM_UNSPECIFIED = 0;
-  COMPRESSION_ALGORITHM_LZ4 = 1;
-  COMPRESSION_ALGORITHM_ZSTD = 2;
+  COMPRESSION_SCHEME_UNSPECIFIED = 0;
+  COMPRESSION_SCHEME_LZ4 = 1;
+  COMPRESSION_SCHEME_ZSTD = 2;
 }
 
-/* Compression applied to a single buffer of data
+/* General compression configuration used by `General`.
  *
- * A buffer is the leaf of the compression tree.  Unlike data blocks, which can
- * be further compressed with a variety of techniques, a buffer cannot be understood
- * in any particular way.
- *
- * A general compression scheme may be applied to a buffer.  This is something like
- * zstd, lz4, etc.  The entire buffer is compressed as a single unit.  If this happens
- * then any parent encoding becomes opaque, even if it would normally be transparent.
- *
- * BufferCompression is valid only where the enclosing codec permits it. In
- * mini-block positions, Flat.data, InlineBitpacking.values, and Variable.values
- * must be absent. General provides wrapper compression as described below.
- *
- * This is a leaf, no further compression is applied to the data.
+ * Wire framing is defined under General in the file encoding specification:
+ * LZ4 prepends a 4-byte little-endian uncompressed length to a raw LZ4 block;
+ * Zstd writers prepend an 8-byte little-endian uncompressed length to a
+ * standard Zstd frame (readers also accept legacy raw Zstd frames).
  */
 message BufferCompression {
   // A general compression scheme to apply to the buffer
@@ -234,11 +238,10 @@ message BufferCompression {
   optional int32 level = 2;
 }
 
-/* Fixed width items placed contiguously in a single buffer
+/* Fixed width items placed contiguously in a single buffer.
  *
- * This is a leaf encoding, transparent when data is absent.
- *
- * In mini-block and generic unsigned block positions, data must be absent.
+ * This is a transparent leaf encoding. To apply general compression, wrap the
+ * encoding in `General` at a permitted position.
  *
  * The input is a fixed-width data block.
  * The output is a single buffer.
@@ -248,8 +251,6 @@ message Flat {
    * not need to be a multiple of 8
    */
   uint64 bits_per_value = 1;
-  // Buffer compression; must be absent in mini-block and generic unsigned block positions.
-  optional BufferCompression data = 2;
 }
 
 /* Variable width items have the values stored in one buffer and the
@@ -261,18 +262,19 @@ message Flat {
  * This is a transparent encoding by definition.
  *
  * In buffer-backed block and variable-width Zipped value positions, offsets
- * must be Flat with bits_per_value equal to 32 or 64 and Flat.data absent.
+ * must be Flat with bits_per_value equal to 32 or 64. Buffer-backed blocks
+ * begin with two little-endian offset-width integers (bits_per_offset, matching
+ * Flat.bits_per_value, and bytes_start_offset), followed by offsets and values.
  * In fixed-width Zipped value positions (top-level or as a fixed-width
  * VariablePackedStruct field), offsets must be Range with
  * uncompressed_bits_per_value equal to 32 or 64, start equal to 0, and
  * positive step L (storing L raw bytes per value with no length prefix,
- * bits_per_value = L * 8). In all of these positions, values must be absent.
+ * bits_per_value = L * 8).
  *
- * In mini-block positions, values must be absent. Offsets use plain 32/64-bit
- * Flat for the interleaved layout, or a non-Flat generic unsigned block codec
- * for separate chunk-relative offsets and value buffers. Beyond fixed-width
- * per-value Range offsets above, generic unsigned block offsets are supported
- * only in mini-block positions.
+ * In mini-block positions, offsets use plain 32/64-bit Flat for the interleaved
+ * layout, or a non-Flat generic unsigned block codec for separate chunk-relative
+ * offsets and value buffers. Beyond fixed-width per-value Range offsets above,
+ * generic unsigned block offsets are supported only in mini-block positions.
  *
  * The input is a variable-width data block.
  * The output is a single fixed-width data block (the offsets) and
@@ -281,10 +283,6 @@ message Flat {
 message Variable {
   // Describes how the offsets data block is compressed
   CompressiveEncoding offsets = 1;
-  /* Buffer compression; must be absent in mini-block, buffer-backed block,
-   * and Zipped value positions.
-   */
-  optional BufferCompression values = 2;
 }
 
 /* Metadata-only block or per-value encoding. The enclosing layout or codec
@@ -299,9 +297,10 @@ message Constant {
    * In fixed per-value positions (top-level ZippedValues or a
    * VariablePackedStruct child with bits_per_value = 0), value must be
    * present and holds the scalar bytes (matching the leaf byte width for
-   * fixed-width scalars, one byte for Boolean, or raw bytes including an
-   * empty byte string when appropriate for binary/UTF-8 types); readers
-   * reject an absent value.
+   * fixed-width scalars, one byte for Boolean where 2.3 writers emit 0x00 or
+   * 0x01 and readers treat any nonzero byte as true, or raw bytes including an
+   * empty byte string when appropriate for binary/UTF-8 types); readers reject
+   * an absent value.
    *
    * For all-null leaves in FixedSizeList encodings (and generic block
    * all-null positions), writers omit the field and readers use Constant
@@ -371,7 +370,7 @@ message OutOfLineBitpacking {
   // the number of bits of the uncompressed value. e.g. for a u32, this will be 32
   uint64 uncompressed_bits_per_value = 1;
   // Required packed width shared by all blocks. Set to zero for all-zero values.
-  optional uint64 compressed_bits_per_value = 3;
+  optional uint64 compressed_bits_per_value = 2;
 }
 
 /* Bitpacking variant where the bits per value are stored inline in the chunks themselves
@@ -382,8 +381,8 @@ message OutOfLineBitpacking {
  * This is an opaque encoding.
  *
  * In mini-block positions, uncompressed_bits_per_value must be 8, 16, 32, 64,
- * or 128. In mini-block and generic unsigned block positions, values must be
- * absent.
+ * or 128. In generic unsigned block positions, it must be 32 or 64 (matching
+ * the container's unsigned sequence width).
  *
  * The input is a fixed-width data block.
  * The output is a single buffer.
@@ -391,15 +390,13 @@ message OutOfLineBitpacking {
 message InlineBitpacking {
   // the number of bits of the uncompressed value. e.g. for a u32, this will be 32
   uint64 uncompressed_bits_per_value = 1;
-  // Buffer compression; must be absent in mini-block and generic unsigned block positions.
-  optional BufferCompression values = 2;
 }
 
 /* A compression scheme for variable-width data
  *
- * A small dictionary (referred to as a "symbol table") is used to compress the values.
- * In this scheme there is a single symbol table for the entire page and it is stored in the
- * encoding description itself.
+ * A single 2,312-byte Lance FSST symbol table for the page is stored in
+ * symbol_table (see Fsst in the file encoding specification for its exact
+ * little-endian layout and disabled-compression flag).
  *
  * This is a transparent encoding.
  *
@@ -407,7 +404,7 @@ message InlineBitpacking {
  * The output is a single variable-width data block.
  */
 message Fsst {
-  // The FSST symbol table
+  // The 2,312-byte Lance FSST symbol table.
   bytes symbol_table = 1;
   // The compression used to store the compressed values data block
   CompressiveEncoding values = 2;
@@ -418,7 +415,9 @@ message Fsst {
  *
  * This is an opaque encoding unless the dictionary is considered metadata.
  *
- * The input is a any kind of data block.
+ * In generic unsigned blocks, num_dictionary_items must be in 1..=4096.
+ *
+ * The input is any kind of data block.
  * There are two outputs:
  * - A data block of the same kind as the input (the dictionary)
  * - A fixed-width data block containing the indices into the dictionary.
@@ -428,7 +427,7 @@ message Dictionary {
   CompressiveEncoding indices = 1;
   // The compression used to store the dictionary items data block
   CompressiveEncoding items = 2;
-  // The number of items in the dictionary
+  // The number of items in the dictionary (1..=4096 in generic unsigned blocks).
   uint32 num_dictionary_items = 3;
 }
 
@@ -475,21 +474,26 @@ message Rle {
 message FixedSizeList {
   // The positive number of children per value at this layer.
   uint64 items_per_value = 1;
-  // Whether this layer stores a validity bitmap for its children.
-  bool has_validity = 3;
   // The next FixedSizeList layer or the flattened leaf codec.
   CompressiveEncoding values = 2;
+  // Whether this layer stores a validity bitmap for its children.
+  bool has_validity = 3;
 }
 
-/* Packs a struct containing only fixed-width children into a single fixed-width data block
+/* Packs a non-empty struct containing only fixed-width children into a single
+ * fixed-width data block.
  *
- * The children are concatenated row by row and stored as a single fixed-width buffer. This is
- * the fixed-width packed struct representation.
+ * Each child width must be byte-aligned (and positive in mini-block positions;
+ * fixed-width Zipped positions allow zero-width children such as
+ * FixedSizeBinary(0) when total row width is positive). The children are
+ * concatenated row by row and stored in a single buffer described by `values`,
+ * which must be a plain Flat encoding whose bits_per_value equals the sum of
+ * bits_per_value.
  */
 message PackedStruct {
-  // The number of bits contributed by each child field in the packed row
+  // Byte-aligned bit width contributed by each child field in struct order (positive in mini-block).
   repeated uint64 bits_per_value = 1;
-  // The compression used to store the packed fixed-width values
+  // Plain Flat encoding whose bits_per_value equals the sum of bits_per_value.
   CompressiveEncoding values = 2;
 }
 
@@ -526,9 +530,10 @@ message VariablePackedStruct {
   }
 }
 
-/* A compression scheme that wraps the underlying data with general compression
+/* A compression scheme that wraps the underlying data with general compression.
  *
- * Compression is applied to the output of the inner encoding. Its scope depends
+ * Compression is applied to the output of the inner encoding using the framing
+ * defined under General in the file encoding specification. Its scope depends
  * on the layout:
  * - Mini-block: when wrapping the whole mini-block codec, values must be a valid
  *   mini-block codec. Compress only the first buffer of each chunk, independently.
@@ -537,14 +542,10 @@ message VariablePackedStruct {
  *   the entire chunk only for single-buffer codecs.
  * - Full-zip: compress each value individually.
  * - Generic unsigned block: allowed only at the root, wrapping plain Flat of the
- *   sequence width, without Flat.data compression.
+ *   sequence width.
  *
  * Within mini-block Rle, values and run_lengths may each independently use
  * General(Flat), compressing their respective child buffers.
- *
- * A General wrapper does not permit leaf BufferCompression in mini-block
- * Flat.data, InlineBitpacking.values, or Variable.values. Variable offsets must
- * still follow their interleaved or generic unsigned block contract.
  *
  * The input is a single data block of any kind.
  * The output is a single data block of the same kind as the input.
@@ -553,7 +554,7 @@ message General {
   // The compression to apply to the values
   BufferCompression compression = 1;
   // The compression used to store the output data block
-  CompressiveEncoding values = 3;
+  CompressiveEncoding values = 2;
 }
 
 /* A compression scheme where fixed-width values are transposed into a series of byte streams

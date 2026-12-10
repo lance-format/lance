@@ -100,22 +100,41 @@ message!(
     boxed: [],
     repeated: []
 );
-message!(
-    pb21::Flat,
-    metadata::Flat,
-    direct: [bits_per_value],
-    optional: [data],
-    boxed: [],
-    repeated: []
-);
-message!(
-    pb21::Variable,
-    metadata::Variable,
-    direct: [],
-    optional: [values],
-    boxed: [offsets],
-    repeated: []
-);
+impl From<pb21::Flat> for metadata::Flat {
+    fn from(value: pb21::Flat) -> Self {
+        Self {
+            bits_per_value: value.bits_per_value,
+        }
+    }
+}
+impl TryFrom<metadata::Flat> for pb21::Flat {
+    type Error = Error;
+    fn try_from(value: metadata::Flat) -> Result<Self> {
+        Ok(Self {
+            bits_per_value: value.bits_per_value,
+            data: None,
+        })
+    }
+}
+impl From<pb21::Variable> for metadata::Variable {
+    fn from(value: pb21::Variable) -> Self {
+        Self {
+            offsets: value.offsets.map(|v| Box::new((*v).into())),
+        }
+    }
+}
+impl TryFrom<metadata::Variable> for pb21::Variable {
+    type Error = Error;
+    fn try_from(value: metadata::Variable) -> Result<Self> {
+        Ok(Self {
+            offsets: value
+                .offsets
+                .map(|v| (*v).try_into().map(Box::new))
+                .transpose()?,
+            values: None,
+        })
+    }
+}
 message!(
     pb21::Constant,
     metadata::Constant,
@@ -162,14 +181,22 @@ impl TryFrom<metadata::OutOfLineBitpacking> for pb21::OutOfLineBitpacking {
         })
     }
 }
-message!(
-    pb21::InlineBitpacking,
-    metadata::InlineBitpacking,
-    direct: [uncompressed_bits_per_value],
-    optional: [values],
-    boxed: [],
-    repeated: []
-);
+impl From<pb21::InlineBitpacking> for metadata::InlineBitpacking {
+    fn from(value: pb21::InlineBitpacking) -> Self {
+        Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+        }
+    }
+}
+impl TryFrom<metadata::InlineBitpacking> for pb21::InlineBitpacking {
+    type Error = Error;
+    fn try_from(value: metadata::InlineBitpacking) -> Result<Self> {
+        Ok(Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+            values: None,
+        })
+    }
+}
 message!(
     pb21::Fsst,
     metadata::Fsst,

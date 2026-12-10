@@ -328,7 +328,7 @@ fn offset_layout_costs<N: OffsetSizeTrait>(
     legacy_encoding: &CompressiveEncoding,
     context: MiniBlockCompressionContext,
 ) -> Result<(u64, u64)> {
-    let encoding = EncodingUtils::variable(codec.expected_encoding().clone(), None);
+    let encoding = EncodingUtils::variable(codec.expected_encoding().clone());
     let mut generic = codec.estimated_wire_bytes()
         + (encoding.encoded_len() - codec.expected_encoding().encoded_len()) as u64;
     let mut legacy = legacy_encoding.encoded_len() as u64;
@@ -464,7 +464,7 @@ fn build_generic_chunks<N: OffsetSizeTrait>(
             chunks,
             num_values: data.num_values,
         },
-        EncodingUtils::variable(offsets_encoding, None),
+        EncodingUtils::variable(offsets_encoding),
     ))
 }
 
@@ -521,8 +521,7 @@ impl BinaryMiniBlockEncoder {
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         validate_variable_offsets(offsets, data.num_values, data.data.len())?;
         let bits_per_offset = data.bits_per_offset as u64;
-        let legacy_encoding =
-            EncodingUtils::variable(EncodingUtils::flat(bits_per_offset, None), None);
+        let legacy_encoding = EncodingUtils::variable(EncodingUtils::flat(bits_per_offset));
         let legacy = || {
             let (buffers, chunks) =
                 chunk_offsets(offsets, &data.data, legacy_alignment, self.minichunk_size);
@@ -660,11 +659,6 @@ impl BinaryMiniBlockDecompressor {
     }
 
     pub fn from_variable(variable: &metadata::Variable) -> Result<Self> {
-        if variable.values.is_some() {
-            return Err(Error::invalid_input(
-                "Binary mini-block Variable encoding cannot contain a values codec",
-            ));
-        }
         let offsets = variable.offsets.as_deref().ok_or_else(|| {
             Error::invalid_input("Binary mini-block Variable encoding is missing offsets")
         })?;
@@ -672,7 +666,7 @@ impl BinaryMiniBlockDecompressor {
             Error::invalid_input("Binary mini-block offsets are missing a compression variant")
         })?;
         if let Compression::Flat(flat) = compression {
-            if flat.data.is_some() || !matches!(flat.bits_per_value, 32 | 64) {
+            if !matches!(flat.bits_per_value, 32 | 64) {
                 return Err(Error::invalid_input(format!(
                     "Legacy binary mini-block offsets require plain 32 or 64-bit Flat encoding, got {} bits",
                     flat.bits_per_value
@@ -1307,7 +1301,7 @@ impl BlockCompressor for VariableEncoder {
         .map(|payload| {
             (
                 Some(payload),
-                EncodingUtils::variable(EncodingUtils::flat(bits_per_offset as u64, None), None),
+                EncodingUtils::variable(EncodingUtils::flat(bits_per_offset as u64)),
             )
         })
     }
@@ -1319,10 +1313,8 @@ impl PerValueCompressor for VariableEncoder {
             panic!("BinaryPerValueCompressor can only work with Variable Width DataBlock.");
         };
 
-        let encoding = EncodingUtils::variable(
-            EncodingUtils::flat(variable.bits_per_offset as u64, None),
-            None,
-        );
+        let encoding =
+            EncodingUtils::variable(EncodingUtils::flat(variable.bits_per_offset as u64));
         Ok((PerValueDataBlock::Variable(variable), encoding))
     }
 }
@@ -1511,7 +1503,7 @@ impl VariablePerValueDecompressor for VariableDecoder {
     }
 }
 
-/// Lance 2.3 fixed-width per-value decompressor for `Variable { offsets: Range(0, L), values: None }`.
+/// Lance 2.3 fixed-width per-value decompressor for `Variable { offsets: Range(0, L) }`.
 ///
 /// Each value occupies exactly `L` raw payload bytes in the zipped buffer with no per-row length
 /// prefix. Decoding verifies exact byte length, Arrow signed offset ceilings (`i32::MAX`/`i64::MAX`),
@@ -1529,11 +1521,6 @@ impl FixedLengthVariablePerValueDecompressor {
         variable: &metadata::Variable,
         data_type: Option<&DataType>,
     ) -> Result<Self> {
-        if variable.values.is_some() {
-            return Err(Error::invalid_input(
-                "Fixed-width per-value Variable encoding cannot wrap nested value compression",
-            ));
-        }
         let offsets = variable.offsets.as_ref().ok_or_else(|| {
             Error::invalid_input("Fixed-width per-value Variable encoding is missing offsets")
         })?;
@@ -2105,7 +2092,6 @@ mod tests {
         let (payload, encoding) = encoder.compress(block).unwrap();
         let decoder = BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
             offsets: Some(Box::new(encoding)),
-            values: None,
         })
         .unwrap();
         assert!(matches!(
@@ -2232,7 +2218,6 @@ mod tests {
             .unwrap();
         let decoder = BinaryMiniBlockDecompressor::from_variable(&metadata::Variable {
             offsets: Some(Box::new(encoding)),
-            values: None,
         })
         .unwrap();
         let buffers = vec![
@@ -2455,7 +2440,6 @@ mod tests {
 
         let variable = metadata::Variable {
             offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
-            values: None,
         };
         let decoder = BinaryMiniBlockDecompressor::from_variable(&variable).unwrap();
         assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[6], 0, 2), None);

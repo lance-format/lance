@@ -443,7 +443,6 @@ mod tests {
             &metadata::Fsst::default(),
             Box::new(ValueDecompressor::from_flat(&metadata::Flat {
                 bits_per_value: 32,
-                data: None,
             })),
         );
         assert_eq!(decoder.decoded_bytes_from_buffer_sizes(&[64], 0, 1), None);

@@ -2363,8 +2363,8 @@ mod tests {
             (EncodingUtils::range(64, 0, 0), 2, 3),
             (EncodingUtils::range(64, 1, 1), 1, 3),
             (EncodingUtils::constant(None), 1, 3),
-            (EncodingUtils::flat(64, None), 0, 3),
-            (EncodingUtils::flat(32, None), 2, 3),
+            (EncodingUtils::flat(64), 0, 3),
+            (EncodingUtils::flat(32), 2, 3),
             (
                 EncodingUtils::constant(Some(Bytes::copy_from_slice(&1_u64.to_le_bytes()))),
                 2,
@@ -2632,7 +2632,7 @@ mod tests {
     #[case::unordered(vec![3, 1], "strictly increasing")]
     #[case::out_of_domain(vec![0, 4], "outside")]
     fn rejects_invalid_decoded_positions(#[case] positions: Vec<u64>, #[case] message: &str) {
-        let decoder = position_decoder(&EncodingUtils::flat(64, None), 2, 4, "test").unwrap();
+        let decoder = position_decoder(&EncodingUtils::flat(64), 2, 4, "test").unwrap();
         let bytes = Bytes::from(
             positions
                 .into_iter()
@@ -2649,7 +2649,7 @@ mod tests {
         use crate::encodings::physical::block::{CompressionConfig, CompressionScheme};
         let encoding = EncodingUtils::wrapped(
             CompressionConfig::new(CompressionScheme::Lz4, None),
-            EncodingUtils::flat(64, None),
+            EncodingUtils::flat(64),
         )
         .unwrap();
         let decoder = position_decoder(&encoding, 2, 4, "test").unwrap();

@@ -415,8 +415,8 @@ impl IntegerMiniBlockCompressor {
                 .iter()
                 .map(|&width| word_bytes as u64 + InlineBitpacking::min_size_bytes(width)),
         );
-        let flat_encoding = EncodingUtils::flat(bits, None);
-        let inline_encoding = EncodingUtils::inline_bitpacking(bits, None);
+        let flat_encoding = EncodingUtils::flat(bits);
+        let inline_encoding = EncodingUtils::inline_bitpacking(bits);
         let integer_encoding = CompressiveEncoding {
             compression: Some(pb23::compressive_encoding::Compression::IntegerBitpacking(
                 pb23::IntegerBitpacking {

@@ -354,7 +354,7 @@ impl ValueEncoder {
         }
 
         let leaf = match bits_per_item {
-            Some(bits) => EncodingUtils::flat(bits, None),
+            Some(bits) => EncodingUtils::flat(bits),
             None => EncodingUtils::constant(None),
         };
         let encoding = Self::make_fsl_encoding(&layers, leaf);
@@ -451,9 +451,7 @@ impl ValueEncoder {
                 has_validity = true;
                 EncodingUtils::constant(None)
             }
-            DataBlock::FixedWidth(fixed_width) => {
-                EncodingUtils::flat(fixed_width.bits_per_value, None)
-            }
+            DataBlock::FixedWidth(fixed_width) => EncodingUtils::flat(fixed_width.bits_per_value),
             DataBlock::FixedSizeList(inner) => Self::fsl_to_encoding(inner),
             _ => unreachable!(
                 "Unexpected data block type in value encoder's fsl_to_encoding: {}",
@@ -591,7 +589,7 @@ impl BlockCompressor for ValueEncoder {
         };
         Ok((
             Some(fixed_width.data),
-            EncodingUtils::flat(fixed_width.bits_per_value, None),
+            EncodingUtils::flat(fixed_width.bits_per_value),
         ))
     }
 }
@@ -604,7 +602,7 @@ impl MiniBlockCompressor for ValueEncoder {
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         match chunk {
             DataBlock::FixedWidth(fixed_width) => {
-                let encoding = EncodingUtils::flat(fixed_width.bits_per_value, None);
+                let encoding = EncodingUtils::flat(fixed_width.bits_per_value);
                 Ok((Self::chunk_data(fixed_width, context)?, encoding))
             }
             DataBlock::FixedSizeList(fsl) => Self::miniblock_fsl(fsl, context, false),
@@ -671,7 +669,7 @@ impl ValueDecompressor {
         let validity_bytes = shape.row_validity_bytes()?;
         let bits_per_item = match leaf {
             Compression::Flat(flat) => {
-                if flat.bits_per_value == 0 || flat.data.is_some() {
+                if flat.bits_per_value == 0 {
                     return Err(Error::invalid_input(
                         "FSL requires positive plain Flat leaf width",
                     ));
@@ -1210,7 +1208,7 @@ impl PerValueCompressor for ValueEncoder {
     fn compress(&self, data: DataBlock) -> Result<(PerValueDataBlock, CompressiveEncoding)> {
         let (data, encoding) = match data {
             DataBlock::FixedWidth(fixed_width) => {
-                let encoding = EncodingUtils::flat(fixed_width.bits_per_value, None);
+                let encoding = EncodingUtils::flat(fixed_width.bits_per_value);
                 (PerValueDataBlock::Fixed(fixed_width), encoding)
             }
             DataBlock::FixedSizeList(fixed_size_list) => Self::per_value_fsl(fixed_size_list),
@@ -1950,10 +1948,8 @@ mod tests {
         use crate::compression::BlockDecompressor;
         use lance_core::Error;
 
-        let decompressor = ValueDecompressor::from_flat(&crate::format::metadata::Flat {
-            bits_per_value: 16,
-            data: None,
-        });
+        let decompressor =
+            ValueDecompressor::from_flat(&crate::format::metadata::Flat { bits_per_value: 16 });
         let valid: Vec<u8> = [10u16, 20, 30, 40]
             .into_iter()
             .flat_map(u16::to_le_bytes)

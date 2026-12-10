@@ -378,9 +378,9 @@ mod tests {
                 panic!("expected {codec} compression, got {encoding:?}");
             };
             let expected_scheme = if codec == "zstd" {
-                metadata::CompressionScheme::CompressionAlgorithmZstd
+                metadata::CompressionScheme::Zstd
             } else {
-                metadata::CompressionScheme::CompressionAlgorithmLz4
+                metadata::CompressionScheme::Lz4
             };
             assert_eq!(
                 general.compression.as_ref().unwrap().scheme,

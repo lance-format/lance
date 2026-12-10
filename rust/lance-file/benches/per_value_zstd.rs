@@ -138,7 +138,7 @@ async fn verify_encoding(store: Arc<ObjectStore>, path: &Path, level: i32, size:
             panic!("expected per-value general compression");
         };
         let codec = general.compression.unwrap();
-        assert_eq!(codec.scheme(), CompressionScheme::CompressionAlgorithmZstd);
+        assert_eq!(codec.scheme(), CompressionScheme::Zstd);
         assert_eq!(codec.level, Some(level));
     }
 }

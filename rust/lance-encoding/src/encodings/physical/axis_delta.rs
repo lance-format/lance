@@ -79,7 +79,7 @@ impl AxisLayout {
                 "AxisDelta requires plain integer elements",
             ));
         };
-        if flat.data.is_some() || !matches!(flat.bits_per_value, 8 | 16 | 32 | 64) {
+        if !matches!(flat.bits_per_value, 8 | 16 | 32 | 64) {
             return Err(Error::invalid_input(
                 "AxisDelta requires plain 8/16/32/64-bit elements",
             ));
@@ -661,7 +661,7 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     fn descriptor(bits: u64, shape: &[u64], axis: usize) -> AxisDelta {
-        let mut values = EncodingUtils::flat(bits, None);
+        let mut values = EncodingUtils::flat(bits);
         for &dimension in shape.iter().rev() {
             values = EncodingUtils::fsl(dimension, false, values);
         }
@@ -1159,7 +1159,7 @@ mod tests {
         d.values = Some(Box::new(EncodingUtils::fsl(
             30,
             true,
-            EncodingUtils::flat(16, None),
+            EncodingUtils::flat(16),
         )));
         let error = AxisDeltaDecompressor::try_new(&d).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
