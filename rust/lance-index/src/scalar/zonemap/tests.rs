@@ -49,8 +49,8 @@ use crate::scalar::{
     RowIdRemapper, SargableQuery, ScalarIndex, SearchResult,
     lance_format::LanceIndexStore,
     zonemap::{
-        HarvestedZoneSeed, ReusedZones, SEED_NULL_BITMAP_META_KEY, SEED_VERSION_META_KEY,
-        SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
+        HarvestedZoneSeed, NullRowsState, ReusedZones, SEED_NULL_BITMAP_META_KEY,
+        SEED_VERSION_META_KEY, SeedOutcome, ZONEMAP_FILENAME, ZONEMAP_SIZE_META_KEY, ZoneMapIndex,
         ZoneMapIndexBuilderParams, ZoneMapProcessor, ZoneMapSeedVersion, ZoneMapSeedWriter,
         ZoneMapSegmentBase, build_zonemap_segment, collect_zonemap_sources,
         merge_seeds_for_binary_copy, merge_zonemap_indices, parse_seed_for_binary_copy,
@@ -94,10 +94,14 @@ async fn train_and_load<T: ArrowPrimitiveType>(
 where
     PrimitiveArray<T>: From<Vec<Option<T::Native>>>,
 {
-    // The directory goes away with this call; the loaded zones are in
-    // memory, so only tests that reopen the file need `train_and_load_in`.
-    let tmpdir = TempObjDir::default();
-    train_and_load_in::<T>(local_store(&tmpdir), fragments).await
+    // Keep the backing store in memory so lazy null_bitmap loads remain valid
+    // after this helper returns without leaving temporary directories on disk.
+    let store = Arc::new(LanceIndexStore::new(
+        Arc::new(ObjectStore::memory()),
+        object_store::path::Path::from("zonemap"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    train_and_load_in::<T>(store, fragments).await
 }
 
 /// Trains a version 1 index over `fragments` (two rows per zone) into
@@ -310,7 +314,7 @@ async fn test_merge_legacy_decimal_mixed_null_singleton_is_rejected() {
     let zone = &mut source_mut.zones[0];
     zone.min = ScalarValue::Decimal128(None, 38, 10);
     zone.max = ScalarValue::Decimal128(None, 38, 10);
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(1, 3_u64 << 32)])));
 
     let candidate = ScalarValue::Decimal128(Some(200), 38, 10);
@@ -367,7 +371,7 @@ async fn test_remapped_legacy_nan_marker_zone_keeps_bounded_range_candidate() {
     zone.max = ScalarValue::Float64(Some(f64::NAN));
     zone.negative_nan_count = None;
     assert_eq!(zone.nan_count, 1);
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     let new_row = 3_u64 << 32;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(0, new_row)])));
 
@@ -466,7 +470,7 @@ async fn test_remapped_legacy_null_zone_keeps_bounded_range_candidate() {
     let mut source = train_and_load::<Int64Type>(vec![vec![Some(5), None]]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.version = ZoneMapIndexVersion::V0;
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     let new_row = 3_u64 << 32;
     source_mut.fri = Some(Arc::new(TestRemapper::new([(0, new_row)])));
 
@@ -2070,7 +2074,7 @@ async fn test_like_prefix_query() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix query for "foo"
@@ -2150,7 +2154,7 @@ async fn test_like_prefix_edge_cases() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix "test"
@@ -2224,7 +2228,7 @@ async fn test_like_prefix_large_utf8() {
         fri: None,
         batch_remapper: None,
         index_cache: WeakLanceCache::from(&LanceCache::no_cache()),
-        null_rows: None,
+        null_rows: NullRowsState::Absent,
     };
 
     // Test LikePrefix with LargeUtf8
@@ -2546,7 +2550,7 @@ async fn test_legacy_zonemap_no_null_bitmap() {
     .expect("failed to load legacy zonemap");
 
     assert!(
-        index.null_rows.is_none(),
+        !index.has_null_bitmap(),
         "legacy index should have no null bitmap"
     );
 
@@ -3454,7 +3458,7 @@ async fn test_update_with_seeds_propagates_null_bitmap() {
     .await
     .unwrap();
     assert!(
-        index.null_rows.is_some(),
+        index.has_null_bitmap(),
         "initial index must have null bitmap"
     );
 
@@ -3504,8 +3508,9 @@ async fn test_update_with_seeds_propagates_null_bitmap() {
 
     // The updated index must have a null bitmap covering both fragments.
     let null_rows = updated_index
-        .null_rows
-        .as_ref()
+        .load_null_rows(None)
+        .await
+        .unwrap()
         .expect("updated index must have null bitmap");
 
     // Fragment 0: nulls at offsets 0 and 2
@@ -3583,7 +3588,7 @@ async fn test_update_with_seeds_legacy_index_keeps_null_rows_none() {
         )
         .unwrap(),
     );
-    assert!(legacy_index.null_rows.is_none());
+    assert!(!legacy_index.has_null_bitmap());
 
     // Build a seed for fragment 1 with known null positions.
     let rows_per_zone = 10u64;
@@ -3629,7 +3634,7 @@ async fn test_update_with_seeds_legacy_index_keeps_null_rows_none() {
     .unwrap();
 
     assert!(
-        updated.null_rows.is_none(),
+        !updated.has_null_bitmap(),
         "updating a legacy index must not fabricate a null bitmap: \
          the old fragment's null positions were never tracked"
     );
@@ -3757,7 +3762,7 @@ async fn test_merge_modern_and_legacy_index_drops_null_bitmap() {
     .unwrap();
 
     assert!(
-        merged.null_rows.is_none(),
+        !merged.has_null_bitmap(),
         "merging a modern index with a legacy index must drop the null bitmap: \
          the legacy fragment's null positions are unknown"
     );
@@ -6437,7 +6442,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     let mut source =
         train_float_index_in(local_store(&tmpdir), 3, vec![None, Some(5.0), Some(6.0)]).await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
         (2, new_row + 1),
@@ -6459,7 +6464,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     let tmpdir = TempObjDir::default();
     let mut source =
         train_float_index_in(local_store(&tmpdir), 3, vec![None, Some(5.0), Some(6.0)]).await;
-    assert!(source.null_rows.is_some());
+    assert!(source.has_null_bitmap());
     let source_mut = Arc::get_mut(&mut source).unwrap();
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
@@ -6496,7 +6501,7 @@ async fn test_merge_refuses_inexact_remapped_zones_in_version_1() {
     let mut source = train_float_index_in(local_store(&tmpdir), 3, vec![None, None, None]).await;
     assert_eq!(source.zones[0].null_count, 3);
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     source_mut.fri = Some(Arc::new(TestRemapper::new([
         (1, new_row),
         (2, new_row + 1),
@@ -6600,7 +6605,7 @@ async fn test_merge_ignores_inexact_runs_outside_the_fragment_filter() {
     )
     .await;
     let source_mut = Arc::get_mut(&mut source).unwrap();
-    source_mut.null_rows = None;
+    source_mut.null_rows = NullRowsState::Absent;
     // Offset 2 alone to fragment 3 (narrowed, NaNs lost), offset 4 alone
     // to fragment 5 (mixed-null singleton without positions), and the
     // whole third zone to fragment 4.
@@ -6697,7 +6702,7 @@ async fn test_update_with_seeds_scans_invalid_version_0_records() {
         }
     }
     let mut v1 = train_and_load::<Float64Type>(vec![vec![Some(1.0), Some(2.0)]]).await;
-    Arc::get_mut(&mut v1).unwrap().null_rows = None;
+    Arc::get_mut(&mut v1).unwrap().null_rows = NullRowsState::Absent;
     let dest_tmpdir = TempObjDir::default();
     let dest_store = local_store(&dest_tmpdir);
     // null_count 2 in a record of length 1.
@@ -6830,7 +6835,14 @@ async fn test_update_is_additive_for_a_partially_fed_fragment() {
 
     let index = train_and_load::<Int32Type>(vec![vec![None, Some(2), Some(3), Some(4)]]).await;
     assert_eq!(index.zones.len(), 2);
-    assert!(index.null_rows.as_ref().unwrap().contains(0));
+    assert!(
+        index
+            .load_null_rows(None)
+            .await
+            .unwrap()
+            .unwrap()
+            .contains(0)
+    );
 
     let schema = Arc::new(Schema::new(vec![
         Field::new(VALUE_COLUMN_NAME, DataType::Int32, true),
@@ -6870,7 +6882,7 @@ async fn test_update_is_additive_for_a_partially_fed_fragment() {
         .map(|z| (z.bound.fragment_id, z.bound.start, z.bound.length))
         .collect();
     assert_eq!(layout, vec![(0, 0, 2), (0, 2, 2), (0, 4, 2), (0, 6, 2)]);
-    let nulls = updated.null_rows.as_ref().unwrap();
+    let nulls = updated.load_null_rows(None).await.unwrap().unwrap();
     assert!(
         nulls.contains(0) && nulls.contains(5),
         "old and new null positions"
@@ -6971,7 +6983,7 @@ async fn test_update_with_seeds_version_admission() {
     // seeds never do), so the reference is one without a bitmap: with a
     // bitmap the positions would be required and the seeds scanned.
     let mut v1 = train_and_load::<Float64Type>(vec![vec![Some(1.0), Some(2.0)]]).await;
-    Arc::get_mut(&mut v1).unwrap().null_rows = None;
+    Arc::get_mut(&mut v1).unwrap().null_rows = NullRowsState::Absent;
     let dest_tmpdir = TempObjDir::default();
     let dest_store = local_store(&dest_tmpdir);
     assert!(
@@ -7255,7 +7267,7 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
     let zone = &updated.zones[1];
     assert_eq!(zone.min, ScalarValue::Int32(Some(3)));
     assert_eq!(zone.max, ScalarValue::Int32(Some(9)));
-    let nulls = updated.null_rows.as_ref().unwrap();
+    let nulls = updated.load_null_rows(None).await.unwrap().unwrap();
     assert!(nulls.contains(0));
     assert!(nulls.contains(1 << 32));
     assert!(nulls.contains((1 << 32) | 2));
@@ -7289,7 +7301,7 @@ async fn test_build_segment_update_folds_seeds_and_scan_into_target_zones() {
 async fn test_merge_drops_withdrawn_zones_without_losing_exact_null_positions() {
     let mut withdrawn = train_and_load::<Int32Type>(vec![vec![Some(-1), None]]).await;
     // The withdrawn source has mixed-null zones but no exact NULL positions.
-    Arc::get_mut(&mut withdrawn).unwrap().null_rows = None;
+    Arc::get_mut(&mut withdrawn).unwrap().null_rows = NullRowsState::Absent;
     assert!(withdrawn.store_null_bitmap());
     let retained = train_and_load::<Int32Type>(vec![vec![], vec![None, Some(3)]]).await;
     let builder = collect_zonemap_sources(&[
@@ -7712,7 +7724,12 @@ async fn source_with_batch_remapper(
     remapper: Arc<dyn lance_index_core::remapping::BatchRowIdRemapper>,
 ) -> Arc<ZoneMapIndex> {
     let mut source = train_and_load::<Int32Type>(remapped_source_values()).await;
-    Arc::get_mut(&mut source).unwrap().batch_remapper = Some(remapper);
+    let preloaded = source.load_null_rows(None).await.unwrap();
+    let inner = Arc::get_mut(&mut source).unwrap();
+    if let Some(rows) = preloaded {
+        inner.null_rows = NullRowsState::Loaded(rows);
+    }
+    inner.batch_remapper = Some(remapper);
     source
 }
 
@@ -7740,18 +7757,15 @@ async fn test_merge_keeps_a_source_whose_remapper_leaves_its_addresses_unchanged
     let source = source_with_batch_remapper(unchanged(&[0, 1])).await;
     let plain = train_and_load::<Int32Type>(remapped_source_values()).await;
     let filter = RoaringBitmap::from_iter([0u32, 1]);
-    assert!(
-        source
-            .null_rows
-            .as_ref()
-            .is_some_and(|rows| !rows.is_empty())
-    );
+    let source_nulls = source.load_null_rows(None).await.unwrap();
+    assert!(source_nulls.as_ref().is_some_and(|rows| !rows.is_empty()));
 
-    let merged = collect_zonemap_sources(&[(source.as_ref(), &filter)]).unwrap();
+    let mut merged = collect_zonemap_sources(&[(source.as_ref(), &filter)]).unwrap();
     let expected = collect_zonemap_sources(&[(plain.as_ref(), &filter)]).unwrap();
     assert_eq!(merged.maps.len(), 3);
     assert_eq!(merged.maps, expected.maps);
-    assert_eq!(merged.null_rows, source.null_rows);
+    let merged_nulls = merged.resolve_null_rows().await.unwrap();
+    assert_eq!(merged_nulls.as_deref(), source_nulls.as_deref());
 }
 
 #[tokio::test]
@@ -7770,12 +7784,15 @@ async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unc
 
     // Every zone is vouched for, a null-row key is not.
     let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
-    Arc::get_mut(&mut source)
+    let mut rows = source
+        .load_null_rows(None)
+        .await
         .unwrap()
-        .null_rows
-        .as_mut()
         .unwrap()
-        .insert(2u64 << 32);
+        .as_ref()
+        .clone();
+    rows.insert(2u64 << 32);
+    Arc::get_mut(&mut source).unwrap().null_rows = NullRowsState::Loaded(Arc::new(rows));
     assert_remapping_refused(collect_zonemap_sources(&[(
         source.as_ref(),
         &RoaringBitmap::from_iter([0u32, 1]),
@@ -7783,12 +7800,15 @@ async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unc
 
     // A null-row entry selecting a whole fragment has no explicit addresses.
     let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
-    Arc::get_mut(&mut source)
+    let mut rows = source
+        .load_null_rows(None)
+        .await
         .unwrap()
-        .null_rows
-        .as_mut()
         .unwrap()
-        .insert_fragment(0);
+        .as_ref()
+        .clone();
+    rows.insert_fragment(0);
+    Arc::get_mut(&mut source).unwrap().null_rows = NullRowsState::Loaded(Arc::new(rows));
     assert_remapping_refused(collect_zonemap_sources(&[(
         source.as_ref(),
         &RoaringBitmap::from_iter([0u32, 1]),
@@ -7798,7 +7818,7 @@ async fn test_merge_refuses_a_remapped_source_unless_every_stored_address_is_unc
     let mut source = source_with_batch_remapper(unchanged(&[0, 1])).await;
     let empty = Arc::get_mut(&mut source).unwrap();
     empty.zones.clear();
-    empty.null_rows = Some(RowAddrTreeMap::new());
+    empty.null_rows = NullRowsState::Loaded(Arc::new(RowAddrTreeMap::new()));
     assert_remapping_refused(collect_zonemap_sources(&[(
         source.as_ref(),
         &RoaringBitmap::from_iter([0u32, 1]),
