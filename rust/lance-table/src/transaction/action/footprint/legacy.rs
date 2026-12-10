@@ -188,11 +188,12 @@ impl Footprint {
                 footprint.touch(Part::Fragments);
                 footprint.add_required_column();
                 footprint.tightenings(&read.schema, schema);
-                footprint.append(&merged_fragments_added(fragments, read));
+                let (merged, added) = split_merged(fragments, read);
+                footprint.append(&added);
                 footprint
                     .did
                     .wrote_values
-                    .extend(merged_values_written(fragments, read));
+                    .extend(merged_values_written(&merged, &read.schema));
                 footprint.schema_installed(&read.schema, schema);
             }
             // A projection installs the schema it carries, but prunes the files
@@ -342,16 +343,30 @@ impl Footprint {
     }
 }
 
-/// The fields the read version holds whose values a merge rewrote in a
-/// fragment it read: those of a file or overlay it added to or removed from
-/// the fragment. The first occurrence of a read id is that fragment, as in
-/// [`merged_fragments_added`].
-fn merged_values_written(fragments: &[Fragment], read: &Manifest) -> HashSet<i32> {
+/// A merge's list split as the apply reads it: the first occurrence of a read
+/// id is that fragment merged, paired with it as read, and everything else is
+/// new.
+fn split_merged<'a>(
+    fragments: &'a [Fragment],
+    read: &'a Manifest,
+) -> (Vec<(&'a Fragment, &'a Fragment)>, Vec<Fragment>) {
     let mut seen = HashSet::new();
-    fragments
+    let mut merged = vec![];
+    let mut added = vec![];
+    for fragment in fragments {
+        match read.fragment_by_id(fragment.id) {
+            Some(was) if seen.insert(fragment.id) => merged.push((fragment, was)),
+            _ => added.push(fragment.clone()),
+        }
+    }
+    (merged, added)
+}
+
+/// The fields `schema` holds whose values a merge rewrote in a fragment it
+/// read: those of a file or overlay it added to or removed from the fragment.
+fn merged_values_written(merged: &[(&Fragment, &Fragment)], schema: &Schema) -> HashSet<i32> {
+    let mut fields: HashSet<i32> = merged
         .iter()
-        .filter(|merged| seen.insert(merged.id))
-        .filter_map(|merged| Some((merged, read.fragment_by_id(merged.id)?)))
         .flat_map(|(merged, was)| {
             let files = changed(&merged.files, &was.files);
             let overlays =
@@ -359,8 +374,9 @@ fn merged_values_written(fragments: &[Fragment], read: &Manifest) -> HashSet<i32
             files.chain(overlays)
         })
         .flat_map(|file| file.fields.iter().copied())
-        .filter(|field| *field >= 0 && read.schema.field_by_id(*field).is_some())
-        .collect()
+        .collect();
+    fields.retain(|field| *field >= 0 && schema.field_by_id(*field).is_some());
+    fields
 }
 
 /// What is in only one of `merged` and `was`. A field unbound from its file
@@ -369,17 +385,4 @@ fn changed<'a, T: PartialEq>(merged: &'a [T], was: &'a [T]) -> impl Iterator<Ite
     let added = merged.iter().filter(|item| !was.contains(item));
     let removed = was.iter().filter(|item| !merged.contains(item));
     added.chain(removed)
-}
-
-/// The fragments in a merge's list that are not the merged form of one it
-/// read. As the apply decides it: the first occurrence of a read id is that
-/// fragment, and everything else is new.
-fn merged_fragments_added(fragments: &[Fragment], read: &Manifest) -> Vec<Fragment> {
-    let read_ids: HashSet<u64> = read.fragments.iter().map(|fragment| fragment.id).collect();
-    let mut seen = HashSet::new();
-    fragments
-        .iter()
-        .filter(|fragment| !read_ids.contains(&fragment.id) || !seen.insert(fragment.id))
-        .cloned()
-        .collect()
 }
