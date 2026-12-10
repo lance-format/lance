@@ -19,6 +19,7 @@ use lance_core::datatypes::BLOB_V2_LOGICAL_FIELDS;
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStoreRegistry;
 
+mod nested_btree;
 mod stale_owner;
 
 #[rstest]
