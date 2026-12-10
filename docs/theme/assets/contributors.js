@@ -841,7 +841,7 @@
 
 
   // ------------------------------------------------------------- directory
-  var filter = { q: "", tier: "", all: false };
+  var filter = { q: "", tier: "", all: false, sort: "name" };
   var PAGE = 48;
   function haystack(c) {
     return [c.name, c.login || "", c.title, c.affiliation, c.tier, c.roles || "", c.places.map(function (p) { return p[0]; }).join(" ")]
@@ -892,6 +892,20 @@
       if (letters[L]) a.href = "#lc-letter-" + L;
       nav.appendChild(a);
     });
+    var rows = [].slice.call(list.children);   // A to Z, as built
+    function sortBy(key) {
+      filter.sort = key;
+      [].forEach.call($("[data-lc-sort]").children, function (x) { x.classList.toggle("active", x.dataset.sort === key); });
+      var order = key === "no" ? rows.slice().sort(function (a, b) { return a._card.no - b._card.no; }) : rows;
+      order.forEach(function (li) { list.appendChild(li); });
+    }
+    $("[data-lc-sort]").addEventListener("click", function (e) {
+      var b = e.target.closest("button");
+      if (!b || b.dataset.sort === filter.sort) return;
+      sortBy(b.dataset.sort);
+      apply();
+    });
+    if (new URLSearchParams(location.search).get("sort") === "no") sortBy("no");
     var want = new URLSearchParams(location.search).get("tier");
     if (want && /^(pmc|maintainer|contributor)$/.test(want)) {
       filter.tier = want;
@@ -931,10 +945,12 @@
     more.hidden = !(capped && shown > PAGE);
     more.textContent = "Show all " + shown + " contributors";
     $("[data-lc-count]").textContent = shown === DATA.cards.length
-      ? DATA.cards.length + " contributors, A to Z. No ranking."
+      ? DATA.cards.length + (filter.sort === "no"
+        ? " contributors, numbered in the order they first showed up."
+        : " contributors, A to Z. No ranking.")
       : shown + " of " + DATA.cards.length;
     $("[data-lc-empty]").hidden = shown > 0;
-    $("[data-lc-letters]").hidden = !!(filter.q || filter.tier);
+    $("[data-lc-letters]").hidden = !!(filter.q || filter.tier || filter.sort === "no");
   }
 
   // ------------------------------------------------------------- card view
