@@ -945,14 +945,22 @@ public class VectorIndexTest {
       assertEquals(16, model.getDimension());
       assertEquals(8, model.getNumBits());
       assertThrows(IllegalArgumentException.class, () -> SQModel.fromBytes(new byte[0]));
-      for (SQBuildParams invalid :
-          List.of(
+      Map<SQBuildParams, String> invalidSettings =
+          Map.of(
               new SQBuildParams.Builder().setNumBits((short) 4).setModel(model).build(),
+              "requested dimension 16 and num_bits 4",
               new SQBuildParams.Builder().setSampleRate(0).build(),
-              new SQBuildParams.Builder().setSampleRate(-1).build())) {
-        assertThrows(
-            IllegalArgumentException.class,
-            () -> VectorTrainer.trainSqModel(trainingDataset, column, invalid));
+              "SQ sample_rate must be greater than zero",
+              new SQBuildParams.Builder().setSampleRate(-1).build(),
+              "getSampleRate returned -1",
+              new SQBuildParams.Builder().setNumBits((short) -1).build(),
+              "getNumBits returned -1");
+      for (Map.Entry<SQBuildParams, String> invalid : invalidSettings.entrySet()) {
+        IllegalArgumentException error =
+            assertThrows(
+                IllegalArgumentException.class,
+                () -> VectorTrainer.trainSqModel(trainingDataset, column, invalid.getKey()));
+        assertTrue(causeChainContains(error, invalid.getValue()), error.toString());
       }
       assertThrows(
           IllegalArgumentException.class,

@@ -37,7 +37,7 @@ fn parse_sq_model(bytes: &[u8]) -> Result<SqModel> {
 }
 
 pub(crate) fn extract_sq_build_params(env: &mut JNIEnv, sq_obj: JObject) -> Result<SQBuildParams> {
-    let num_bits = env.call_method(&sq_obj, "getNumBits", "()S", &[])?.s()? as u16;
+    let num_bits = env.get_u16_from_method(&sq_obj, "getNumBits")?;
     let model = env.get_optional_from_method(&sq_obj, "getModel", |env, model| {
         parse_sq_model(&env.get_vec_u8_from_method(&model, "toBytes")?)
     })?;
@@ -73,7 +73,7 @@ fn inner_inspect<'local>(
     let model = parse_sq_model(&env.convert_byte_array(&bytes)?)?;
     let model = model.metadata();
     let result = env.new_int_array(2)?;
-    env.set_int_array_region(&result, 0, &[model.dim as i32, model.num_bits as i32])?;
+    env.set_int_array_region(&result, 0, &[model.dim as i32, i32::from(model.num_bits)])?;
     Ok(result)
 }
 
