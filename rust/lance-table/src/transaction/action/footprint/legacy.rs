@@ -179,8 +179,8 @@ impl Footprint {
             // A merge installs the schema and the fragment list it carries,
             // built from what it read: every fragment it read is restated,
             // and one added since is dropped, as is every field added since.
-            // Committed, it wrote the values of every field it rebound to a
-            // new file in a fragment it read.
+            // Committed, it wrote the values of every field whose files or
+            // overlays it changed in a fragment it read.
             Operation::Merge {
                 fragments, schema, ..
             } => {
@@ -333,8 +333,8 @@ impl Footprint {
 }
 
 /// The fields the read version holds whose values a merge rewrote in a
-/// fragment it read: those backed by a file the fragment did not have. The
-/// first occurrence of a read id is that fragment, as in
+/// fragment it read: those of a file or overlay it added to or removed from
+/// the fragment. The first occurrence of a read id is that fragment, as in
 /// [`merged_fragments_added`].
 fn merged_values_written(fragments: &[Fragment], read: &Manifest) -> HashSet<i32> {
     let mut seen = HashSet::new();
@@ -343,14 +343,22 @@ fn merged_values_written(fragments: &[Fragment], read: &Manifest) -> HashSet<i32
         .filter(|merged| seen.insert(merged.id))
         .filter_map(|merged| Some((merged, read.fragment_by_id(merged.id)?)))
         .flat_map(|(merged, was)| {
-            merged
-                .files
-                .iter()
-                .filter(move |file| !was.files.contains(file))
+            let files = changed(&merged.files, &was.files);
+            let overlays =
+                changed(&merged.overlays, &was.overlays).map(|overlay| &overlay.data_file);
+            files.chain(overlays)
         })
         .flat_map(|file| file.fields.iter().copied())
         .filter(|field| *field >= 0 && read.schema.field_by_id(*field).is_some())
         .collect()
+}
+
+/// What is in only one of `merged` and `was`. A field unbound from its file
+/// reads as null, so losing a binding changes values as gaining one does.
+fn changed<'a, T: PartialEq>(merged: &'a [T], was: &'a [T]) -> impl Iterator<Item = &'a T> {
+    let added = merged.iter().filter(|item| !was.contains(item));
+    let removed = was.iter().filter(|item| !merged.contains(item));
+    added.chain(removed)
 }
 
 /// The fields of `read` that `installed` replaces by a field of the same
