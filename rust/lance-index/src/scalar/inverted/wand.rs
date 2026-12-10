@@ -9,6 +9,7 @@ use std::fmt::Debug;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
+use datafusion_execution::memory_pool::MemoryReservation;
 use itertools::Itertools;
 use lance_core::Result;
 use lance_core::utils::cpu::{Dispatch, Kernel};
@@ -22,6 +23,7 @@ use super::encoding::MAX_POSTING_BLOCK_SIZE;
 use super::index::dequantize_doc_length;
 use super::query::{FtsSearchParams, Operator};
 use super::scorer::Scorer;
+use super::search_memory::{FtsSearchMemory, reserve_bytes, reserve_vec};
 
 mod bounds;
 mod bulk_conjunction;
@@ -36,10 +38,10 @@ mod phrase;
 mod posting;
 
 pub(super) use bounds::{
-    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_cannot_compete,
+    CompetitiveFloorMode, outward_f32_upper_bound, score_sum_upper_bound,
     score_sum_upper_bound_factor,
 };
-pub(super) use cursor::WandCursor;
+pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build
@@ -50,9 +52,12 @@ pub(super) use doc_source::{
     FlatDocuments, LegacyWandDocuments, ModernWandDocuments, WandDocuments,
 };
 pub use posting::PostingIterator;
-pub(super) use posting::{GroupedTermScorer, validate_modern_posting_doc_ids};
+pub(super) use posting::{
+    GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
+};
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
+pub use collector::SearchAfterConfig;
 use collector::TopKCollector;
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
@@ -158,10 +163,7 @@ struct HeadPosting {
 
 impl HeadPosting {
     fn new(posting: Box<PostingIterator>) -> Self {
-        let doc_id = posting
-            .doc()
-            .map(|doc| doc.doc_id())
-            .unwrap_or(TERMINATED_DOC_ID);
+        let doc_id = posting.current_doc_id().unwrap_or(TERMINATED_DOC_ID);
         Self { doc_id, posting }
     }
 
@@ -266,7 +268,13 @@ impl Ord for TailPosting {
 
 pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     threshold: f32, // multiple of factor and the minimum score of the top-k documents
+    /// The floor comparison in force right now. Equals `requested_floor_mode`
+    /// except while the pruning threshold is held up by a *sibling* partition's
+    /// floor rather than this partition's own k-th, when it goes inclusive.
     floor_mode: CompetitiveFloorMode,
+    /// The mode the caller asked for, restored whenever the local cutoff
+    /// overtakes the shared floor again.
+    requested_floor_mode: CompetitiveFloorMode,
     operator: Operator,
     num_terms: usize,
     // Posting iterators whose current doc id is >= the next target doc.
@@ -321,6 +329,9 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // Test-only override for comparing bulk and classic conjunctions without
     // mutating the process-wide environment.
     bulk_and_mode_override: Option<BulkAndMode>,
+    // Test-only override for comparing MaxScore and classic disjunction WAND
+    // without mutating the process-wide environment.
+    use_maxscore_override: Option<bool>,
     #[cfg(test)]
     portable_merge_kernels: bool,
     #[cfg(test)]
@@ -349,6 +360,10 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // -- a lower bound on the global k-th, so it never drops a real top-k doc.
     shared_threshold: Option<Arc<AtomicU32>>,
     shared_norm_addends: Option<SharedNormAddends>,
+    search_after: Option<SearchAfterConfig<'a>>,
+    memory: Option<&'a FtsSearchMemory>,
+    candidate_memory: Option<&'a MemoryReservation>,
+    scratch: Option<MemoryReservation>,
 }
 
 /// Monotonically raise an f32 stored in an `AtomicU32` to `val`. CAS loop (not a
@@ -419,6 +434,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             // downstream collector applies the final document-key tie-breaker.
             threshold: 0.0,
             floor_mode: CompetitiveFloorMode::Exclusive,
+            requested_floor_mode: CompetitiveFloorMode::Exclusive,
             operator,
             num_terms: if operator == Operator::And {
                 lead.len()
@@ -444,6 +460,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             #[cfg(test)]
             and_window_stats: AndWindowStats::default(),
             bulk_and_mode_override: None,
+            use_maxscore_override: None,
             #[cfg(test)]
             portable_merge_kernels: false,
             #[cfg(test)]
@@ -464,7 +481,52 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             scorer,
             shared_threshold: None,
             shared_norm_addends: None,
+            search_after: None,
+            memory: None,
+            candidate_memory: None,
+            scratch: None,
         }
+    }
+
+    pub(super) fn with_memory(
+        mut self,
+        memory: Option<&'a FtsSearchMemory>,
+        candidates: Option<&'a MemoryReservation>,
+    ) -> Result<Self> {
+        if let Some(memory) = memory {
+            let scratch = memory.reservation();
+            reserve_bytes(
+                Some(&scratch),
+                self.head.capacity() * size_of::<HeadPosting>()
+                    + self.lead.capacity() * size_of::<Box<PostingIterator>>()
+                    + self.num_terms * size_of::<PostingIterator>(),
+            )?;
+            self.scratch = Some(scratch);
+        }
+        self.memory = memory;
+        self.candidate_memory = candidates;
+        Ok(self)
+    }
+
+    // Classic disjunction moves each boxed posting among these three buffers.
+    // Reserve their full term capacity only when this path is selected.
+    fn prepare_disjunction(&mut self) -> Result<()> {
+        if self.operator == Operator::Or
+            && let Some(scratch) = self.scratch.as_ref()
+        {
+            let lead_growth = self.num_terms.saturating_sub(self.lead.capacity());
+            let tail_growth = self.num_terms.saturating_sub(self.tail.capacity());
+            reserve_bytes(
+                Some(scratch),
+                lead_growth * size_of::<Box<PostingIterator>>()
+                    + tail_growth * size_of::<TailPosting>(),
+            )?;
+            self.lead
+                .reserve_exact(self.num_terms.saturating_sub(self.lead.len()));
+            self.tail
+                .reserve_exact(self.num_terms.saturating_sub(self.tail.len()));
+        }
+        Ok(())
     }
 
     /// Test hook: force one conjunction mode so parity tests can compare bulk
@@ -472,6 +534,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     #[cfg(test)]
     fn with_bulk_and_mode(mut self, mode: BulkAndMode) -> Self {
         self.bulk_and_mode_override = Some(mode);
+        self
+    }
+
+    /// Test hook: force MaxScore on or off so parity tests can compare MaxScore
+    /// and classic WAND disjunctions within one process.
+    #[cfg(test)]
+    fn with_use_maxscore(mut self, enabled: bool) -> Self {
+        self.use_maxscore_override = Some(enabled);
         self
     }
 
@@ -507,6 +577,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     fn with_floor_mode(mut self, mode: CompetitiveFloorMode) -> Self {
         self.floor_mode = mode;
+        self.requested_floor_mode = mode;
+        self
+    }
+
+    /// Configure exact `(score DESC, _rowaddr ASC)` search-after pagination,
+    /// forcing [`CompetitiveFloorMode::Inclusive`] so equal-score ties are
+    /// never pruned by WAND, MaxScore, or BulkConjunction kernels.
+    pub(crate) fn with_search_after(mut self, config: SearchAfterConfig<'a>) -> Self {
+        self.search_after = Some(config);
+        self.floor_mode = CompetitiveFloorMode::Inclusive;
+        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
         self
     }
 
@@ -544,13 +625,27 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
     /// Set the pruning threshold from this partition's k-th best, raised to the
     /// shared cross-partition floor when one is attached.
+    ///
+    /// A threshold standing at this partition's own k-th prunes exclusively: a
+    /// candidate tying it arrives later in doc id order and so loses to the
+    /// incumbent under `(score DESC, doc id ASC)`. A threshold held up by a
+    /// *sibling's* floor cannot say that. The sibling only proves some other
+    /// partition holds k candidates at that score, and whether a tie beats them
+    /// is decided by partition ordinal in the cross-partition merge -- which
+    /// never gets the chance if the candidate is pruned before it is scored.
+    /// So the floor goes inclusive for exactly as long as a sibling is holding
+    /// it up, and reverts the moment the local cutoff overtakes it.
     fn update_threshold(&mut self, local_kth: f32, wand_factor: f32) {
         let mut t = local_kth * wand_factor;
+        self.floor_mode = self.requested_floor_mode;
         if let Some(shared) = self.shared_threshold.as_ref() {
             atomic_store_max_f32(shared, local_kth);
             let g = f32::from_bits(shared.load(Ordering::Relaxed)) * wand_factor;
             if g > t {
                 t = g;
+                // Held up by a sibling, not by our own k-th: admit equal scores
+                // so the merge can rank them on the partition ordinal.
+                self.floor_mode = CompetitiveFloorMode::Inclusive;
             }
         }
         if self.score_first_and_enabled && self.threshold <= 0.0 && t > 0.0 {
@@ -573,6 +668,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     self.invalidate_score_first_and_window();
                 }
                 self.threshold = g;
+                // This floor is a sibling's, so it cannot rule out a tie here;
+                // see `update_threshold`.
+                self.floor_mode = CompetitiveFloorMode::Inclusive;
             }
         }
     }
@@ -606,7 +704,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         // MAXSCORE path (Lucene MaxScoreBulkScorer style): it streams whole
         // blocks of the essential clauses into a window accumulator instead of
         // advancing doc-at-a-time through a heap.
-        if *USE_MAXSCORE_SEARCH
+        if self.use_maxscore_override.unwrap_or(*USE_MAXSCORE_SEARCH)
             && self.operator == Operator::Or
             && params.phrase_slop.is_none()
             && !self.head.is_empty()
@@ -634,10 +732,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 mode.enabled_for(self.lead.len())
                     || (mode == BulkAndMode::Auto
                         && self.lead.len() >= 4
-                        && self.lead.iter().all(|posting| {
-                            matches!(&posting.list, PostingList::Compressed(list)
-                                if list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some())
-                        }))
+                        && self.lead.iter().all(|posting| posting.has_impacts()))
             }
         {
             #[cfg(test)]
@@ -647,7 +742,14 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return self.and_bulk_search(params, metrics);
         }
 
-        let mut candidates = TopKCollector::new(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
+        self.prepare_disjunction()?;
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            std::cmp::min(limit, BLOCK_SIZE * 10),
+            self.search_after,
+            self.memory,
+            self.candidate_memory,
+        );
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
@@ -756,7 +858,19 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         // Posting iterators are forward-only, so selected DocIds are sorted
         // before driving the sparse executor.
-        let documents = documents.sorted_unstable().collect::<Vec<_>>();
+        self.prepare_disjunction()?;
+        let selected_memory = self.memory.map(FtsSearchMemory::reservation);
+        let documents = if selected_memory.is_some() {
+            let mut selected = Vec::new();
+            for document in documents {
+                reserve_vec(&mut selected, 1, selected_memory.as_ref())?;
+                selected.push(document);
+            }
+            selected.sort_unstable();
+            selected
+        } else {
+            documents.sorted_unstable().collect::<Vec<_>>()
+        };
         let is_compressed = self
             .head
             .peek()
@@ -769,7 +883,13 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new(limit, 0);
+        let mut candidates = TopKCollector::new_with_search_after(
+            limit,
+            0,
+            self.search_after,
+            self.memory,
+            self.candidate_memory,
+        );
         for (doc_id, document_key) in documents {
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);

@@ -101,6 +101,67 @@ pub(crate) fn scaled_prune_mask_kernel() -> Kernel<ScaledPruneMaskFn> {
     SCALED_PRUNE_MASKS.get()
 }
 
+pub(crate) type DequantU16Fn = unsafe fn(&[u16], f32, f32, &mut [f32]);
+pub(crate) type DequantU32Fn = unsafe fn(&[u32], f32, f32, &mut [f32]);
+
+lance_core::dispatch! {
+    static DEQUANT_U16: Dispatch<DequantU16Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::DEQUANT_U16_AVX512, x86::DEQUANT_U16_AVX2, DEQUANT_U16_PORTABLE]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[DEQUANT_U16_PORTABLE]
+        }
+    };
+}
+
+lance_core::dispatch! {
+    static DEQUANT_U32: Dispatch<DequantU32Fn> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[x86::DEQUANT_U32_AVX512, DEQUANT_U32_PORTABLE]
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            &[DEQUANT_U32_PORTABLE]
+        }
+    };
+}
+
+#[inline]
+pub(crate) fn dequant_u16_to_f32(src: &[u16], range: f32, sum_min: f32, dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    DEQUANT_U16.get().call(src, range, sum_min, dst);
+}
+
+#[inline]
+pub(crate) fn dequant_u32_to_f32(src: &[u32], range: f32, sum_min: f32, dst: &mut [f32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    DEQUANT_U32.get().call(src, range, sum_min, dst);
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(DEQUANT_U16_PORTABLE: DequantU16Fn)]
+    fn dequant_u16_portable(src: &[u16], range: f32, sum_min: f32, dst: &mut [f32]) {
+        for (out, &q) in dst.iter_mut().zip(src.iter()) {
+            *out = (q as f32) * range + sum_min;
+        }
+    }
+}
+
+lance_core::target_kernel! {
+    #[target_features()]
+    #[candidate(DEQUANT_U32_PORTABLE: DequantU32Fn)]
+    fn dequant_u32_portable(src: &[u32], range: f32, sum_min: f32, dst: &mut [f32]) {
+        for (out, &q) in dst.iter_mut().zip(src.iter()) {
+            *out = (q as f32) * range + sum_min;
+        }
+    }
+}
+
 lance_core::target_kernel! {
     #[target_features()]
     #[candidate(PRUNE_MASKS_PORTABLE: ScaledPruneMaskFn)]
@@ -138,7 +199,9 @@ lance_core::target_kernel! {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use super::{PRUNE_LANES, ScaledLowerBoundTerms, ScaledPruneMaskFn};
+    use super::{
+        DequantU16Fn, DequantU32Fn, PRUNE_LANES, ScaledLowerBoundTerms, ScaledPruneMaskFn,
+    };
     use std::arch::x86_64::*;
 
     /// Lower bounds for 8 lanes with the scalar operation order (no FMA).
@@ -207,6 +270,8 @@ mod x86 {
                     query_error,
                 )
             };
+            // SAFETY: each array contains 16 floats, so its second eight-float
+            // half is readable. This function enables AVX2 for the AVX helper.
             let lower_bounds_hi = unsafe {
                 lower_bounds_avx(
                     _mm256_loadu_ps(dists.as_ptr().add(8)),
@@ -279,6 +344,87 @@ mod x86 {
                 None => 0,
             };
             (pruned_upper_bound, pruned_heap)
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) DEQUANT_U16_AVX512: DequantU16Fn)]
+        /// Bit-exact `u16 -> f32` affine dequantization (`mul` + `add`, no FMA).
+        fn dequant_u16_avx512(src: &[u16], range: f32, sum_min: f32, dst: &mut [f32]) {
+            let n = src.len().min(dst.len());
+            let vr = _mm512_set1_ps(range);
+            let vs = _mm512_set1_ps(sum_min);
+            let mut i = 0;
+            while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
+                unsafe {
+                    let raw = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                    let f = _mm512_cvtepi32_ps(_mm512_cvtepu16_epi32(raw));
+                    let out = _mm512_add_ps(_mm512_mul_ps(f, vr), vs);
+                    _mm512_storeu_ps(dst.as_mut_ptr().add(i), out);
+                }
+                i += 16;
+            }
+            while i < n {
+                dst[i] = (src[i] as f32) * range + sum_min;
+                i += 1;
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) DEQUANT_U16_AVX2: DequantU16Fn)]
+        /// Bit-exact `u16 -> f32` affine dequantization (`mul` + `add`, no FMA).
+        fn dequant_u16_avx2(src: &[u16], range: f32, sum_min: f32, dst: &mut [f32]) {
+            let n = src.len().min(dst.len());
+            let vr = _mm256_set1_ps(range);
+            let vs = _mm256_set1_ps(sum_min);
+            let mut i = 0;
+            while i + 8 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 8 elements for these unaligned loads and exclusive stores.
+                unsafe {
+                    let raw = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                    let f = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(raw));
+                    let out = _mm256_add_ps(_mm256_mul_ps(f, vr), vs);
+                    _mm256_storeu_ps(dst.as_mut_ptr().add(i), out);
+                }
+                i += 8;
+            }
+            while i < n {
+                dst[i] = (src[i] as f32) * range + sum_min;
+                i += 1;
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f")]
+        #[candidate(pub(super) DEQUANT_U32_AVX512: DequantU32Fn)]
+        /// Bit-exact `u32 -> f32` affine dequantization (`mul` + `add`, no FMA).
+        fn dequant_u32_avx512(src: &[u32], range: f32, sum_min: f32, dst: &mut [f32]) {
+            let n = src.len().min(dst.len());
+            let vr = _mm512_set1_ps(range);
+            let vs = _mm512_set1_ps(sum_min);
+            let mut i = 0;
+            while i + 16 <= n {
+                // SAFETY: n is bounded by both slice lengths and the loop leaves
+                // 16 elements for these unaligned loads and exclusive stores.
+                unsafe {
+                    let raw = _mm512_loadu_si512(src.as_ptr().add(i) as *const __m512i);
+                    let f = _mm512_cvtepu32_ps(raw);
+                    let out = _mm512_add_ps(_mm512_mul_ps(f, vr), vs);
+                    _mm512_storeu_ps(dst.as_mut_ptr().add(i), out);
+                }
+                i += 16;
+            }
+            while i < n {
+                dst[i] = (src[i] as f32) * range + sum_min;
+                i += 1;
+            }
         }
     }
 }
@@ -522,5 +668,62 @@ mod tests {
         );
         assert_eq!(pruned_upper_bound & 0b1_0001, 0);
         assert_eq!(pruned_heap & 0b1_0001, 0);
+    }
+
+    #[test]
+    fn test_dequant_kernels_match_portable_bit_for_bit() {
+        let mut rng = SmallRng::seed_from_u64(0xdead_beef);
+        for len in [0, 1, 7, 8, 15, 16, 31, 32, 64, 255, 256] {
+            let src_u16: Vec<u16> = (0..len).map(|_| rng.random()).collect();
+            let src_u32: Vec<u32> = (0..len)
+                .map(|i| {
+                    if i % 11 == 0 {
+                        u32::MAX - (i as u32)
+                    } else {
+                        rng.random()
+                    }
+                })
+                .collect();
+            let range = 0.013_725_49f32;
+            let sum_min = -42.125f32;
+
+            let mut expected_u16 = vec![0.0f32; len];
+            dequant_u16_portable(&src_u16, range, sum_min, &mut expected_u16);
+            for candidate in DEQUANT_U16.candidates() {
+                if let Some(kernel) = candidate.kernel() {
+                    let mut actual = vec![0.0f32; len];
+                    kernel.call(&src_u16, range, sum_min, &mut actual);
+                    for (idx, (a, e)) in actual.iter().zip(expected_u16.iter()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            e.to_bits(),
+                            "u16 kernel {} len={} idx={}",
+                            candidate.name(),
+                            len,
+                            idx
+                        );
+                    }
+                }
+            }
+
+            let mut expected_u32 = vec![0.0f32; len];
+            dequant_u32_portable(&src_u32, range, sum_min, &mut expected_u32);
+            for candidate in DEQUANT_U32.candidates() {
+                if let Some(kernel) = candidate.kernel() {
+                    let mut actual = vec![0.0f32; len];
+                    kernel.call(&src_u32, range, sum_min, &mut actual);
+                    for (idx, (a, e)) in actual.iter().zip(expected_u32.iter()).enumerate() {
+                        assert_eq!(
+                            a.to_bits(),
+                            e.to_bits(),
+                            "u32 kernel {} len={} idx={}",
+                            candidate.name(),
+                            len,
+                            idx
+                        );
+                    }
+                }
+            }
+        }
     }
 }

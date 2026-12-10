@@ -2,6 +2,9 @@
 
 Lance datasets exchange Apache Arrow batches across the Python (`pylance`), Rust (`lance`), and Java (`org.lance:lance-core`) SDKs. The core read, write, mutation, and maintenance workflows below include examples for all three languages.
 
+For engine-specific workflows, see the [LanceDB documentation](https://docs.lancedb.com/)
+or the [Apache Spark integration guide](../integrations/spark/index.md).
+
 ## Writing Lance Dataset
 
 Create a new Lance dataset from an Arrow table or record batch reader:
@@ -543,6 +546,131 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+#### Read a nested field in Python
+
+Pass the dotted path of a struct field in `columns`. The list form uses the
+full path as the output column name. To choose an alias, pass a dictionary
+from output names to SQL expressions. A null struct yields a null field value.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import lance
+import pyarrow as pa
+
+data = pa.table(
+    {
+        "metadata": [
+            {"quality_score": 90, "source": "web"},
+            None,
+            {"quality_score": 70, "source": "file"},
+        ]
+    }
+)
+
+with TemporaryDirectory() as directory:
+    dataset = lance.write_dataset(data, Path(directory) / "items.lance")
+
+    batches = dataset.to_batches(columns=["metadata.quality_score"])
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'metadata.quality_score': [90, None, 70]}
+
+    batches = dataset.to_batches(columns={"quality_score": "metadata.quality_score"})
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'quality_score': [90, None, 70]}
+```
+
+### Read fragment slices
+
+To split a large fragment across workers, give each scan a range of physical
+row offsets. Offsets are physical: a deleted row keeps its offset and is
+omitted from the output unless `include_deleted_rows=True`. Use the slices
+with the dataset version they were planned against.
+
+=== "Python"
+
+    ```python
+    from lance import FragmentSlice
+
+    fragment_id = ds.get_fragments()[0].fragment_id
+    table = ds.to_table(
+        filter="label = 2",
+        fragment_slices=[FragmentSlice(fragment_id, row_offset=0, row_count=1000)],
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::FragmentSlice;
+
+    let mut scan = ds.scan();
+    scan.filter("label = 2")?;
+    scan.with_fragment_slices(&[FragmentSlice {
+        fragment_id: 0,
+        row_offset: 0,
+        row_count: 1000,
+    }])
+    .await?;
+    let batch = scan.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FragmentSlice;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .filter("label = 2")
+            .fragmentSlices(Collections.singletonList(new FragmentSlice(0, 0, 1000)))
+            .build();
+    ```
+
+Overlapping slices return each row once, and rows follow scan order rather
+than slice order. A fragment scope is intersected with the slices. Vector,
+full-text and MinHash searches are not supported, nor is legacy storage.
+
+### Count matches while reading a page in Rust
+
+Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page
+and the number of matching rows. Both refer to the same dataset version.
+The count covers distinct visible rows before projection, offset and limit.
+For example, a page past the end can be empty and still report a positive total.
+
+```rust
+use std::num::NonZeroU64;
+use futures::TryStreamExt;
+use lance::dataset::scanner::{MetadataRequest, TrackTotalHits};
+
+let cap = NonZeroU64::new(10_000).unwrap();
+let request = MetadataRequest::new().track_total_hits(TrackTotalHits::UpTo(cap));
+let mut page = ds.scan()
+    .filter("label = 2")?
+    .limit(Some(20), Some(100))?
+    .try_into_stream_with_metadata(request)
+    .await?;
+
+while let Some(batch) = page.try_next().await? {
+    compute_on_batch(batch);
+}
+if let Some(hits) = page.metadata()?.total_hits {
+    println!("{} {}", hits.relation.as_str(), hits.value);
+}
+```
+
+With this cap, 9,999 matches produce `eq 9999`. A count of 10,000 or more
+produces `gte 10000`. Use `TrackTotalHits::Exact` for a full count. Tracking
+defaults to `Off`. Explicit counts support scalar scans with deterministic
+filters and single-column row-level full-text term or positive OR searches.
+An unsupported query returns `UnsupportedMetadata` when opening the stream.
+
+Batches arrive as the data plan produces them. The final poll drives remaining
+count work and can still return an error after the last batch. `metadata()`
+returns immediately with `Pending` until successful EOF or a terminal error.
+Closing or dropping an unfinished stream cancels remaining work.
+
 ### Filter push-down
 
 Lance embraces the utilization of standard SQL expressions as predicates for dataset filtering.
@@ -558,8 +686,10 @@ Currently, Lance supports a growing list of expressions.
 * `IN`
 * `LIKE`, `NOT LIKE`
 * `regexp_match(column, pattern)`
+* `~`, `~*`, `!~`, `!~*` (regular-expression match, `*` for case-insensitive)
 * `any_element(list_column, 'predicate')` (experimental), see [below](#filtering-on-elements-of-a-list-of-structs)
 * `CAST`
+* `CASE WHEN ... THEN ... [ELSE ...] END` and `CASE value WHEN ... THEN ... [ELSE ...] END`
 
 For example, the following filter string is acceptable:
 
@@ -567,6 +697,11 @@ For example, the following filter string is acceptable:
 ((label IN [10, 20]) AND (note['email'] IS NOT NULL))
     OR NOT note['created']
 ```
+
+A filter is one expression, optionally followed by `;`. Anything after it, such
+as `LIMIT 1`, `ORDER BY a` or a second expression, is rejected with an error. To
+bound the result, use the scan's `limit` and `offset` options, as shown in
+[Reading Lance Dataset](#reading-lance-dataset).
 
 Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using
@@ -761,16 +896,32 @@ ordering of the data will be preserved.
 
 !!! note
 
-    Compaction creates a new version of the table. It does not delete the old
-    version of the table and the files referenced by it.
+    Compaction creates a new version of the table, or two when it both
+    rewrites fragments and repacks columns (see below). It does not delete the
+    old versions of the table and the files referenced by them.
 
 === "Python"
 
-    ```python
-    import lance
+    Compact after small fragments accumulate so each rewrite can combine several fragments.
+    The example uses a target of six rows.
 
-    dataset = lance.dataset("./alice_and_bob.lance")
-    dataset.optimize.compact_files(target_rows_per_fragment=1024 * 1024)
+    ```python
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    import lance
+    import pyarrow as pa
+
+    with TemporaryDirectory() as tmpdir:
+        path = Path(tmpdir) / "events.lance"
+        dataset = lance.write_dataset(pa.table({"id": [0, 1]}), path)
+        dataset.insert(pa.table({"id": [2, 3]}))
+        dataset.insert(pa.table({"id": [4, 5]}))
+
+        print(len(dataset.get_fragments()))  # 3
+        dataset.optimize.compact_files(target_rows_per_fragment=6)
+        print(len(dataset.get_fragments()))  # 1
+        print(dataset.to_table(columns=["id"])["id"].to_pylist())  # [0, 1, 2, 3, 4, 5]
     ```
 
 === "Rust"
@@ -814,6 +965,62 @@ Run `compact_files()` before `optimize_indices()` or index rebuilds so Lance can
 secondary indices against the compacted fragments (see [Compaction and Rebuilding](indexing.md#compaction-and-rebuilding)).
 If your application needs logical row identifiers that remain constant across updates and compaction,
 enable [Stable Row IDs](row_ids.md).
+
+#### Repack columns
+
+Each `add_columns` backfill gives every fragment one more data file, and no
+compaction trigger counts data files, so those files pile up and slow down
+scans and random reads. Compaction can repack a fragment's columns into
+fewer data files instead. A repack moves no rows, so fragment ids, row
+addresses, deletions, data overlays and index coverage stay as they are.
+
+Repacking is off by default. Set `max_data_files_per_fragment`, as a
+`compact_files` argument or as the table config key
+`lance.compaction.max_data_files_per_fragment`, to repack a fragment that holds
+its columns in more files than this.
+
+`scope` limits a run to one kind of work: `"rewrite_fragments"`,
+`"repack_columns"`, or `"all"` (the default). `scope="repack_columns"` is
+available when `max_data_files_per_fragment` is set or `reclaim_dead_columns=True`
+and the compaction mode allows re-encoding. Repack tasks come after
+the rewrite tasks, so `max_source_fragments`, `max_source_rows` and
+`max_source_bytes` reach them only once the rewrites fit; use
+`scope="repack_columns"` to budget repacks on their own.
+
+```python
+dataset.optimize.compact_files(max_data_files_per_fragment=2)
+
+# Only repack.
+dataset.optimize.compact_files(max_data_files_per_fragment=1, scope="repack_columns")
+
+# Per fragment: live data files, file sizes, fields per file, dead-slot ratio,
+# overlay count.
+dataset.stats.column_layout_stats()
+```
+
+A file-count repack only merges files it can empty. Files holding a blob column, a column
+only partly present in the fragment, or spilled row lineage stay as they are,
+so a fragment can stay above the limit. Fragments with legacy (V1) data files
+are not repacked.
+
+To reclaim space after dropping or recomputing a column, set
+`reclaim_dead_columns=True`. This repacks up to one eligible primary-storage V2
+file per fragment that contains both dead slots and live columns. All those
+live columns must fit entirely in that source file. Other live files, such as
+one holding a recomputed embedding, keep their paths and column mappings.
+Whole-fragment rewrites take precedence. With both triggers enabled, reclamation
+takes precedence for each fragment eligible for repacking.
+
+```python
+dataset.optimize.compact_files(reclaim_dead_columns=True, scope="repack_columns")
+
+# Keep just the latest version when older versions are no longer needed.
+dataset.cleanup_old_versions(retain_versions=1)
+```
+
+Repacked files remain readable from retained versions until cleanup removes
+their last references. The dead-slot ratio counts slots, so compare actual file
+sizes to measure space reclamation.
 
 ### Cleanup old versions
 
@@ -910,9 +1117,10 @@ Existing cleanup calls and defaults continue to work. The single-window shorthan
 `older_than=timedelta(days=7), keep_one=KeepOne(timedelta(days=1), timedelta(days=2))`
 is also supported. Do not combine `policy` with `older_than` or `keep_one`.
 
-Rust uses `cleanup::retention::CleanupPolicy::new(Vec<CleanupRule>)` through
-`.with_retention_policy(...)`; the legacy `cleanup::CleanupPolicy` remains
-available for version and file-cleanup filters. Java accepts
+Rust uses `cleanup::RetentionPolicy::new(Vec<CleanupRule>)` through
+`.with_retention_policy(...)`; the old `cleanup::retention::CleanupPolicy`
+name remains as a deprecated alias. The dataset-level `cleanup::CleanupPolicy`
+remains available for version and file-cleanup filters. Java accepts
 `dataset.cleanup(new CleanupPolicy(rules))`, using
 `CleanupRule.keepOne(perInterval, olderThan)` and
 `CleanupRule.removeAll(olderThan)`. Existing native policy filters still apply.
@@ -1071,6 +1279,14 @@ write path entirely, avoiding any impact to write latency, but requires setting
 up and maintaining additional infrastructure.
 
 ## Choosing a data file version
+
+When writing 2.2 files, Lance can try a bounded dictionary for scalar pages
+whose sample contains repeats but predicts too many distinct values. This can
+reduce the size of interleaved categorical and numeric columns. The writer
+limits each extra attempt to 16,384 entries and 512 KiB of distinct value data,
+with up to four simultaneous attempts per process. Set
+`LANCE_ENCODING_BOUNDED_DICT=0` in each writer process to skip these extra
+attempts. Existing files use the encoding selected when they were written.
 
 `data_storage_version` selects the format of newly written data files. For an
 existing V2 dataset, an operation can select `"2.0"`, `"2.1"`, `"2.2"`, or `"2.3"`

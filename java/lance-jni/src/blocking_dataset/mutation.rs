@@ -6,6 +6,7 @@ use crate::block_on;
 use crate::error::Result;
 use crate::ffi::JNIEnvExt;
 use crate::traits::{FromJObjectWithEnv, FromJString, IntoJava, import_vec};
+use crate::transaction::CommitMetadata;
 use crate::utils::{extract_storage_options, to_rust_map};
 use arrow::datatypes::Schema;
 use arrow::ffi::FFI_ArrowSchema;
@@ -25,6 +26,7 @@ impl BlockingDataset {
     pub fn commit_transaction(
         &mut self,
         transaction: Transaction,
+        commit_metadata: CommitMetadata,
         store_params: ObjectStoreParams,
         detached: bool,
         enable_v2_manifest_paths: bool,
@@ -55,6 +57,7 @@ impl BlockingDataset {
         if let Some(handler) = commit_handler {
             builder = builder.with_commit_handler(handler);
         }
+        let builder = commit_metadata.configure_builder(builder);
         let new_dataset = block_on(builder.execute(transaction))?;
         Ok(BlockingDataset { inner: new_dataset })
     }
@@ -66,7 +69,7 @@ impl BlockingDataset {
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_commitAppend<'local>(
+pub extern "system" fn Java_org_lance_Dataset_nativeCommitAppend<'local>(
     mut env: JNIEnv<'local>,
     _obj: JObject,
     path: JString,
@@ -100,14 +103,14 @@ pub fn inner_commit_append<'local>(
     }
     let op = Operation::Append { fragments };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let storage_options = extract_storage_options(env, &storage_options_obj)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;
     dataset.into_java(env)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_org_lance_Dataset_commitOverwrite<'local>(
+pub extern "system" fn Java_org_lance_Dataset_nativeCommitOverwrite<'local>(
     mut env: JNIEnv<'local>,
     _obj: JObject,
     path: JString,
@@ -154,7 +157,7 @@ pub fn inner_commit_overwrite<'local>(
         initial_bases: None,
     };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let jmap = JMap::from_env(env, &storage_options_obj)?;
     let storage_options = to_rust_map(env, &jmap)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;

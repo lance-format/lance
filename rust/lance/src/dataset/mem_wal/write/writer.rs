@@ -8,10 +8,15 @@ use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, FixedSizeListArray, LargeListArray, ListArray, MapArray, RecordBatch,
+    StructArray,
+};
+use arrow_schema::{DataType, Schema as ArrowSchema};
+use lance_arrow::deepcopy::deep_copy_array_sliced;
 use lance_core::datatypes::Schema;
-use lance_core::memory::{Component, register_component};
+use lance_core::memory::{Component, MemoryObserver, register_component};
 use lance_core::{Error, Result};
 use lance_index::mem_wal::ShardManifest;
 use lance_io::object_store::ObjectStore;
@@ -38,10 +43,12 @@ use super::stats::{
     MemTableStats, SharedWriteStats, WalStats, WriteStatsSnapshot, new_shared_stats,
 };
 use super::tasks::TaskExecutor;
+use crate::Dataset;
 use crate::dataset::DATA_DIR;
 use crate::dataset::blob::BlobPreprocessor;
 use crate::dataset::mem_wal::MemTableDataTarget;
 use crate::dataset::mem_wal::MemTableScanner;
+use crate::dataset::mem_wal::arrow_schema_with_field_ids;
 use crate::dataset::mem_wal::index::{IndexStore, MemIndexSpec};
 use crate::dataset::mem_wal::manifest::ShardManifestStore;
 use crate::dataset::mem_wal::memtable::MemTable;
@@ -54,7 +61,6 @@ use crate::dataset::mem_wal::wal::{
     BatchDurableWatcher, TriggerIndexApply, TriggerWalFlush, WalAppender, WalFlushFailure,
     WalFlushResult, WalFlushSource, WalFlusher, WalOnlyState, WalRetryConfig, WriterCursors,
 };
-use crate::dataset::write::ExternalBlobMode;
 
 /// Result of a write operation.
 #[derive(Debug)]
@@ -147,6 +153,114 @@ pub(super) fn publish_memory(memory: &ArcSwap<ResidentMemTables>, state: &Writer
         // Oldest first, so the front of the queue is what a waiter parks on.
         oldest_flush: state.frozen_flush_watchers.front().cloned(),
     }));
+}
+
+/// Copy every column of `prepared` into memory of its own when Blob v2
+/// preparation replaced any column.
+///
+/// The columns it keeps, including children reused inside a rebuilt struct or
+/// list, still share memory with the dropped payloads: one IPC message body, or
+/// one owner for buffers imported through the C data interface. The MemTable
+/// would then keep every payload until it flushes. Addresses cannot tell which
+/// buffers share an owner, so every column is copied; batches with nothing
+/// replaced, as in tables without Blob v2 fields, are returned as they are.
+fn own_prepared_columns(input: &RecordBatch, prepared: RecordBatch) -> Result<RecordBatch> {
+    let unchanged = input.num_columns() == prepared.num_columns()
+        && input
+            .columns()
+            .iter()
+            .zip(prepared.columns())
+            .all(|(before, after)| Arc::ptr_eq(before, after));
+    if unchanged {
+        return Ok(prepared);
+    }
+    let columns = prepared
+        .columns()
+        .iter()
+        .map(|column| own_array(column.as_ref()))
+        .collect::<Vec<_>>();
+    Ok(RecordBatch::try_new(prepared.schema(), columns)?)
+}
+
+/// Copy `array`'s rows into new buffers. `MutableArrayData` keeps view arrays
+/// pointing at their source data buffers, so views (also nested) are then
+/// compacted with `gc`, which copies only the bytes each view references.
+/// Dictionary values arrive in their own IPC messages and stay shared.
+fn own_array(array: &dyn Array) -> ArrayRef {
+    compact_views(deep_copy_array_sliced(array))
+}
+
+fn compact_views(array: ArrayRef) -> ArrayRef {
+    if !contains_views(array.data_type()) {
+        return array;
+    }
+    match array.data_type() {
+        DataType::Utf8View => Arc::new(array.as_string_view().gc()),
+        DataType::BinaryView => Arc::new(array.as_binary_view().gc()),
+        DataType::Struct(_) => {
+            let array = array.as_struct();
+            let columns = array.columns().iter().cloned().map(compact_views).collect();
+            Arc::new(StructArray::new(
+                array.fields().clone(),
+                columns,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::List(field) => {
+            let array = array.as_list::<i32>();
+            let values = compact_views(array.values().clone());
+            Arc::new(ListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::LargeList(field) => {
+            let array = array.as_list::<i64>();
+            let values = compact_views(array.values().clone());
+            Arc::new(LargeListArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::FixedSizeList(field, size) => {
+            let array = array.as_fixed_size_list();
+            let values = compact_views(array.values().clone());
+            Arc::new(FixedSizeListArray::new(
+                field.clone(),
+                *size,
+                values,
+                array.nulls().cloned(),
+            ))
+        }
+        DataType::Map(field, ordered) => {
+            let array = array.as_map();
+            let entries = compact_views(Arc::new(array.entries().clone()));
+            Arc::new(MapArray::new(
+                field.clone(),
+                array.offsets().clone(),
+                entries.as_struct().clone(),
+                array.nulls().cloned(),
+                *ordered,
+            ))
+        }
+        _ => array,
+    }
+}
+
+fn contains_views(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Utf8View | DataType::BinaryView => true,
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::FixedSizeList(field, _)
+        | DataType::Map(field, _) => contains_views(field.data_type()),
+        DataType::Struct(fields) => fields.iter().any(|field| contains_views(field.data_type())),
+        _ => false,
+    }
 }
 
 /// The bytes a MemTable-mode writer holds, for the memory gauges.
@@ -412,19 +526,15 @@ impl SharedWriterState {
             .unwrap_or_default();
         let source_store_params = self.config.store_params.clone().unwrap_or_default();
         let new_preprocessor = || {
-            BlobPreprocessor::new(
+            BlobPreprocessor::for_mem_wal(
                 self.object_store.as_ref().clone(),
                 data_dir.clone(),
                 target.data_file_key().to_string(),
                 &logical_schema,
-                None,
-                true,
-                ExternalBlobMode::Reference,
                 source_store_registry,
                 source_store_params,
-                None,
+                memtable.blob_id_allocator(),
             )
-            .map(|preprocessor| preprocessor.for_mem_wal(memtable.blob_id_allocator()))
         };
 
         // A non-durable put becomes visible when its in-memory index apply
@@ -439,7 +549,8 @@ impl SharedWriterState {
             let prepared = async {
                 let mut prepared = Vec::with_capacity(batches.len());
                 for batch in batches {
-                    prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                    let output = preprocessor.preprocess_batch(&batch).await?;
+                    prepared.push(own_prepared_columns(&batch, output)?);
                 }
                 preprocessor.finish().await?;
                 Ok(prepared)
@@ -466,7 +577,8 @@ impl SharedWriterState {
         let prepared = async {
             let mut prepared = Vec::with_capacity(batches.len());
             for batch in batches {
-                prepared.push(preprocessor.preprocess_batch(&batch).await?);
+                let output = preprocessor.preprocess_batch(&batch).await?;
+                prepared.push(own_prepared_columns(&batch, output)?);
             }
             Ok(prepared)
         }
@@ -676,14 +788,15 @@ impl SharedWriterState {
             return Ok(FreezeOutcome::Settled);
         }
 
-        let should_flush = memtable_reached_flush_threshold(
-            &state.memtable,
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        );
+        let should_flush = self.target_from_previous_epoch(&state.memtable.batch_store())
+            || memtable_reached_flush_threshold(
+                &state.memtable,
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            );
 
         if !should_flush {
             return Ok(FreezeOutcome::Settled);
@@ -697,8 +810,9 @@ impl SharedWriterState {
         }
 
         state.flush_requested = true;
-        self.freeze_memtable(state)?;
+        let frozen = self.freeze_memtable(state);
         state.flush_requested = false;
+        frozen?;
         Ok(FreezeOutcome::Settled)
     }
 
@@ -710,6 +824,15 @@ impl SharedWriterState {
             Some(controller) => controller.may_freeze_memtable(),
             None => true,
         }
+    }
+
+    /// A predecessor may already have materialized its reserved target, even
+    /// if no data file was visible at replay. Freeze the recovered rows before
+    /// admitting new ones so the target keeps the same ordered WAL contents.
+    fn target_from_previous_epoch(&self, batch_store: &BatchStore) -> bool {
+        batch_store
+            .target()
+            .is_some_and(|target| target.creator_epoch < self.epoch)
     }
 
     /// Whether a put of this shape can only land after a freeze — the predicate
@@ -727,15 +850,16 @@ impl SharedWriterState {
         if active.batch_store.is_empty() {
             return false;
         }
-        fill_reached_flush_threshold(
-            &active.batch_store,
-            active.resident_bytes(),
-            self.config.max_memtable_size,
-            self.config.max_memtable_rows,
-            self.config.max_unflushed_memtable_bytes,
-            incoming_batches,
-            incoming_rows,
-        )
+        self.target_from_previous_epoch(&active.batch_store)
+            || fill_reached_flush_threshold(
+                &active.batch_store,
+                active.resident_bytes(),
+                self.config.max_memtable_size,
+                self.config.max_memtable_rows,
+                self.config.max_unflushed_memtable_bytes,
+                incoming_batches,
+                incoming_rows,
+            )
     }
 
     /// Check whether the current memtable crossed a WAL size or time threshold.
@@ -910,7 +1034,10 @@ impl ShardWriter {
     /// `schema` should carry each field's id under `lance:field_id` in its
     /// field metadata; without them a replayed entry is matched by name, which
     /// a rename loses.
-    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean, since none of
+    /// its flushes could run.
     pub async fn open(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -926,11 +1053,33 @@ impl ShardWriter {
             config,
             schema,
             index_specs,
+            None,
         ))
         .await
     }
 
-    /// Body of [`Self::open`].
+    pub(in crate::dataset::mem_wal) async fn open_with_dataset(
+        dataset: &Dataset,
+        mut config: ShardWriterConfig,
+        index_specs: Vec<MemIndexSpec>,
+    ) -> Result<Self> {
+        // Derived generations use the same storage identity and store registry.
+        config.store_params = dataset.store_params().cloned();
+        config.session = Some(dataset.session());
+        let store = dataset.object_store(None).await?;
+        Box::pin(Self::open_inner(
+            store,
+            dataset.branch_location().path,
+            dataset.uri().to_string(),
+            config,
+            Arc::new(arrow_schema_with_field_ids(dataset.schema())),
+            index_specs,
+            Some(dataset.clone()),
+        ))
+        .await
+    }
+
+    #[instrument(name = "sw_open", level = "info", skip_all, fields(shard_id = %config.shard_id, index_count = index_specs.len()))]
     async fn open_inner(
         object_store: Arc<ObjectStore>,
         base_path: Path,
@@ -938,7 +1087,15 @@ impl ShardWriter {
         config: ShardWriterConfig,
         schema: Arc<ArrowSchema>,
         index_specs: Vec<MemIndexSpec>,
+        base_dataset: Option<Dataset>,
     ) -> Result<Self> {
+        // Every memtable flush checks LANCE_MEMORY_OBSERVE, and the flush
+        // handler gives up on an invalid value for good; refuse the writer
+        // before it claims the shard or accepts a single put instead. A
+        // WAL-only writer flushes no memtable.
+        if config.enable_memtable {
+            MemoryObserver::global()?;
+        }
         if !config.enable_memtable && !index_specs.is_empty() {
             return Err(Error::invalid_input(
                 "indexes require enable_memtable = true; \
@@ -1109,6 +1266,7 @@ impl ShardWriter {
                 object_store.clone(),
                 base_path,
                 base_uri,
+                base_dataset,
                 shard_id,
                 epoch,
                 manifest_store.clone(),
@@ -1152,6 +1310,7 @@ impl ShardWriter {
         object_store: Arc<ObjectStore>,
         base_path: Path,
         base_uri: String,
+        base_dataset: Option<Dataset>,
         shard_id: Uuid,
         epoch: u64,
         manifest_store: Arc<ShardManifestStore>,
@@ -1185,13 +1344,14 @@ impl ShardWriter {
             MemTableFlusher::new(
                 object_store.clone(),
                 base_path.clone(),
-                base_uri.clone(),
+                base_uri,
                 config.dir_id.clone(),
                 shard_id,
                 manifest_store.clone(),
             )
             .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
+            .with_storage_context(config.store_params.clone(), config.session.clone())
+            .with_base_dataset(base_dataset),
         );
 
         // Replay any WAL entries written after the last successfully-flushed
@@ -1299,19 +1459,6 @@ impl ShardWriter {
         let state = Arc::new(RwLock::new(state));
 
         let (memtable_flush_tx, memtable_flush_rx) = mpsc::unbounded_channel();
-
-        let flusher = Arc::new(
-            MemTableFlusher::new(
-                object_store.clone(),
-                base_path.clone(),
-                base_uri,
-                config.dir_id.clone(),
-                shard_id,
-                manifest_store,
-            )
-            .with_warmer(config.warmer.clone())
-            .with_storage_context(config.store_params.clone(), config.session.clone()),
-        );
 
         // Background WAL flush handler — parallel WAL I/O + index updates.
         let wal_handler = WalFlushHandler::new(

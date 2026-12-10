@@ -10,9 +10,15 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
+from lance.torch import preferred_device  # noqa: E402
 from lance.torch.distance import dot_distance, l2_distance  # noqa: E402
 from lance.torch.kmeans import KMeans  # noqa: E402
-from lance.vector import train_ivf_centroids_on_accelerator  # noqa: E402
+from lance.util import validate_vector_index  # noqa: E402
+from lance.vector import (  # noqa: E402
+    compute_partitions,
+    one_pass_assign_ivf_pq_on_accelerator,
+    train_ivf_centroids_on_accelerator,
+)
 
 
 def test_kmeans():
@@ -27,6 +33,22 @@ def test_kmeans():
     _, cnts = torch.unique(cluster_ids, return_counts=True)
     assert (cnts >= 1).all() and (cnts <= 8).all()
     assert len(cnts) == 4  # all cluster has data
+
+
+def test_kmeans_dot_updates_centroids_for_large_norm_vectors():
+    # For vectors with norm > 1 the dot distance (1 - x.y) sums to a negative
+    # value, which must not be treated as converged before the first update.
+    centers = np.array([[10, 0], [0, 10], [-10, -10]], dtype=np.float32)
+    noise = np.random.default_rng(0).normal(scale=0.5, size=(300, 2))
+    data = np.repeat(centers, 100, axis=0) + noise.astype(np.float32)
+    # One initial centroid per blob, so no cluster empties out.
+    initial = torch.from_numpy(data[[0, 100, 200]].copy())
+
+    kmeans = KMeans(3, metric="dot", centroids=initial, device="cpu")
+    kmeans.fit(data)
+
+    blob_means = torch.from_numpy(data.reshape(3, 100, 2).mean(axis=1))
+    assert torch.allclose(kmeans.centroids, blob_means, atol=1e-4)
 
 
 @pytest.mark.parametrize(
@@ -54,6 +76,81 @@ def test_torch_kmeans_accept_torch_device(tmp_path: Path):
     )
 
 
+@pytest.mark.parametrize("column", ["my vector", "vector-1"])
+def test_accelerator_ivf_with_quoted_column_name(tmp_path: Path, column):
+    values = np.random.default_rng(0).standard_normal(600 * 8).astype(np.float32)
+    vectors = pa.FixedSizeListArray.from_arrays(pa.array(values), 8)
+    ds = lance.write_dataset(pa.table({column: vectors}), tmp_path / "source")
+    assert ds.schema.field(column).nullable
+
+    # 600 rows exceed the 2 * 256 training sample, so training samples them.
+    _, kmeans = train_ivf_centroids_on_accelerator(
+        ds, column, 2, metric_type="L2", accelerator=torch.device("cpu"), max_iters=2
+    )
+    partitions = compute_partitions(
+        ds, column, kmeans, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assert lance.dataset(partitions).count_rows() == 600
+
+
+def test_sampled_partitions_keep_source_row_ids(tmp_path):
+    centroids = torch.arange(6, dtype=torch.float32).reshape(-1, 1)
+    vectors = pa.FixedSizeListArray.from_arrays(centroids.flatten().numpy(), 1)
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path / "source", max_rows_per_file=2
+    )
+    # Each source vector is its own centroid, so its partition identifies the row.
+    row_ids = ds.to_table(columns=[], with_row_id=True)["_rowid"]
+    partitions = compute_partitions(
+        ds,
+        "vector",
+        KMeans(6, centroids=centroids, device="cpu"),
+        batch_size=2,
+        dst_dataset_uri=tmp_path / "partitions",
+        sample_size=4,
+    )
+    rows = lance.dataset(partitions).to_table()
+    assert rows.num_rows == 4
+    assert rows["row_id"].equals(row_ids.take(rows["partition"]))
+
+
+def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(32, dtype=np.float32)), 2
+    )
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path / "source", max_rows_per_file=4
+    )
+    row_ids = sorted(ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist())
+
+    # As in rank 0 of a two-process torchrun job. Index builds are single-node,
+    # so every row must still be assigned.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *_: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: 0)
+
+    ivf = KMeans(2, centroids=torch.tensor([[0.0, 0.0], [30.0, 30.0]]), device="cpu")
+    partitions = compute_partitions(
+        ds, "vector", ivf, batch_size=4, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assigned = lance.dataset(partitions).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
+
+    pq = [KMeans(2, centroids=torch.tensor([[0.0], [1.0]]), device="cpu")] * 2
+    codes_uri, _ = one_pass_assign_ivf_pq_on_accelerator(
+        ds,
+        "vector",
+        "l2",
+        "cpu",
+        ivf,
+        pq,
+        dst_dataset_uri=tmp_path / "codes",
+        batch_size=4,
+    )
+    assigned = lance.dataset(codes_uri).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
+
+
 def test_torch_kmeans_nans(tmp_path: Path):
     kmeans = KMeans(4, centroids=torch.rand(4, 8), device="cpu")
     values = np.arange(64).astype(np.float32)
@@ -69,6 +166,16 @@ def test_torch_kmeans_nans(tmp_path: Path):
             assert part_ids[idx] != -1
 
 
+def test_kmeans_transform_sliced_fixed_size_list():
+    data = np.arange(80, dtype=np.float32).reshape(10, 8)
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array(data.reshape(-1)), 8)
+    kmeans = KMeans(3, centroids=torch.from_numpy(data[[0, 4, 8]]), device="cpu")
+
+    expected = kmeans.transform(torch.from_numpy(data[4:7]))
+    assert len(expected) == 3
+    assert torch.equal(kmeans.transform(fsl.slice(4, 3)), expected)
+
+
 def test_kmeans_random_init_is_seeded():
     data = torch.arange(64 * 4, dtype=torch.float32).reshape(64, 4)
 
@@ -80,3 +187,20 @@ def test_kmeans_random_init_is_seeded():
     first, second = init(7), init(7)
     assert torch.equal(first, second)
     assert not torch.equal(first, init(8))
+
+
+@pytest.mark.gpu
+def test_create_ivf_pq_float64_on_accelerator(tmp_path: Path):
+    values = pa.array(np.random.default_rng(0).standard_normal(512 * 16))
+    arr = pa.FixedSizeListArray.from_arrays(values, 16)
+    ds = lance.write_dataset(pa.Table.from_arrays([arr], ["vector"]), tmp_path)
+
+    ds = ds.create_index(
+        "vector",
+        index_type="IVF_PQ",
+        num_partitions=4,
+        num_sub_vectors=4,
+        accelerator=preferred_device().type,
+    )
+
+    validate_vector_index(ds, "vector", sample_size=16)

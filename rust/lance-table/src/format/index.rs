@@ -13,6 +13,7 @@ use futures::StreamExt;
 use lance_core::deepsize::DeepSizeOf;
 use lance_io::object_store::ObjectStore;
 use object_store::path::Path;
+use prost::Message;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
 
@@ -20,6 +21,10 @@ use super::pb;
 use crate::feature_flags::CoveringContract;
 use lance_core::cache::{CacheEntryReader, CacheEntryWriter};
 use lance_core::{Error, Result};
+
+// v15 may extend an inverted index's fragment bitmap after moving stable rows,
+// even if the postings contain physical addresses. It preserves segment metadata.
+const FTS_V4_INDEXED_FRAGMENTS: &str = "lance.fts.v4_indexed_fragments";
 
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,10 +54,12 @@ pub struct IndexMetadata {
     /// Unique ID across all dataset versions.
     pub uuid: Uuid,
 
-    /// Fields to build the index.
+    /// Fields used to build the index, including plugin-declared dependencies.
     ///
     /// `fields[0]` is always a column the index is keyed on. Trailing entries
-    /// may instead be merely carried, not keyed on -- see [`Self::covering_fields`].
+    /// may be additional plugin dependencies or merely carried columns -- see
+    /// [`Self::covering_fields`]. Query input routing must also consult the
+    /// plugin's additional field declaration.
     pub fields: Vec<i32>,
 
     /// Fields whose values this index carries.
@@ -128,6 +135,161 @@ pub struct IndexMetadata {
     pub metadata: HashMap<String, String>,
 }
 
+/// Built-in index details identities used by readers and rewrite operations.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum IndexDetailsType {
+    BTree,
+    Bitmap,
+    LabelList,
+    NGram,
+    RTree,
+    MinHashLsh,
+    Json,
+    ZoneMap,
+    BloomFilter,
+    Fm,
+    ListElement,
+    Inverted,
+    Vector,
+}
+
+impl IndexDetailsType {
+    /// The type of the physical index, including the target of a JSON path index.
+    pub fn backing_type(details: &prost_types::Any) -> Option<Self> {
+        let kind = Self::from_url(&details.type_url)?;
+        if kind != Self::Json {
+            return Some(kind);
+        }
+        let target = JsonTargetFormat::decode(details.value.as_slice())
+            .ok()?
+            .target_details?;
+        Self::from_url(&target.type_url)
+    }
+
+    /// Recognize the complete case-insensitive protobuf name, including
+    /// explicitly supported historical spellings.
+    pub fn from_url(type_url: &str) -> Option<Self> {
+        use IndexDetailsType::*;
+
+        Some(
+            match index_details_type_name(type_url)?
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "lance.table.btreeindexdetails" | "lance.index.pb.btreeindexdetails" => BTree,
+                "lance.table.bitmapindexdetails" | "lance.index.pb.bitmapindexdetails" => Bitmap,
+                "lance.table.labellistindexdetails" | "lance.index.pb.labellistindexdetails" => {
+                    LabelList
+                }
+                "lance.table.ngramindexdetails" | "lance.index.pb.ngramindexdetails" => NGram,
+                "lance.index.pb.rtreeindexdetails" => RTree,
+                "lance.index.pb.minhashlshindexdetails" => MinHashLsh,
+                "lance.index.pb.jsonindexdetails" => Json,
+                "lance.table.zonemapindexdetails" | "lance.index.pb.zonemapindexdetails" => ZoneMap,
+                "lance.index.pb.bloomfilterindexdetails" => BloomFilter,
+                "lance.index.pb.fmindexdetails" => Fm,
+                "lance.index.pb.listelementindexdetails" => ListElement,
+                "lance.table.invertedindexdetails" | "lance.index.pb.invertedindexdetails" => {
+                    Inverted
+                }
+                "lance.table.vectorindexdetails"
+                | "lance.index.vectorindexdetails"
+                | "lance.index.pb.vectorindexdetails" => Vector,
+                _ => return None,
+            },
+        )
+    }
+
+    /// The target version assumed by a legacy JSON wrapper for index types
+    /// that migrated from row IDs to physical addresses.
+    pub fn legacy_json_target_version(self) -> Option<u32> {
+        match self {
+            Self::BTree | Self::Bitmap | Self::NGram | Self::RTree => Some(0),
+            Self::LabelList => Some(1),
+            _ => None,
+        }
+    }
+
+    fn row_address_version(self) -> Option<i32> {
+        use IndexDetailsType::*;
+
+        // These are the persisted format versions at which each index began
+        // storing physical addresses. JSON's version reflects its target's domain.
+        match self {
+            ZoneMap | BloomFilter | Fm | ListElement => Some(0),
+            BTree | Bitmap | NGram | RTree | MinHashLsh | Json => Some(1),
+            LabelList => Some(2),
+            // Inverted's versions 1-3 are posting-list format capability
+            // bumps unrelated to domain; see
+            // `lance_index::scalar::inverted::INVERTED_ROW_ADDR_DOMAIN_VERSION`.
+            Inverted => Some(4),
+            Vector => None,
+        }
+    }
+}
+
+/// Extract the complete protobuf message name from an index details type URL.
+pub fn index_details_type_name(type_url: &str) -> Option<&str> {
+    let (_, name) = type_url.rsplit_once('/')?;
+    (!name.is_empty() && !name.starts_with('.')).then_some(name)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RowIdDomain {
+    StableIds,
+    Addresses,
+}
+
+// The fields needed from lance.index.pb.JsonIndexDetails in protos/index.proto.
+// lance-index depends on lance-table, so the transaction layer decodes only
+// this wire projection of the registered message.
+#[derive(prost::Message)]
+struct JsonTargetFormat {
+    #[prost(message, optional, tag = "2")]
+    target_details: Option<prost_types::Any>,
+    #[prost(uint32, optional, tag = "4")]
+    target_index_version: Option<u32>,
+}
+
+fn row_id_domain(details: &prost_types::Any, mut version: i32) -> Option<RowIdDomain> {
+    // Peel off v0 wrappers until the backing format supplies the domain.
+    // Newer wrappers stamp the address domain in their own version.
+    let mut target = None;
+    loop {
+        if version < 0 {
+            return None;
+        }
+        let current = target.as_ref().unwrap_or(details);
+        let kind = IndexDetailsType::from_url(&current.type_url)?;
+        if kind != IndexDetailsType::Json || version != 0 {
+            return Some(
+                if kind
+                    .row_address_version()
+                    .is_some_and(|start| version >= start)
+                {
+                    RowIdDomain::Addresses
+                } else {
+                    RowIdDomain::StableIds
+                },
+            );
+        }
+        let decoded = JsonTargetFormat::decode(current.value.as_slice()).ok()?;
+        let next = decoded.target_details?;
+        let next_kind = IndexDetailsType::from_url(&next.type_url)?;
+        if next_kind == IndexDetailsType::Vector {
+            return None;
+        }
+        version = i32::try_from(
+            decoded
+                .target_index_version
+                .or_else(|| next_kind.legacy_json_target_version())
+                .unwrap_or(0),
+        )
+        .ok()?;
+        target = Some(next);
+    }
+}
+
 /// True when an index segment with these details, persisted at `index_version`,
 /// reports matches as physical row addresses rather than row ids.
 ///
@@ -135,36 +297,9 @@ pub struct IndexMetadata {
 /// index (e.g. JSON) can classify the target index it holds, which has details and
 /// a version but no [`IndexMetadata`] of its own.
 pub fn index_details_are_row_addrs(details: &prost_types::Any, index_version: i32) -> bool {
-    let is_fm = details
-        .type_url
-        .rsplit_once('/')
-        .is_some_and(|(_, details_type_name)| {
-            details_type_name.eq_ignore_ascii_case("lance.index.pb.FMIndexDetails")
-        });
-    let is_btree_addr_domain = IndexMetadata::is_btree_addr_domain(details, index_version);
-    let is_bitmap_addr_domain = IndexMetadata::is_bitmap_addr_domain(details, index_version);
-    let is_label_list_addr_domain =
-        IndexMetadata::is_label_list_addr_domain(details, index_version);
-    let is_ngram_addr_domain = IndexMetadata::is_ngram_addr_domain(details, index_version);
-    let is_rtree_addr_domain = IndexMetadata::is_rtree_addr_domain(details, index_version);
-    let is_minhash_addr_domain = IndexMetadata::is_minhash_addr_domain(details, index_version);
-    // A JSON index takes its domain from the target index it wraps. It is
-    // stamped with format version 1
-    // (`lance_index::scalar::json::JSON_ROW_ADDR_DOMAIN_VERSION`) exactly
-    // when that target stores row addresses, so the wrapper's own version
-    // answers this without decoding the nested target details.
-    let is_json_addr_domain = details.type_url.ends_with("JsonIndexDetails") && index_version >= 1;
-    details.type_url.ends_with("ZoneMapIndexDetails")
-        || details.type_url.ends_with("BloomFilterIndexDetails")
-        || is_fm
-        || IndexMetadata::is_list_element(details)
-        || is_btree_addr_domain
-        || is_bitmap_addr_domain
-        || is_label_list_addr_domain
-        || is_ngram_addr_domain
-        || is_rtree_addr_domain
-        || is_minhash_addr_domain
-        || is_json_addr_domain
+    IndexDetailsType::from_url(&details.type_url)
+        .and_then(IndexDetailsType::row_address_version)
+        .is_some_and(|version| index_version >= version)
 }
 
 impl IndexMetadata {
@@ -202,6 +337,23 @@ impl IndexMetadata {
             .unwrap_or_default()
     }
 
+    /// Returns a map of relative file paths to their persisted Lance file
+    /// metadata tail size hints (bytes from schema/global-buffers start to EOF).
+    pub fn file_metadata_size_map(&self) -> HashMap<String, u64> {
+        self.files
+            .as_ref()
+            .map(|files| {
+                files
+                    .iter()
+                    .filter_map(|f| {
+                        f.file_metadata_size_bytes
+                            .map(|meta_size| (f.path.clone(), meta_size.get()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Returns the total size of all files in this index segment in bytes.
     /// Returns None if file information is not available.
     pub fn total_size_bytes(&self) -> Option<u64> {
@@ -226,7 +378,7 @@ impl IndexMetadata {
     /// Such an index cannot follow its data through a rewrite the way a row-id-domain
     /// index can: the addresses it stores name fragments and offsets, which a rewrite
     /// invalidates. A type whose index supports remap (BTree) can still be rewritten in
-    /// place; a type that cannot (ZoneMap, BloomFilter, FM) instead loses coverage of the
+    /// place; a type that cannot (e.g. ZoneMap or BloomFilter) instead loses coverage of the
     /// rewritten fragments until it is rebuilt, or is kept in step through the fragment
     /// reuse index's read-time translation.
     ///
@@ -245,98 +397,59 @@ impl IndexMetadata {
     /// of rewritten rows instead of being assumed to store stable row IDs.
     /// Missing details retain the historical native-index behavior.
     pub(crate) fn can_follow_stable_row_ids(&self) -> bool {
-        if self.results_are_row_addrs() {
-            return false;
-        }
         let Some(details) = &self.index_details else {
             return true;
         };
-        let type_url = details.type_url.to_ascii_lowercase();
-        let Some((package, name)) = type_url
-            .rsplit_once('/')
-            .and_then(|(_, name)| name.rsplit_once('.'))
-        else {
-            return false;
-        };
-        match (package, name) {
-            ("lance.table" | "lance.index.pb", "btreeindexdetails") => self.index_version < 1,
-            ("lance.table" | "lance.index.pb", "bitmapindexdetails") => self.index_version < 1,
-            ("lance.table" | "lance.index.pb", "labellistindexdetails") => self.index_version < 2,
-            ("lance.table" | "lance.index.pb", "ngramindexdetails") => self.index_version < 1,
-            ("lance.table" | "lance.index.pb", "invertedindexdetails") => true,
-            ("lance.index.pb", "rtreeindexdetails") => self.index_version < 1,
-            ("lance.index.pb", "minhashlshindexdetails") => self.index_version < 1,
-            ("lance.index.pb", "vectorindexdetails" | "jsonindexdetails") => true,
-            // MemWAL flush briefly emitted this native vector identity.
-            ("lance.index", "vectorindexdetails") => true,
-            _ => false,
-        }
+        row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }
 
-    // A BTree segment stores row addresses only from format version 1
-    // onward (`lance_index::scalar::btree::BTREE_ROW_ADDR_DOMAIN_VERSION`,
-    // kept in sync with this literal). A segment persisted before that
-    // by an older Lance version stores row ids directly and must not be
-    // reinterpreted as addresses.
-    fn is_btree_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("BTreeIndexDetails") && index_version >= 1
-    }
-
-    // A bitmap segment stores row addresses only from format version 1 onward
-    fn is_bitmap_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("BitmapIndexDetails") && index_version >= 1
-    }
-
-    // A label list segment stores row addresses only from format version 2 onward
-    fn is_label_list_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("LabelListIndexDetails") && index_version >= 2
-    }
-
-    // A list-element segment wraps a B-tree that always stores row addresses
-    // (`lance_index::scalar::list_element`), at every format version.
-    fn is_list_element(details: &prost_types::Any) -> bool {
-        details
-            .type_url
-            .rsplit_once('/')
-            .is_some_and(|(_, details_type_name)| {
-                details_type_name.eq_ignore_ascii_case("lance.index.pb.ListElementIndexDetails")
+    /// Whether this segment carries a second copy of its physical fragment
+    /// membership in the manifest. Only the v4 covering FTS layout uses it.
+    pub(crate) fn stores_fts_fragment_membership(&self) -> bool {
+        self.index_version == 4
+            && !self.covering_fields.is_empty()
+            && self.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Inverted)
             })
     }
 
-    // An NGram segment stores row addresses only from format version 1 onward
-    // (`lance_index::scalar::ngram::NGRAM_ROW_ADDR_DOMAIN_VERSION`).
-    fn is_ngram_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("NGramIndexDetails") && index_version >= 1
-    }
-
-    // An RTree segment stores row addresses only from format version 1 onward
-    // (`lance_index::scalar::rtree::RTREE_ROW_ADDR_DOMAIN_VERSION`).
-    fn is_rtree_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("RTreeIndexDetails") && index_version >= 1
-    }
-
-    // A MinHash LSH segment stores row addresses only from format version 1
-    // onward (`lance_index::scalar::minhash_lsh::MINHASH_LSH_ROW_ADDR_DOMAIN_VERSION`).
-    fn is_minhash_addr_domain(details: &prost_types::Any, index_version: i32) -> bool {
-        details.type_url.ends_with("MinHashLshIndexDetails") && index_version >= 1
+    /// Whether a stable-row-ID reader must verify this legacy JSON segment's
+    /// bitmap against its backing index. Older writers could transfer its
+    /// coverage as if the wrapper stored stable IDs.
+    pub fn legacy_json_coverage_requires_verification(&self) -> bool {
+        self.index_version == 0
+            && self.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Json)
+                    && !self.can_follow_stable_row_ids()
+            })
     }
 
     /// True when this index both stores row addresses ([`Self::results_are_row_addrs`])
     /// and its type actively supports being remapped in place onto a rewrite's new
     /// fragments, rather than just losing coverage of them until rebuilt.
     ///
-    /// Of the address-domain types, BTree, Bitmap, LabelList, ListElement, NGram and
-    /// MinHash LSH's indexes support this today (`ScalarIndexPlugin::can_remap`);
-    /// ZoneMap, BloomFilter, FM and RTree cannot remap. This gate recognizes the
-    /// supported built-in address-domain formats without opening index files.
+    /// BTree, Bitmap, FMIndex, LabelList, ListElement, NGram, RTree, MinHash LSH,
+    /// and Inverted support eager remapping in their address-domain formats.
+    /// This gate recognizes those formats without opening index files.
     pub fn supports_eager_remap(&self) -> bool {
         self.index_details.as_ref().is_some_and(|details| {
-            Self::is_btree_addr_domain(details, self.index_version)
-                || Self::is_bitmap_addr_domain(details, self.index_version)
-                || Self::is_label_list_addr_domain(details, self.index_version)
-                || Self::is_list_element(details)
-                || Self::is_ngram_addr_domain(details, self.index_version)
-                || Self::is_minhash_addr_domain(details, self.index_version)
+            let kind = IndexDetailsType::from_url(&details.type_url);
+            matches!(
+                kind,
+                Some(
+                    IndexDetailsType::BTree
+                        | IndexDetailsType::Bitmap
+                        | IndexDetailsType::Fm
+                        | IndexDetailsType::LabelList
+                        | IndexDetailsType::ListElement
+                        | IndexDetailsType::NGram
+                        | IndexDetailsType::RTree
+                        | IndexDetailsType::MinHashLsh
+                        | IndexDetailsType::Inverted
+                )
+            ) && kind
+                .and_then(IndexDetailsType::row_address_version)
+                .is_some_and(|version| self.index_version >= version)
         })
     }
 
@@ -344,9 +457,10 @@ impl IndexMetadata {
     /// columns of [`Self::covering_fields`] removed when they use the suffix
     /// layout. Under the independent layout this is all of `fields`.
     ///
-    /// Only this prefix decides which column an index answers for;
-    /// [`Self::dependency_fields`] answers what invalidates it. Empty for a system index
-    /// that declares no fields.
+    /// This is a metadata declaration and can still contain additional plugin
+    /// dependencies. Query input routing resolves those through the plugin;
+    /// [`Self::dependency_fields`] answers what invalidates the index without
+    /// loading a plugin. Empty for a system index that declares no fields.
     pub fn keyed_fields(&self) -> &[i32] {
         Self::keyed_fields_of(&self.fields, &self.covering_fields)
     }
@@ -374,7 +488,8 @@ impl IndexMetadata {
     }
 
     /// The single column this index is keyed on, or `None` when it is keyed on
-    /// several -- a genuinely composite index -- or on none at all.
+    /// several fields or on none at all. A plugin may declare additional
+    /// dependencies, so `None` alone does not establish composite query inputs.
     ///
     /// Most selection paths are only defined for one keyed column, so they can
     /// compare this against the column they are resolving.
@@ -573,6 +688,21 @@ impl IndexMetadata {
                 metadata.restore_suffix_layout();
             }
         }
+        if metadata.stores_fts_fragment_membership() {
+            let recorded = metadata.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+            if let Some(claimed) = &mut metadata.fragment_bitmap {
+                // Keep withdrawals made by any writer. Fragments added by a
+                // writer unaware of v4 must go through the residual scan.
+                let indexed = recorded
+                    .and_then(|value| hex::decode(value).ok())
+                    .and_then(|bytes| RoaringBitmap::deserialize_from(bytes.as_slice()).ok());
+                if let Some(indexed) = indexed {
+                    *claimed &= indexed;
+                } else {
+                    claimed.clear();
+                }
+            }
+        }
         Ok(metadata)
     }
 
@@ -580,8 +710,16 @@ impl IndexMetadata {
     /// stores it and a reader decodes it again.
     ///
     /// A commit caches its index list in this shape, so the session that wrote
-    /// a manifest reads the same entries a fresh reader would.
+    /// a manifest reads the same entries a fresh reader would. The caller must
+    /// exclude timestamps outside the manifest decoder's unsigned millisecond
+    /// domain before caching the listing; the cache keeps the writer's
+    /// sub-millisecond precision, which callers that report persisted metadata
+    /// must narrow themselves.
     pub fn into_stored_shape(mut self, contract: CoveringContract) -> Self {
+        if self.stores_fts_fragment_membership() {
+            self.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+        }
+        self.files = self.files.filter(|files| !files.is_empty());
         if contract == CoveringContract::Independent {
             if let Some(key_count) = suffix_layout_key_count(&self.fields, &self.covering_fields) {
                 self.fields.truncate(key_count);
@@ -619,6 +757,12 @@ impl IndexMetadata {
             }
         };
         let mut proto = pb::IndexMetadata::from(self);
+        if self.stores_fts_fragment_membership() {
+            proto.metadata.insert(
+                FTS_V4_INDEXED_FRAGMENTS.into(),
+                hex::encode(&proto.fragment_bitmap),
+            );
+        }
         if let Some(key_count) = suffix_key_count {
             proto.fields.truncate(key_count);
         }
@@ -743,6 +887,25 @@ impl IndexMetadata {
             })
             .transpose()?;
 
+        // An empty map means the segment uses its stored fragment IDs.
+        if !proto.local_fragment_aliases.is_empty() {
+            return Err(Error::not_supported(
+                "index segment has local fragment aliases, which this build does not support yet",
+            ));
+        }
+
+        // Zero means the segment needs nothing beyond its details type and
+        // index version. Refusing a nonzero word here rather than dropping it
+        // keeps this build from rewriting the segment without its declared
+        // requirements, should one reach it past the manifest-level fence.
+        if proto.index_feature_flags != 0 {
+            return Err(Error::not_supported(format!(
+                "index segment declares index feature flags {:#x}, which this build does not \
+                 check yet",
+                proto.index_feature_flags
+            )));
+        }
+
         Ok(Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
@@ -816,6 +979,12 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             created_at: idx.created_at.map(|dt| dt.timestamp_millis() as u64),
             base_id: idx.base_id,
             files,
+            local_fragment_aliases: Default::default(),
+            // No segment this build produces declares requirements, and
+            // `from_manifest_proto` refuses one that does.
+            index_feature_flags: 0,
+            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
+            minor_version: None,
         }
     }
 }
@@ -897,6 +1066,7 @@ pub async fn list_index_files_with_sizes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use prost::Message;
     use rstest::rstest;
     use std::collections::HashMap;
 
@@ -920,6 +1090,64 @@ mod tests {
             bare.deep_size_of(),
             carrying.deep_size_of()
         );
+    }
+
+    #[test]
+    fn v4_covering_fts_intersects_manifest_coverage_before_republishing() {
+        let contract = CoveringContract::Independent;
+        let mut built = index_metadata_with(vec![0], vec![1]);
+        built.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        built.index_version = 4;
+        built.fragment_bitmap = Some([1, 9].into_iter().collect());
+        let written = built.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(written.clone(), contract).unwrap(),
+            built.clone().into_stored_shape(contract)
+        );
+
+        // v15 withdrew 1 and claimed 5, a hole below the largest indexed ID.
+        let mut rewritten = built.clone();
+        rewritten.fragment_bitmap = Some([5, 9].into_iter().collect());
+        let mut old_writer = written;
+        old_writer.fragment_bitmap = pb::IndexMetadata::from(&rewritten).fragment_bitmap;
+        let narrowed = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+        assert_eq!(narrowed.fragment_bitmap, Some([9].into_iter().collect()));
+        assert!(narrowed.metadata.is_empty());
+        let published = narrowed.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            published.metadata[FTS_V4_INDEXED_FRAGMENTS],
+            hex::encode(&published.fragment_bitmap)
+        );
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(published, contract).unwrap(),
+            narrowed.into_stored_shape(contract)
+        );
+
+        for invalid in [None, Some("invalid hex"), Some("00")] {
+            old_writer.metadata.clear();
+            if let Some(value) = invalid {
+                old_writer
+                    .metadata
+                    .insert(FTS_V4_INDEXED_FRAGMENTS.into(), value.into());
+            }
+            let read = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+            assert_eq!(read.fragment_bitmap, Some(RoaringBitmap::new()));
+        }
+
+        // Future layouts and ordinary FTS keep their own coverage semantics.
+        for (version, fields) in [(5, vec![1]), (4, vec![]), (3, vec![1])] {
+            built.index_version = version;
+            built.covering_fields = fields;
+            let written = built.to_manifest_proto(contract).unwrap();
+            assert!(written.metadata.is_empty());
+            assert_eq!(
+                IndexMetadata::from_manifest_proto(written, contract).unwrap(),
+                built
+            );
+        }
     }
 
     #[test]
@@ -971,6 +1199,48 @@ mod tests {
         let err = IndexMetadata::try_from(proto).unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "got: {err:?}");
         assert!(err.to_string().contains("created_at"), "got: {err}");
+    }
+
+    #[test]
+    fn test_index_metadata_empty_local_fragment_aliases_round_trip() {
+        let metadata = index_metadata_with(vec![0], vec![]);
+        let proto = pb::IndexMetadata::from(&metadata);
+        assert!(proto.local_fragment_aliases.is_empty());
+
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert!(decoded.local_fragment_aliases.is_empty());
+        assert_eq!(IndexMetadata::try_from(decoded).unwrap(), metadata);
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_local_fragment_aliases() {
+        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+        proto.local_fragment_aliases.insert(17, 42);
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.local_fragment_aliases.get(&17), Some(&42));
+
+        let err = IndexMetadata::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("local fragment aliases"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_index_feature_flags() {
+        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+        assert_eq!(proto.index_feature_flags, 0);
+        proto.index_feature_flags = 1;
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.index_feature_flags, 1);
+
+        let err = IndexMetadata::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("index feature flags"),
+            "got: {err}"
+        );
     }
 
     #[test]
@@ -1123,16 +1393,46 @@ mod tests {
         #[case] fields: Vec<i32>,
         #[case] covering_fields: Vec<i32>,
         #[case] stored_fields: Vec<i32>,
+        #[values(None, Some(0), Some(1))] file_count: Option<usize>,
     ) {
-        let original = index_metadata_with(fields, covering_fields);
+        let mut original = index_metadata_with(fields, covering_fields);
+        original.created_at = Some(DateTime::from_timestamp(1_700_000_000, 123_456_789).unwrap());
+        original.files = file_count.map(|count| {
+            vec![
+                IndexFile {
+                    path: "lookup.lance".to_owned(),
+                    size_bytes: 4096,
+                    file_metadata_size_bytes: NonZero::new(1024),
+                };
+                count
+            ]
+        });
+        if file_count == Some(0) {
+            original.fragment_bitmap = Some(RoaringBitmap::new());
+        }
 
         let proto = original.to_manifest_proto(contract).unwrap();
         assert_eq!(proto.fields, stored_fields);
         assert_eq!(proto.covering_fields, vec![11, 13]);
 
         let recovered = IndexMetadata::from_manifest_proto(proto, contract).unwrap();
-        assert_eq!(recovered, original);
-        assert_eq!(original.into_stored_shape(contract), recovered);
+        assert_eq!(
+            recovered.created_at.unwrap().timestamp_subsec_nanos(),
+            123_000_000
+        );
+        assert_eq!(recovered.fragment_bitmap, original.fragment_bitmap);
+        assert_eq!(
+            recovered.files,
+            original.files.clone().filter(|files| !files.is_empty())
+        );
+        let mut stored = original.clone();
+        stored.created_at = recovered.created_at;
+        assert_eq!(stored.into_stored_shape(contract), recovered);
+        assert_eq!(
+            original.clone().into_stored_shape(contract).created_at,
+            original.created_at,
+            "the commit cache keeps the writer's timestamp precision"
+        );
     }
 
     /// Under the independent contract both lists are stored as declared: the
@@ -1360,10 +1660,13 @@ mod tests {
     #[case::bitmap_alias("type.googleapis.com/LANCE.INDEX.PB.BITMAPINDEXDETAILS", false, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", false, true)]
     #[case::ngram("type.googleapis.com/lance.table.NGramIndexDetails", false, true)]
-    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", false, true)]
     #[case::vector("type.googleapis.com/lance.index.pb.VectorIndexDetails", false, true)]
     #[case::vector_legacy("type.googleapis.com/lance.index.VectorIndexDetails", false, true)]
-    #[case::json("type.googleapis.com/lance.index.pb.JsonIndexDetails", false, true)]
+    #[case::json_without_target(
+        "type.googleapis.com/lance.index.pb.JsonIndexDetails",
+        false,
+        false
+    )]
     #[case::rtree("type.googleapis.com/lance.index.pb.RTreeIndexDetails", false, true)]
     #[case::minhash_lsh(
         "type.googleapis.com/lance.index.pb.MinHashLshIndexDetails",
@@ -1391,13 +1694,16 @@ mod tests {
 
     #[rstest]
     #[case::btree("type.googleapis.com/lance.table.BTreeIndexDetails", 1, true)]
+    #[case::btree_mixed_case("/LANCE.INDEX.PB.btreeindexdetails", 1, true)]
+    #[case::json("/lance.index.pb.JsonIndexDetails", 1, false)]
+    #[case::json_mixed_case("/LANCE.INDEX.PB.jsonindexdetails", 1, false)]
+    #[case::minhash_mixed_case("/LANCE.INDEX.PB.minhashlshindexdetails", 1, true)]
     #[case::ngram("type.googleapis.com/lance.table.NGramIndexDetails", 1, true)]
-    // RTree cannot remap at all (`ScalarIndexPlugin::can_remap` is always
-    // false), unlike every other address-domain type here.
-    #[case::rtree("type.googleapis.com/lance.index.pb.RTreeIndexDetails", 1, false)]
+    #[case::rtree("type.googleapis.com/lance.index.pb.RTreeIndexDetails", 1, true)]
     #[case::minhash_lsh("type.googleapis.com/lance.index.pb.MinHashLshIndexDetails", 1, true)]
     #[case::bitmap("type.googleapis.com/lance.table.BitmapIndexDetails", 1, true)]
     #[case::label_list("type.googleapis.com/lance.table.LabelListIndexDetails", 2, true)]
+    #[case::inverted("type.googleapis.com/lance.table.InvertedIndexDetails", 4, true)]
     fn test_results_are_row_addrs_is_version_gated(
         #[case] type_url: &str,
         #[case] addr_domain_version: i32,
@@ -1406,7 +1712,18 @@ mod tests {
         let mut metadata = index_metadata_with(vec![0], vec![]);
         metadata.index_details = Some(Arc::new(prost_types::Any {
             type_url: type_url.to_string(),
-            value: Vec::new(),
+            value: if IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::Json) {
+                JsonTargetFormat {
+                    target_details: Some(prost_types::Any {
+                        type_url: "/lance.table.BTreeIndexDetails".into(),
+                        value: Vec::new(),
+                    }),
+                    target_index_version: None,
+                }
+                .encode_to_vec()
+            } else {
+                Vec::new()
+            },
         }));
 
         metadata.index_version = addr_domain_version - 1;
@@ -1442,25 +1759,72 @@ mod tests {
         assert!(metadata.supports_eager_remap());
     }
 
-    #[test]
-    fn test_results_are_row_addrs_json_is_version_gated() {
+    #[rstest]
+    #[case::zonemap("/lance.table.ZoneMapIndexDetails", None, Some(true))]
+    #[case::bloom("/lance.index.pb.BloomFilterIndexDetails", None, Some(true))]
+    #[case::fm("/lance.index.pb.FMIndexDetails", None, Some(true))]
+    #[case::legacy_btree("/LANCE.INDEX.PB.btreeindexdetails", None, Some(false))]
+    #[case::btree_with_addresses("/lance.table.BTreeIndexDetails", Some(1), Some(true))]
+    #[case::legacy_bitmap("/lance.table.BitmapIndexDetails", Some(0), Some(false))]
+    #[case::bitmap_with_addresses("/lance.table.BitmapIndexDetails", Some(1), Some(true))]
+    #[case::legacy_label_list("/lance.table.LabelListIndexDetails", None, Some(false))]
+    #[case::foreign("/foreign.ZoneMapIndexDetails", None, None)]
+    #[case::malformed_nested("/lance.index.pb.JsonIndexDetails", None, None)]
+    fn test_results_are_row_addrs_from_legacy_json_target(
+        #[case] target_url: &str,
+        #[case] target_version: Option<u32>,
+        #[case] address_domain: Option<bool>,
+    ) {
         let mut metadata = index_metadata_with(vec![0], vec![]);
         metadata.index_details = Some(Arc::new(prost_types::Any {
-            type_url: "type.googleapis.com/lance.index.pb.JsonIndexDetails".to_string(),
+            type_url: "/LANCE.INDEX.PB.jsonindexdetails".into(),
+            value: JsonTargetFormat {
+                target_details: Some(prost_types::Any {
+                    type_url: target_url.into(),
+                    value: Vec::new(),
+                }),
+                target_index_version: target_version,
+            }
+            .encode_to_vec(),
+        }));
+        assert_eq!(
+            metadata
+                .index_details
+                .as_deref()
+                .and_then(|details| row_id_domain(details, metadata.index_version)),
+            address_domain.map(|is_address| {
+                if is_address {
+                    RowIdDomain::Addresses
+                } else {
+                    RowIdDomain::StableIds
+                }
+            })
+        );
+        assert_eq!(
+            metadata.can_follow_stable_row_ids(),
+            address_domain == Some(false)
+        );
+        assert_eq!(
+            metadata.legacy_json_coverage_requires_verification(),
+            address_domain != Some(false)
+        );
+        assert!(!metadata.supports_eager_remap());
+    }
+
+    #[rstest]
+    #[case::btree("/foreign.BTreeIndexDetails")]
+    #[case::json("/foreign.JsonIndexDetails")]
+    #[case::minhash("/foreign.MinHashLshIndexDetails")]
+    fn test_results_are_row_addrs_foreign_details(#[case] type_url: &str) {
+        let mut metadata = index_metadata_with(vec![0], vec![]);
+        metadata.index_details = Some(Arc::new(prost_types::Any {
+            type_url: type_url.into(),
             value: Vec::new(),
         }));
-
-        metadata.index_version = 0;
-        assert!(
-            !metadata.results_are_row_addrs(),
-            "a version 0 JSON segment wraps a target that stores row ids"
-        );
-
         metadata.index_version = 1;
-        assert!(
-            metadata.results_are_row_addrs(),
-            "a version 1 JSON segment wraps a target that stores row addresses"
-        );
+        assert!(!metadata.results_are_row_addrs());
+        assert!(!metadata.can_follow_stable_row_ids());
+        assert!(!metadata.supports_eager_remap());
     }
 
     /// `validate_covering_fields` holds the rules of both layouts, which is

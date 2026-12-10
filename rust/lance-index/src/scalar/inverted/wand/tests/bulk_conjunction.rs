@@ -461,8 +461,13 @@ fn pairwise_and_matches_classic(
     #[case] shape: &str,
     #[values(4, 5, 8, 16)] num_clauses: usize,
     #[values(0.0, 0.1)] initial_floor: f32,
+    #[values(
+        crate::scalar::inverted::tokenizer::DEFAULT_BLOCK_SIZE,
+        MAX_POSTING_BLOCK_SIZE
+    )]
+    block_size: usize,
 ) {
-    let posting_len = MAX_POSTING_BLOCK_SIZE * 3 + 7;
+    let posting_len = block_size * 3 + 7;
     let docs = CostOnlyDocuments {
         total_docs: posting_len * 2 + num_clauses,
         visible_cost_upper_bound: posting_len * 2 + num_clauses,
@@ -496,7 +501,7 @@ fn pairwise_and_matches_classic(
                         doc_ids,
                         frequencies,
                         vec![1; posting_len],
-                        MAX_POSTING_BLOCK_SIZE,
+                        block_size,
                     ),
                     docs.len(),
                 )
@@ -517,7 +522,11 @@ fn pairwise_and_matches_classic(
             .map(|hit| (hit.document, hit.doc_length, hit.freqs))
             .collect::<Vec<_>>();
         rows.sort_unstable();
-        if mode == BulkAndMode::On {
+        assert_eq!(
+            wand.bulk_and_searches,
+            usize::from(mode != BulkAndMode::Off)
+        );
+        if mode != BulkAndMode::Off {
             assert_eq!(
                 wand.and_window_stats.pairwise_intersections > 0,
                 initial_floor == 0.0
@@ -645,7 +654,7 @@ fn pairwise_and_preserves_phrase_and_visibility(
 }
 
 #[rstest]
-fn pairwise_and_requires_current_posting_blocks(
+fn pairwise_and_requires_impact_data(
     #[values(BulkAndMode::On, BulkAndMode::Auto)] mode: BulkAndMode,
     #[values(2, 3, 4, 16)] num_clauses: usize,
     #[values(crate::scalar::inverted::LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE)] block_size: usize,
@@ -695,14 +704,11 @@ fn pairwise_and_requires_current_posting_blocks(
     assert_eq!(hits.len(), 5);
     assert_eq!(
         wand.and_window_stats.pairwise_intersections > 0,
-        num_clauses >= 4
-            && block_size == MAX_POSTING_BLOCK_SIZE
-            && has_impacts
-            && !has_grouped_terms
+        num_clauses >= 4 && has_impacts && !has_grouped_terms
     );
-    if has_grouped_terms {
-        assert_eq!(wand.bulk_and_searches, 0);
-    }
+    let uses_bulk = !has_grouped_terms
+        && (mode == BulkAndMode::On || matches!(num_clauses, 2 | 3) || has_impacts);
+    assert_eq!(wand.bulk_and_searches, usize::from(uses_bulk));
 }
 
 #[rstest]
@@ -852,4 +858,66 @@ fn bulk_and_builds_frequency_prune_table_after_mid_window_floor() {
         windows_frequency_pruned, 1,
         "the second window must apply the frequency prune table"
     );
+}
+
+/// Bulk AND must not let a sibling partition's floor prune a tie that the
+/// cross-partition merge would have ranked ahead on partition ordinal.
+///
+/// The bulk kernels prune through `exclusive_partial_score_limit`, which
+/// inverts the *exclusive* predicate into a precomputed limit and so cannot
+/// express an inclusive floor. With that limit left on, whichever partition
+/// finished first kept its hit and the other produced no candidate at all --
+/// making the winner follow completion order rather than the tie key.
+#[rstest]
+fn bulk_and_shared_floor_keeps_a_tie_whatever_order_partitions_finish_in(
+    #[values(BulkAndMode::On, BulkAndMode::Off)] mode: BulkAndMode,
+) {
+    let survivors = |order: [u32; 2]| {
+        let floor = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+        let params = FtsSearchParams::default().with_limit(Some(1));
+        let mut retained = Vec::new();
+        let mut used_bulk = false;
+        for ordinal in order {
+            let mut docs = DocSet::default();
+            docs.append(0, 1);
+            // Two clauses so the conjunction path engages; one shared doc, so
+            // both "partitions" produce exactly one equally scoring hit.
+            let postings = (0..2u32)
+                .map(|position| {
+                    PostingIterator::with_query_weight(
+                        format!("t{position}"),
+                        position,
+                        position,
+                        1.0,
+                        generate_posting_list(vec![0], 1.0, None, true),
+                        docs.len(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let mut wand = Wand::new(Operator::And, postings.into_iter(), &docs, UnitScorer)
+                .with_bulk_and_mode(mode)
+                .with_shared_threshold(floor.clone());
+            let hits = wand.search(&params, &NoOpMetricsCollector).unwrap();
+            used_bulk |= wand.bulk_and_searches > 0;
+            if !hits.is_empty() {
+                retained.push(ordinal);
+            }
+        }
+        (retained, used_bulk)
+    };
+
+    // The merge ranks a tie on the partition ordinal, so partition 0 must reach
+    // it whichever partition finished first. The loser need not survive.
+    let (forward, forward_bulk) = survivors([0, 1]);
+    let (reverse, reverse_bulk) = survivors([1, 0]);
+    assert_eq!(forward.into_iter().min(), Some(0));
+    assert_eq!(reverse.into_iter().min(), Some(0));
+    if mode == BulkAndMode::On {
+        // Guard the premise: a test that silently fell back to the classic
+        // path would not cover the kernels this fix is about.
+        assert!(
+            forward_bulk && reverse_bulk,
+            "expected the bulk AND path to be exercised"
+        );
+    }
 }

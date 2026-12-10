@@ -2,6 +2,8 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::search_memory::{CacheBacking, PostingAllocations};
+use datafusion_execution::memory_pool::MemoryReservation;
 
 #[derive(Debug, Clone, DeepSizeOf)]
 #[allow(clippy::large_enum_variant)]
@@ -109,7 +111,15 @@ impl PostingList {
             },
             Self::Compressed(posting) => {
                 posting.positions = Some(positions);
+                posting.position_backing = None;
             }
+        }
+    }
+
+    pub(super) fn set_cached_positions(&mut self, positions: &Positions) {
+        self.set_positions(positions.0.clone());
+        if let Self::Compressed(posting) = self {
+            posting.position_backing = positions.1;
         }
     }
 
@@ -306,13 +316,44 @@ impl PlainPostingList {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) enum FirstDocsState {
     Standalone(Arc<OnceLock<Box<[u32]>>>),
+    /// Zero-allocation inline state for empty (0-block) posting lists.
+    InlineEmpty,
+    /// Zero-allocation inline state for single-block posting lists so packed
+    /// groups do not allocate per-token heap `OnceLock<Box<[u32]>>` slots.
+    InlineSingle(OnceLock<[u32; 1]>),
     Packed {
         states: Arc<[OnceLock<Box<[u32]>>]>,
         slot: usize,
+        bytes: usize,
     },
+}
+
+impl Clone for FirstDocsState {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Standalone(state) => Self::Standalone(state.clone()),
+            Self::InlineEmpty => Self::InlineEmpty,
+            Self::InlineSingle(state) => {
+                let cloned = OnceLock::new();
+                if let Some(&first_doc) = state.get() {
+                    let _ = cloned.set(first_doc);
+                }
+                Self::InlineSingle(cloned)
+            }
+            Self::Packed {
+                states,
+                slot,
+                bytes,
+            } => Self::Packed {
+                states: states.clone(),
+                slot: *slot,
+                bytes: *bytes,
+            },
+        }
+    }
 }
 
 impl FirstDocsState {
@@ -320,15 +361,37 @@ impl FirstDocsState {
         Self::Standalone(Arc::new(OnceLock::new()))
     }
 
-    fn state(&self) -> &OnceLock<Box<[u32]>> {
-        match self {
-            Self::Standalone(state) => state,
-            Self::Packed { states, slot } => &states[*slot],
+    pub(super) fn inline_for_blocks(block_count: usize) -> Self {
+        debug_assert!(block_count <= 1);
+        if block_count == 0 {
+            Self::InlineEmpty
+        } else {
+            Self::InlineSingle(OnceLock::new())
         }
     }
 
-    fn get_or_init(&self, initialize: impl FnOnce() -> Box<[u32]>) -> &[u32] {
-        self.state().get_or_init(initialize)
+    pub(super) fn packed(states: Arc<[OnceLock<Box<[u32]>>]>, slot: usize, bytes: usize) -> Self {
+        debug_assert!(slot < states.len());
+        Self::Packed {
+            states,
+            slot,
+            bytes,
+        }
+    }
+
+    fn add_allocation(&self, block_count: usize, allocations: &mut PostingAllocations) {
+        match self {
+            Self::Standalone(state) => allocations.add(
+                Arc::as_ptr(state) as usize,
+                2 * size_of::<usize>()
+                    + size_of_val(state.as_ref())
+                    + block_count * size_of::<u32>(),
+            ),
+            Self::Packed { states, bytes, .. } => {
+                allocations.add(states.as_ptr() as usize, *bytes);
+            }
+            Self::InlineEmpty | Self::InlineSingle(_) => {}
+        }
     }
 
     fn capacity_bytes(
@@ -336,7 +399,12 @@ impl FirstDocsState {
         block_count: usize,
         context: &mut lance_core::deepsize::Context,
     ) -> usize {
-        if context.mark_seen(self.state() as *const _ as usize) {
+        let state = match self {
+            Self::Standalone(state) => state.as_ref(),
+            Self::Packed { states, slot, .. } => &states[*slot],
+            Self::InlineEmpty | Self::InlineSingle(_) => return 0,
+        };
+        if context.mark_seen(state as *const _ as usize) {
             std::mem::size_of::<OnceLock<Box<[u32]>>>()
                 .saturating_add(block_count.saturating_mul(std::mem::size_of::<u32>()))
         } else {
@@ -346,12 +414,30 @@ impl FirstDocsState {
 
     #[cfg(test)]
     fn shares_state_with(&self, other: &Self) -> bool {
-        std::ptr::eq(self.state(), other.state())
+        match (self, other) {
+            (Self::Standalone(lhs), Self::Standalone(rhs)) => Arc::ptr_eq(lhs, rhs),
+            (
+                Self::Packed {
+                    states: lhs_states,
+                    slot: lhs_slot,
+                    ..
+                },
+                Self::Packed {
+                    states: rhs_states,
+                    slot: rhs_slot,
+                    ..
+                },
+            ) => std::ptr::eq(&lhs_states[*lhs_slot], &rhs_states[*rhs_slot]),
+            _ => false,
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct CompressedPostingList {
+    // Only a query view carries pins. Drop them before the allocation identities
+    // can be reused by a later read.
+    query_pins: Option<Arc<[Arc<MemoryReservation>]>>,
     pub max_score: f32,
     pub length: u32,
     // each binary is a block of compressed data
@@ -365,6 +451,8 @@ pub struct CompressedPostingList {
     // First doc id per block, baked lazily and shared across per-query clones
     // of the cached list. See `block_first_docs`.
     first_docs: FirstDocsState,
+    cache_backing: Option<CacheBacking>,
+    position_backing: Option<CacheBacking>,
 }
 
 impl PartialEq for CompressedPostingList {
@@ -419,11 +507,15 @@ impl CompressedPostingList {
             positions,
             impacts,
             first_docs: FirstDocsState::standalone(),
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
         }
     }
 
     /// A view of one slot of a packed posting group, sharing the group's
-    /// lazily decoded block heads.
+    /// lazily decoded block heads for multi-block slots and using inline
+    /// zero-allocation storage for single-block slots.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new_packed_slot(
         blocks: LargeBinaryArray,
@@ -432,11 +524,9 @@ impl CompressedPostingList {
         posting_tail_codec: PostingTailCodec,
         block_size: usize,
         impacts: Option<ImpactSkipData>,
-        first_docs_states: Arc<[OnceLock<Box<[u32]>>]>,
-        slot: usize,
+        first_docs: FirstDocsState,
     ) -> Self {
         debug_assert!(block_size.is_power_of_two());
-        debug_assert!(slot < first_docs_states.len());
         Self {
             max_score,
             length,
@@ -445,11 +535,43 @@ impl CompressedPostingList {
             block_size,
             positions: None,
             impacts,
-            first_docs: FirstDocsState::Packed {
-                states: first_docs_states,
-                slot,
-            },
+            first_docs,
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
         }
+    }
+
+    pub(in super::super) fn with_cache_backing(mut self, backing: Option<CacheBacking>) -> Self {
+        self.cache_backing = backing;
+        self.position_backing = backing;
+        self
+    }
+
+    pub(in super::super) fn allocations(&self) -> PostingAllocations {
+        let mut allocations = PostingAllocations::default();
+        allocations.add_array(&self.blocks, self.cache_backing);
+        self.first_docs
+            .add_allocation(self.blocks.len(), &mut allocations);
+        if let Some(impacts) = &self.impacts {
+            allocations.add_array(impacts.entries(), self.cache_backing);
+            let (address, bytes) = impacts.retained_allocation();
+            allocations.add(address, bytes);
+        }
+        match &self.positions {
+            Some(CompressedPositionStorage::SharedStream(stream)) => {
+                stream.add_allocations(&mut allocations, self.position_backing);
+            }
+            Some(CompressedPositionStorage::LegacyPerDoc(positions)) => {
+                allocations.add_array(positions, self.position_backing);
+            }
+            None => {}
+        }
+        allocations
+    }
+
+    pub(in super::super) fn pin_for_query(&mut self, pins: Vec<Arc<MemoryReservation>>) {
+        self.query_pins = Some(pins.into());
     }
 
     /// Block sizes are validated powers of two, so per-doc hot loops derive
@@ -480,7 +602,6 @@ impl CompressedPostingList {
             .as_binary::<i64>()
             .clone();
         let positions = if let Some(col) = batch.column_by_name(COMPRESSED_POSITION_COL) {
-            let bytes = bytes::Bytes::from(col.as_binary::<i64>().value(0).to_vec());
             let block_offsets = batch[POSITION_BLOCK_OFFSET_COL]
                 .as_list::<i32>()
                 .value(0)
@@ -492,7 +613,11 @@ impl CompressedPostingList {
                     .expect("shared position stream codec metadata should be valid")
             });
             Some(CompressedPositionStorage::SharedStream(
-                SharedPositionStream::new(codec, block_offsets, bytes),
+                SharedPositionStream::from_arrow(
+                    codec,
+                    block_offsets,
+                    col.as_binary::<i64>().clone(),
+                ),
             ))
         } else {
             batch.column_by_name(POSITION_COL).map(|col| {
@@ -518,6 +643,9 @@ impl CompressedPostingList {
             positions,
             impacts,
             first_docs: FirstDocsState::standalone(),
+            cache_backing: None,
+            position_backing: None,
+            query_pins: None,
         })
     }
 
@@ -598,33 +726,46 @@ impl CompressedPostingList {
             .collect()
     }
 
+    fn decode_block_first_doc(&self, block_idx: usize) -> u32 {
+        let block = self.blocks.value(block_idx);
+        let remainder = self.length as usize % self.block_size;
+        if block_idx + 1 == self.blocks.len() && remainder > 0 {
+            return super::super::encoding::read_posting_tail_first_doc(
+                block,
+                self.posting_tail_codec,
+                self.block_size,
+            );
+        }
+        let prefix = super::super::encoding::posting_block_score_prefix_len(self.block_size);
+        block[prefix..prefix + 4]
+            .try_into()
+            .map(u32::from_le_bytes)
+            .unwrap()
+    }
+
     /// First doc id of every block, decoded once per cached list and shared by
     /// the per-query clones. Block boundary lookups (window bounds, block
     /// binary searches) are hot enough that re-reading the block headers —
     /// and re-decoding the tail block — shows up in profiles.
     pub(crate) fn block_first_docs(&self) -> &[u32] {
-        self.first_docs.get_or_init(|| {
-            (0..self.blocks.len())
-                .map(|block_idx| {
-                    let block = self.blocks.value(block_idx);
-                    let remainder = self.length as usize % self.block_size;
-                    if block_idx + 1 == self.blocks.len() && remainder > 0 {
-                        return super::super::encoding::read_posting_tail_first_doc(
-                            block,
-                            self.posting_tail_codec,
-                            self.block_size,
-                        );
-                    }
-                    let prefix =
-                        super::super::encoding::posting_block_score_prefix_len(self.block_size);
-                    block[prefix..prefix + 4]
-                        .try_into()
-                        .map(u32::from_le_bytes)
-                        .unwrap()
-                })
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-        })
+        match &self.first_docs {
+            FirstDocsState::InlineEmpty => &[],
+            FirstDocsState::InlineSingle(state) => state
+                .get_or_init(|| [self.decode_block_first_doc(0)])
+                .as_slice(),
+            FirstDocsState::Standalone(state) => state.get_or_init(|| {
+                (0..self.blocks.len())
+                    .map(|block_idx| self.decode_block_first_doc(block_idx))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }),
+            FirstDocsState::Packed { states, slot, .. } => states[*slot].get_or_init(|| {
+                (0..self.blocks.len())
+                    .map(|block_idx| self.decode_block_first_doc(block_idx))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice()
+            }),
+        }
     }
 
     #[cfg(test)]
@@ -676,6 +817,39 @@ impl EncodedBlocks {
             .map(|offset| *offset as usize)
             .unwrap_or(self.bytes.len());
         (start, end)
+    }
+
+    /// A constant shift changes only the first doc id of a full block. The
+    /// sorted doc-id deltas and frequency payload can be copied as encoded.
+    pub(super) fn push_shifted_full_block(
+        &mut self,
+        block: &[u8],
+        doc_id_offset: u32,
+        block_size: usize,
+    ) -> Result<()> {
+        let prefix_len = super::super::encoding::posting_block_score_prefix_len(block_size);
+        let first = block
+            .get(prefix_len..)
+            .and_then(|payload| payload.first_chunk::<4>())
+            .copied()
+            .map(u32::from_le_bytes)
+            .ok_or_else(|| {
+                Error::index(format!(
+                    "compressed posting block too short ({} bytes) for header shift",
+                    block.len()
+                ))
+            })?;
+        let shifted = first.checked_add(doc_id_offset).ok_or_else(|| {
+            Error::index(format!(
+                "posting block first doc id {first} + offset {doc_id_offset} overflows u32"
+            ))
+        })?;
+        let start = self.bytes.len();
+        self.offsets.push(start as u32);
+        self.bytes.extend_from_slice(block);
+        let first_offset = start + prefix_len;
+        self.bytes[first_offset..first_offset + 4].copy_from_slice(&shifted.to_le_bytes());
+        Ok(())
     }
 
     pub(super) fn set_block_score(&mut self, index: usize, score: f32) {

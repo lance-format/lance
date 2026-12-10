@@ -34,6 +34,7 @@ from ..sampler import (
     Sampler,
     ShardedBatchSampler,
     ShardedFragmentSampler,
+    _SharedEpoch,
     maybe_sample,
 )
 from .dist import get_global_rank, get_global_world_size
@@ -324,7 +325,11 @@ class LanceDataset(torch.utils.data.IterableDataset):
             The number of batches to read ahead in different (Rust) threads for each
             fragment.
         sampler: callable, optional
-            A function that samples the dataset.
+            A function that samples the dataset. The epoch of a
+            :class:`lance.sampler.ShardedFragmentSampler` or
+            :class:`lance.sampler.ShardedBatchSampler` is moved into shared memory
+            so that ``sampler.set_epoch()`` reaches DataLoader workers, including
+            persistent ones.
         to_tensor_fn : callable, optional
             A function that converts a pyarrow RecordBatch to torch.Tensor.
             Should accept a batch (RecordBatch or Dict[str, pa.Array]) as the first
@@ -338,6 +343,12 @@ class LanceDataset(torch.utils.data.IterableDataset):
             dataset_options = dataset_options or {}
             dataset = lance.dataset(dataset, **dataset_options)
         self.dataset = dataset
+        # Copy the projection so that later changes to the caller's dict or list
+        # cannot bypass the validation and blob routing derived from it below.
+        if isinstance(columns, dict):
+            columns = dict(columns)
+        elif columns is not None:
+            columns = list(columns)
         self.columns = columns
         self.batch_size = batch_size
         self.samples: Optional[int] = samples
@@ -349,6 +360,14 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         self._blob_columns = self._blob_columns()
         if self._blob_columns:
+            if (
+                isinstance(columns, dict)
+                and columns.get("_rowid", "_rowid").strip() != "_rowid"
+            ):
+                raise ValueError(
+                    "columns cannot map '_rowid' to another expression when blob "
+                    "columns are selected, because blobs are read by row ID"
+                )
             self.with_row_id = True
 
         # As Shared Dataset
@@ -357,7 +376,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
         self.world_size = world_size
         if rank is not None and world_size is not None:
             warnings.warn("rank and world_size are deprecated", DeprecationWarning)
-        self.sampler: Optional[Sampler] = sampler
+        self.sampler = sampler
 
         # Dataset with huggingface metadata
         if (
@@ -377,9 +396,45 @@ class LanceDataset(torch.utils.data.IterableDataset):
         return f"LanceTorchDataset({self.dataset.uri}, size={self.samples})"
 
     @property
+    def sampler(self) -> Optional[Sampler]:
+        """The sampler, or None to let iteration choose one.
+
+        Assigning a sharded sampler moves its epoch into shared memory, as
+        passing it to the constructor does.
+        """
+        return self._sampler
+
+    @sampler.setter
+    def sampler(self, sampler: Optional[Sampler]) -> None:
+        if isinstance(sampler, _SharedEpoch):
+            # Let set_epoch in the main process reach persistent DataLoader workers.
+            sampler._share_epoch_with_workers()
+        self._sampler = sampler
+
+    def __setstate__(self, state: Any) -> None:
+        # A subclass with __slots__ pickles as (__dict__, slots).
+        state, slots = state if isinstance(state, tuple) else (state, None)
+        state = dict(state or {})
+        # Datasets pickled by earlier releases stored the sampler as ``sampler``,
+        # which the property now shadows.
+        if "sampler" in state:
+            state.setdefault("_sampler", state.pop("sampler"))
+        self.__dict__.update(state)
+        for name, value in (slots or {}).items():
+            setattr(self, name, value)
+        # Deep copies and plain pickles carry an unshared epoch tensor; fork
+        # workers only see set_epoch through shared storage, so share it again.
+        # A subclass that skips LanceDataset.__init__ may have no sampler at all.
+        sampler = getattr(self, "_sampler", None)
+        if sampler is not None:
+            self.sampler = sampler
+
+    @property
     def schema(self) -> pa.Schema:
         if not self.columns:
             return self.dataset.schema
+        if isinstance(self.columns, dict):
+            return self.dataset.scanner(columns=self.columns).projected_schema
         fields = [self.dataset.schema.field(col) for col in self.columns]
         return pa.schema(fields, metadata=self.dataset.schema.metadata)
 
@@ -414,9 +469,16 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         projected_columns = self.columns or self.dataset.schema.names
         if self._blob_columns:
-            projected_columns = [
-                c for c in projected_columns if c not in self._blob_columns
-            ]
+            if isinstance(projected_columns, dict):
+                projected_columns = {
+                    name: expr
+                    for name, expr in projected_columns.items()
+                    if name not in self._blob_columns
+                }
+            else:
+                projected_columns = [
+                    c for c in projected_columns if c not in self._blob_columns
+                ]
 
         stream: Iterable[pa.RecordBatch]
         if (
@@ -437,6 +499,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
                     columns=projected_columns,
                     batch_size=self.batch_size,
                     filt=self.filter,
+                    with_row_id=self.with_row_id,
                 )
             else:
                 raw_stream = sampler(
@@ -462,9 +525,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
                 row_ids = batch["_rowid"]
                 for col in batch.column_names:
                     dict_batch[col] = batch[col]
-                for col in self._blob_columns:
+                for col, source in self._blob_columns.items():
                     dict_batch[col] = self.dataset.take_blobs(
-                        ids=row_ids.to_pylist(), blob_column=col
+                        ids=row_ids.to_pylist(), blob_column=source
                     )
                 batch = dict_batch
             if self._to_tensor_fn is not None:
@@ -474,17 +537,23 @@ class LanceDataset(torch.utils.data.IterableDataset):
             yield batch
             del batch
 
-    def _blob_columns(self) -> List[str]:
-        """Returns the projected columns that are Blob (v1 or v2) encoded."""
+    def _blob_columns(self) -> Dict[str, str]:
+        """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
         if not cols:
             cols = self.dataset.schema.names
-        blob_cols = []
-        for col in cols:
-            field = self.dataset.schema.field(col)
-            if _is_blob_column(field):
+        if not isinstance(cols, dict):
+            cols = {col: col for col in cols}
+        schema = self.dataset.schema
+        blob_cols = {}
+        for col, source in cols.items():
+            # Dict columns map output names to SQL expressions. Only an
+            # expression that is a bare column name can select a blob column.
+            if isinstance(self.columns, dict) and source not in schema.names:
+                continue
+            if _is_blob_column(schema.field(source)):
                 logging.debug("Column %s is a Blob column", col)
-                blob_cols.append(col)
+                blob_cols[col] = source
         return blob_cols
 
 

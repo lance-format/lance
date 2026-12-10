@@ -7,7 +7,7 @@
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, Once, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::proc::{ProcessMemory, read_process_memory};
 use crate::utils::parse::str_to_bool;
@@ -18,12 +18,36 @@ use crate::{Error, Result};
 ///
 /// It takes a boolean such as `1`/`0`, `true`/`false`, `on`/`off` or
 /// `yes`/`no`, in any case; unset or empty means off. Any other value makes
-/// index builds fail with an invalid-input error, and no memory metric is
-/// reported. The variable is read once per process, when Lance first needs it.
+/// the observed operations fail with an invalid-input error, keeps a MemWAL
+/// shard writer with a memtable from opening, and reports no memory metric.
+/// The variable is read once per process, when Lance first needs it.
 pub const OBSERVE_ENV_VAR: &str = "LANCE_MEMORY_OBSERVE";
 
 /// How often the process-wide sampler reads memory while a window is open.
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Process and cgroup memory attached to an index progress event, in bytes.
+///
+/// Unavailable readings are `None`. Only a completed stage has `peak_bytes`,
+/// a lower bound on its process-wide peak RSS. Heap and component accounting
+/// are not included.
+///
+/// ```
+/// # use lance_core::memory::MemorySnapshot;
+/// let memory = MemorySnapshot::default();
+/// assert_eq!(memory.peak_bytes, None);
+/// ```
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MemorySnapshot {
+    /// Current resident set size of the process.
+    pub rss_bytes: Option<u64>,
+    /// Memory charged to the cgroup that sets the tightest limit.
+    pub cgroup_bytes: Option<u64>,
+    /// The cgroup's memory limit, when finite and available.
+    pub cgroup_limit_bytes: Option<u64>,
+    /// Peak RSS of the completed stage, absent on start and progress events.
+    pub peak_bytes: Option<u64>,
+}
 
 static OBSERVE_FLAG: LazyLock<std::result::Result<bool, String>> =
     LazyLock::new(|| match std::env::var(OBSERVE_ENV_VAR) {
@@ -110,9 +134,9 @@ pub(super) fn warn_unsupported() {
     UNSUPPORTED.call_once(|| {
         if cfg!(feature = "metrics") {
             tracing::warn!(
-                "Memory observation is switched on, but the process gauges and the index \
-                 build peaks need Linux and stay off; lance_memory_component_bytes is still \
-                 reported"
+                "Memory observation is switched on, but the process gauges, the operation peaks and \
+                 the memory events need Linux and stay off; lance_memory_component_bytes is \
+                 still reported"
             );
         } else {
             tracing::warn!(
@@ -124,6 +148,14 @@ pub(super) fn warn_unsupported() {
 }
 
 type ReadMemory = Box<dyn Fn() -> Option<ProcessMemory> + Send + Sync>;
+type ReadCgroup = Box<dyn Fn() -> (Option<u64>, Option<u64>) + Send + Sync>;
+type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
+#[derive(Debug)]
+struct CachedMemory {
+    snapshot: MemorySnapshot,
+    read_at: Instant,
+}
 
 /// The largest RSS read while a window was open.
 #[derive(Debug)]
@@ -140,6 +172,9 @@ struct SamplerState {
 /// What the sampler thread shares with the observer that started it.
 struct Shared {
     read: ReadMemory,
+    read_cgroup: ReadCgroup,
+    now: Clock,
+    current: Mutex<Option<CachedMemory>>,
     state: Mutex<SamplerState>,
     wake: Condvar,
     ticks: AtomicU64,
@@ -184,6 +219,32 @@ impl Shared {
         memory
     }
 
+    /// Serializing the read with the cache lookup also coalesces concurrent
+    /// requests. Cache failed readings too, rather than retrying each event or
+    /// passing off an earlier successful reading as current.
+    fn snapshot(&self, force: bool) -> (Option<ProcessMemory>, MemorySnapshot) {
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if !force
+            && let Some(cached) = current.as_ref()
+            && (self.now)().duration_since(cached.read_at) < SAMPLE_INTERVAL
+        {
+            return (None, cached.snapshot);
+        }
+        let memory = self.sample();
+        let (cgroup_bytes, cgroup_limit_bytes) = (self.read_cgroup)();
+        let snapshot = MemorySnapshot {
+            rss_bytes: memory.map(|memory| memory.rss_bytes),
+            cgroup_bytes,
+            cgroup_limit_bytes,
+            peak_bytes: None,
+        };
+        *current = Some(CachedMemory {
+            snapshot,
+            read_at: (self.now)(),
+        });
+        (memory, snapshot)
+    }
+
     fn tick(&self) {
         self.sample();
         self.ticks.fetch_add(1, Ordering::Relaxed);
@@ -220,11 +281,11 @@ impl Shared {
 }
 
 /// Tracks the peak resident set size (RSS) of the process over windows of
-/// time, such as the stages of an index build.
+/// time, such as an operation and its stages.
 ///
 /// One background thread samples memory while at least one window is open and
 /// sleeps otherwise. It reads `/proc`, so windows report a peak on Linux only.
-/// Public for the `lance` crate, which observes its index builds with it.
+/// Public for the `lance` crate, which observes its operations with it.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct MemoryObserver {
@@ -293,9 +354,26 @@ impl MemoryObserver {
     }
 
     fn with_reader(read: ReadMemory, interval: Option<Duration>) -> Self {
+        Self::with_sources(
+            read,
+            Box::new(super::events::cgroup_memory),
+            Box::new(Instant::now),
+            interval,
+        )
+    }
+
+    fn with_sources(
+        read: ReadMemory,
+        read_cgroup: ReadCgroup,
+        now: Clock,
+        interval: Option<Duration>,
+    ) -> Self {
         Self {
             shared: Arc::new(Shared {
                 read,
+                read_cgroup,
+                now,
+                current: Mutex::new(None),
                 state: Mutex::new(SamplerState::default()),
                 wake: Condvar::new(),
                 ticks: AtomicU64::new(0),
@@ -309,6 +387,29 @@ impl MemoryObserver {
     /// Opens a window of time whose peak [`StageWindow::close`] reports.
     pub fn open_window(&self) -> StageWindow {
         let start = self.shared.sample();
+        self.window_from(start)
+    }
+
+    /// Opens a window and returns fresh current readings from its opening
+    /// sample. This refreshes the shared cache used by [`Self::current_memory`].
+    pub fn open_window_with_memory(&self) -> (StageWindow, MemorySnapshot) {
+        let (start, memory) = self.shared.snapshot(true);
+        (self.window_from(start), memory)
+    }
+
+    /// Current readings, shared across all callers for up to 100 ms. A refresh
+    /// also contributes its RSS to every open window, but emits no event.
+    pub fn current_memory(&self) -> MemorySnapshot {
+        self.shared.snapshot(false).1
+    }
+
+    /// Fresh current readings, also replacing the shared cache. This samples
+    /// every open window but does not attach a stage peak or emit an event.
+    pub fn refresh_memory(&self) -> MemorySnapshot {
+        self.shared.snapshot(true).1
+    }
+
+    fn window_from(&self, start: Option<ProcessMemory>) -> StageWindow {
         let window = Arc::new(WindowState {
             max_rss_bytes: AtomicU64::new(start.map_or(0, |memory| memory.rss_bytes)),
         });
@@ -382,6 +483,19 @@ impl StageWindow {
     pub fn close(self) -> Option<u64> {
         // This reading also counts for the windows that stay open.
         let end = self.shared.sample();
+        self.peak(end)
+    }
+
+    /// Fresh current readings and the stage peak, obtained from one closing
+    /// process-memory read that also counts for every other open window. The
+    /// shared cache keeps only current readings, never this window's peak.
+    pub fn close_with_memory(self) -> MemorySnapshot {
+        let (end, mut memory) = self.shared.snapshot(true);
+        memory.peak_bytes = self.peak(end);
+        memory
+    }
+
+    fn peak(&self, end: Option<ProcessMemory>) -> Option<u64> {
         let mut peak = self.window.max_rss_bytes.load(Ordering::Relaxed);
         // A peak that rose while the window was open happened inside it.
         if let Some(end) = end
@@ -439,7 +553,7 @@ fn observer_for(slot: &AtomicPtr<ProcessObserver>, pid: u32) -> Arc<MemoryObserv
 mod tests {
     use super::*;
     use rstest::rstest;
-    use std::time::Instant;
+    use std::sync::Barrier;
 
     /// Memory readings a test sets by hand in place of `/proc`.
     #[derive(Debug, Default)]
@@ -491,6 +605,255 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting until {what}");
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[derive(Debug)]
+    struct SnapshotSource {
+        memory: Mutex<Option<ProcessMemory>>,
+        cgroup: Mutex<(Option<u64>, Option<u64>)>,
+        elapsed_ms: AtomicU64,
+        process_reads: AtomicU64,
+        cgroup_reads: AtomicU64,
+    }
+
+    fn snapshot_observer() -> (MemoryObserver, Arc<SnapshotSource>) {
+        let source = Arc::new(SnapshotSource {
+            memory: Mutex::new(Some(ProcessMemory {
+                rss_bytes: 100,
+                peak_rss_bytes: 1000,
+            })),
+            cgroup: Mutex::new((Some(200), Some(500))),
+            elapsed_ms: AtomicU64::new(0),
+            process_reads: AtomicU64::new(0),
+            cgroup_reads: AtomicU64::new(0),
+        });
+        let process = source.clone();
+        let cgroup = source.clone();
+        let clock = source.clone();
+        let start = Instant::now();
+        let observer = MemoryObserver::with_sources(
+            Box::new(move || {
+                process.process_reads.fetch_add(1, Ordering::Relaxed);
+                *process.memory.lock().unwrap()
+            }),
+            Box::new(move || {
+                cgroup.cgroup_reads.fetch_add(1, Ordering::Relaxed);
+                *cgroup.cgroup.lock().unwrap()
+            }),
+            Box::new(move || {
+                start + Duration::from_millis(clock.elapsed_ms.load(Ordering::Relaxed))
+            }),
+            None,
+        );
+        (observer, source)
+    }
+
+    #[rstest]
+    #[case::immediate(0, 1, Some(100), (Some(200), Some(500)))]
+    #[case::before_expiry(99, 1, Some(100), (Some(200), Some(500)))]
+    #[case::at_expiry(100, 2, Some(300), (Some(400), Some(600)))]
+    #[case::after_expiry(101, 2, Some(300), (Some(400), Some(600)))]
+    fn test_current_memory_cache(
+        #[case] elapsed_ms: u64,
+        #[case] reads: u64,
+        #[case] rss_bytes: Option<u64>,
+        #[case] cgroup: (Option<u64>, Option<u64>),
+    ) {
+        let (observer, source) = snapshot_observer();
+        assert_eq!(
+            observer.current_memory(),
+            MemorySnapshot {
+                rss_bytes: Some(100),
+                cgroup_bytes: Some(200),
+                cgroup_limit_bytes: Some(500),
+                peak_bytes: None,
+            }
+        );
+        source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 300;
+        *source.cgroup.lock().unwrap() = (Some(400), Some(600));
+        source.elapsed_ms.store(elapsed_ms, Ordering::Relaxed);
+        assert_eq!(
+            observer.current_memory(),
+            MemorySnapshot {
+                rss_bytes,
+                cgroup_bytes: cgroup.0,
+                cgroup_limit_bytes: cgroup.1,
+                peak_bytes: None,
+            }
+        );
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), reads);
+        assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), reads);
+    }
+
+    #[test]
+    fn test_concurrent_progress_requests_share_one_reading() {
+        let (observer, source) = snapshot_observer();
+        let barrier = Barrier::new(8);
+        for round in 0..2 {
+            source.elapsed_ms.store(round * 100, Ordering::Relaxed);
+            source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 100 + round;
+            std::thread::scope(|scope| {
+                let threads: Vec<_> = (0..8)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            barrier.wait();
+                            observer.current_memory()
+                        })
+                    })
+                    .collect();
+                for thread in threads {
+                    assert_eq!(thread.join().unwrap().rss_bytes, Some(100 + round));
+                }
+            });
+            assert_eq!(source.process_reads.load(Ordering::Relaxed), round + 1);
+            assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), round + 1);
+        }
+    }
+
+    #[rstest]
+    #[case::rss_unavailable(None, (Some(200), Some(500)))]
+    #[case::cgroup_unavailable(Some(100), (None, None))]
+    #[case::limit_unavailable(Some(100), (Some(200), None))]
+    #[case::usage_unavailable(Some(100), (None, Some(500)))]
+    #[case::all_unavailable(None, (None, None))]
+    fn test_snapshot_sources_fail_independently(
+        #[case] rss_bytes: Option<u64>,
+        #[case] cgroup: (Option<u64>, Option<u64>),
+    ) {
+        let (observer, source) = snapshot_observer();
+        *source.memory.lock().unwrap() = rss_bytes.map(|rss_bytes| ProcessMemory {
+            rss_bytes,
+            peak_rss_bytes: 1000,
+        });
+        *source.cgroup.lock().unwrap() = cgroup;
+        assert_eq!(
+            observer.current_memory(),
+            MemorySnapshot {
+                rss_bytes,
+                cgroup_bytes: cgroup.0,
+                cgroup_limit_bytes: cgroup.1,
+                peak_bytes: None,
+            }
+        );
+    }
+
+    #[test]
+    fn test_failed_readings_are_cached_without_stale_values() {
+        let (observer, source) = snapshot_observer();
+        assert_eq!(observer.current_memory().rss_bytes, Some(100));
+        *source.memory.lock().unwrap() = None;
+        *source.cgroup.lock().unwrap() = (None, None);
+        source.elapsed_ms.store(100, Ordering::Relaxed);
+        assert_eq!(observer.current_memory(), MemorySnapshot::default());
+        *source.memory.lock().unwrap() = Some(ProcessMemory {
+            rss_bytes: 300,
+            peak_rss_bytes: 1000,
+        });
+        *source.cgroup.lock().unwrap() = (Some(400), Some(500));
+        source.elapsed_ms.store(199, Ordering::Relaxed);
+        assert_eq!(observer.current_memory(), MemorySnapshot::default());
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 2);
+        assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), 2);
+        source.elapsed_ms.store(200, Ordering::Relaxed);
+        assert_eq!(observer.current_memory().rss_bytes, Some(300));
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 3);
+    }
+
+    #[rstest]
+    #[case::sampled_peak(1000, 400)]
+    #[case::kernel_peak(1500, 1500)]
+    fn test_snapshot_boundaries_force_one_read_and_preserve_nested_peaks(
+        #[case] peak_rss_bytes: u64,
+        #[case] peak_bytes: u64,
+    ) {
+        let (observer, source) = snapshot_observer();
+        let (outer, start) = observer.open_window_with_memory();
+        assert_eq!(start.rss_bytes, Some(100));
+        assert_eq!(start.peak_bytes, None);
+        source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 300;
+        *source.cgroup.lock().unwrap() = (Some(350), None);
+        let (inner, start) = observer.open_window_with_memory();
+        assert_eq!(start.rss_bytes, Some(300));
+        assert_eq!(start.cgroup_bytes, Some(350));
+        assert_eq!(start.cgroup_limit_bytes, None);
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 2);
+        *source.memory.lock().unwrap() = Some(ProcessMemory {
+            rss_bytes: 400,
+            peak_rss_bytes,
+        });
+        *source.cgroup.lock().unwrap() = (None, Some(600));
+        let complete = inner.close_with_memory();
+        assert_eq!(complete.rss_bytes, Some(400));
+        assert_eq!(complete.cgroup_bytes, None);
+        assert_eq!(complete.cgroup_limit_bytes, Some(600));
+        assert_eq!(complete.peak_bytes, Some(peak_bytes));
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            observer.current_memory(),
+            MemorySnapshot {
+                peak_bytes: None,
+                ..complete
+            }
+        );
+        source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 100;
+        let complete = outer.close_with_memory();
+        assert_eq!(complete.rss_bytes, Some(100));
+        assert_eq!(complete.peak_bytes, Some(peak_bytes));
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 4);
+        assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn test_failed_boundary_reads_replace_successful_cached_values() {
+        let (observer, source) = snapshot_observer();
+        assert_eq!(observer.current_memory().rss_bytes, Some(100));
+        *source.memory.lock().unwrap() = None;
+        *source.cgroup.lock().unwrap() = (None, None);
+        let (window, memory) = observer.open_window_with_memory();
+        assert_eq!(memory, MemorySnapshot::default());
+        assert_eq!(observer.current_memory(), memory);
+        *source.memory.lock().unwrap() = Some(ProcessMemory {
+            rss_bytes: 300,
+            peak_rss_bytes: 1000,
+        });
+        // No opening VmHWM is available, so the earlier kernel peak cannot
+        // be attributed to the window. Its closing RSS still counts.
+        assert_eq!(window.close_with_memory().peak_bytes, Some(300));
+        let (window, _) = observer.open_window_with_memory();
+        *source.memory.lock().unwrap() = None;
+        let memory = window.close_with_memory();
+        assert_eq!(
+            memory,
+            MemorySnapshot {
+                peak_bytes: Some(300),
+                ..MemorySnapshot::default()
+            }
+        );
+        assert_eq!(observer.current_memory(), MemorySnapshot::default());
+    }
+
+    #[test]
+    fn test_progress_refresh_counts_for_every_open_window() {
+        let (observer, source) = snapshot_observer();
+        let outer = observer.open_window();
+        let inner = observer.open_window();
+        source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 300;
+        assert_eq!(observer.current_memory().rss_bytes, Some(300));
+        source.memory.lock().unwrap().as_mut().unwrap().rss_bytes = 100;
+        assert_eq!(inner.close(), Some(300));
+        assert_eq!(outer.close(), Some(300));
+    }
+
+    #[test]
+    fn test_legacy_windows_do_not_read_cgroups_or_fill_the_snapshot_cache() {
+        let (observer, source) = snapshot_observer();
+        let window = observer.open_window();
+        observer.shared.tick();
+        assert_eq!(window.close(), Some(100));
+        assert_eq!(source.process_reads.load(Ordering::Relaxed), 3);
+        assert_eq!(source.cgroup_reads.load(Ordering::Relaxed), 0);
+        assert!(observer.shared.current.lock().unwrap().is_none());
     }
 
     #[rstest]

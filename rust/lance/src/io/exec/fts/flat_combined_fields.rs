@@ -17,7 +17,7 @@ use datafusion_physical_expr::{Distribution, EquivalenceProperties, Partitioning
 use futures::stream::{self};
 use futures::{StreamExt, TryStreamExt};
 use lance_arrow::json::JsonEncoding;
-use lance_core::{Error, ROW_ID, Result, utils::tracing::StreamTracingExt};
+use lance_core::{Error, ROW_ADDR, Result, utils::tracing::StreamTracingExt};
 use lance_select::RowAddrMask;
 
 use crate::Dataset;
@@ -26,23 +26,24 @@ use crate::index::scalar::inverted::{
     ResolvedFtsField, flatten_fts_document_column, resolve_fts_field,
 };
 use crate::io::exec::PreFilterSource;
-use crate::io::exec::utils::{PreFilterMasks, build_prefilter_restricted_to_fragments};
+use crate::io::exec::utils::{PreFilterMasks, build_prefilter_restricted_to_fragments_in_domain};
 use lance_index::prefilter::PreFilter;
 use lance_index::scalar::inverted::builder::document_input;
 use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsSearchParams};
 use lance_index::scalar::inverted::{
     CombinedFieldsBM25Scorer, DocumentGranularity, FTS_SCHEMA, flat_combined_fields_search_stream,
+    flat_combined_fields_search_with_scorer_stream,
 };
 use lance_select::{RowAddrTreeMap, RowSetOps};
 use tracing::instrument;
 
 use super::combined_fields::{
-    CombinedFieldsIndexRequirement, CombinedFieldsScan, fmt_combined_fields,
-    open_combined_fields_scan,
+    CombinedFieldsIndexRequirement, CombinedFieldsIndexSelection, CombinedFieldsScan,
+    fmt_combined_fields, open_combined_fields_scan,
 };
 use super::corpus::{SharedFtsScorer, SharedFtsScorerProducer};
 use super::query_tokens::TokenizedQuery;
-use super::selection::FtsIndexMetrics;
+use super::selection::{FtsIndexMetrics, validate_index_name};
 
 /// The rows of one target column that a flat `combined_fields` scan folds into
 /// that column's corpus statistics: the ones its index does not already count.
@@ -56,11 +57,11 @@ use super::selection::FtsIndexMetrics;
 pub struct FlatStatsCoverage {
     /// Fragments this column's index does not cover at all.
     pub fragments: roaring::RoaringBitmap,
-    /// Rows it does cover, but whose entries a newer overlay made stale, in the id
-    /// domain the scan's `_rowid` uses. Their current values are folded in, and
-    /// their pre-overlay values are subtracted from the index statistics (see
-    /// [`lance_index::scalar::inverted::CombinedFieldColumn::stale_rows`]), so
-    /// each counts once.
+    /// Rows it does cover, but whose entries a newer overlay made stale, by row
+    /// address. Their current values are folded in, and their pre-overlay values
+    /// are subtracted from the index statistics (see
+    /// [`lance_index::scalar::inverted::CombinedFieldColumn::stale_rows`], which
+    /// looks each one up in `docs` by address), so each counts once.
     pub stale_rows: Arc<RowAddrTreeMap>,
 }
 
@@ -93,17 +94,22 @@ pub enum FlatStatsScope {
 /// if exec.has_shared_scorer() {
 ///     return Err(Error::invalid_input("reconstruct the enclosing corpus owner"));
 /// }
-/// FlatCombinedFieldsExec::try_new(
+/// let mut rebuilt = FlatCombinedFieldsExec::try_new(
 ///     exec.dataset().clone(), exec.query().clone(), exec.params().clone(),
 ///     exec.children()[0].clone(), exec.scanned_fragments().clone(),
 ///     exec.stats_scope().clone(), exec.emit_prefilter().clone(),
-/// )
+/// )?;
+/// if let Some(index_name) = exec.index_name() {
+///     rebuilt = rebuilt.with_index_name(index_name)?;
+/// }
+/// Ok(rebuilt)
 /// # }
 /// ```
 #[derive(Debug, Clone)]
 pub struct FlatCombinedFieldsExec {
     dataset: Arc<Dataset>,
     query: CombinedFieldsQuery,
+    index_name: Option<String>,
     /// Tokens `execute()` actually produced, for `analyze_plan`. Single snapshot
     /// for the same reason as [`super::CombinedFieldsQueryExec::tokenized_query`].
     tokenized_query: Arc<OnceLock<TokenizedQuery>>,
@@ -118,6 +124,10 @@ pub struct FlatCombinedFieldsExec {
     /// Picks the emitted rows. The planner reads `unindexed_input` unfiltered, so
     /// that the filter does not change the corpus statistics.
     emit_prefilter: PreFilterSource,
+    /// When set, `execute()` skips opening index segments and skips folding
+    /// corpus statistics, streaming batches scored directly against this
+    /// precomputed blended scorer (distributed corpus-global stats).
+    base_scorer: Option<Arc<CombinedFieldsBM25Scorer>>,
     /// Publishes the blended scorer to an indexed sibling; see
     /// [`Self::with_shared_scorer`].
     shared_scorer: Option<Arc<SharedFtsScorer<CombinedFieldsBM25Scorer>>>,
@@ -138,6 +148,30 @@ impl DisplayAs for FlatCombinedFieldsExec {
 }
 
 impl FlatCombinedFieldsExec {
+    /// Select one logical index for a single-field BM25F query.
+    ///
+    /// A name cannot select indices for multiple fields. See [`Self`] for a
+    /// reconstruction example that preserves this selection.
+    pub fn with_index_name(mut self, index_name: impl Into<String>) -> DataFusionResult<Self> {
+        let index_name = index_name.into();
+        validate_index_name(&index_name, None)?;
+        if self.query.column_names().len() != 1 {
+            return Err(DataFusionError::Plan(format!(
+                "FTS index_name '{index_name}' requires exactly one field, got {}",
+                self.query.column_names().len()
+            )));
+        }
+        self.index_name = Some(index_name);
+        self.tokenized_query = Arc::new(OnceLock::new());
+        Ok(self)
+    }
+
+    /// Explicit logical index name, or `None` for per-field default selection.
+    /// Preserve it during reconstruction; see [`Self`].
+    pub fn index_name(&self) -> Option<&str> {
+        self.index_name.as_deref()
+    }
+
     /// Reconstruct a flat BM25F scan with its native corpus and candidate scopes.
     ///
     /// `scanned_fragments` includes fragments read whole and those supplying
@@ -174,13 +208,13 @@ impl FlatCombinedFieldsExec {
             .map(|column| resolve_fts_field(dataset.schema(), column, DocumentGranularity::Row))
             .collect::<Result<Vec<_>>>()?;
         let input_schema = unindexed_input.schema();
-        let row_id = input_schema
-            .field_with_name(ROW_ID)
-            .map_err(|_| Error::invalid_input("combined_fields flat input is missing _rowid"))?;
-        if row_id.data_type() != &DataType::UInt64 {
+        let row_addr = input_schema
+            .field_with_name(ROW_ADDR)
+            .map_err(|_| Error::invalid_input("combined_fields flat input is missing _rowaddr"))?;
+        if row_addr.data_type() != &DataType::UInt64 {
             return Err(Error::invalid_input(format!(
-                "combined_fields flat input _rowid must be UInt64, got {}",
-                row_id.data_type()
+                "combined_fields flat input _rowaddr must be UInt64, got {}",
+                row_addr.data_type()
             )));
         }
         for (column, resolved) in query.column_names().zip(&resolved_fields) {
@@ -224,6 +258,7 @@ impl FlatCombinedFieldsExec {
         Ok(Self {
             dataset,
             query,
+            index_name: None,
             tokenized_query: Arc::new(OnceLock::new()),
             params,
             unindexed_input,
@@ -231,10 +266,28 @@ impl FlatCombinedFieldsExec {
             resolved_fields,
             stats_scope,
             emit_prefilter,
+            base_scorer: None,
             shared_scorer: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Override the blended BM25F scorer used by `execute()`.
+    ///
+    /// When set, `execute()` validates the shared tokenizer via cached segment
+    /// parameters without opening index postings or doc sets, and stream-scores
+    /// each input batch against `scorer` without buffering the whole unindexed
+    /// corpus. Mirrors [`super::CombinedFieldsQueryExec::with_base_scorer`].
+    pub fn with_base_scorer(mut self, scorer: Arc<CombinedFieldsBM25Scorer>) -> Self {
+        self.base_scorer = Some(scorer);
+        self
+    }
+
+    /// Scorer override, or `None` to compute corpus statistics from the scan
+    /// and committed indexes.
+    pub fn base_scorer(&self) -> Option<&Arc<CombinedFieldsBM25Scorer>> {
+        self.base_scorer.as_ref()
     }
 
     /// Publish the blended scorer this scan builds to an indexed sibling.
@@ -350,6 +403,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         Ok(Arc::new(Self {
             dataset: self.dataset.clone(),
             query: self.query.clone(),
+            index_name: self.index_name.clone(),
             tokenized_query: self.tokenized_query.clone(),
             params: self.params.clone(),
             unindexed_input,
@@ -357,6 +411,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             resolved_fields: self.resolved_fields.clone(),
             stats_scope: self.stats_scope.clone(),
             emit_prefilter,
+            base_scorer: self.base_scorer.clone(),
             shared_scorer: self.shared_scorer.clone(),
             properties: self.properties.clone(),
             metrics: ExecutionPlanMetricsSet::new(),
@@ -370,6 +425,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         context: Arc<datafusion::execution::TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
         let query = self.query.clone();
+        let index_name = self.index_name.clone();
         let tokenized_query = self.tokenized_query.clone();
         let ds = self.dataset.clone();
         let stats_scope = self.stats_scope.clone();
@@ -381,6 +437,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
             FlatStatsScope::WholeCorpus => Vec::new(),
         };
         let emit_prefilter = self.emit_prefilter.clone();
+        let preset_base_scorer = self.base_scorer.clone();
         let scanned_fragments = self.scanned_fragments.clone();
         let prefilter_context = context.clone();
         let stats_mask_ds = self.dataset.clone();
@@ -406,6 +463,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
         let stream = stream::once(async move {
             let shared_scorer_producer = shared_scorer_producer;
             let result = async {
+                let empty_selection = roaring::RoaringBitmap::new();
                 let CombinedFieldsScan {
                     columns,
                     tokens,
@@ -414,7 +472,11 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                 } = open_combined_fields_scan(
                     &ds,
                     &query,
-                    CombinedFieldsIndexRequirement::AtLeastOneColumn,
+                    preset_base_scorer.as_ref().map(|_| &empty_selection),
+                    CombinedFieldsIndexSelection {
+                        requirement: CombinedFieldsIndexRequirement::AtLeastOneColumn,
+                        index_name: index_name.as_deref(),
+                    },
                     &stale_rows_per_column,
                     &tokenized_query,
                     metrics.as_ref(),
@@ -427,14 +489,56 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     .map(|column| input_schema.index_of(column))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
 
-                // One mask per target column over the rows it may fold. Built through
-                // `create_restricted_deletion_mask` so the fragment restriction lands in
-                // the id space the scan's `_rowid` uses; a hand-rolled fragment-address
-                // allow list would match nothing under stable row ids.
+                let emit_mask = {
+                    let pre_filter = build_prefilter_restricted_to_fragments_in_domain(
+                        prefilter_context,
+                        partition,
+                        &emit_prefilter,
+                        stats_mask_ds.clone(),
+                        scanned_fragments.clone(),
+                        // The external row-address mask is applied by the
+                        // planner's `RowAddrMaskFilterExec` wrap around this
+                        // node, so it stays out of the corpus statistics.
+                        PreFilterMasks::default(),
+                        &metrics_set,
+                        // This node emits the row addresses the FTS path ranks
+                        // on, so the mask deciding which of its rows count is
+                        // read in that domain too.
+                        /*address_domain=*/
+                        true,
+                    )
+                    .await?;
+                    pre_filter.wait_for_ready().await?;
+                    pre_filter.mask()
+                };
+
+                if let Some(scorer) = preset_base_scorer {
+                    let weights: Vec<f32> = columns.iter().map(|column| column.weight).collect();
+                    let scored_stream = flat_combined_fields_search_with_scorer_stream(
+                        input,
+                        weights,
+                        doc_col_indices,
+                        Some(emit_mask),
+                        &tokens,
+                        tokenizer,
+                        &query,
+                        scorer.clone(),
+                        target_batch_size,
+                        Some(elapsed_compute),
+                    );
+                    return Ok::<_, DataFusionError>((scored_stream, scorer));
+                }
+
+                // One mask per target column over the rows it may fold, in the
+                // row-address domain the scan's `_rowaddr` uses -- the same
+                // domain `coverage.stale_rows` below is already expressed in,
+                // so the two compose.
                 let fragment_mask = |fragments: roaring::RoaringBitmap| {
                     let ds = stats_mask_ds.clone();
                     async move {
-                        match DatasetPreFilter::create_restricted_deletion_mask(ds, fragments) {
+                        match DatasetPreFilter::create_restricted_deletion_mask_in_row_addr_domain(
+                            ds, fragments,
+                        ) {
                             Some(mask) => mask.await,
                             None => Ok(Arc::new(RowAddrMask::all_rows())),
                         }
@@ -460,25 +564,8 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                         stats_masks
                     }
                     FlatStatsScope::WholeCorpus => {
-                        vec![fragment_mask(scanned_fragments.clone()).await?; columns.len()]
+                        vec![fragment_mask(scanned_fragments).await?; columns.len()]
                     }
-                };
-
-                let emit_mask = {
-                    let pre_filter = build_prefilter_restricted_to_fragments(
-                        prefilter_context,
-                        partition,
-                        &emit_prefilter,
-                        stats_mask_ds.clone(),
-                        scanned_fragments,
-                        // The external row-address mask is applied by the
-                        // planner's `RowAddrMaskFilterExec` wrap around this
-                        // node, so it stays out of the corpus statistics.
-                        PreFilterMasks::default(),
-                        &metrics_set,
-                    )?;
-                    pre_filter.wait_for_ready().await?;
-                    pre_filter.mask()
                 };
 
                 flat_combined_fields_search_stream(
@@ -490,7 +577,7 @@ impl ExecutionPlan for FlatCombinedFieldsExec {
                     matches!(stats_scope, FlatStatsScope::WholeCorpus),
                     &tokens,
                     tokenizer,
-                    query.operator(),
+                    &query,
                     target_batch_size,
                     Some(elapsed_compute),
                     Some(metrics.as_ref()),

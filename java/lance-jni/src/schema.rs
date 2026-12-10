@@ -118,6 +118,8 @@ pub fn convert_arrow_type<'local>(
         DataType::Time64(unit) => convert_time_type(env, *unit, 64),
         DataType::Timestamp(unit, tz) => convert_timestamp_type(env, *unit, tz.as_deref()),
         DataType::Duration(unit) => convert_duration_type(env, *unit),
+        DataType::Decimal32(precision, scale) => convert_decimal_type(env, *precision, *scale, 32),
+        DataType::Decimal64(precision, scale) => convert_decimal_type(env, *precision, *scale, 64),
         DataType::Decimal128(precision, scale) => {
             convert_decimal_type(env, *precision, *scale, 128)
         }

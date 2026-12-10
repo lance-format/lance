@@ -17,6 +17,8 @@ use std::future::Future;
 /// With `tls-no-provider`, reqwest panics when it builds a client before a
 /// provider is installed.
 pub fn install_crypto_provider() {
+    // Exercise an application that explicitly chooses ring for TLS.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 

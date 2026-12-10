@@ -349,20 +349,13 @@ message RemoveFragment {
 /*
  * Set (replace) a fragment's deletion file.
  *
- * Reference-stable: the fragment id is committed and physical row offsets are
- * stable, so the post-image deletion file is safe to store. The newly-deleted
- * rows (the delta used for rebase and conflict) are derived by diffing against
- * the read-version deletion file and are not serialized here.
+ * For committed fragments, physical row offsets are stable, so the
+ * post-image deletion file is safe to store. The newly-deleted rows (the delta
+ * used for rebase and conflict) are derived by diffing against the read-version
+ * deletion file and are not serialized here.
  */
 message SetDeletionFile {
-  /* The fragment, by committed id: unlike the sibling fragment actions this
-   * takes no Ref, because the deletion file's path embeds the fragment id
-   * (`_deletions/{fragment_id}-{read_version}-{id}.{ext}`) and apply does no
-   * IO, so it cannot rename the file once a minted id is known. Deleting from
-   * a fragment minted in the same operation needs a ReserveFragmentIds commit
-   * first.
-   */
-  uint64 fragment = 1;
+  Ref fragment = 1;
   // The deletion file. Its `base_id` must be unset; apply stamps it from `base`.
   lance.table.DeletionFile deletion_file = 2;
   // See AddFragment.data_unchanged.
@@ -559,6 +552,12 @@ message AddIndexSegment {
    * pruning of stale coverage, which would admit older segments.
    */
   optional uint64 dataset_version = 11;
+  /*
+   * The minor version of the segment's layout, recorded as its
+   * IndexMetadata.minor_version. Absent reads as 0. Dropped from a table that
+   * does not set FLAG_INDEX_MINOR_VERSIONS.
+   */
+  optional uint32 minor_version = 13;
 }
 
 /*
@@ -691,9 +690,9 @@ message TrimFragReuse {}
  * Drops the entire schema, schema metadata, all fragments, and all indices,
  * including the fragment reuse history;
  * preserves table config, table metadata, and base paths (change those via
- * ConfigUpdate / AddBase in the same operation). Its write footprint spans the
- * whole schema, all fragments, and all indices, so it conflicts with any
- * concurrent change to them (DROP TABLE-style exclusivity).
+ * ConfigUpdate / AddBase in the same operation). A concurrent change that
+ * landed before it is overwritten; one that read before it and lands after
+ * it conflicts.
  *
  * Actions before it in the same operation are allowed; it discards their
  * changes to the schema, fragments, and indices. A committed reference after

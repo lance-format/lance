@@ -119,6 +119,10 @@ impl VectorIndex for PreTransformIndex {
         self.inner.total_partitions()
     }
 
+    async fn prewarm_partitions(&self, partition_ids: &[usize]) -> Result<()> {
+        self.inner.prewarm_partitions(partition_ids).await
+    }
+
     async fn search_in_partition(
         &self,
         partition_id: usize,
@@ -298,6 +302,14 @@ impl VectorIndex for PreTransformIndex {
 
     fn partition_size(&self, part_id: usize) -> usize {
         self.inner.partition_size(part_id)
+    }
+
+    fn ivf_partition_entry_counts(&self) -> Result<Option<Vec<u64>>> {
+        self.inner.ivf_partition_entry_counts()
+    }
+
+    fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        self.inner.ivf_partition_payload_bytes()
     }
 
     fn sub_index_type(&self) -> (SubIndexType, QuantizationType) {
@@ -621,6 +633,8 @@ mod tests {
             query_parallelism: 4,
             dist_q_c: 1.25,
             approx_mode: super::super::ApproxMode::Accurate,
+            segment_ef: Default::default(),
+            rq_graph_scoring: Default::default(),
         }
     }
 

@@ -25,9 +25,11 @@ use lance_file::version::ConcreteFileVersion;
 use lance_index::is_system_index;
 use lance_index::pb::VectorIndexDetails;
 use lance_index::scalar::lance_format::LanceIndexStore;
+use lance_io::object_store::ObjectStore;
 use lance_table::format::IndexMetadata;
 use lance_table::transaction::RewriteGroup;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::optimize::{IndexRemapper, IndexRemapperOptions};
@@ -248,6 +250,7 @@ impl DatasetIndexRemapper {
             let intermediate_dir = self.dataset.indices_dir().join(remapped.new_id.to_string());
             if let Err(error) = self
                 .dataset
+                .table_state
                 .object_store
                 .remove_dir_all(intermediate_dir)
                 .await
@@ -277,6 +280,10 @@ impl DatasetIndexRemapper {
 
 #[async_trait]
 impl IndexRemapper for DatasetIndexRemapper {
+    fn creates_fresh_index_ids(&self) -> bool {
+        true
+    }
+
     async fn remap_indices(
         &self,
         mapping: RowAddrRemap,
@@ -299,8 +306,8 @@ impl IndexRemapper for DatasetIndexRemapper {
         // On a stable-row-id table a row-id-domain index's ids survive the
         // rewrite untouched; translating them through an address map would
         // corrupt them. Of the address-domain indices, only a type that
-        // supports an eager remap is worth opening here: ZoneMap, BloomFilter
-        // and FM always report `RemapResult::Drop` below, so opening one
+        // supports an eager remap is worth opening here: ZoneMap and BloomFilter
+        // report `RemapResult::Drop` below, so opening one
         // only to immediately discard it would be wasted I/O; their fragment
         // bitmaps are fixed up from manifest metadata alone instead (see
         // `manifest_build.rs`'s stable-row-id `Operation::Rewrite` handler).
@@ -397,10 +404,13 @@ pub(crate) fn dataset_format_version(dataset: &Dataset) -> ConcreteFileVersion {
 impl LanceIndexStoreExt for LanceIndexStore {
     fn from_dataset_for_new(dataset: &Dataset, uuid: &Uuid) -> Result<Self> {
         let index_dir = dataset.indices_dir().join(uuid.to_string());
-        let cache = dataset.metadata_cache.file_metadata_cache(&index_dir);
+        let cache = dataset
+            .table_state
+            .metadata_cache
+            .file_metadata_cache(&index_dir);
         let format_version = dataset_format_version(dataset);
         Ok(Self::with_format_version(
-            dataset.object_store.clone(),
+            dataset.table_state.object_store.clone(),
             index_dir,
             Arc::new(cache),
             format_version,
@@ -408,16 +418,55 @@ impl LanceIndexStoreExt for LanceIndexStore {
     }
 
     async fn from_dataset_for_existing(dataset: &Dataset, index: &IndexMetadata) -> Result<Self> {
-        let index_dir = dataset
-            .indice_files_dir(index)?
-            .join(index.uuid.to_string());
-        let cache = dataset.metadata_cache.file_metadata_cache(&index_dir);
-        let format_version = dataset_format_version(dataset);
-        let object_store = dataset.object_store_for_index(index).await?;
-        let store =
-            Self::with_format_version(object_store, index_dir, Arc::new(cache), format_version);
-        Ok(store.with_file_sizes(index.file_size_map()))
+        open_index_store(dataset, index, None).await
     }
+}
+
+/// The read schedulers shared by the segments of a single pruning predicate.
+#[derive(Default)]
+pub(crate) struct IndexReadSchedulers {
+    stores: Mutex<Vec<(Arc<ObjectStore>, LanceIndexStore)>>,
+}
+
+pub(crate) async fn open_index_store(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<LanceIndexStore> {
+    let index_dir = dataset
+        .indice_files_dir(index)?
+        .join(index.uuid.to_string());
+    let cache = Arc::new(
+        dataset
+            .table_state
+            .metadata_cache
+            .file_metadata_cache(&index_dir),
+    );
+    let format_version = dataset_format_version(dataset);
+    let object_store = dataset.object_store_for_index(index).await?;
+    let store = if let Some(shared) = shared {
+        // Base IDs can resolve to the same store. Compare the resolved bindings so
+        // separately configured stores each keep their own I/O settings.
+        let mut stores = shared.stores.lock().await;
+        if let Some((_, index_store)) = stores
+            .iter()
+            .find(|(store, _)| Arc::ptr_eq(store, &object_store))
+        {
+            index_store.for_index_dir(index_dir, cache)
+        } else {
+            let index_store = LanceIndexStore::with_format_version(
+                object_store.clone(),
+                index_dir,
+                cache,
+                format_version,
+            );
+            stores.push((object_store, index_store.clone()));
+            index_store
+        }
+    } else {
+        LanceIndexStore::with_format_version(object_store, index_dir, cache, format_version)
+    };
+    Ok(store.with_file_sizes(index.file_size_map()))
 }
 
 #[cfg(test)]
@@ -587,6 +636,7 @@ mod tests {
         let second_segment_dir = dataset.indices_dir().join(second_segment_uuid.to_string());
         for file_name in ["index.idx", "auxiliary.idx"] {
             dataset
+                .table_state
                 .object_store
                 .as_ref()
                 .copy(
@@ -816,8 +866,8 @@ mod tests {
         dataset.index_cache.clear().await;
         let metadata_key = crate::session::index_caches::IndexMetadataKey {
             version: dataset.version().version,
-            store_identity: &dataset.object_store.store_prefix,
-            e_tag: dataset.manifest_location.e_tag.as_deref(),
+            store_identity: &dataset.table_state.object_store.store_prefix,
+            e_tag: dataset.table_state.manifest_location.e_tag.as_deref(),
         };
         dataset
             .index_cache

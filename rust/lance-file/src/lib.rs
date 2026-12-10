@@ -7,6 +7,7 @@ pub mod concat;
 pub mod datatypes;
 pub mod format;
 pub(crate) mod io;
+pub mod raw_section;
 pub mod reader;
 pub mod testing;
 pub mod version;
@@ -30,10 +31,8 @@ pub async fn determine_file_version(
     known_size: Option<usize>,
 ) -> Result<ConcreteFileVersion> {
     let size = match known_size {
-        None => usize::try_from(store.size(path).await?).map_err(|_| {
-            Error::invalid_input(format!("file {} is too large for this platform", path))
-        })?,
-        Some(size) => size,
+        None => store.size(path).await?,
+        Some(size) => size as u64,
     };
     if size < 8 {
         return Err(Error::invalid_input_source(
@@ -44,8 +43,8 @@ pub async fn determine_file_version(
             .into(),
         ));
     }
-    let reader = store.open_with_size(path, size).await?;
-    let footer = reader.get_range((size - 8)..size).await?;
+    let reader = store.open_with_size_u64(path, size).await?;
+    let footer = reader.get_range_u64((size - 8)..size).await?;
     if &footer[4..] != MAGIC {
         return Err(Error::invalid_input_source(
             format!(

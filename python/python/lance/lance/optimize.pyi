@@ -12,7 +12,7 @@
 #  See the License for the specific language governing permissions and
 #  limitations under the License.
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from lance import LanceDataset
 from lance.fragment import FragmentMetadata
@@ -20,6 +20,13 @@ from lance.fragment import FragmentMetadata
 from ..optimize import CompactionOptions
 
 class CompactionMetrics:
+    def __init__(
+        self,
+        fragments_removed: int,
+        fragments_added: int,
+        files_removed: int,
+        files_added: int,
+    ) -> None: ...
     fragments_removed: int
     fragments_added: int
     files_removed: int
@@ -61,6 +68,8 @@ class RewriteResult:
 
 class CompactionTask:
     read_version: int
+    kind: Literal["rewrite_fragments", "repack_columns"]
+    repack_files: Optional[List[List[int]]]
     fragments: List["FragmentMetadata"]
 
     def execute(self, dataset: "LanceDataset") -> RewriteResult: ...

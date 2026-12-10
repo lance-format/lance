@@ -8,15 +8,18 @@ use lance_core::utils::{address::RowAddress, row_addr_remap::RowAddrRemap};
 use lance_index::scalar::RowAddrTranslator;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
-use std::{any::Any, collections::HashMap};
+use std::{any::Any, collections::HashMap, fmt::Display};
 
 mod bounded_partition_stream;
 pub mod builder;
 pub mod dedup;
 pub(crate) mod details;
 pub mod hamming;
+pub(super) mod hnsw_statistics;
 pub mod ivf;
+mod partition_artifact;
 pub mod pq;
+pub mod sq;
 pub mod utils;
 
 #[cfg(test)]
@@ -26,7 +29,8 @@ use self::{ivf::*, pq::PQIndex};
 use arrow_array::Array;
 use arrow_array::cast::AsArray;
 use arrow_schema::{DataType, Schema};
-use builder::{IvfIndexBuilder, VectorIndexBuildSummary};
+use builder::VectorIndexBuildSummary;
+use builder::pipeline::{BuildInput, BuildOptions, VectorInput, build_ivf_index};
 use datafusion::physical_plan::SendableRecordBatchStream;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::TryStreamExt;
@@ -34,7 +38,6 @@ use futures::stream;
 use lance_file::versions::v1::reader::FileReader as V1FileReader;
 use lance_index::frag_reuse::CompactFragReuseIndex;
 use lance_index::metrics::NoOpMetricsCollector;
-use lance_index::optimize::OptimizeOptions;
 use lance_index::progress::{IndexBuildProgress, noop_progress};
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType, validate_supported_rq_num_bits};
@@ -43,6 +46,7 @@ use lance_index::vector::hnsw::HNSW;
 use lance_index::vector::ivf::builder::recommended_num_partitions;
 use lance_index::vector::ivf::storage::IvfModel;
 use object_store::path::Path;
+pub use partition_artifact::PartitionArtifactBuilder;
 
 use lance_arrow::FixedSizeListArrayExt;
 use lance_index::vector::pq::ProductQuantizer;
@@ -546,6 +550,46 @@ impl VectorIndexParams {
         }
     }
 
+    pub(super) fn validate_quantizer_params(&self) -> Result<()> {
+        let index_type = self.index_type();
+        if let Some(StageParams::Ivf(ivf)) = self.stages.first()
+            && ivf.precomputed_partition_artifact_uri.is_some()
+        {
+            ivf.validate()?;
+            if index_type != IndexType::IvfPq || !matches!(self.version, IndexFileVersion::V3) {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires a V3 IVF_PQ index",
+                ));
+            }
+            let Some(StageParams::PQ(pq)) = self.stages.last() else {
+                return Err(Error::internal("IVF_PQ parameters are missing a PQ stage"));
+            };
+            if pq.codebook.is_none() {
+                return Err(Error::invalid_input(
+                    "precomputed_partition_artifact_uri requires the PQ codebook used to encode it",
+                ));
+            }
+            if !matches!(pq.num_bits, 4 | 8)
+                || (pq.num_bits == 4 && !pq.num_sub_vectors.is_multiple_of(2))
+            {
+                return Err(Error::invalid_input(format!(
+                    "partition artifacts require 8-bit PQ or 4-bit PQ with an even number of sub-vectors, got num_bits={} and num_sub_vectors={}",
+                    pq.num_bits, pq.num_sub_vectors
+                )));
+            }
+        }
+        match (index_type, self.stages.last()) {
+            (IndexType::IvfPq | IndexType::IvfHnswPq, _) => {
+                reject_hamming_metric(index_type, self.metric_type)
+            }
+            (IndexType::IvfRq | IndexType::IvfHnswRq, Some(StageParams::RQ(rq_params))) => {
+                validate_supported_rq_num_bits(rq_params.num_bits)?;
+                reject_hamming_metric(index_type, self.metric_type)
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn index_type(&self) -> IndexType {
         let len = self.stages.len();
         match (len, self.stages.get(1), self.stages.last()) {
@@ -561,6 +605,15 @@ impl VectorIndexParams {
             _ => IndexType::Vector,
         }
     }
+}
+
+fn reject_hamming_metric(index_type: impl Display, metric_type: MetricType) -> Result<()> {
+    if metric_type == MetricType::Hamming {
+        return Err(Error::invalid_input(format!(
+            "{index_type} does not support the {metric_type} metric"
+        )));
+    }
+    Ok(())
 }
 
 impl IndexParams for VectorIndexParams {
@@ -611,13 +664,21 @@ pub(crate) async fn count_trainable_vectors(
         return Ok(0);
     }
 
+    // A multivector batch is sized in bytes, from rows that hold vectors: a
+    // run of null rows says nothing about the size of the rows after it.
+    let batch_size = if is_multivector {
+        // Boxed so it adds nothing to the size of an index build's future.
+        Box::pin(multivector_count_batch_rows(dataset, column, total_rows)).await?
+    } else {
+        1024
+    };
     let mut scanner = dataset.scan();
     scanner.project(&[column])?;
     // These callers need a threshold, not a full count. Bound prefetch so a
     // small training floor does not schedule reads from the rest of the table.
     // Keep batches large enough to also scan sparse or all-null inputs efficiently.
     scanner
-        .batch_size(1024)
+        .batch_size(batch_size)
         .batch_readahead(1)
         .fragment_readahead(1);
     let mut batches = scanner.try_into_stream().await?;
@@ -642,6 +703,22 @@ pub(crate) async fn count_trainable_vectors(
         }
     }
     Ok(vectors)
+}
+
+/// Bytes of multivector rows in one batch while counting their vectors.
+const COUNT_VECTORS_READ_BYTES: usize = 32 * 1024 * 1024;
+
+/// Rows of multivector `column` that fit one `COUNT_VECTORS_READ_BYTES` batch.
+async fn multivector_count_batch_rows(
+    dataset: &Dataset,
+    column: &str,
+    total_rows: usize,
+) -> Result<usize> {
+    let vectors_per_row =
+        utils::estimate_multivector_vectors_per_row(dataset, column, total_rows, None).await?;
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    let row_bytes = utils::multivector_row_bytes(&vector_type, vectors_per_row)?;
+    Ok((COUNT_VECTORS_READ_BYTES / row_bytes).clamp(1, 1024))
 }
 
 fn is_multivector(dataset: &Dataset, column: &str) -> Result<bool> {
@@ -736,6 +813,18 @@ pub(crate) fn vector_quantizer_minimum_rows(stages: &[StageParams]) -> Option<us
     })
 }
 
+/// Vectors a whole-table build needs before it can train: the quantizer's
+/// floor, else one if a stage learns from vectors (IVF centroids not
+/// supplied, SQ bounds), else none.
+pub(crate) fn vector_training_minimum_rows(stages: &[StageParams]) -> usize {
+    let learns = stages.iter().any(|stage| match stage {
+        StageParams::Ivf(ivf) => ivf.centroids.is_none(),
+        StageParams::SQ(sq) => sq.model.is_none(),
+        _ => false,
+    });
+    vector_quantizer_minimum_rows(stages).unwrap_or(usize::from(learns))
+}
+
 /// Prepare the shared build inputs used by both direct local builds and
 /// staged shard builds.
 ///
@@ -767,6 +856,20 @@ async fn prepare_vector_segment_build(
         )));
     };
 
+    // Checked against the index metric: supplied IVF centroids skip IVF
+    // training, and PQ trains with L2 whatever the metric.
+    for stage in stages {
+        match stage {
+            StageParams::Ivf(ivf) => ivf
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "IVF")?,
+            StageParams::PQ(pq) => pq
+                .kmeans_algorithm
+                .validate_metric(params.metric_type, "PQ")?,
+            _ => {}
+        }
+    }
+
     if ivf_params0.target_partition_size == Some(0) {
         return Err(Error::invalid_input(
             "target_partition_size must be greater than zero",
@@ -781,24 +884,21 @@ async fn prepare_vector_segment_build(
     }
 
     let (vector_type, element_type) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(format!(
             "{mode}: multivector type supports only cosine distance"
         )));
     }
 
-    let index_type = params.index_type();
-    if matches!(index_type, IndexType::IvfRq | IndexType::IvfHnswRq) {
-        let Some(StageParams::RQ(rq_params)) = stages.last() else {
-            return Err(Error::index(format!(
-                "{mode}: invalid stages: {:?}",
-                stages
-            )));
-        };
-        validate_supported_rq_num_bits(rq_params.num_bits)?;
+    params.validate_quantizer_params()?;
+    if ivf_params0.precomputed_partition_artifact_uri.is_some()
+        && (require_precomputed_ivf || fragment_ids.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires a whole-dataset build",
+        ));
     }
+    let index_type = params.index_type();
 
     let num_partitions = match (ivf_params0.num_partitions, ivf_params0.centroids.as_ref()) {
         (Some(num_partitions), Some(centroids)) if num_partitions != centroids.len() => {
@@ -834,7 +934,20 @@ async fn prepare_vector_segment_build(
                 Some(fragment_ids) => dataset.count_rows_in_fragments(fragment_ids).await?,
                 None => dataset.count_rows(None).await?,
             };
-            recommended_num_partitions(num_rows, target_partition_size)
+            // Partitions hold vectors, so a multivector row counts once per vector.
+            let num_vectors = if is_multivector(dataset, column)? {
+                let per_row = utils::estimate_multivector_vectors_per_row(
+                    dataset,
+                    column,
+                    num_rows,
+                    fragment_ids,
+                )
+                .await?;
+                num_rows.saturating_mul(per_row)
+            } else {
+                num_rows
+            };
+            recommended_num_partitions(num_vectors, target_partition_size)
         }
     };
     let mut ivf_params = ivf_params0.clone();
@@ -897,7 +1010,6 @@ pub(crate) async fn build_distributed_vector_index(
         }
 
         let dim = crate::index::vector::utils::get_vector_dim(filtered_dataset.schema(), column)?;
-        let metric_type = params.metric_type;
 
         let pre_codebook = pq_params
             .codebook
@@ -918,16 +1030,14 @@ pub(crate) async fn build_distributed_vector_index(
         let codebook_fsl =
             arrow_array::FixedSizeListArray::try_new_from_values(pre_codebook, dim as i32)?;
 
+        // Codes go to the nearest codeword by L2 for every metric, as in the
+        // single-node build; search takes the metric from the index metadata.
         Ok(ProductQuantizer::new(
             pq_params.num_sub_vectors,
             pq_params.num_bits as u32,
             dim,
             codebook_fsl,
-            if metric_type == MetricType::Cosine {
-                MetricType::L2
-            } else {
-                metric_type
-            },
+            MetricType::L2,
         ))
     };
 
@@ -936,42 +1046,60 @@ pub(crate) async fn build_distributed_vector_index(
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
                 let ivf_model = make_ivf_model();
 
-                let summary = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new(
-                    filtered_dataset,
-                    column.to_owned(),
-                    index_dir.clone(),
-                    params.metric_type,
-                    shuffler,
-                    Some(ivf_params),
-                    Some(()),
-                    (),
-                    frag_reuse_index,
-                )?
-                .with_ivf(ivf_model)
-                .with_fragment_filter(fragment_filter)
-                .with_progress(progress.clone())
-                .build()
+                let summary = build_ivf_index(
+                    &BuildOptions::<FlatIndex, FlatQuantizer> {
+                        fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                        progress: progress.clone(),
+                        ..BuildOptions::new(
+                            filtered_dataset,
+                            column.to_owned(),
+                            index_dir.clone(),
+                            params.metric_type,
+                            Some(shuffler),
+                            Some(ivf_params),
+                            Some(&()),
+                            (),
+                            frag_reuse_index,
+                        )
+                    },
+                    &mut BuildInput {
+                        update: None,
+                        ivf: Some(ivf_model),
+                        quantizer: None,
+                        vectors: VectorInput::Dataset,
+                    },
+                    Vec::new(),
+                )
                 .await?;
                 return Ok((segment_uuid, summary.files));
             }
             DataType::UInt8 => {
                 let ivf_model = make_ivf_model();
 
-                let summary = IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new(
-                    filtered_dataset,
-                    column.to_owned(),
-                    index_dir.clone(),
-                    params.metric_type,
-                    shuffler,
-                    Some(ivf_params),
-                    Some(()),
-                    (),
-                    frag_reuse_index,
-                )?
-                .with_ivf(ivf_model)
-                .with_fragment_filter(fragment_filter)
-                .with_progress(progress.clone())
-                .build()
+                let summary = build_ivf_index(
+                    &BuildOptions::<FlatIndex, FlatBinQuantizer> {
+                        fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                        progress: progress.clone(),
+                        ..BuildOptions::new(
+                            filtered_dataset,
+                            column.to_owned(),
+                            index_dir.clone(),
+                            params.metric_type,
+                            Some(shuffler),
+                            Some(ivf_params),
+                            Some(&()),
+                            (),
+                            frag_reuse_index,
+                        )
+                    },
+                    &mut BuildInput {
+                        update: None,
+                        ivf: Some(ivf_model),
+                        quantizer: None,
+                        vectors: VectorInput::Dataset,
+                    },
+                    Vec::new(),
+                )
                 .await?;
                 return Ok((segment_uuid, summary.files));
             }
@@ -1002,25 +1130,33 @@ pub(crate) async fn build_distributed_vector_index(
                     let ivf_model = make_ivf_model();
                     let global_pq = make_global_pq(pq_params)?;
 
-                    let summary = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new(
-                        filtered_dataset,
-                        column.to_owned(),
-                        index_dir.clone(),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(pq_params.clone()),
-                        (),
-                        frag_reuse_index,
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(global_pq)
-                    // For distributed shards, keep PQ codes in row-major layout.
-                    // A single transpose is performed in the distributed merge stage.
-                    .with_transpose(false)
-                    .with_fragment_filter(fragment_filter)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<FlatIndex, ProductQuantizer> {
+                            transpose_codes: false,
+                            fragment_filter: Some(Dataset::normalize_fragment_ids(
+                                &fragment_filter,
+                            )),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                filtered_dataset,
+                                column.to_owned(),
+                                index_dir.clone(),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(pq_params),
+                                (),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(global_pq),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok((segment_uuid, summary.files));
                 }
@@ -1034,20 +1170,30 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
-            let summary = IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new(
-                filtered_dataset,
-                column.to_owned(),
-                index_dir.clone(),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(sq_params.clone()),
-                (),
-                frag_reuse_index,
-            )?
-            .with_fragment_filter(fragment_filter)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, ScalarQuantizer> {
+                    fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        filtered_dataset,
+                        column.to_owned(),
+                        index_dir.clone(),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(sq_params),
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok((segment_uuid, summary.files));
         }
@@ -1062,38 +1208,62 @@ pub(crate) async fn build_distributed_vector_index(
 
             match element_type {
                 DataType::UInt8 => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new(
-                        filtered_dataset,
-                        column.to_owned(),
-                        index_dir.clone(),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(()),
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                    )?
-                    .with_fragment_filter(fragment_filter)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatBinQuantizer> {
+                            fragment_filter: Some(Dataset::normalize_fragment_ids(
+                                &fragment_filter,
+                            )),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                filtered_dataset,
+                                column.to_owned(),
+                                index_dir.clone(),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(&()),
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: None,
+                            quantizer: None,
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok((segment_uuid, summary.files));
                 }
                 _ => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatQuantizer>::new(
-                        filtered_dataset,
-                        column.to_owned(),
-                        index_dir.clone(),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(()),
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                    )?
-                    .with_fragment_filter(fragment_filter)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatQuantizer> {
+                            fragment_filter: Some(Dataset::normalize_fragment_ids(
+                                &fragment_filter,
+                            )),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                filtered_dataset,
+                                column.to_owned(),
+                                index_dir.clone(),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(&()),
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: None,
+                            quantizer: None,
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok((segment_uuid, summary.files));
                 }
@@ -1117,25 +1287,31 @@ pub(crate) async fn build_distributed_vector_index(
             let ivf_model = make_ivf_model();
             let global_pq = make_global_pq(pq_params)?;
 
-            let summary = IvfIndexBuilder::<HNSW, ProductQuantizer>::new(
-                filtered_dataset,
-                column.to_owned(),
-                index_dir.clone(),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(pq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_ivf(ivf_model)
-            .with_quantizer(global_pq)
-            // For distributed shards, keep PQ codes in row-major layout.
-            // A single transpose is performed in the distributed merge stage.
-            .with_transpose(false)
-            .with_fragment_filter(fragment_filter)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, ProductQuantizer> {
+                    transpose_codes: false,
+                    fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        filtered_dataset,
+                        column.to_owned(),
+                        index_dir.clone(),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(pq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(global_pq),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok((segment_uuid, summary.files));
         }
@@ -1153,20 +1329,30 @@ pub(crate) async fn build_distributed_vector_index(
                     stages
                 )));
             };
-            let summary = IvfIndexBuilder::<HNSW, ScalarQuantizer>::new(
-                filtered_dataset,
-                column.to_owned(),
-                index_dir.clone(),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(sq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_fragment_filter(fragment_filter)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, ScalarQuantizer> {
+                    fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        filtered_dataset,
+                        column.to_owned(),
+                        index_dir.clone(),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(sq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok((segment_uuid, summary.files));
         }
@@ -1183,22 +1369,31 @@ pub(crate) async fn build_distributed_vector_index(
                 )));
             };
             let ivf_model = make_ivf_model();
-            let summary = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
-                filtered_dataset,
-                column.to_owned(),
-                index_dir.clone(),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(rq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_ivf(ivf_model)
-            .with_transpose(false)
-            .with_fragment_filter(fragment_filter)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, RabitQuantizer> {
+                    transpose_codes: false,
+                    fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        filtered_dataset,
+                        column.to_owned(),
+                        index_dir.clone(),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(rq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: None,
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok((segment_uuid, summary.files));
         }
@@ -1213,24 +1408,31 @@ pub(crate) async fn build_distributed_vector_index(
 
             let ivf_model = make_ivf_model();
 
-            let summary = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
-                filtered_dataset,
-                column.to_owned(),
-                index_dir.clone(),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(rq_params.clone()),
-                (),
-                frag_reuse_index,
-            )?
-            .with_ivf(ivf_model)
-            // For distributed shards, keep RQ codes in row-major layout.
-            // A single packing pass is performed in the distributed merge stage.
-            .with_transpose(false)
-            .with_fragment_filter(fragment_filter)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, RabitQuantizer> {
+                    transpose_codes: false,
+                    fragment_filter: Some(Dataset::normalize_fragment_ids(&fragment_filter)),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        filtered_dataset,
+                        column.to_owned(),
+                        index_dir.clone(),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(rq_params),
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: None,
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok((segment_uuid, summary.files));
         }
@@ -1361,56 +1563,80 @@ async fn build_vector_index_impl(
     .await?;
     let stages = &params.stages;
 
-    // RaBitQ encodes against L2 or dot residuals, and its transform rejects
-    // anything else, but only after the IVF model has been trained on a sample.
-    if matches!(index_type, IndexType::IvfRq | IndexType::IvfHnswRq)
-        && params.metric_type == DistanceType::Hamming
-    {
-        return Err(Error::index(format!(
-            "Build Vector Index: {} does not support the {} metric",
-            index_type, params.metric_type
-        )));
+    if train_only && ivf_params.precomputed_partition_artifact_uri.is_some() {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri cannot be used for a model-only build",
+        ));
     }
-
     let explicit_target = ivf_params.target_partition_size;
     let num_partitions = ivf_params.num_partitions.unwrap_or(0);
     let summary = match index_type {
         IndexType::IvfFlat => match element_type {
             DataType::Float16 | DataType::Float32 | DataType::Float64 => {
-                let summary = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new(
-                    dataset.clone(),
-                    column.to_owned(),
-                    dataset.indices_dir().clone().join(uuid.to_string()),
-                    params.metric_type,
-                    shuffler,
-                    Some(ivf_params),
-                    Some(()),
-                    (),
-                    frag_reuse_index,
-                )?
-                .with_optional_fragment_filter(fragment_ids)
-                .with_train_only(train_only)
-                .with_progress(progress.clone())
-                .build()
+                let summary = build_ivf_index(
+                    &BuildOptions::<FlatIndex, FlatQuantizer> {
+                        fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                        progress: progress.clone(),
+                        ..BuildOptions::new(
+                            dataset.clone(),
+                            column.to_owned(),
+                            dataset.indices_dir().clone().join(uuid.to_string()),
+                            params.metric_type,
+                            Some(shuffler),
+                            Some(ivf_params),
+                            Some(&()),
+                            (),
+                            frag_reuse_index,
+                        )
+                    },
+                    &mut BuildInput {
+                        update: None,
+                        ivf: None,
+                        quantizer: None,
+                        vectors: if train_only {
+                            VectorInput::Prepared(Arc::new(
+                                lance_index::vector::v3::shuffler::EmptyReader,
+                            ))
+                        } else {
+                            VectorInput::Dataset
+                        },
+                    },
+                    Vec::new(),
+                )
                 .await?;
                 Ok(summary)
             }
             DataType::UInt8 => {
-                let summary = IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new(
-                    dataset.clone(),
-                    column.to_owned(),
-                    dataset.indices_dir().clone().join(uuid.to_string()),
-                    params.metric_type,
-                    shuffler,
-                    Some(ivf_params),
-                    Some(()),
-                    (),
-                    frag_reuse_index,
-                )?
-                .with_optional_fragment_filter(fragment_ids)
-                .with_train_only(train_only)
-                .with_progress(progress.clone())
-                .build()
+                let summary = build_ivf_index(
+                    &BuildOptions::<FlatIndex, FlatBinQuantizer> {
+                        fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                        progress: progress.clone(),
+                        ..BuildOptions::new(
+                            dataset.clone(),
+                            column.to_owned(),
+                            dataset.indices_dir().clone().join(uuid.to_string()),
+                            params.metric_type,
+                            Some(shuffler),
+                            Some(ivf_params),
+                            Some(&()),
+                            (),
+                            frag_reuse_index,
+                        )
+                    },
+                    &mut BuildInput {
+                        update: None,
+                        ivf: None,
+                        quantizer: None,
+                        vectors: if train_only {
+                            VectorInput::Prepared(Arc::new(
+                                lance_index::vector::v3::shuffler::EmptyReader,
+                            ))
+                        } else {
+                            VectorInput::Dataset
+                        },
+                    },
+                    Vec::new(),
+                )
                 .await?;
                 Ok(summary)
             }
@@ -1462,25 +1688,38 @@ async fn build_vector_index_impl(
                     })
                 }
                 IndexFileVersion::V3 => {
-                    let mut builder = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new(
-                        dataset.clone(),
-                        column.to_owned(),
-                        dataset.indices_dir().join(uuid.to_string()),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(pq_params.clone()),
-                        (),
-                        frag_reuse_index,
-                    )?;
-
-                    let summary = builder
-                        .with_transpose(!params.skip_transpose)
-                        .with_optional_fragment_filter(fragment_ids)
-                        .with_train_only(train_only)
-                        .with_progress(progress.clone())
-                        .build()
-                        .await?;
+                    let summary = build_ivf_index(
+                        &BuildOptions::<FlatIndex, ProductQuantizer> {
+                            transpose_codes: !params.skip_transpose,
+                            fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                dataset.indices_dir().join(uuid.to_string()),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(pq_params),
+                                (),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: None,
+                            quantizer: None,
+                            vectors: if train_only {
+                                VectorInput::Prepared(Arc::new(
+                                    lance_index::vector::v3::shuffler::EmptyReader,
+                                ))
+                            } else {
+                                VectorInput::Dataset
+                            },
+                        },
+                        Vec::new(),
+                    )
+                    .await?;
                     Ok(summary)
                 }
             }
@@ -1493,21 +1732,36 @@ async fn build_vector_index_impl(
                 )));
             };
 
-            let summary = IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new(
-                dataset.clone(),
-                column.to_owned(),
-                dataset.indices_dir().clone().join(uuid.to_string()),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(sq_params.clone()),
-                (),
-                frag_reuse_index,
-            )?
-            .with_optional_fragment_filter(fragment_ids)
-            .with_train_only(train_only)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, ScalarQuantizer> {
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(sq_params),
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
             .await?;
             Ok(summary)
         }
@@ -1519,25 +1773,38 @@ async fn build_vector_index_impl(
                 )));
             };
 
-            let mut builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new(
-                dataset.clone(),
-                column.to_owned(),
-                dataset.indices_dir().join(uuid.to_string()),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(rq_params.clone()),
-                (),
-                frag_reuse_index,
-            )?;
-
-            let summary = builder
-                .with_transpose(!params.skip_transpose)
-                .with_optional_fragment_filter(fragment_ids)
-                .with_train_only(train_only)
-                .with_progress(progress.clone())
-                .build()
-                .await?;
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, RabitQuantizer> {
+                    transpose_codes: !params.skip_transpose,
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(rq_params),
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
+            .await?;
             Ok(summary)
         }
         IndexType::IvfHnswFlat => {
@@ -1549,40 +1816,70 @@ async fn build_vector_index_impl(
             };
             match element_type {
                 DataType::UInt8 => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new(
-                        dataset.clone(),
-                        column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(()),
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                    )?
-                    .with_optional_fragment_filter(fragment_ids)
-                    .with_train_only(train_only)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatBinQuantizer> {
+                            fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                dataset.indices_dir().clone().join(uuid.to_string()),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(&()),
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: None,
+                            quantizer: None,
+                            vectors: if train_only {
+                                VectorInput::Prepared(Arc::new(
+                                    lance_index::vector::v3::shuffler::EmptyReader,
+                                ))
+                            } else {
+                                VectorInput::Dataset
+                            },
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     Ok(summary)
                 }
                 _ => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatQuantizer>::new(
-                        dataset.clone(),
-                        column.to_owned(),
-                        dataset.indices_dir().clone().join(uuid.to_string()),
-                        params.metric_type,
-                        shuffler,
-                        Some(ivf_params),
-                        Some(()),
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                    )?
-                    .with_optional_fragment_filter(fragment_ids)
-                    .with_train_only(train_only)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatQuantizer> {
+                            fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                dataset.indices_dir().clone().join(uuid.to_string()),
+                                params.metric_type,
+                                Some(shuffler),
+                                Some(ivf_params),
+                                Some(&()),
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: None,
+                            quantizer: None,
+                            vectors: if train_only {
+                                VectorInput::Prepared(Arc::new(
+                                    lance_index::vector::v3::shuffler::EmptyReader,
+                                ))
+                            } else {
+                                VectorInput::Dataset
+                            },
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     Ok(summary)
                 }
@@ -1601,21 +1898,36 @@ async fn build_vector_index_impl(
                     stages
                 )));
             };
-            let summary = IvfIndexBuilder::<HNSW, ProductQuantizer>::new(
-                dataset.clone(),
-                column.to_owned(),
-                dataset.indices_dir().clone().join(uuid.to_string()),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(pq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_optional_fragment_filter(fragment_ids)
-            .with_train_only(train_only)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, ProductQuantizer> {
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(pq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
             .await?;
             Ok(summary)
         }
@@ -1632,21 +1944,36 @@ async fn build_vector_index_impl(
                     stages
                 )));
             };
-            let summary = IvfIndexBuilder::<HNSW, ScalarQuantizer>::new(
-                dataset.clone(),
-                column.to_owned(),
-                dataset.indices_dir().clone().join(uuid.to_string()),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(sq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_optional_fragment_filter(fragment_ids)
-            .with_train_only(train_only)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, ScalarQuantizer> {
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(sq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
             .await?;
             Ok(summary)
         }
@@ -1661,21 +1988,36 @@ async fn build_vector_index_impl(
                     "Build Vector Index: invalid stages: {stages:?}"
                 )));
             };
-            let summary = IvfIndexBuilder::<HNSW, RabitQuantizer>::new(
-                dataset.clone(),
-                column.to_owned(),
-                dataset.indices_dir().clone().join(uuid.to_string()),
-                params.metric_type,
-                shuffler,
-                Some(ivf_params),
-                Some(rq_params.clone()),
-                hnsw_params.clone(),
-                frag_reuse_index,
-            )?
-            .with_optional_fragment_filter(fragment_ids)
-            .with_train_only(train_only)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<HNSW, RabitQuantizer> {
+                    fragment_filter: fragment_ids.map(Dataset::normalize_fragment_ids),
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        dataset.indices_dir().clone().join(uuid.to_string()),
+                        params.metric_type,
+                        Some(shuffler),
+                        Some(ivf_params),
+                        Some(rq_params),
+                        hnsw_params.clone(),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: None,
+                    quantizer: None,
+                    vectors: if train_only {
+                        VectorInput::Prepared(Arc::new(
+                            lance_index::vector::v3::shuffler::EmptyReader,
+                        ))
+                    } else {
+                        VectorInput::Dataset
+                    },
+                },
+                Vec::new(),
+            )
             .await?;
             Ok(summary)
         }
@@ -1743,9 +2085,7 @@ pub(crate) async fn build_vector_index_incremental(
     };
 
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    if let DataType::List(_) = vector_type
-        && params.metric_type != DistanceType::Cosine
-    {
+    if !utils::vector_shape_supports_metric(&vector_type, params.metric_type) {
         return Err(Error::index(
             "Build Vector Index: multivector type supports only cosine distance".to_string(),
         ));
@@ -1783,100 +2123,143 @@ pub(crate) async fn build_vector_index_incremental(
     match (sub_index_type, quantization_type) {
         // IVF_FLAT
         (SubIndexType::Flat, QuantizationType::Flat) => {
-            let summary = IvfIndexBuilder::<FlatIndex, FlatQuantizer>::new_incremental(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                params.metric_type,
-                shuffler,
-                (),
-                frag_reuse_index,
-                OptimizeOptions::append(),
-            )?
-            .with_ivf(ivf_model)
-            .with_quantizer(quantizer.try_into()?)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, FlatQuantizer> {
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok(summary);
         }
         (SubIndexType::Flat, QuantizationType::FlatBin) => {
-            let summary = IvfIndexBuilder::<FlatIndex, FlatBinQuantizer>::new_incremental(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                params.metric_type,
-                shuffler,
-                (),
-                frag_reuse_index,
-                OptimizeOptions::append(),
-            )?
-            .with_ivf(ivf_model)
-            .with_quantizer(quantizer.try_into()?)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, FlatBinQuantizer> {
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok(summary);
         }
         // IVF_PQ
         (SubIndexType::Flat, QuantizationType::Product) => {
-            let mut builder = IvfIndexBuilder::<FlatIndex, ProductQuantizer>::new_incremental(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                params.metric_type,
-                shuffler,
-                (),
-                frag_reuse_index,
-                OptimizeOptions::append(),
-            )?;
-            let summary = builder
-                .with_ivf(ivf_model)
-                .with_quantizer(quantizer.try_into()?)
-                .with_transpose(!params.skip_transpose)
-                .with_progress(progress.clone())
-                .build()
-                .await?;
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, ProductQuantizer> {
+                    transpose_codes: !params.skip_transpose,
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
+            .await?;
             return Ok(summary);
         }
         // IVF_SQ
         (SubIndexType::Flat, QuantizationType::Scalar) => {
-            let summary = IvfIndexBuilder::<FlatIndex, ScalarQuantizer>::new_incremental(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                params.metric_type,
-                shuffler,
-                (),
-                frag_reuse_index,
-                OptimizeOptions::append(),
-            )?
-            .with_ivf(ivf_model)
-            .with_quantizer(quantizer.try_into()?)
-            .with_progress(progress.clone())
-            .build()
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, ScalarQuantizer> {
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
             .await?;
             return Ok(summary);
         }
         // IVF_RQ
         (SubIndexType::Flat, QuantizationType::Rabit) => {
-            let mut builder = IvfIndexBuilder::<FlatIndex, RabitQuantizer>::new_incremental(
-                dataset.clone(),
-                column.to_owned(),
-                index_dir,
-                params.metric_type,
-                shuffler,
-                (),
-                frag_reuse_index,
-                OptimizeOptions::append(),
-            )?;
-            let summary = builder
-                .with_ivf(ivf_model)
-                .with_quantizer(quantizer.try_into()?)
-                .with_transpose(!params.skip_transpose)
-                .with_progress(progress.clone())
-                .build()
-                .await?;
+            let summary = build_ivf_index(
+                &BuildOptions::<FlatIndex, RabitQuantizer> {
+                    transpose_codes: !params.skip_transpose,
+                    progress: progress.clone(),
+                    ..BuildOptions::new(
+                        dataset.clone(),
+                        column.to_owned(),
+                        index_dir,
+                        params.metric_type,
+                        Some(shuffler),
+                        None,
+                        None,
+                        (),
+                        frag_reuse_index,
+                    )
+                },
+                &mut BuildInput {
+                    update: None,
+                    ivf: Some(ivf_model),
+                    quantizer: Some(quantizer.try_into()?),
+                    vectors: VectorInput::Dataset,
+                },
+                Vec::new(),
+            )
+            .await?;
             return Ok(summary);
         }
         // IVF_HNSW variants
@@ -1890,92 +2273,137 @@ pub(crate) async fn build_vector_index_incremental(
 
             match quantization_type {
                 QuantizationType::Flat => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatQuantizer>::new_incremental(
-                        dataset.clone(),
-                        column.to_owned(),
-                        index_dir,
-                        params.metric_type,
-                        shuffler,
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                        OptimizeOptions::append(),
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(quantizer.try_into()?)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatQuantizer> {
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                index_dir,
+                                params.metric_type,
+                                Some(shuffler),
+                                None,
+                                None,
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(quantizer.try_into()?),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok(summary);
                 }
                 QuantizationType::FlatBin => {
-                    let summary = IvfIndexBuilder::<HNSW, FlatBinQuantizer>::new_incremental(
-                        dataset.clone(),
-                        column.to_owned(),
-                        index_dir,
-                        params.metric_type,
-                        shuffler,
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                        OptimizeOptions::append(),
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(quantizer.try_into()?)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, FlatBinQuantizer> {
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                index_dir,
+                                params.metric_type,
+                                Some(shuffler),
+                                None,
+                                None,
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(quantizer.try_into()?),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok(summary);
                 }
                 QuantizationType::Product => {
-                    let summary = IvfIndexBuilder::<HNSW, ProductQuantizer>::new_incremental(
-                        dataset.clone(),
-                        column.to_owned(),
-                        index_dir,
-                        params.metric_type,
-                        shuffler,
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                        OptimizeOptions::append(),
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(quantizer.try_into()?)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, ProductQuantizer> {
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                index_dir,
+                                params.metric_type,
+                                Some(shuffler),
+                                None,
+                                None,
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(quantizer.try_into()?),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok(summary);
                 }
                 QuantizationType::Scalar => {
-                    let summary = IvfIndexBuilder::<HNSW, ScalarQuantizer>::new_incremental(
-                        dataset.clone(),
-                        column.to_owned(),
-                        index_dir,
-                        params.metric_type,
-                        shuffler,
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                        OptimizeOptions::append(),
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(quantizer.try_into()?)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, ScalarQuantizer> {
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                index_dir,
+                                params.metric_type,
+                                Some(shuffler),
+                                None,
+                                None,
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(quantizer.try_into()?),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok(summary);
                 }
                 QuantizationType::Rabit => {
-                    let summary = IvfIndexBuilder::<HNSW, RabitQuantizer>::new_incremental(
-                        dataset.clone(),
-                        column.to_owned(),
-                        index_dir,
-                        params.metric_type,
-                        shuffler,
-                        hnsw_params.clone(),
-                        frag_reuse_index,
-                        OptimizeOptions::append(),
-                    )?
-                    .with_ivf(ivf_model)
-                    .with_quantizer(quantizer.try_into()?)
-                    .with_progress(progress.clone())
-                    .build()
+                    let summary = build_ivf_index(
+                        &BuildOptions::<HNSW, RabitQuantizer> {
+                            progress: progress.clone(),
+                            ..BuildOptions::new(
+                                dataset.clone(),
+                                column.to_owned(),
+                                index_dir,
+                                params.metric_type,
+                                Some(shuffler),
+                                None,
+                                None,
+                                hnsw_params.clone(),
+                                frag_reuse_index,
+                            )
+                        },
+                        &mut BuildInput {
+                            update: None,
+                            ivf: Some(ivf_model),
+                            quantizer: Some(quantizer.try_into()?),
+                            vectors: VectorInput::Dataset,
+                        },
+                        Vec::new(),
+                    )
                     .await?;
                     return Ok(summary);
                 }
@@ -1995,8 +2423,19 @@ pub(crate) async fn build_empty_vector_index(
     _column: &str,
     _name: &str,
     _uuid: Uuid,
-    _params: &VectorIndexParams,
+    params: &VectorIndexParams,
 ) -> Result<Vec<IndexFile>> {
+    if matches!(params.stages.first(), Some(StageParams::Ivf(ivf)) if ivf.precomputed_partition_artifact_uri.is_some())
+    {
+        return Err(Error::invalid_input(
+            "precomputed_partition_artifact_uri requires building an index with rows",
+        ));
+    }
+    if matches!(params.stages.last(), Some(StageParams::SQ(sq)) if sq.model.is_some()) {
+        return Err(Error::invalid_input(
+            "A shared SQ model requires a data build",
+        ));
+    }
     Ok(Vec::new())
 }
 
@@ -2053,6 +2492,7 @@ pub(crate) async fn open_vector_index(
     uuid: &Uuid,
     vec_idx: &lance_index::pb::VectorIndex,
     reader: Arc<dyn Reader>,
+    metadata_offset: usize,
     frag_reuse_index: Option<Arc<CompactFragReuseIndex>>,
 ) -> Result<Arc<dyn VectorIndex>> {
     let metric_type = pb::VectorMetricType::try_from(vec_idx.metric_type)?.into();
@@ -2099,11 +2539,23 @@ pub(crate) async fn open_vector_index(
                     )));
                 };
                 let pq = ProductQuantizer::from_proto(pq_proto, metric_type)?;
-                last_stage = Some(Arc::new(PQIndex::new(
-                    pq,
-                    metric_type,
-                    frag_reuse_index.clone(),
-                )));
+                let num_rows = vec_idx
+                    .stages
+                    .iter()
+                    .filter_map(|stage| match stage.stage.as_ref() {
+                        Some(Stage::Ivf(ivf)) => Some(ivf.lengths.iter()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .map(|len| *len as usize)
+                    .sum();
+                let is_packed = pq::stores_packed_codes(&pq, num_rows, metadata_offset);
+                let pq_index = PQIndex::new(pq, metric_type, frag_reuse_index.clone());
+                last_stage = Some(Arc::new(if is_packed {
+                    pq_index
+                } else {
+                    pq_index.with_unpacked_codes()
+                }));
             }
             Some(Stage::Diskann(_)) => {
                 return Err(Error::index(
@@ -2137,7 +2589,7 @@ pub(crate) async fn open_index_file(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Box<dyn Reader>> {
     match file_sizes.get(file_name) {
-        Some(&size) => object_store.open_with_size(path, size as usize).await,
+        Some(&size) => object_store.open_with_size_u64(path, size).await,
         None => object_store.open(path).await,
     }
 }
@@ -2158,8 +2610,8 @@ pub(crate) async fn open_cache_reader(
     file_sizes: &HashMap<String, u64>,
 ) -> Result<Arc<dyn Reader>> {
     if object_store.scheme().starts_with("file") {
-        let known_size = file_sizes.get(file_name).map(|&size| size as usize);
-        Ok(Arc::new(LazyReader::new(
+        let known_size = file_sizes.get(file_name).copied();
+        Ok(Arc::new(LazyReader::new_with_size_u64(
             object_store,
             path.clone(),
             known_size,
@@ -2417,7 +2869,7 @@ pub async fn initialize_vector_index(
         ))
     })?;
 
-    let fragment_bitmap = Some(target_dataset.fragment_bitmap.as_ref().clone());
+    let fragment_bitmap = Some(target_dataset.table_state.fragment_bitmap.as_ref().clone());
 
     let new_idx = IndexMetadata {
         uuid: new_uuid,
@@ -2465,8 +2917,10 @@ fn derive_ivf_params(ivf_model: &IvfModel) -> IvfBuildParams {
         streaming_sample_rate: None,
         streaming_coreset_rate: None,
         streaming_refine_passes: 0,
+        kmeans_algorithm: Default::default(),
         precomputed_partitions_file: None,
         precomputed_shuffle_buffers: None,
+        precomputed_partition_artifact_uri: None,
         shuffle_partition_batches: 1024 * 10, // Default
         shuffle_partition_concurrency: 2,     // Default
         storage_options: None,
@@ -2481,6 +2935,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
         num_bits: pq_quantizer.num_bits as usize,
         max_iters: 50,   // Default
         kmeans_redos: 1, // Default
+        kmeans_algorithm: Default::default(),
         codebook: Some(Arc::new(pq_quantizer.codebook.clone())),
         sample_rate: 256, // Default
     }
@@ -2491,7 +2946,7 @@ fn derive_pq_params(pq_quantizer: &ProductQuantizer) -> PQBuildParams {
 fn derive_sq_params(sq_quantizer: &ScalarQuantizer) -> SQBuildParams {
     SQBuildParams {
         num_bits: sq_quantizer.num_bits(),
-        sample_rate: 256, // Default
+        ..Default::default()
     }
 }
 
@@ -2667,7 +3122,8 @@ mod tests {
     use super::*;
     use crate::dataset::{Dataset, WriteParams};
     use crate::index::DatasetIndexExt;
-    use arrow_array::types::{Float32Type, Int32Type};
+    use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+    use arrow_array::types::{Float32Type, Int8Type, Int32Type};
     use arrow_array::{
         Array, FixedSizeListArray, Float16Array, Float32Array, Int32Array, RecordBatch,
         RecordBatchIterator,
@@ -2680,6 +3136,7 @@ mod tests {
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
     use lance_index::vector::ivf::builder::IvfBuildParams;
+    use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
 
@@ -2710,11 +3167,11 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.get_fragments().len(), 16);
 
-        dataset.object_store.io_stats_incremental();
+        dataset.table_state.object_store.io_stats_incremental();
         let counted = count_trainable_vectors(&dataset, "vec", ROWS, 256)
             .await
             .unwrap();
-        let bounded_reads = dataset.object_store.io_stats_incremental();
+        let bounded_reads = dataset.table_state.object_store.io_stats_incremental();
         assert!((256..ROWS).contains(&counted), "counted {counted}");
 
         assert_eq!(
@@ -2723,7 +3180,7 @@ mod tests {
                 .unwrap(),
             ROWS
         );
-        let full_reads = dataset.object_store.io_stats_incremental();
+        let full_reads = dataset.table_state.object_store.io_stats_incremental();
         assert!(
             bounded_reads.read_bytes < full_reads.read_bytes / 2,
             "threshold check read {} bytes; full count read {} bytes",
@@ -2800,16 +3257,12 @@ mod tests {
         }
     }
 
-    /// IVF_RQ encodes residuals under L2 or dot; the RQ transform rejects other
-    /// metrics, but only once the IVF model has been trained, so the build spends
-    /// the training pass before failing. Hamming is also contradictory for RQ,
-    /// which requires float vectors while Hamming is a binary-vector metric.
     #[rstest::rstest]
     #[tokio::test]
-    async fn test_build_rejects_hamming_for_rq(#[values(false, true)] with_hnsw: bool) {
-        use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-        use lance_index::vector::bq::RQBuildParams;
-
+    async fn test_build_rejects_hamming_for_rq(
+        #[values(false, true)] with_hnsw: bool,
+        #[values(false, true)] train: bool,
+    ) {
         let dim = 16;
         let mut dataset = lance_datagen::gen_batch()
             .col(
@@ -2829,14 +3282,340 @@ mod tests {
         };
         let index_type = params.index_type();
         let err = dataset
-            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(train)
+            .execute_uncommitted()
             .await
             .unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
         assert!(
             err.to_string()
                 .contains(&format!("{index_type} does not support the hamming metric")),
             "expected the up-front metric rejection, got: {err}"
         );
+    }
+
+    /// e-means supports only L2 and cosine. Supplied IVF centroids skip IVF
+    /// training, and PQ trains with L2 whatever the metric, so neither trainer
+    /// would see the dot metric unless the build checks it first.
+    #[rstest::rstest]
+    #[case::trained_lloyd(false, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::supplied_lloyd(true, KMeansAlgorithm::Lloyd, KMeansAlgorithm::Lloyd, None)]
+    #[case::trained_emeans(
+        false,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::supplied_emeans(
+        true,
+        KMeansAlgorithm::EMeans(Default::default()),
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("IVF")
+    )]
+    #[case::trained_pq_emeans(
+        false,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[case::supplied_pq_emeans(
+        true,
+        KMeansAlgorithm::Lloyd,
+        KMeansAlgorithm::EMeans(Default::default()),
+        Some("PQ")
+    )]
+    #[tokio::test]
+    async fn test_build_ivf_pq_checks_kmeans_algorithm_metric(
+        #[case] supply_centroids: bool,
+        #[case] ivf_algorithm: KMeansAlgorithm,
+        #[case] pq_algorithm: KMeansAlgorithm,
+        #[case] rejected_trainer: Option<&str>,
+    ) {
+        let dim = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>(lance_datagen::Dimension::from(dim)),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(512))
+            .await
+            .unwrap();
+
+        let mut ivf = if supply_centroids {
+            let centroid =
+                FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 8]), 8)
+                    .unwrap();
+            IvfBuildParams::try_with_centroids(1, Arc::new(centroid)).unwrap()
+        } else {
+            IvfBuildParams::new(1)
+        };
+        ivf.kmeans_algorithm = ivf_algorithm;
+        let pq = PQBuildParams {
+            num_sub_vectors: 2,
+            num_bits: 4,
+            kmeans_algorithm: pq_algorithm,
+            ..Default::default()
+        };
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::Dot, ivf, pq);
+        let result = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await;
+        match rejected_trainer {
+            None => {
+                result.unwrap();
+            }
+            Some(trainer) => {
+                let err = result.unwrap_err();
+                assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "{trainer} kmeans_algorithm e-means supports only the l2 and cosine metrics, got dot"
+                    )),
+                    "{err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_vector_params_reject_invalid_rq_num_bits() {
+        let params = VectorIndexParams::ivf_rq(1, 0, MetricType::L2);
+        let err = params.validate_quantizer_params().unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+        assert!(err.to_string().contains("IVF_RQ num_bits"), "{err}");
+    }
+
+    /// Reads of the dataset's store between the start and end of the
+    /// `train_quantizer` stage.
+    #[derive(Debug, Default)]
+    struct TrainQuantizerReads {
+        tracker: lance_io::utils::tracking_store::IOTracker,
+        read_iops: std::sync::Mutex<Option<u64>>,
+    }
+
+    #[async_trait::async_trait]
+    impl IndexBuildProgress for TrainQuantizerReads {
+        async fn stage_start(&self, stage: &str, _: Option<u64>, _: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let _ = self.tracker.incremental_stats();
+            }
+            Ok(())
+        }
+
+        async fn stage_progress(&self, _: &str, _: u64) -> Result<()> {
+            Ok(())
+        }
+
+        async fn stage_complete(&self, stage: &str) -> Result<()> {
+            if stage == "train_quantizer" {
+                let reads = self.tracker.incremental_stats().read_iops;
+                *self.read_iops.lock().unwrap() = Some(reads);
+            }
+            Ok(())
+        }
+    }
+
+    /// With a supplied PQ codebook, training the quantizer needs no data, so
+    /// the `train_quantizer` stage must not read the dataset to sample it.
+    #[tokio::test]
+    async fn test_pq_build_with_codebook_does_not_sample_training_data() {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(MetricType::L2, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(*progress.read_iops.lock().unwrap(), Some(0));
+    }
+
+    /// An `Int8` column is quantized as `Float32` residuals, so a supplied
+    /// codebook must be `Float32`: the skip-sampling path has to reject any
+    /// other type, as the training path does, and still read nothing.
+    #[rstest::rstest]
+    #[case::f32_codebook_l2(MetricType::L2, DataType::Float32, None)]
+    #[case::f16_codebook_l2(
+        MetricType::L2,
+        DataType::Float16,
+        Some("does not match the vector value type")
+    )]
+    // Pins parity with the training path, not a supported feature: `normalize_fsl_owned` is
+    // float-only, so `Int8` + Cosine already fails there. Update this case if that changes.
+    #[case::f32_codebook_cosine(
+        MetricType::Cosine,
+        DataType::Float32,
+        Some("Normalize only supports float")
+    )]
+    #[tokio::test]
+    async fn test_pq_codebook_int8_column_validates_effective_type(
+        #[case] metric: MetricType,
+        #[case] codebook_type: DataType,
+        #[case] expected_err: Option<&str>,
+    ) {
+        const DIM: usize = 8;
+        let dataset = lance_datagen::gen_batch()
+            .col("vector", array::rand_vec::<Int8Type>((DIM as u32).into()))
+            .into_ram_dataset(FragmentCount::from(1), FragmentRowCount::from(1024))
+            .await
+            .unwrap();
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook: Arc<dyn Array> = match codebook_type {
+            DataType::Float32 => Arc::new(Float32Array::from(vec![0.0; 16 * DIM])),
+            _ => Arc::new(Float16Array::from(vec![half::f16::ZERO; 16 * DIM])),
+        };
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = VectorIndexParams::with_ivf_pq_params(metric, ivf, pq);
+
+        let progress = Arc::new(TrainQuantizerReads {
+            tracker: dataset
+                .table_state
+                .object_store
+                .as_ref()
+                .io_tracker()
+                .clone(),
+            ..Default::default()
+        });
+        let result = build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            progress.clone(),
+        )
+        .await
+        .map(|_| ());
+
+        match expected_err {
+            // The quantizer stage completes, and it read nothing.
+            None => assert_eq!(*progress.read_iops.lock().unwrap(), Some(0), "{result:?}"),
+            // The stage fails before `stage_complete`, so read the tracker directly: it
+            // was reset when the stage started.
+            Some(msg) => {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(msg), "{err}");
+                assert_eq!(progress.tracker.incremental_stats().read_iops, 0);
+            }
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::ivf_pq(false)]
+    #[case::ivf_hnsw_pq(true)]
+    #[tokio::test]
+    async fn test_pq_index_build_rejects_hamming(#[case] with_hnsw: bool) {
+        const DIM: usize = 8;
+        let mut dataset = lance_datagen::gen_batch()
+            .col(
+                "vector",
+                array::rand_vec::<Float32Type>((DIM as u32).into()),
+            )
+            .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(16))
+            .await
+            .unwrap();
+        let fragment_id = dataset.get_fragments()[0].id() as u32;
+
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(centroids)).unwrap();
+        let codebook = Arc::new(Float32Array::from(vec![0.0; 16 * DIM]));
+        let pq = PQBuildParams::with_codebook(2, 4, codebook);
+        let params = if with_hnsw {
+            VectorIndexParams::with_ivf_hnsw_pq_params(
+                MetricType::Hamming,
+                ivf,
+                HnswBuildParams::default(),
+                pq,
+            )
+        } else {
+            VectorIndexParams::with_ivf_pq_params(MetricType::Hamming, ivf, pq)
+        };
+
+        let expected = format!(
+            "{} does not support the hamming metric",
+            params.index_type()
+        );
+        let deferred = dataset
+            .create_index_builder(&["vector"], IndexType::Vector, &params)
+            .train(false)
+            .execute_uncommitted()
+            .await
+            .map(|_| ());
+        let whole_table = build_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            noop_progress(),
+        )
+        .await
+        .map(|_| ());
+        let fragment = build_distributed_vector_index(
+            &dataset,
+            "vector",
+            "vector_idx",
+            Uuid::new_v4(),
+            &params,
+            None,
+            &[fragment_id],
+            noop_progress(),
+        )
+        .await
+        .map(|_| ());
+
+        for (mode, result) in [
+            ("deferred", deferred),
+            ("whole table", whole_table),
+            ("fragment", fragment),
+        ] {
+            let error = result.expect_err(mode);
+            assert!(
+                matches!(error, Error::InvalidInput { .. }),
+                "{mode}: {error:?}"
+            );
+            assert!(error.to_string().contains(&expected), "{mode}: {error}");
+        }
     }
 
     /// A build that was handed its codebook has nothing to fit, so the rows
@@ -3001,7 +3780,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &file_sizes)
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,
@@ -3015,7 +3794,7 @@ mod tests {
         let reader = open_index_file(store.as_ref(), &path, INDEX_FILE_NAME, &HashMap::new())
             .await
             .unwrap();
-        assert_eq!(reader.size().await.unwrap(), data.len());
+        assert_eq!(reader.size_u64().await.unwrap(), data.len() as u64);
         let stats = store.io_stats_incremental();
         assert_io_eq!(
             stats,
@@ -3879,6 +4658,7 @@ mod tests {
         let training_path = out_base.clone().join("global_training.idx");
 
         let writer = dataset
+            .table_state
             .object_store
             .as_ref()
             .create(&training_path)

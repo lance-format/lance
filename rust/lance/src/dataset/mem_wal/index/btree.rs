@@ -23,13 +23,14 @@
 //! - [`ScalarBackend`] for everything else: the original `OrderableScalarValue`
 //!   key (fat node, but handles arbitrary scalar types).
 
+use std::any::Any;
 use std::ops::Bound;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use arrow_array::types::*;
-use arrow_array::{Array, RecordBatch, UInt64Array};
+use arrow_array::{Array, RecordBatch, UInt64Array, cast::AsArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 use datafusion::common::ScalarValue;
 use lance_core::{Error, Result};
@@ -46,6 +47,7 @@ use super::plugin::{
     MemIndexSpec, PrimaryKeyIndex,
 };
 use super::query::{MemMatches, MemQuery, MemSearchResult, PositionSet, SearchContext};
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 
 /// Composite key for the scalar (fallback) backend.
 ///
@@ -275,6 +277,21 @@ fn value_bytes(value: &ScalarValue) -> Option<&[u8]> {
         ScalarValue::Binary(Some(b))
         | ScalarValue::LargeBinary(Some(b))
         | ScalarValue::FixedSizeBinary(_, Some(b)) => Some(b.as_slice()),
+        _ => None,
+    }
+}
+
+/// Borrow the same key bytes as `value_bytes` directly from an IN-list.
+fn array_value_bytes(values: &dyn Array, row: usize) -> Option<&[u8]> {
+    if values.is_null(row) {
+        return None;
+    }
+    match values.data_type() {
+        DataType::Utf8 => Some(values.as_string::<i32>().value(row).as_bytes()),
+        DataType::LargeUtf8 => Some(values.as_string::<i64>().value(row).as_bytes()),
+        DataType::Binary => Some(values.as_binary::<i32>().value(row)),
+        DataType::LargeBinary => Some(values.as_binary::<i64>().value(row)),
+        DataType::FixedSizeBinary(_) => Some(values.as_fixed_size_binary().value(row)),
         _ => None,
     }
 }
@@ -648,6 +665,10 @@ impl BytesBackend {
             }
             return Some(Vec::new());
         };
+        self.get_bytes(bytes, limit)
+    }
+
+    fn get_bytes(&self, bytes: &[u8], limit: usize) -> Option<Vec<RowPosition>> {
         let start = BytesKey {
             bytes: InlineBytes::new(bytes),
             position: 0,
@@ -887,15 +908,15 @@ impl ScalarBackend {
             .flatten()
     }
 
-    fn get(&self, value: &ScalarValue, limit: usize) -> Option<Vec<RowPosition>> {
+    fn get(&self, value: ScalarValue, limit: usize) -> Option<Vec<RowPosition>> {
         let start = IndexKey {
-            value: OrderableScalarValue(value.clone()),
+            value: OrderableScalarValue(value),
             row_position: 0,
         };
         collect_within(
             self.reader
                 .range_from(&start)
-                .take_while(|key| key.value.0 == *value)
+                .take_while(|key| key.value == start.value)
                 .map(|key| key.row_position),
             limit,
         )
@@ -988,8 +1009,26 @@ impl Backend {
         match self {
             Self::FixedInt(b) => b.get(value, limit),
             Self::Bytes(b) => b.get(value, limit),
-            Self::Scalar(b) => b.get(value, limit),
+            Self::Scalar(b) => b.get(value.clone(), limit),
         }
+    }
+
+    fn get_array_value(
+        &self,
+        values: &dyn Array,
+        row: usize,
+        limit: usize,
+    ) -> Result<Option<Vec<RowPosition>>> {
+        if let Self::Bytes(backend) = self
+            && let Some(bytes) = array_value_bytes(values, row)
+        {
+            return Ok(backend.get_bytes(bytes, limit));
+        }
+        let value = ScalarValue::try_from_array(values, row)?;
+        Ok(match self {
+            Self::Scalar(backend) => backend.get(value, limit),
+            _ => self.get(&value, limit),
+        })
     }
 
     /// The positions in `[lower, upper)`, or `None` once there are more than
@@ -1080,6 +1119,7 @@ pub struct BTreeMemIndex {
     backend: OnceLock<Backend>,
     field_id: i32,
     column: String,
+    nested: Option<Box<NestedBTree>>,
 }
 
 impl std::fmt::Debug for BTreeMemIndex {
@@ -1099,6 +1139,7 @@ impl BTreeMemIndex {
             backend: OnceLock::new(),
             field_id,
             column: column_name,
+            nested: None,
         }
     }
 
@@ -1134,18 +1175,20 @@ impl BTreeMemIndex {
         batch: &RecordBatch,
         row_offset: RowPosition,
     ) -> Result<bool> {
-        let col_idx = batch
-            .schema()
-            .column_with_name(self.column_name())
-            .map(|(idx, _)| idx)
+        let nested = self
+            .nested
+            .as_ref()
+            .map(|field| field.values(batch))
+            .transpose()?;
+        let column = nested
+            .as_ref()
+            .or_else(|| batch.column_by_name(self.column_name()))
             .ok_or_else(|| {
                 Error::invalid_input(format!(
                     "Column '{}' not found in batch",
                     self.column_name()
                 ))
             })?;
-
-        let column = batch.column(col_idx);
         let backend = self
             .backend
             .get_or_init(|| Backend::for_type(column.data_type()));
@@ -1332,11 +1375,16 @@ impl MemIndex for BTreeMemIndex {
             SargableQuery::Equals(value) => self.get_within(value, limit),
             SargableQuery::IsIn(values) => {
                 let mut positions = Vec::new();
-                for value in values {
-                    let Some(found) = self.get_within(value, limit - positions.len()) else {
-                        return Ok(None);
-                    };
-                    positions.extend(found);
+                if let Some(backend) = self.backend.get() {
+                    for row in 0..values.len() {
+                        let remaining = limit - positions.len();
+                        let Some(found) =
+                            backend.get_array_value(values.as_ref(), row, remaining)?
+                        else {
+                            return Ok(None);
+                        };
+                        positions.extend(found);
+                    }
                 }
                 Some(positions)
             }
@@ -1502,15 +1550,23 @@ impl MemIndexPlugin for BTreeMemIndexPlugin {
         )))
     }
 
-    /// One top-level column, of any type.
+    /// A top-level column, or a nested leaf selected on an existing MemWAL.
     fn validate(&self, ctx: &MemIndexBuildContext<'_>) -> Result<()> {
         ctx.single_column()?;
-        ctx.check_top_level_columns()
+        if (ctx.params as &dyn Any).is::<NestedBTree>() {
+            ctx.check_columns_resolve()
+        } else {
+            ctx.check_top_level_columns()
+        }
     }
 
     fn create(&self, ctx: &MemIndexBuildContext<'_>) -> Result<Arc<dyn MemIndex>> {
         let (column, field_id) = ctx.single_column()?;
-        Ok(Arc::new(BTreeMemIndex::new(field_id, column.to_string())))
+        let mut index = BTreeMemIndex::new(field_id, column.to_string());
+        index.nested = (ctx.params as &dyn Any)
+            .downcast_ref::<NestedBTree>()
+            .map(|nested| Box::new(nested.clone()));
+        Ok(Arc::new(index))
     }
 }
 
@@ -1614,11 +1670,15 @@ mod tests {
         assert_eq!(found(SargableQuery::Equals(value(8))), Some(1));
         assert_eq!(found(SargableQuery::Equals(value(7))), None);
         assert_eq!(
-            found(SargableQuery::IsIn((20..30).map(value).collect())),
+            found(SargableQuery::IsIn(
+                ScalarValue::iter_to_array((20..30).map(value)).unwrap()
+            )),
             Some(10)
         );
         assert_eq!(
-            found(SargableQuery::IsIn((20..31).map(value).collect())),
+            found(SargableQuery::IsIn(
+                ScalarValue::iter_to_array((20..31).map(value)).unwrap()
+            )),
             None
         );
 
@@ -1864,6 +1924,38 @@ mod tests {
         index
     }
 
+    #[test]
+    fn test_in_list_borrows_sliced_string_keys() {
+        let long = "a key longer than the inline storage threshold";
+        let keys = StringArray::from(vec![Some("skip"), Some(long), None, Some("x"), Some(long)]);
+        let values = keys.slice(1, 2);
+        assert!(std::ptr::eq(
+            array_value_bytes(&values, 0).unwrap(),
+            keys.value(1).as_bytes()
+        ));
+        assert!(array_value_bytes(&values, 1).is_none());
+
+        let index = index_over(Arc::new(keys));
+        let query = SargableQuery::IsIn(Arc::new(values));
+        let search = |budget| {
+            MemIndex::search(
+                &index,
+                &query,
+                &SearchContext::new(3).with_match_budget(budget),
+            )
+            .unwrap()
+        };
+        let answer = search(3).unwrap();
+        assert_eq!(
+            Vec::from(answer.as_filter().unwrap().at_most.clone()),
+            [1, 2]
+        );
+        assert!(
+            search(2).is_none(),
+            "the budget also counts invisible matches"
+        );
+    }
+
     fn sorted(mut positions: Vec<RowPosition>) -> Vec<RowPosition> {
         positions.sort_unstable();
         positions
@@ -1920,7 +2012,10 @@ mod tests {
             "past the visibility cut"
         );
         assert_eq!(
-            ask(SargableQuery::IsIn(vec![one.clone(), one]), u64::MAX),
+            ask(
+                SargableQuery::IsIn(ScalarValue::iter_to_array([one.clone(), one]).unwrap()),
+                u64::MAX
+            ),
             [0, 3],
             "each row once"
         );

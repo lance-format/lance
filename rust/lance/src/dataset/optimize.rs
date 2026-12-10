@@ -81,34 +81,34 @@
 //! the successful tasks can be committed. You can also commit in batches if
 //! you wish. As long as the tasks don't rewrite any of the same fragments,
 //! they can be committed in any order.
-use std::borrow::Cow;
 use std::sync::Arc;
 
-use super::index::DatasetIndexRemapperOptions;
-use crate::Dataset;
-use crate::Result;
-use futures::{StreamExt, TryStreamExt};
-use lance_core::Error;
-use lance_core::utils::tokio::get_num_compute_intensive_cpus;
+use lance_core::memory::{ObservedOperation, OperationScope};
 use lance_core::utils::tracing::{DATASET_COMPACTING_EVENT, TRACE_DATASET_EVENTS};
+use lance_table_runtime::optimize as runtime;
+use serde::{Deserialize, Serialize};
 use tracing::info;
 
-pub(super) mod binary_copy;
-pub(crate) mod commit;
-pub(crate) mod execution;
-mod planning;
+use super::index::DatasetIndexRemapperOptions;
+use crate::{Dataset, Result};
+
+mod hooks;
+mod planner;
 pub mod remapping;
 
-pub use commit::commit_compaction;
-pub use execution::{CompactionMetrics, CompactionTask, RewriteResult};
-use execution::{refuse_stale_output_clustering, rewrite_files};
-use planning::validate_fragment_groups_preserve_index_boundaries;
-pub use planning::{
-    COMPACTION_CONFIG_PREFIX, CompactionGroup, CompactionMode, CompactionOptions, CompactionPlan,
-    CompactionPlanner, CompactionPlanningResult, DefaultCompactionPlanner, IndexRemapMode,
-    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData, plan_compaction,
+pub use planner::{
+    CompactionPlan, CompactionPlanWithOutputBases, CompactionPlanner, CompactionPlanningResult,
+    CompactionPlanningResultWithOutputBases, DefaultCompactionPlanner, plan_compaction,
 };
 pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIndex};
+pub use runtime::{
+    COMPACTION_CONFIG_PREFIX, CompactionCommitError, CompactionGroup, CompactionMetrics,
+    CompactionMode, CompactionOptions, CompactionPhaseOutcome, CompactionScope, CompactionTaskKind,
+    IndexRemapMode, RepackFileSpec, RepackFragmentRequest, RepackedFiles, RewriteResult,
+    SourceBudgetLimit, SourceBudgetMode, SourceBudgetSummary, TaskData,
+};
+
+use hooks::LanceCompactionHooks;
 
 /// Compacts the files in the dataset without reordering them.
 ///
@@ -116,6 +116,13 @@ pub use remapping::{IgnoreRemap, IndexRemapper, IndexRemapperOptions, RemappedIn
 ///  * Removes deleted rows from fragments.
 ///  * Removes dropped columns from fragments.
 ///  * Merges fragments that are too small.
+///
+/// With [`CompactionOptions::max_data_files_per_fragment`] set, it also
+/// repacks the columns of a fragment spread over too many data files into
+/// fewer files without moving its rows. A run that both
+/// rewrites fragments and repacks columns commits the two separately (see
+/// [`commit_compaction`]). [`CompactionOptions::scope`] limits a run to one
+/// kind of task.
 ///
 /// This method tries to preserve the insertion order of rows in the dataset.
 ///
@@ -125,7 +132,7 @@ pub async fn compact_files(
     options: CompactionOptions,
     remap_options: Option<Arc<dyn IndexRemapperOptions>>, // These will be deprecated later
 ) -> Result<CompactionMetrics> {
-    info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = &dataset.uri);
+    info!(target: TRACE_DATASET_EVENTS, event=DATASET_COMPACTING_EVENT, uri = &dataset.table_state.uri);
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
     let planner =
@@ -146,82 +153,261 @@ pub async fn compact_files_with_planner(
 ) -> Result<CompactionMetrics> {
     let remap_options =
         remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
-    let compaction_plan: CompactionPlan = planner.plan(dataset).await?;
-    if !remap_options.supports_vector_segment_replacement()
-        || compaction_plan.options.defer_index_remap
-        || dataset.manifest.uses_stable_row_ids()
-    {
-        validate_fragment_groups_preserve_index_boundaries(
-            dataset,
-            compaction_plan
-                .tasks
-                .iter()
-                .map(|task| task.fragments.as_slice()),
-        )
-        .await?;
-    }
-
-    // `buffer_unordered(0)` below never pulls a task from the stream and
-    // returns `Pending` with nothing left to wake it, so zero threads would
-    // leave compaction waiting forever. Checked against the plan so plans from
-    // a custom planner are covered too.
-    if compaction_plan.options.num_threads == Some(0) {
-        return Err(Error::invalid_input(
-            "CompactionOptions::num_threads must be greater than 0 (use None for the default)",
-        ));
-    }
-
-    // A tagged FRI history is maintained by appending transitions to the
-    // tagged entry, which only the deferred-remap commit path does; eager
-    // remapping would rewrite provenance the tagged reader depends on.
-    // Checked before any file is rewritten (commit_compaction re-checks for
-    // callers that commit externally planned results).
-    if !compaction_plan.options.defer_index_remap
-        && dataset.manifest.writer_feature_flags
-            & lance_table::feature_flags::FLAG_FRAGMENT_REUSE_INDEX
-            != 0
-        && crate::index::loading::load_all_indices(dataset)
-            .await?
-            .iter()
-            .any(lance_table::system_index::frag_reuse::metadata::is_tagged)
-    {
-        return Err(Error::not_supported(
-            "Compacting a table with a tagged fragment reuse history requires \
-             defer_index_remap; set defer_index_remap, or upgrade to a writer that \
-             remaps tagged histories eagerly",
-        ));
-    }
-
-    // If nothing to compact, don't make a commit.
-    if compaction_plan.tasks().is_empty() {
-        return Ok(CompactionMetrics::default());
-    }
-    for task in compaction_plan.tasks() {
-        refuse_stale_output_clustering(&dataset.manifest, task)?;
-    }
-
-    let dataset_ref = &dataset.clone();
-
-    let result_stream = futures::stream::iter(compaction_plan.tasks)
-        .map(|task| rewrite_files(Cow::Borrowed(dataset_ref), task, &compaction_plan.options))
-        .buffer_unordered(
-            compaction_plan
-                .options
-                .num_threads
-                .unwrap_or_else(get_num_compute_intensive_cpus),
-        );
-
-    let completed_tasks: Vec<RewriteResult> = result_stream.try_collect().await?;
-    let metrics = commit_compaction(
-        dataset,
-        completed_tasks,
-        remap_options,
-        &compaction_plan.options,
+    let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
+    let plan = planner.plan(dataset).await?;
+    let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+    let mut table = dataset.table_view().to_table();
+    let result = runtime::execute_compaction_plan_with_stages(
+        &mut table,
+        plan.into(),
+        &bindings.runtime(),
+        &scope.stages(),
     )
-    .await?;
-
+    .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    let metrics = result?;
+    scope.finish();
     Ok(metrics)
 }
 
+/// Execute and commit an explicit grouped plan using the destinations it recorded.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn compact(dataset: &mut Dataset, group: CompactionGroup, base_id: u32) -> Result<()> {
+/// let planner = DefaultCompactionPlanner::new(CompactionOptions::default())?;
+/// let planned = planner.plan_groups_with_output_bases(dataset, vec![(group, Some(base_id))]).await?;
+/// execute_compaction_plan_with_output_bases(dataset, planned.plan, None).await?;
+/// # Ok(()) }
+/// ```
+pub async fn execute_compaction_plan_with_output_bases(
+    dataset: &mut Dataset,
+    plan: CompactionPlanWithOutputBases,
+    remap_options: Option<Arc<dyn IndexRemapperOptions>>,
+) -> Result<CompactionMetrics> {
+    let remap_options =
+        remap_options.unwrap_or_else(|| Arc::new(DatasetIndexRemapperOptions::default()));
+    let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+    let mut table = dataset.table_view().to_table();
+    let result =
+        runtime::execute_compaction_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
+            .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    result
+}
+
+/// Plan explicit V2 column repacks for the specified fragments.
+///
+/// Each [RepackFileSpec] maps top-level non-Blob field IDs to a single file
+/// in primary storage or a registered base. The plan pins the input snapshot.
+/// Only read batch size, I/O buffer size, writer cache size, output file
+/// version, and transaction properties can override compaction defaults.
+///
+/// ```
+/// # use lance::{Dataset, Result};
+/// # use lance::dataset::optimize::*;
+/// # async fn move_column(dataset: &mut Dataset, fragment_id: u64, field_id: i32, base_id: u32) -> Result<()> {
+/// let plan = plan_repack_columns_with_output_bases(dataset, vec![RepackFragmentRequest {
+///     fragment_id,
+///     files: vec![RepackFileSpec {
+///         columns: vec![field_id],
+///         output_base_id: Some(base_id),
+///     }],
+/// }], CompactionOptions::default())?;
+/// execute_repack_plan_with_output_bases(dataset, plan).await?;
+/// # Ok(()) }
+/// ```
+pub fn plan_repack_columns_with_output_bases(
+    dataset: &Dataset,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    let table = dataset.table_view().to_table();
+    runtime::plan_repack_columns_with_output_bases(&table, requests, options)
+        .map(RepackPlanWithOutputBases)
+}
+
+/// Rewrite the specified column groups serially and publish one snapshot.
+/// See [plan_repack_columns_with_output_bases] for an example.
+/// Fragment IDs, row addresses, and index coverage are preserved.
+pub async fn execute_repack_plan_with_output_bases(
+    dataset: &mut Dataset,
+    plan: RepackPlanWithOutputBases,
+) -> Result<CompactionMetrics> {
+    let bindings = LanceCompactionHooks::new(dataset, None);
+    let mut table = dataset.table_view().to_table();
+    let result =
+        runtime::execute_repack_plan_with_output_bases(&mut table, plan.0, &bindings.runtime())
+            .await;
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    result
+}
+
+/// Commit the results of file compaction.
+///
+/// It is not required that all tasks are passed to this method. If some failed,
+/// they can be omitted and the successful tasks can be committed. However, once
+/// some of the tasks have been committed, the remainder of the tasks will not
+/// be able to be committed and should be considered cancelled.
+///
+/// Fragment rewrites commit as one `Operation::Rewrite`, then column repacks
+/// as one `Operation::DataReplacement` that moves values without changing
+/// them. A fragment in both kinds of result is rejected before either commit.
+/// If the repack commit fails, the rewrite stays committed and `dataset` is
+/// left at its version; plan again rather than passing the same results back,
+/// since their rewrites would conflict with the commit that landed.
+///
+/// With stable row IDs, tasks that recorded their row-address moves (see
+/// [`CompactionOptions::defer_index_remap`]) commit them even if `options` does not
+/// set `defer_index_remap`; either all rewrite results or none must have
+/// recorded them. Results that did not record commit without recording, also
+/// on a table that has a fragment reuse index.
+pub async fn commit_compaction(
+    dataset: &mut Dataset,
+    completed_tasks: Vec<RewriteResult>,
+    remap_options: Arc<dyn IndexRemapperOptions>,
+    options: &CompactionOptions,
+) -> Result<CompactionMetrics> {
+    commit_compaction_with_outcome(dataset, completed_tasks, remap_options, options)
+        .await
+        .map_err(|error| error.source)
+}
+
+/// Commit distributed tasks and report each data phase's publication if the call fails.
+///
+/// Use this when the coordinator must account for a rewrite that published before
+/// a repack failed. Only published phases carry a version and completed metrics.
+/// Replan against a fresh snapshot after a conflict or an unknown outcome.
+///
+/// ```
+/// # use std::sync::Arc;
+/// # use lance::Dataset;
+/// # use lance::dataset::{index::DatasetIndexRemapperOptions, optimize::*};
+/// # async fn example(dataset: &mut Dataset, tasks: Vec<RewriteResult>) -> lance::Result<()> {
+/// let remapper = Arc::new(DatasetIndexRemapperOptions::default());
+/// if let Err(error) = commit_compaction_with_outcome(dataset, tasks, remapper, &Default::default()).await {
+///     if let CompactionPhaseOutcome::Published { version, .. } = error.rewrite {
+///         tracing::info!(version, "fragment rewrites published");
+///     }
+///     return Err(error.source);
+/// }
+/// # Ok(())
+/// # }
+/// ```
+pub async fn commit_compaction_with_outcome(
+    dataset: &mut Dataset,
+    completed_tasks: Vec<RewriteResult>,
+    remap_options: Arc<dyn IndexRemapperOptions>,
+    options: &CompactionOptions,
+) -> std::result::Result<CompactionMetrics, Box<CompactionCommitError>> {
+    let mut table = dataset.table_view().to_table();
+    let bindings = LanceCompactionHooks::new(dataset, Some(remap_options.as_ref()));
+    let result = runtime::commit_compaction_with_outcome(
+        &mut table,
+        completed_tasks,
+        options,
+        &bindings.runtime(),
+    )
+    .await;
+    // If a later repack fails, the earlier rewrite can already be published.
+    (dataset.table_state, dataset.manifest, dataset.refs) = table.into_parts();
+    result
+}
+
+/// A standalone task that can be serialized and sent to another machine for
+/// execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionTask {
+    pub task: TaskData,
+    pub read_version: u64,
+    pub options: CompactionOptions,
+}
+
+impl CompactionTask {
+    /// Run the compaction task and return the result. A
+    /// [`CompactionTaskKind::RewriteFragments`] task rewrites its fragments
+    /// into new ones; a [`CompactionTaskKind::RepackColumns`] task writes new
+    /// data files for its fragment.
+    ///
+    /// This result should be later passed to
+    /// [`crate::dataset::optimize::commit_compaction`] to commit
+    /// the changes to the dataset.
+    ///
+    /// Note: you should pass the version of the dataset that is the same as
+    /// the read version for this task (the same version from which the
+    /// compaction was planned).
+    pub async fn execute(&self, dataset: &Dataset) -> Result<RewriteResult> {
+        let table = dataset.table_view().to_table();
+        let bindings = LanceCompactionHooks::new(dataset, None);
+        runtime::execution::execute_task(
+            &table,
+            self.read_version,
+            &self.task,
+            &self.options,
+            &bindings.runtime(),
+        )
+        .await
+    }
+}
+
+/// A serializable grouped rewrite task with its output placement.
+///
+/// Use [CompactionPlanWithOutputBases::compaction_tasks] to obtain these tasks
+/// and send them to workers that support this task type.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CompactionTaskWithOutputBase(pub(super) runtime::CompactionTaskWithOutputBase);
+
+impl CompactionTaskWithOutputBase {
+    /// The registered destination base ID, or `None` for primary storage.
+    pub fn output_base_id(&self) -> Option<u32> {
+        self.0.output_base_id()
+    }
+
+    /// Execute the rewrite on its planned snapshot and return an ordinary rewrite
+    /// result for [commit_compaction].
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::optimize::{CompactionTaskWithOutputBase, RewriteResult};
+    /// # async fn run(dataset: &Dataset, task: CompactionTaskWithOutputBase) -> Result<RewriteResult> {
+    /// task.execute(dataset).await
+    /// # }
+    /// ```
+    pub async fn execute(&self, dataset: &Dataset) -> Result<RewriteResult> {
+        let table = dataset.table_view().to_table();
+        let bindings = LanceCompactionHooks::new(dataset, None);
+        self.0.execute_with_hooks(&table, &bindings.runtime()).await
+    }
+}
+
+/// A planned set of explicit column-repack tasks targeting registered output bases.
+///
+/// Build it with [plan_repack_columns_with_output_bases], then write and commit
+/// it with [execute_repack_plan_with_output_bases] on the same dataset.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RepackPlanWithOutputBases(pub(super) runtime::RepackPlanWithOutputBases);
+
+impl RepackPlanWithOutputBases {
+    /// Number of fragment repack tasks in this plan.
+    pub fn num_tasks(&self) -> usize {
+        self.0.num_tasks()
+    }
+
+    /// Dataset version this plan was built against.
+    pub fn read_version(&self) -> u64 {
+        self.0.read_version()
+    }
+
+    /// Compaction options carried by this plan.
+    pub fn options(&self) -> &CompactionOptions {
+        self.0.options()
+    }
+}
+
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+#[cfg(test)]
+use tests::rewrite_files;

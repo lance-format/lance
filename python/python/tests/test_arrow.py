@@ -161,6 +161,25 @@ def test_bf16_array_cast():
         assert casted == floats
 
 
+def test_bf16_array_cast_with_nulls():
+    for dt in [pa.float16(), pa.float32(), pa.float64()]:
+        floats = pa.array([1.0, None, 3.0, 4.0, None], dt).slice(1)
+        bf16_arr = lance.arrow.cast(floats, "bfloat16")
+        assert isinstance(bf16_arr, BFloat16Array)
+        assert bf16_arr.is_null().to_pylist() == [True, False, False, True]
+        assert bf16_arr[1] == BFloat16(3.0)
+
+        casted = lance.arrow.cast(bf16_arr.slice(1), dt)
+        assert casted.type == dt
+        assert casted.to_pylist() == [3.0, 4.0, None]
+
+    # Element nulls inside a fixed size list survive the cast as well.
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array([1.0, None, 3.0, 4.0]), 2)
+    bf16_fsl = lance.arrow.cast(fsl, pa.list_(lance.arrow.BFloat16Type(), 2))
+    assert bf16_fsl.values.is_null().to_pylist() == [False, True, False, False]
+    assert lance.arrow.cast(bf16_fsl, fsl.type) == fsl
+
+
 def test_bf16_fixed_size_list_cast():
     for dt in [np.float16, np.float32, np.float64]:
         floats = pa.array(np.array([1.0, 2.0, 3.0, 4.0], dtype=dt))
@@ -172,6 +191,41 @@ def test_bf16_fixed_size_list_cast():
 
         casted = lance.arrow.cast(bf16_fsl, fsl.type)
         assert casted == fsl
+
+
+def test_fixed_size_list_cast_sliced_with_nulls():
+    values = pa.array(np.arange(20, dtype=np.float32))
+    # ``from_arrays(mask=...)`` needs PyArrow 15, so build from buffers.
+    validity = pa.array([True] * 4 + [False] + [True] * 5)
+    fsl = pa.Array.from_buffers(
+        pa.list_(pa.float32(), 2),
+        10,
+        [validity.buffers()[1]],
+        null_count=1,
+        children=[values],
+    )
+    sliced = fsl.slice(4, 3)
+    targets = [pa.float64(), lance.arrow.BFloat16Type()]
+    try:
+        # Casting float32 to float16 is not implemented in older PyArrow.
+        pa.array([1.0], pa.float32()).cast(pa.float16())
+        targets.append(pa.float16())
+    except pa.ArrowNotImplementedError:
+        pass
+    for target in targets:
+        casted = lance.arrow.cast(sliced, pa.list_(target, 2))
+        assert len(casted) == 3
+        assert casted.is_null().to_pylist() == [True, False, False]
+        back = lance.arrow.cast(casted, sliced.type)
+        assert back.is_null().to_pylist() == [True, False, False]
+        assert back.values.slice(2, 4).to_pylist() == [10.0, 11.0, 12.0, 13.0]
+
+
+def test_fixed_size_list_cast_without_nulls():
+    fsl = pa.FixedSizeListArray.from_arrays(pa.array([1, 2, 3, 4], pa.float32()), 2)
+    casted = lance.arrow.cast(fsl, pa.list_(pa.float64(), 2))
+    assert casted.null_count == 0
+    assert casted.to_pylist() == [[1.0, 2.0], [3.0, 4.0]]
 
 
 def test_bf16_roundtrip(tmp_path: Path):
@@ -280,6 +334,19 @@ def test_image_uri_arrays(tmp_path: Path, png_uris):
     assert large_array.to_pylist() == encoded_image_array.to_pylist()
 
 
+def test_image_uri_arrays_with_nulls(png_uris):
+    image_path = Path(__file__).parent / "images" / "1.png"
+    uris = [png_uris[0], None, image_path]
+    image_array = ImageURIArray.from_uris(uris)
+    assert image_array.to_pylist() == [png_uris[0], None, str(image_path)]
+    assert image_array.null_count == 1
+
+    encoded = image_array.read_uris()
+    assert encoded.is_null().to_pylist() == [False, True, False]
+    expected = ImageURIArray.from_uris(png_uris[:1]).read_uris()[0].as_py()
+    assert encoded.to_pylist() == [expected, None, expected]
+
+
 def test_image_tensor_arrays(tmp_path: Path, png_uris):
     n = 10
 
@@ -342,6 +409,22 @@ def test_image_tensor_arrays(tmp_path: Path, png_uris):
         "b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x01\\x00\\x00"
         "\\x00\\x01\\x08\\x06\\x00\\x00\\x00\\x1f'"
     ) in repr_
+
+
+@pytest.mark.parametrize("storage_type", [pa.binary(), pa.large_binary()])
+@pytest.mark.parametrize(
+    ("selection", "preview"),
+    [
+        pytest.param(slice(1, 1), "\n[]", id="empty"),
+        pytest.param(slice(0, 1), "\n[None]", id="null-only"),
+        pytest.param(slice(0, 2), "\n[None, ..]", id="leading-null"),
+    ],
+)
+def test_encoded_image_repr_empty_or_null(png_uris, storage_type, selection, preview):
+    png = ImageURIArray.from_uris(png_uris[:1]).read_uris().storage[0].as_py()
+    images = ImageArray.from_array(pa.array([None, png], type=storage_type))
+
+    assert repr(images[selection]).endswith(preview)
 
 
 def test_roundtrip_image_tensor(tmp_path: Path):

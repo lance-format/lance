@@ -1246,9 +1246,9 @@ mod tests {
     #[test]
     fn test_ivf_index_state_roundtrip() {
         use crate::index::vector::ivf::v2::{
-            IvfIndexState, IvfStateEntryBox, empty_rabit_search_cache_cell,
+            IvfIndexState, IvfStateEntryBox, empty_rabit_search_cache_cell, query_scratch_pool,
         };
-        use lance_index::vector::flat::index::FlatQuantizer;
+        use lance_index::vector::flat::index::{FlatMetadata, FlatQuantizer};
         use lance_index::vector::ivf::storage::IvfModel;
         use lance_index::vector::quantizer::QuantizationType;
         use lance_index::vector::v3::subindex::SubIndexType;
@@ -1258,6 +1258,9 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0f32, 1.0]), 2)
                 .unwrap();
         let ivf = IvfModel::new(centroids, None);
+        let metadata = FlatMetadata { dim: 2 };
+        let scratch_pool =
+            query_scratch_pool::<FlatQuantizer>(&ivf, &ivf, true, &metadata, DistanceType::L2);
 
         let state = IvfIndexState::<FlatQuantizer> {
             index_file_path: "my/index.lance".to_string(),
@@ -1266,15 +1269,17 @@ mod tests {
             aux_ivf: ivf,
             distance_type: DistanceType::L2,
             sub_index_metadata: vec!["meta1".to_string()].into(),
-            metadata: lance_index::vector::flat::index::FlatMetadata { dim: 2 },
+            metadata,
             sub_index_type: SubIndexType::Flat,
             quantization_type: QuantizationType::Flat,
             index_file_size: 1024,
             aux_file_size: 512,
             rq_search_cache: empty_rabit_search_cache_cell(),
+            scratch_pool,
+            quantizer: None,
         };
 
-        let entry = IvfStateEntryBox(Arc::new(state));
+        let entry = IvfStateEntryBox::new(Arc::new(state));
 
         let bytes = ser_body(&entry);
         let restored = de_body::<IvfStateEntryBox>(bytes.clone()).unwrap();

@@ -164,7 +164,16 @@ pub fn rt() -> &'static BackgroundExecutor {
     if !ATFORK_INSTALLED.fetch_or(true, Ordering::SeqCst) {
         install_atfork();
     }
-    let new_ptr = Box::into_raw(Box::new(create_background_executor()));
+    let new_ptr =
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(create_background_executor)) {
+            Ok(executor) => Box::into_raw(Box::new(executor)),
+            Err(payload) => {
+                // Nothing was installed. Clear the flag so a later call retries instead of
+                // spinning forever on `EXECUTOR_INSTALLED` with no executor ever arriving.
+                EXECUTOR_INSTALLED.store(false, Ordering::SeqCst);
+                std::panic::resume_unwind(payload);
+            }
+        };
     BACKGROUND_EXECUTOR.store(new_ptr, Ordering::SeqCst);
     // SAFETY: the executor is leaked and all of its operations take `&self`.
     unsafe { &*new_ptr }
@@ -512,11 +521,10 @@ impl FFILanceTableProvider {
         py: Python<'py>,
         session: Bound<PyAny>,
     ) -> PyResult<Bound<'py, PyCapsule>> {
-        let a_lance_table_provider = Arc::new(LanceTableProvider::new(
-            self.dataset.clone(),
-            self.with_row_id,
-            self.with_row_addr,
-        ));
+        let a_lance_table_provider = Arc::new(
+            LanceTableProvider::new(self.dataset.clone(), self.with_row_id, self.with_row_addr)
+                .with_arrow_output(),
+        );
 
         let codec = ffi_logical_codec_from_pycapsule(session)?;
         let ffi_provider = FFI_TableProvider::new_with_ffi_codec(

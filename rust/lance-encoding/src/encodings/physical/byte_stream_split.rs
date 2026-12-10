@@ -49,18 +49,22 @@
 //!
 //! ## Chunk Handling
 //!
-//! - Maximum chunk size depends on data type:
+//! - The default maximum chunk size depends on data type:
 //!   - f32: 1024 values (4KB per chunk)
 //!   - f64: 512 values (4KB per chunk)
+//! - Lance 2.2 and later support an explicit byte target for chunks
 //! - All chunks share a single global buffer
 //! - Non-last chunks always contain power-of-2 values
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use arrow_array::{cast::AsArray, types::UInt64Type};
-use lance_core::Result;
+use futures::future::join_all;
 #[cfg(target_arch = "x86_64")]
 use lance_core::utils::cpu::CpuFeatures;
+use lance_core::utils::tokio::spawn_cpu;
+use lance_core::{Error, Result};
 
 use crate::buffer::LanceBuffer;
 use crate::compression::MiniBlockDecompressor;
@@ -68,6 +72,9 @@ use crate::compression_config::BssMode;
 use crate::data::{BlockInfo, DataBlock, FixedWidthDataBlock};
 use crate::encodings::logical::primitive::miniblock::{
     MiniBlockChunk, MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor,
+};
+use crate::encodings::physical::block::{
+    BufferCompressor, CompressionConfig, GeneralBufferCompressor, LargePagesInFlight,
 };
 use crate::format::EncodingUtils;
 use crate::format::metadata::CompressiveEncoding;
@@ -96,6 +103,208 @@ impl ByteStreamSplitEncoder {
         self.bits_per_value / 8
     }
 
+    fn compress_chunk_range(
+        &self,
+        data: &[u8],
+        chunk_lo: usize,
+        chunk_hi: usize,
+        bytes_per_row: usize,
+        bytes_per_chunk: usize,
+        compressor: &dyn BufferCompressor,
+    ) -> Result<(Vec<u8>, Vec<MiniBlockChunk>)> {
+        let byte_lo = chunk_lo * bytes_per_chunk;
+        let byte_hi = (chunk_hi * bytes_per_chunk).min(data.len());
+        let slice = &data[byte_lo..byte_hi];
+        let mut split = vec![0; bytes_per_chunk.min(slice.len())];
+        let mut compressed = Vec::with_capacity(slice.len());
+        let mut chunks = Vec::with_capacity(chunk_hi - chunk_lo);
+        for input in slice.chunks(bytes_per_chunk) {
+            let output = &mut split[..input.len()];
+            // SAFETY: input and output are separate buffers of equal length. Each
+            // contains a whole number of rows, and thus of fixed-width leaf values.
+            unsafe {
+                split_streams(
+                    input.as_ptr(),
+                    output.as_mut_ptr(),
+                    input.len() / self.bytes_per_value(),
+                    self.bytes_per_value(),
+                );
+            }
+            let start = compressed.len();
+            compressor.compress(output, &mut compressed)?;
+            let bytes = u32::try_from(compressed.len() - start).map_err(|_| {
+                Error::invalid_input("FSL byte-stream-split buffer exceeds u32 bytes")
+            })?;
+            chunks.push(MiniBlockChunk {
+                buffer_sizes: vec![bytes],
+                log_num_values: MiniBlockChunk::log_for_fixed_width_chunk(
+                    (input.len() / bytes_per_row) as u64,
+                ),
+            });
+        }
+        Ok((compressed, chunks))
+    }
+
+    /// Split whole FSL rows into byte streams, then compress each split chunk independently.
+    pub(super) fn compress_rows_with_general(
+        &self,
+        data: &FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let bytes_per_row = items_per_row * self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * bytes_per_row;
+        let num_rows = data.num_values / items_per_row as u64;
+        let num_chunks = data.data.len().div_ceil(bytes_per_chunk);
+        let compressor = GeneralBufferCompressor::get_compressor(config)?;
+        let (compressed, chunks) = self.compress_chunk_range(
+            &data.data,
+            0,
+            num_chunks,
+            bytes_per_row,
+            bytes_per_chunk,
+            compressor.as_ref(),
+        )?;
+        if compressed.len() >= data.data.len() {
+            return Ok(None);
+        }
+        let encoding = EncodingUtils::wrapped(
+            config,
+            EncodingUtils::byte_stream_split(self.bits_per_value as u64),
+        )?;
+        Ok(Some((
+            MiniBlockCompressed {
+                data: vec![LanceBuffer::from(compressed)],
+                chunks,
+                num_values: num_rows,
+            },
+            encoding,
+        )))
+    }
+
+    /// Asynchronous counterpart of [`Self::compress_rows_with_general`] that fans out
+    /// independent chunk ranges across the CPU pool for large pages.
+    pub(crate) async fn compress_rows_with_general_async(
+        &self,
+        data: FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let compressor: Arc<dyn BufferCompressor> =
+            Arc::from(GeneralBufferCompressor::get_compressor(config)?);
+        self.compress_rows_with_compressor_async(
+            data,
+            rows_per_chunk,
+            items_per_row,
+            config,
+            compressor,
+        )
+        .await
+    }
+
+    async fn compress_rows_with_compressor_async(
+        &self,
+        data: FixedWidthDataBlock,
+        rows_per_chunk: usize,
+        items_per_row: usize,
+        config: CompressionConfig,
+        compressor: Arc<dyn BufferCompressor>,
+    ) -> Result<Option<(MiniBlockCompressed, CompressiveEncoding)>> {
+        let bytes_per_row = items_per_row * self.bytes_per_value();
+        let bytes_per_chunk = rows_per_chunk * bytes_per_row;
+        let num_rows = data.num_values / items_per_row as u64;
+        let total = data.data.len();
+        let num_chunks = total.div_ceil(bytes_per_chunk);
+        let encoder = self.clone();
+
+        let in_flight = LargePagesInFlight::enter(total);
+        let num_tasks = in_flight.parallelism(total);
+        if num_tasks <= 1 || num_chunks <= 1 {
+            let (compressed, chunks) = spawn_cpu(move || {
+                encoder.compress_chunk_range(
+                    &data.data,
+                    0,
+                    num_chunks,
+                    bytes_per_row,
+                    bytes_per_chunk,
+                    compressor.as_ref(),
+                )
+            })
+            .await?;
+            if compressed.len() >= total {
+                return Ok(None);
+            }
+            let encoding = EncodingUtils::wrapped(
+                config,
+                EncodingUtils::byte_stream_split(self.bits_per_value as u64),
+            )?;
+            return Ok(Some((
+                MiniBlockCompressed {
+                    data: vec![LanceBuffer::from(compressed)],
+                    chunks,
+                    num_values: num_rows,
+                },
+                encoding,
+            )));
+        }
+
+        let chunks_per_task = num_chunks.div_ceil(num_tasks);
+        let raw = data.data;
+        let mut tasks = Vec::with_capacity(num_tasks);
+        let mut lo = 0;
+        while lo < num_chunks {
+            let hi = (lo + chunks_per_task).min(num_chunks);
+            let encoder = encoder.clone();
+            let raw = raw.clone();
+            let compressor = compressor.clone();
+            tasks.push(spawn_cpu(move || {
+                encoder.compress_chunk_range(
+                    &raw,
+                    lo,
+                    hi,
+                    bytes_per_row,
+                    bytes_per_chunk,
+                    compressor.as_ref(),
+                )
+            }));
+            lo = hi;
+        }
+
+        let parts = join_all(tasks)
+            .await
+            .into_iter()
+            .collect::<Result<Vec<_>>>()?;
+        let total_compressed: usize = parts.iter().map(|(buf, _)| buf.len()).sum();
+        if total_compressed >= total {
+            return Ok(None);
+        }
+
+        let (compressed, chunks) = spawn_cpu(move || {
+            let mut compressed = Vec::with_capacity(total_compressed);
+            let mut chunks = Vec::with_capacity(num_chunks);
+            for (buf, part_chunks) in parts {
+                compressed.extend_from_slice(&buf);
+                chunks.extend(part_chunks);
+            }
+            Ok::<_, Error>((compressed, chunks))
+        })
+        .await?;
+        let encoding = EncodingUtils::wrapped(
+            config,
+            EncodingUtils::byte_stream_split(self.bits_per_value as u64),
+        )?;
+        Ok(Some((
+            MiniBlockCompressed {
+                data: vec![LanceBuffer::from(compressed)],
+                chunks,
+                num_values: num_rows,
+            },
+            encoding,
+        )))
+    }
+
     fn max_chunk_size(&self) -> usize {
         // For ByteStreamSplit, total bytes = bytes_per_value * chunk_size
         // MAX_MINIBLOCK_BYTES = 8186
@@ -112,7 +321,7 @@ impl ByteStreamSplitEncoder {
 impl MiniBlockCompressor for ByteStreamSplitEncoder {
     fn compress(
         &self,
-        _context: MiniBlockCompressionContext,
+        context: MiniBlockCompressionContext,
         page: DataBlock,
     ) -> Result<(MiniBlockCompressed, CompressiveEncoding)> {
         match page {
@@ -127,10 +336,7 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
                             chunks: vec![],
                             num_values: 0,
                         },
-                        EncodingUtils::byte_stream_split(EncodingUtils::flat(
-                            self.bits_per_value as u64,
-                            None,
-                        )),
+                        EncodingUtils::byte_stream_split(self.bits_per_value as u64),
                     ));
                 }
 
@@ -162,7 +368,11 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
                     ));
                 }
 
-                let max_chunk_size = self.max_chunk_size();
+                let max_chunk_size = context
+                    .fixed_width_values_per_chunk(num_values, 1, 1, |values| {
+                        values * bytes_per_value as u64
+                    })?
+                    .map_or_else(|| self.max_chunk_size(), |values| values as usize);
                 let mut global_buffer: Vec<u8> = Vec::with_capacity(total_size);
                 let dst_base = global_buffer.as_mut_ptr();
                 let mut chunks = Vec::with_capacity(num_values_usize.div_ceil(max_chunk_size));
@@ -209,11 +419,7 @@ impl MiniBlockCompressor for ByteStreamSplitEncoder {
 
                 let data_buffers = vec![LanceBuffer::from(global_buffer)];
 
-                // TODO: Should support underlying compression
-                let encoding = EncodingUtils::byte_stream_split(EncodingUtils::flat(
-                    self.bits_per_value as u64,
-                    None,
-                ));
+                let encoding = EncodingUtils::byte_stream_split(self.bits_per_value as u64);
 
                 Ok((
                     MiniBlockCompressed {
@@ -350,11 +556,14 @@ unsafe fn split_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes_p
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
-            4 => return aarch64_neon::split_w4(src, dst, num_values),
-            8 => return aarch64_neon::split_w8(src, dst, num_values),
+            4 => aarch64_neon::split_w4(src, dst, num_values),
+            8 => aarch64_neon::split_w8(src, dst, num_values),
             _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
         }
     }
+    // NEON is mandatory on aarch64 and covers every supported width, so the
+    // scalar fallback is unreachable there and must not be compiled.
+    #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
         4 => split_scalar_range::<4>(src, dst, num_values, 0),
         8 => split_scalar_range::<8>(src, dst, num_values, 0),
@@ -385,11 +594,14 @@ unsafe fn unsplit_streams(src: *const u8, dst: *mut u8, num_values: usize, bytes
     #[cfg(target_arch = "aarch64")]
     {
         match bytes_per_value {
-            4 => return aarch64_neon::unsplit_w4(src, dst, num_values),
-            8 => return aarch64_neon::unsplit_w8(src, dst, num_values),
+            4 => aarch64_neon::unsplit_w4(src, dst, num_values),
+            8 => aarch64_neon::unsplit_w8(src, dst, num_values),
             _ => unreachable!("ByteStreamSplit only supports 4 or 8 byte values"),
         }
     }
+    // NEON is mandatory on aarch64 and covers every supported width, so the
+    // scalar fallback is unreachable there and must not be compiled.
+    #[cfg(not(target_arch = "aarch64"))]
     match bytes_per_value {
         4 => unsplit_scalar_range::<4>(src, dst, num_values, 0),
         8 => unsplit_scalar_range::<8>(src, dst, num_values, 0),
@@ -815,6 +1027,8 @@ fn evaluate_entropy_for_bss(data: &FixedWidthDataBlock, sensitivity: f32) -> boo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encodings::physical::block::{CompressionScheme, PARALLEL_MIN_BYTES};
+    use crate::encodings::physical::general::GeneralMiniBlockDecompressor;
     use rstest::rstest;
 
     #[test]
@@ -1055,5 +1269,137 @@ mod tests {
             .unwrap_err();
         assert!(matches!(decode_err, lance_core::Error::InvalidInput { .. }));
         assert!(decode_err.to_string().contains("Expected 16 bytes"));
+    }
+
+    #[rstest::rstest]
+    #[case::zstd_compressible(CompressionScheme::Zstd, true)]
+    #[case::lz4_compressible(CompressionScheme::Lz4, true)]
+    #[case::lz4_incompressible(CompressionScheme::Lz4, false)]
+    #[test_log::test(tokio::test)]
+    async fn test_bss_fsl_general_parallel_matches_sequential(
+        #[case] scheme: CompressionScheme,
+        #[case] compressible: bool,
+    ) {
+        // Cohere-like FSL<f32>[1024]: 2304 rows * 1024 * 4 = 9 MiB (> PARALLEL_MIN_BYTES),
+        // 2 rows per chunk = 1152 independent 8 KiB chunks.
+        let rows = 2304usize;
+        let items_per_row = 1024usize;
+        let rows_per_chunk = 2usize;
+        let num_values = rows * items_per_row;
+        let floats: Vec<f32> = if compressible {
+            (0..num_values)
+                .map(|i| 0.5 + ((i % 32) as f32) * 0.0005)
+                .collect()
+        } else {
+            let mut state = 0xfeed_face_cafe_beef_u64;
+            (0..num_values)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    f32::from_bits(state as u32)
+                })
+                .collect()
+        };
+        let raw_bytes: Vec<u8> = bytemuck::cast_slice(&floats).to_vec();
+        let block = FixedWidthDataBlock {
+            data: LanceBuffer::from(raw_bytes.clone()),
+            bits_per_value: 32,
+            num_values: num_values as u64,
+            block_info: BlockInfo::new(),
+        };
+        let encoder = ByteStreamSplitEncoder::new(32);
+        let config = CompressionConfig::new(scheme, None);
+
+        let seq = encoder
+            .compress_rows_with_general(&block, rows_per_chunk, items_per_row, config)
+            .unwrap();
+        let par = encoder
+            .compress_rows_with_general_async(block, rows_per_chunk, items_per_row, config)
+            .await
+            .unwrap();
+
+        if !compressible {
+            assert!(seq.is_none());
+            assert!(par.is_none());
+            return;
+        }
+        let (seq_compressed, seq_encoding) = seq.expect("compressible BSS+general should compress");
+        let (par_compressed, par_encoding) = par.expect("async BSS+general should compress");
+        assert_eq!(seq_encoding, par_encoding);
+        assert_eq!(seq_compressed.num_values, par_compressed.num_values);
+        assert_eq!(seq_compressed.data.len(), 1);
+        assert_eq!(par_compressed.data.len(), 1);
+        assert_eq!(
+            seq_compressed.data[0].as_ref(),
+            par_compressed.data[0].as_ref()
+        );
+        assert_eq!(seq_compressed.chunks.len(), par_compressed.chunks.len());
+        for (a, b) in seq_compressed.chunks.iter().zip(&par_compressed.chunks) {
+            assert_eq!(a.buffer_sizes, b.buffer_sizes);
+            assert_eq!(a.log_num_values, b.log_num_values);
+        }
+
+        // Round-trip every chunk back to raw f32 bytes.
+        let decompressor = GeneralMiniBlockDecompressor::new(
+            Box::new(ByteStreamSplitDecompressor::new(32)),
+            config,
+        );
+        let mut rebuilt = Vec::with_capacity(raw_bytes.len());
+        let mut byte_offset = 0usize;
+        let mut row_offset = 0u64;
+        for chunk in &par_compressed.chunks {
+            let chunk_rows = chunk.num_values(row_offset, par_compressed.num_values);
+            let size = chunk.buffer_sizes[0] as usize;
+            let slice = par_compressed.data[0].slice_with_length(byte_offset, size);
+            let decoded = decompressor
+                .decompress(vec![slice], chunk_rows * items_per_row as u64)
+                .unwrap();
+            rebuilt.extend_from_slice(decoded.as_fixed_width_ref().unwrap().data.as_ref());
+            byte_offset += size;
+            row_offset += chunk_rows;
+        }
+        assert_eq!(row_offset, rows as u64);
+        assert_eq!(rebuilt, raw_bytes);
+    }
+
+    #[test_log::test(tokio::test)]
+    async fn test_bss_fsl_general_async_releases_guard_on_error() {
+        #[derive(Debug)]
+        struct FailingCompressor;
+
+        impl BufferCompressor for FailingCompressor {
+            fn compress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+                Err(Error::internal("injected bss compression failure"))
+            }
+
+            fn decompress(&self, _input_buf: &[u8], _output_buf: &mut Vec<u8>) -> Result<()> {
+                Err(Error::internal("injected bss decompression failure"))
+            }
+
+            fn config(&self) -> CompressionConfig {
+                CompressionConfig::new(CompressionScheme::Lz4, None)
+            }
+        }
+
+        let items_per_row = 1024usize;
+        let rows = PARALLEL_MIN_BYTES / (items_per_row * 4);
+        let raw = LanceBuffer::from(vec![0u8; PARALLEL_MIN_BYTES]);
+        let encoder = ByteStreamSplitEncoder::new(32);
+        let config = CompressionConfig::new(CompressionScheme::Lz4, None);
+        let failing: Arc<dyn BufferCompressor> = Arc::new(FailingCompressor);
+
+        let block = FixedWidthDataBlock {
+            data: raw,
+            bits_per_value: 32,
+            num_values: (rows * items_per_row) as u64,
+            block_info: BlockInfo::new(),
+        };
+        let err = encoder
+            .compress_rows_with_compressor_async(block, 2, items_per_row, config, failing)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected bss compression failure"));
     }
 }

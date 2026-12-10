@@ -61,8 +61,10 @@ use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
 
 use super::index::{
-    MemIndexRegistry, MemIndexSpec, ResolveContext, unsupported_index_type, validate_index_specs,
+    BTreeMemIndexPlugin, MemIndexRegistry, MemIndexSpec, ResolveContext, ResolvedIndex,
+    unsupported_index_type, validate_index_specs,
 };
+use super::nested_btree::NestedBTree;
 use super::scanner::exec::validate_pk_types;
 use super::scanner::sstable_cache::open_sstable;
 use super::scanner::{DatasetCache, ShardSnapshot};
@@ -349,8 +351,7 @@ async fn mint_mem_wal_dir_id(dataset: &Dataset) -> Result<String> {
         let dir_id = generate_mem_wal_dir_id(dataset.uri());
         let prefix = mem_wal_path(&base_path, &dir_id);
         let first = store
-            .inner
-            .list(Some(&prefix))
+            .list_objects(Some(&prefix))
             .next()
             .await
             .transpose()
@@ -601,6 +602,11 @@ pub trait DatasetMemWalExt {
     /// A named set is validated against the table before the commit. It takes
     /// effect for MemTables built after it; a writer already open picks it up
     /// through [`Self::refresh_mem_wal_index_configs`].
+    ///
+    /// An existing MemWAL on data file versions 2.1 through 2.3 can name one
+    /// plain BTree on a primitive Struct leaf. The base-inclusive LSM scan uses
+    /// the leaf's logical NULLs, including NULL parents. Writers that may open
+    /// the same shard must support this selector before it is installed.
     async fn update_mem_wal_maintained_indexes(
         &mut self,
         indexes: Option<Vec<String>>,
@@ -655,6 +661,9 @@ pub trait DatasetMemWalExt {
     /// The default `config.shard_spec_id` is resolved to the index's sole
     /// automatic sharding spec; an explicit id must match it. A manually
     /// sharded index accepts only id `0`.
+    ///
+    /// A writer with a memtable is refused with an invalid-input error while
+    /// `LANCE_MEMORY_OBSERVE` holds a value other than a boolean.
     ///
     /// # Arguments
     ///
@@ -746,7 +755,7 @@ impl DatasetMemWalExt for Dataset {
         }
 
         if !maintain_all_indexes {
-            validate_maintained_indexes_with(self, &indexes, registry).await?;
+            validate_named_indexes(self, &indexes, registry, true).await?;
         }
 
         let details = MemWalIndexDetails {
@@ -850,32 +859,10 @@ impl DatasetMemWalExt for Dataset {
         config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
         let index_specs = maintained_index_specs(self, &details, &config).await?;
 
-        // Set shard_id in config
         config.shard_id = shard_id;
         config.dir_id = details.dir_id.clone();
 
-        // Inject the dataset's store params + session so the flusher opens the
-        // base + generations with the same store the base was resolved with.
-        config.store_params = self.store_params().cloned();
-        config.session = Some(self.session());
-
-        // Reuse the dataset's own object store + base path; `ObjectStore::from_uri`
-        // would discard the store params the dataset was opened with, signing WAL
-        // writes with the ambient identity. Mirrors `list_mem_wal_latest_shard_ids`.
-        let base_uri = self.uri();
-        let store = self.object_store(None).await?;
-        let base_path = self.branch_location().path;
-
-        // Create ShardWriter
-        ShardWriter::open(
-            store,
-            base_path,
-            base_uri,
-            config,
-            Arc::new(super::arrow_schema_with_field_ids(self.schema())),
-            index_specs,
-        )
-        .await
+        ShardWriter::open_with_dataset(self, config, index_specs).await
     }
 
     async fn refresh_mem_wal_index_configs(
@@ -968,6 +955,7 @@ async fn maintained_index_specs(
         &config.mem_index_registry,
         OnMissingIndex::Skip,
         on_unsupported,
+        !details.maintain_all_indexes,
     )
     .await
 }
@@ -1030,6 +1018,7 @@ async fn build_index_specs(
     registry: &MemIndexRegistry,
     on_missing: OnMissingIndex,
     on_unsupported: OnUnsupportedIndex,
+    allow_nested_btree: bool,
 ) -> Result<Vec<MemIndexSpec>> {
     // The shard schema is the base schema plus `_tombstone`, as
     // `ShardWriter::open` extends it.
@@ -1044,6 +1033,7 @@ async fn build_index_specs(
 
     let mut index_specs = Vec::with_capacity(index_names.len());
     let mut listed = std::collections::HashSet::new();
+    let mut has_nested_btree = false;
     for index_name in index_names {
         // A name listed twice is one index.
         if !listed.insert(index_name.as_str()) {
@@ -1123,7 +1113,31 @@ async fn build_index_specs(
             &columns,
             overrides.get(index_name).map(|o| o.as_ref()),
         );
-        let resolved = plugin.resolve(&ctx).await?;
+        let nested =
+            if allow_nested_btree && (plugin.as_ref() as &dyn Any).is::<BTreeMemIndexPlugin>() {
+                NestedBTree::index_field(&index_meta)
+                    .and_then(|id| NestedBTree::resolve(index_name, dataset.schema(), id))
+            } else {
+                None
+            };
+        let resolved = if let Some(nested) = nested {
+            if has_nested_btree {
+                return Err(Error::invalid_input(
+                    "MemWAL can explicitly maintain only one nested BTree",
+                ));
+            }
+            let version = dataset.manifest().data_storage_format.lance_file_format();
+            if !NestedBTree::supports_file_version(version) {
+                return Err(Error::invalid_input(format!(
+                    "MemWAL index '{index_name}' requires data file version 2.1 or later for a nested BTree; found {version:?}",
+                )));
+            }
+            has_nested_btree = true;
+            ResolvedIndex::with_params(vec![nested.path().to_string()], nested)
+                .with_field_ids(index_meta.keyed_fields().to_vec())
+        } else {
+            plugin.resolve(&ctx).await?
+        };
         if ctx.overrides_ignored() {
             warn!(
                 index = index_name,
@@ -1237,6 +1251,15 @@ pub async fn validate_maintained_indexes_with(
     index_names: &[String],
     registry: &MemIndexRegistry,
 ) -> Result<()> {
+    validate_named_indexes(dataset, index_names, registry, false).await
+}
+
+async fn validate_named_indexes(
+    dataset: &Dataset,
+    index_names: &[String],
+    registry: &MemIndexRegistry,
+    allow_nested_btree: bool,
+) -> Result<()> {
     // Validation does not depend on a writer's settings.
     let index_specs = build_index_specs(
         dataset,
@@ -1245,6 +1268,7 @@ pub async fn validate_maintained_indexes_with(
         registry,
         OnMissingIndex::Reject,
         OnUnsupportedIndex::Reject,
+        allow_nested_btree,
     )
     .await?;
 
@@ -2615,6 +2639,7 @@ mod tests {
                     &registry,
                     OnMissingIndex::Reject,
                     on_unsupported,
+                    false,
                 )
                 .await
             }
@@ -2721,6 +2746,7 @@ mod tests {
             &MemIndexRegistry::default(),
             OnMissingIndex::Reject,
             OnUnsupportedIndex::Reject,
+            false,
         )
         .await
         .unwrap();

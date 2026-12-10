@@ -13,6 +13,7 @@ from ._dataset.cleanup import CleanupPolicy, CleanupRule, KeepOne, RemoveAll
 from ._dataset.index import Index, IndexFile
 from ._dataset.merge_insert import MergeInsertBuilder
 from ._dataset.optimize import AutoCleanupConfig
+from ._dataset.refs import _timestamp_from_nanos
 from ._dataset.scanner import LanceScanner
 from ._dataset.stats import DataStatistics, FieldStatistics
 from ._dataset.transaction import LanceOperation, Transaction
@@ -38,7 +39,7 @@ from .dataset import (
     batch_udf,
     write_dataset,
 )
-from .fragment import FragmentMetadata, LanceFragment
+from .fragment import FragmentMetadata, FragmentSlice, LanceFragment
 from .lance import (
     CleanupCandidateFile,
     CleanupExplanation,
@@ -107,6 +108,7 @@ __all__ = [
     "FieldStatistics",
     "FragmentAddColumnsCleanup",
     "FragmentMetadata",
+    "FragmentSlice",
     "FtsToken",
     "Index",
     "IndexFile",
@@ -171,6 +173,9 @@ def dataset(
         Address to the Lance dataset. It can be a local file path `/tmp/data.lance`,
         or a cloud object store URI, i.e., `s3://bucket/data.lance`.
         Either `uri` or (`namespace_client` + `table_id`) must be provided.
+        A physical branch URI grants access within that prefix. To open a
+        branch with access to its inherited data, use
+        ``lance.dataset(table_uri).checkout_version((branch, None))``.
     version : optional, int | str
         If specified, load a specific version of the Lance dataset. Else, loads the
         latest version. A version number (`int`) or a tag (`str`) can be provided.
@@ -206,12 +211,9 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
-        For datasets with additional registered base paths, a key of the form
-        ``base_<id>.<key>`` applies ``<key>`` only to the base path with that
-        manifest id, overriding the unscoped options that every base inherits.
-        For example ``{"account_key": "shared", "base_1.account_key": "abc"}``
-        makes base 1 use ``account_key = abc`` while all other options are
-        shared.
+        These options apply within the supplied table root. Use
+        ``base_store_params`` to authorize registered bases outside that root
+        and configure their connections.
     default_scan_options : optional, dict
         Default scan options that are used when scanning the dataset.  This accepts
         the same arguments described in :py:meth:`lance.LanceDataset.scanner`.  The
@@ -234,6 +236,10 @@ def dataset(
           large string/binary columns. This is enabled by default. You can disable
           it globally by setting LANCE_READ_CACHE_REPETITION_INDEX=false.
         - validate_on_decode (bool): Whether to validate data during decoding
+        - allow_external_blob_outside_bases (bool): Allow trusted legacy tables
+          to read unregistered External blobs and follow bases outside the table
+          root. Defaults to False. Prefer ``base_store_params`` to grant specific
+          registered bases.
     session : optional, lance.Session
         A session to use for this dataset. This contains the caches used by the
         across multiple datasets.
@@ -247,12 +253,11 @@ def dataset(
         The table identifier when using a namespace (e.g., ["my_table"]).
         Must be provided together with `namespace_client`. Cannot be used with `uri`.
     base_store_params : dict of str to dict, optional
-        Runtime-only object store parameters keyed by base path URI. Each key
-        is a base path URI (e.g., "s3://bucket/path") and each value is a dict
-        of storage options (credentials, endpoint, etc.) for that base.  These
-        take precedence over ``base_<id>.<key>`` entries in ``storage_options``.
-        When a base has no explicit entry here, the top-level
-        ``storage_options`` is used as a fallback.
+        Authorize registered bases below URI prefixes such as "s3://bucket/path".
+        The most specific matching prefix supplies the base's storage options.
+        Matching uses whole path components and the storage authority, including
+        the revision for ``hf://`` locations. The top-level ``storage_options``
+        apply only within the table's own storage root.
 
     Notes
     -----
@@ -336,10 +341,15 @@ def dataset(
     )
     if version is None and asof is not None:
         ts_cutoff = sanitize_ts(asof)
-        ver_cutoff = max(
-            [v["version"] for v in ds.versions() if v["timestamp"] < ts_cutoff],
-            default=None,
-        )
+        # A tzinfo whose utcoffset() is None does not make the cutoff aware:
+        # Python still compares such datetimes as naive local times.
+        is_aware = ts_cutoff.utcoffset() is not None
+
+        def older(ts_nanos: int) -> bool:
+            ts = _timestamp_from_nanos(ts_nanos)
+            return (ts.astimezone() if is_aware else ts) < ts_cutoff
+
+        ver_cutoff = ds._ds._version_as_of(older)
         if ver_cutoff is None:
             raise ValueError(
                 f"{ts_cutoff} is earlier than the first version of this dataset"
@@ -352,6 +362,8 @@ def dataset(
                 commit_lock=commit_lock,
                 index_cache_size=index_cache_size,
                 storage_options=storage_options,
+                # The first open already consumed any scope iterators.
+                default_scan_options=ds._default_scan_options,
                 metadata_cache_size_bytes=metadata_cache_size_bytes,
                 index_cache_size_bytes=index_cache_size_bytes,
                 read_params=read_params,

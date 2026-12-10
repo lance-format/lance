@@ -504,37 +504,26 @@ impl<'a> Selector<'a> {
         let JsonbItemType::Array(arr_len) = jsonb_item_type else {
             return Ok(());
         };
+        // One slot per element the indices name, in the order and with the
+        // multiplicity they name it: `$[5, 0]` selects 5 then 0, `$[1, 1]`
+        // selects the second element twice.
+        let mut wanted = Vec::new();
         for array_index in array_indices {
-            let indices = array_index.to_indices(arr_len);
-            if indices.is_empty() {
-                continue;
+            for position in array_index.to_range(arr_len).into_iter().flatten() {
+                wanted.push((position, wanted.len()));
             }
-            match parent_item {
-                JsonbItem::Raw(raw) => {
-                    let array_iter_opt = ArrayIterator::new(raw)?;
-                    if let Some(array_iter) = array_iter_opt {
-                        for (i, item_result) in &mut array_iter.enumerate() {
-                            let item = item_result?;
-                            if indices.contains(&i) {
-                                self.items.push_back(item);
-                            }
-                        }
-                    }
-                }
-                JsonbItem::Owned(ref owned) => {
-                    let array_iter_opt = ArrayIterator::new(owned.as_raw())?;
-                    if let Some(array_iter) = array_iter_opt {
-                        for (i, item_result) in &mut array_iter.enumerate() {
-                            let item = item_result?;
-                            if indices.contains(&i) {
-                                let owned_item = OwnedJsonb::from_item(item)?;
-                                self.items.push_back(JsonbItem::Owned(owned_item));
-                            }
-                        }
-                    }
-                }
-                _ => {}
+        }
+        match parent_item {
+            JsonbItem::Raw(raw) => {
+                self.items.extend(elements_at(raw, &mut wanted)?);
             }
+            JsonbItem::Owned(ref owned) => {
+                for item in elements_at(owned.as_raw(), &mut wanted)? {
+                    let owned_item = OwnedJsonb::from_item(item)?;
+                    self.items.push_back(JsonbItem::Owned(owned_item));
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -603,14 +592,14 @@ impl<'a> Selector<'a> {
         match op {
             UnaryOperator::Add => {
                 for num in nums {
-                    let owned_num = OwnedJsonb::new(Value::Number(num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
             UnaryOperator::Subtract => {
                 for num in nums {
                     let neg_num = num.neg()?;
-                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).to_vec());
+                    let owned_num = OwnedJsonb::new(Value::Number(neg_num).try_to_vec()?);
                     num_vals.push(JsonbItem::Owned(owned_num));
                 }
             }
@@ -642,7 +631,7 @@ impl<'a> Selector<'a> {
             BinaryOperator::Modulo => lnum.rem(rnum)?,
             _ => return Ok(vec![]),
         };
-        let owned_num = OwnedJsonb::new(Value::Number(num_val).to_vec());
+        let owned_num = OwnedJsonb::new(Value::Number(num_val).try_to_vec()?);
         Ok(vec![JsonbItem::Owned(owned_num)])
     }
 
@@ -658,7 +647,7 @@ impl<'a> Selector<'a> {
         };
         // Literals are wrapped in a single-element array so they compare like
         // the array of values selected by the other side of the expression.
-        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).to_vec());
+        let owned_val = OwnedJsonb::new(Value::Array(vec![value]).try_to_vec()?);
         Ok(JsonbItem::Owned(owned_val))
     }
 
@@ -672,18 +661,22 @@ impl<'a> Selector<'a> {
                 BinaryOperator::Or => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs || rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    // SQL three-valued logic, as in `eval_compare`: unknown
+                    // survives only when neither operand decides the result.
+                    Ok(match (lhs, rhs) {
+                        (Some(true), _) | (_, Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::And => {
                     let lhs = self.eval_filter_expr(item.clone(), left)?;
                     let rhs = self.eval_filter_expr(item.clone(), right)?;
-                    match (lhs, rhs) {
-                        (Some(lhs), Some(rhs)) => Ok(Some(lhs && rhs)),
-                        (_, _) => Ok(None),
-                    }
+                    Ok(match (lhs, rhs) {
+                        (Some(false), _) | (_, Some(false)) => Some(false),
+                        (Some(true), Some(true)) => Some(true),
+                        _ => None,
+                    })
                 }
                 BinaryOperator::Eq
                 | BinaryOperator::NotEq
@@ -697,7 +690,7 @@ impl<'a> Selector<'a> {
                     let res = self.eval_compare(op, &lhs, &rhs);
                     Ok(res)
                 }
-                _ => Ok(None),
+                _ => Err(Error::InvalidJsonPath),
             },
             Expr::ExistsFunc(paths) => {
                 let res = self.eval_exists(item, paths)?;
@@ -842,15 +835,21 @@ impl<'a> Selector<'a> {
             (ExprValue::Values(lhses), ExprValue::Values(rhses)) => (lhses.clone(), rhses.clone()),
         };
 
+        // A wildcard comparison is existential: any pair comparing true
+        // selects the item, even when an earlier pair was incomparable.
+        // Incomparable pairs only surface as SQL-style unknown (None) when no
+        // pair compares true, so the result never depends on pair order.
+        let mut saw_unknown = false;
         for lval in lvals.iter() {
             for rval in rvals.iter() {
-                let res = self.compare_value(op, lval.clone(), rval.clone())?;
-                if res {
-                    return Some(true);
+                match self.compare_value(op, lval.clone(), rval.clone()) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => saw_unknown = true,
                 }
             }
         }
-        Some(false)
+        if saw_unknown { None } else { Some(false) }
     }
 
     fn compare_value(
@@ -889,5 +888,57 @@ impl<'a> Selector<'a> {
         } else {
             None
         }
+    }
+}
+
+/// The elements of the array at the positions in `wanted`, each paired with
+/// its slot in the result. The array is read in one pass that stops at the
+/// highest position named and decodes only the elements named.
+fn elements_at<'a>(
+    raw_jsonb: RawJsonb<'a>,
+    wanted: &mut [(usize, usize)],
+) -> Result<Vec<JsonbItem<'a>>> {
+    let mut elements: Vec<Option<JsonbItem>> = vec![None; wanted.len()];
+    wanted.sort_unstable();
+    if let Some(mut array_iter) = ArrayIterator::new(raw_jsonb)? {
+        let mut next = 0;
+        while next < wanted.len() {
+            let position = wanted[next].0;
+            array_iter.skip_to(position)?;
+            let item = array_iter.next().transpose()?.ok_or(Error::InvalidJsonb)?;
+            // A position named more than once takes the element each time.
+            while next < wanted.len() && wanted[next].0 == position {
+                elements[wanted[next].1] = Some(item.clone());
+                next += 1;
+            }
+        }
+    }
+    elements
+        .into_iter()
+        .map(|element| element.ok_or(Error::InvalidJsonb))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Selector;
+    use crate::jsonpath::parse_json_path;
+    use crate::{OwnedJsonb, RawJsonb};
+
+    #[test]
+    fn index_union_reads_array_prefix_once() {
+        let array: OwnedJsonb = "[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]".parse().unwrap();
+        let path = parse_json_path(b"$[7, 3, 7, 5]").unwrap();
+        let mut selector = Selector::new(array.as_raw());
+
+        let before = RawJsonb::jentry_read_count();
+        let values = selector.select_values(&path).unwrap();
+        let reads = RawJsonb::jentry_read_count() - before;
+
+        assert_eq!(values.len(), 4);
+        assert!(
+            reads <= 8,
+            "index union read {reads} JEntries for an 8-element prefix"
+        );
     }
 }

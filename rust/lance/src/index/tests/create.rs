@@ -3,6 +3,7 @@
 
 use super::support::*;
 use super::*;
+use arrow_array::types::UInt64Type;
 
 #[tokio::test]
 async fn test_recreate_index() {
@@ -198,6 +199,102 @@ async fn test_create_index_too_small_for_pq() {
     // up once the column can train.
     let unindexed = dataset.unindexed_fragments("vector_idx").await.unwrap();
     assert_eq!(unindexed.len(), dataset.get_fragments().len());
+}
+
+#[rstest]
+#[case::empty(0, 0, 0)]
+#[case::non_empty(100, 100, 0)]
+#[case::all_null(100, 0, 0)]
+#[case::partly_null(100, 50, 0)]
+#[case::multiple_fragments(50, 50, 50)]
+#[tokio::test]
+async fn test_pinned_scan_of_a_definition_only_segment(
+    #[case] rows: usize,
+    #[case] non_null: usize,
+    #[case] appended_rows: usize,
+    #[values(false, true)] explicit_fragments: bool,
+    #[values(false, true)] fast_search: bool,
+    #[values(false, true)] batch_nearest: bool,
+) {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), rows, non_null).await;
+    if appended_rows > 0 {
+        dataset = append_vectors(test_dir.path(), appended_rows).await;
+        assert_eq!(dataset.fragments().len(), 2);
+    }
+
+    // Fewer than 256 vectors cannot train this PQ codebook.
+    let params = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::Dot, 1);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert!(segment_covers_nothing(&indices[0]));
+
+    let query: arrow_array::ArrayRef = if batch_nearest {
+        Arc::new(
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.5_f32; 32]), 16)
+                .unwrap(),
+        )
+    } else {
+        Arc::new(Float32Array::from(vec![0.5_f32; 16]))
+    };
+    let mut scan = dataset.scan();
+    scan.nearest("vector", query.as_ref(), 5)
+        .unwrap()
+        .with_row_id()
+        .with_index_segments(vec![indices[0].uuid])
+        .unwrap();
+    if explicit_fragments {
+        scan.with_fragments(dataset.fragments().to_vec());
+    }
+    if fast_search {
+        scan.fast_search();
+    }
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result.schema().field_with_name("query_index").is_ok(),
+        batch_nearest
+    );
+
+    if !explicit_fragments || fast_search || non_null + appended_rows == 0 {
+        assert_eq!(result.num_rows(), 0);
+    } else {
+        // An explicit fragment scope still searches uncovered rows using the
+        // definition's metric, which differs from the column's L2 default.
+        let expected = dataset
+            .scan()
+            .nearest("vector", query.as_ref(), 5)
+            .unwrap()
+            .distance_metric(DistanceType::Dot)
+            .use_index(false)
+            .with_row_id()
+            .try_into_batch()
+            .await
+            .unwrap();
+        let expected_ids = expected["_rowid"].as_primitive::<UInt64Type>();
+        let actual_ids = result["_rowid"].as_primitive::<UInt64Type>();
+        let recalled = expected_ids
+            .values()
+            .iter()
+            .filter(|id| actual_ids.values().contains(id))
+            .count();
+        assert_eq!(recalled as f64 / expected.num_rows() as f64, 1.0);
+        assert_eq!(result, expected);
+    }
+
+    if !explicit_fragments {
+        let error = scan
+            .distance_metric(DistanceType::L2)
+            .try_into_batch()
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains(
+            "with_index_segments requested metric L2 but the selected index segments use Dot"
+        ));
+    }
 }
 
 /// More partitions requested than the data supports trains fewer of them.
@@ -560,6 +657,234 @@ async fn test_create_index_without_a_codebook_trains_on_a_small_table(
         !segment_covers_nothing(&indices[0]),
         "should have trained and covered the table"
     );
+}
+
+/// An index declared before its column holds a vector is recorded as a
+/// definition whatever its type, and optimize trains it once vectors arrive.
+#[rstest]
+#[case::ivf_flat(VectorIndexParams::ivf_flat(1, DistanceType::L2))]
+#[case::ivf_pq(VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 1))]
+#[case::ivf_sq(VectorIndexParams::with_ivf_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    SQBuildParams::default()
+))]
+#[case::ivf_rq(VectorIndexParams::ivf_rq(1, 8, DistanceType::L2))]
+#[case::ivf_hnsw_flat(VectorIndexParams::ivf_hnsw(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default()
+))]
+#[case::ivf_hnsw_pq(VectorIndexParams::with_ivf_hnsw_pq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    PQBuildParams::new(4, 8)
+))]
+#[case::ivf_hnsw_sq(VectorIndexParams::with_ivf_hnsw_sq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    SQBuildParams::default()
+))]
+#[case::ivf_hnsw_rq(VectorIndexParams::with_ivf_hnsw_rq_params(
+    DistanceType::L2,
+    IvfBuildParams::new(1),
+    HnswBuildParams::default(),
+    lance_index::vector::bq::RQBuildParams::default()
+))]
+#[tokio::test]
+async fn test_index_over_no_vectors_trains_once_they_arrive(#[case] params: VectorIndexParams) {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), 100, 0).await;
+
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .expect("a column with no vectors still accepts an index");
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .expect("optimize has nothing to train on yet");
+    assert!(segment_covers_nothing(
+        &dataset.load_indices().await.unwrap()[0]
+    ));
+
+    let mut dataset = append_vectors(test_dir.path(), 3000).await;
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert!(!segment_covers_nothing(&indices[0]));
+
+    let results = dataset
+        .scan()
+        .nearest("vector", &Float32Array::from(vec![0.0_f32; 16]), 5)
+        .unwrap()
+        .fast_search()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(results.num_rows(), 5);
+}
+
+/// Quantized refinement against an index still awaiting training answers by
+/// flat search, unless the index is of a type that could never refine.
+#[tokio::test]
+async fn test_quantized_refine_against_a_definition_only_index() {
+    let query = Float32Array::from(vec![0.0_f32; 16]);
+    let sq = VectorIndexParams::with_ivf_sq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(1),
+        SQBuildParams::default(),
+    );
+    let pq = VectorIndexParams::ivf_pq(1, 8, 4, DistanceType::L2, 1);
+    for (params, refines) in [(sq, true), (pq, false)] {
+        let test_dir = tempfile::tempdir().unwrap();
+        let mut dataset = partly_null_vector_dataset(test_dir.path(), 100, 0).await;
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .await
+            .unwrap();
+        let dataset = append_vectors(test_dir.path(), 100).await;
+        assert!(segment_covers_nothing(
+            &dataset.load_indices().await.unwrap()[0]
+        ));
+
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 5)
+            .unwrap()
+            .quantized_refine(2);
+        match scan.try_into_batch().await {
+            Ok(results) => assert!(refines && results.num_rows() == 5),
+            Err(error) => assert!(!refines && error.to_string().contains("got IVF_PQ")),
+        }
+    }
+}
+
+/// The flat fallback validates only the index the query selected, not every
+/// definition on the column.
+#[tokio::test]
+async fn test_quantized_refine_fallback_validates_the_selected_index() {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), 4, 0).await;
+    let sq = VectorIndexParams::with_ivf_sq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(1),
+        SQBuildParams::default(),
+    );
+    let pq = VectorIndexParams::ivf_pq(1, 8, 2, DistanceType::L2, 1);
+    for (name, params) in [("sq", &sq), ("pq", &pq)] {
+        dataset
+            .create_index(
+                &["vector"],
+                IndexType::Vector,
+                Some(name.into()),
+                params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let indices = dataset.load_indices().await.unwrap();
+    let uuid_of = |name: &str| indices.iter().find(|i| i.name == name).unwrap().uuid;
+
+    let query = Float32Array::from(vec![1.0_f32; 16]);
+    for (name, refines) in [("sq", true), ("pq", false)] {
+        let mut scan = dataset.scan();
+        scan.with_index_segments(vec![uuid_of(name)])
+            .unwrap()
+            .with_fragments(dataset.fragments().to_vec())
+            .nearest("vector", &query, 1)
+            .unwrap()
+            .quantized_refine(2);
+        match scan.try_into_batch().await {
+            Ok(results) => assert!(refines && results.num_rows() == 0, "{name}"),
+            Err(error) => assert!(
+                !refines && error.to_string().contains("got IVF_PQ"),
+                "{name}: {error}"
+            ),
+        }
+    }
+}
+
+/// Supplied IVF centroids need no vectors, so IVF_FLAT trains at once. SQ still
+/// learns its bounds from vectors, and an untrained index cannot keep the
+/// centroids, so IVF_SQ is refused rather than silently retrained later.
+#[tokio::test]
+async fn test_supplied_centroids_on_a_column_with_no_vectors() {
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values((0..32).map(|i| i as f32)),
+            16,
+        )
+        .unwrap(),
+    );
+    let ivf = IvfBuildParams::try_with_centroids(2, centroids).unwrap();
+    let flat = VectorIndexParams::with_ivf_flat_params(DistanceType::L2, ivf.clone());
+    let sq = VectorIndexParams::with_ivf_sq_params(DistanceType::L2, ivf, SQBuildParams::default());
+    for (params, trains) in [(flat, true), (sq, false)] {
+        let test_dir = tempfile::tempdir().unwrap();
+        let mut dataset = partly_null_vector_dataset(test_dir.path(), 4, 0).await;
+        let result = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, false)
+            .await;
+        if trains {
+            result.unwrap();
+            assert!(!segment_covers_nothing(
+                &dataset.load_indices().await.unwrap()[0]
+            ));
+            assert_eq!(trained_partitions(&dataset).await, vec![2]);
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(
+                error.contains("cannot keep the supplied IVF centroids"),
+                "{error}"
+            );
+            assert!(dataset.load_indices().await.unwrap().is_empty());
+        }
+    }
+}
+
+/// Optimizing a definition that still has no vectors to train leaves it as is.
+#[tokio::test]
+async fn test_optimize_leaves_an_untrainable_definition_alone() {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = partly_null_vector_dataset(test_dir.path(), 4, 0).await;
+    let params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+    let before = dataset.load_indices().await.unwrap()[0].uuid;
+
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+
+    let indices = dataset.load_indices().await.unwrap();
+    assert_eq!(indices.len(), 1);
+    assert_eq!(indices[0].uuid, before);
+}
+
+/// Rows of empty lists hold no vectors either.
+#[tokio::test]
+async fn test_index_over_empty_multivector_lists_records_a_definition() {
+    let test_dir = tempfile::tempdir().unwrap();
+    let mut dataset = multivector_dataset_with(test_dir.path(), &[0; 100]).await;
+
+    let params = VectorIndexParams::ivf_flat(1, DistanceType::Cosine);
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, false)
+        .await
+        .unwrap();
+
+    assert!(segment_covers_nothing(
+        &dataset.load_indices().await.unwrap()[0]
+    ));
 }
 
 /// A multivector row holds a list, so the floor counts the vectors in the
@@ -989,7 +1314,7 @@ async fn test_scalar_index_retained_after_delete_all(
     // Critical test: Verify the fragment bitmap is empty after delete
     let index_after_delete = &indices_after_delete[0];
     let effective_bitmap = index_after_delete
-        .effective_fragment_bitmap(&dataset.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),
@@ -1196,7 +1521,7 @@ async fn test_scalar_index_retained_after_update(
     let indices = dataset.load_indices().await.unwrap();
     let index = &indices[0];
     let effective_bitmap = index
-        .effective_fragment_bitmap(&dataset.fragment_bitmap)
+        .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
         .unwrap();
     assert!(
         effective_bitmap.is_empty(),

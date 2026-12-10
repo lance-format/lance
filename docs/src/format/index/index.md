@@ -54,7 +54,7 @@ Each segment is an independent, self-contained index covering a subset of the da
 Each index segment covers a disjoint subset of fragments in the dataset. The segments must cover
 all rows in the fragments they cover, with one exception: if a fragment has delete markers at the time
 of index creation, the index segment is allowed to not contain the deleted rows. The fragments an index
-covers are those recorded in the `fragment_bitmap` field.
+covers are the committed fragment IDs recorded in the `fragment_bitmap` field.
 
 Index segments together **do not** need to cover all fragments. This means an index isn't required to
 be fully up-to-date. When this happens, engines can split their queries into indexed and unindexed
@@ -104,9 +104,15 @@ Index segments are created and updated through a transactional process:
      may appear in both lists when the index carries a value it is also keyed on. Empty for an index
      that carries no extra columns. Declaring a column here does not by itself make it servable --
      see [Serving carried columns](#serving-carried-columns).
-   - `fragment_bitmap`: The set of fragment IDs covered by this segment
+   - `fragment_bitmap`: The committed fragment IDs covered by this segment
+   - `local_fragment_aliases`: fragment IDs referenced by the segment's files, mapped
+     to committed fragment IDs. An empty map means no mapping
+     (see [Local fragment aliases](#local-fragment-aliases)).
    - `index_details`: Index-specific configuration and parameters
    - `version`: The format version of this index type
+   - `index_feature_flags`: The capabilities a client needs to use this segment that are
+     independent of its version.
+   - `minor_version`: The segment's [minor version](#minor-version) within `version`
    - See the full protobuf definition in [table.proto](https://github.com/lance-format/lance/blob/main/protos/table.proto).
 
 3. **Commit the transaction**: Write a new manifest that includes the new index segment
@@ -130,10 +136,72 @@ Before using an index segment, engines must verify they support it:
 2. **Check the version**: The `version` field in `IndexMetadata` indicates the format
    version of the index segment. If the engine does not support this version, it should
    skip this index segment. This allows index formats to evolve over time while
-   maintaining backwards compatibility.
+   maintaining backwards compatibility. Readers do not check `minor_version`.
+
+3. **Check the feature flags**: The `index_feature_flags` field in `IndexMetadata` is a
+   bitmap of capabilities the segment requires that are independent of its version. If
+   the engine does not recognize every set bit, it should skip this index segment. See
+   [Index feature flags](#index-feature-flags).
 
 When an engine cannot use an index segment, it should fall back to scanning the
 fragments that would have been covered by that segment.
+
+### Index feature flags
+
+`IndexMetadata.index_feature_flags` (field 15) is a 64-bit word declaring the
+capabilities a client must implement to use that one segment. It is the segment-level
+counterpart of the manifest's `reader_feature_flags` and `writer_feature_flags`, and it
+is checked *in addition to* `index_version`, never instead of it.
+
+Zero, the default, means the segment requires nothing beyond its `index_details` type and
+its `index_version`. That is what every segment written before this field existed
+requires, so an absent field and a zero field are the same statement.
+
+**No bits are defined yet.** Every bit position is reserved.
+
+#### Why a word rather than a version bump
+
+Supporting backwards compatibility requires that new features remain opt-in for some amount of time.  To support rapid development we often implement many new features either concurrently or back-to-back.
+
+As indexes develop multiple opt-in features we need some way to turn capabilities on individually.  For example, if we add features A and B we might have users that want to use "just feature A" and other users that want "just feature B".  If we only have a version number then we can't handle both scenarios.
+
+#### Client rules
+
+A client that does not recognize every set bit of a segment's `index_feature_flags`:
+
+- must not answer queries from the segment;
+- must not rewrite, merge, or remap it;
+- must not extend its `fragment_bitmap`.
+
+It may carry the segment forward unchanged, and it may drop the segment. A reader that
+skips a segment falls back to scanning the fragments that segment covers, exactly as for
+an unsupported `index_version`.
+
+A client that does recognize every set bit must preserve the word on any segment it
+carries forward. A new segment does not inherit the word from the segments it was built
+from: its writer declares what the segment it actually wrote requires.
+
+#### Manifest fence
+
+A nonzero `index_feature_flags` on any retained segment requires
+`FLAG_INDEX_FEATURE_FLAGS` (`2^24`) in both the `reader_feature_flags` and the
+`writer_feature_flags` of every manifest that retains it, set in the commit that first
+stores the value. Both bits are cleared once no retained segment declares flags. The bit
+is not sticky: it follows the segments, so a derived snapshot, including a clone or a
+restore, recomputes it from the segments that snapshot retains.
+
+The fence exists because the field is additive: a client written before it ignores an
+unknown proto field, so it would use a segment whose requirements it cannot honor and
+return wrong results with no error. The manifest bit is the only thing such a client
+does check. A client without the bit therefore refuses the whole table, while a client
+with the bit refuses only the individual segments whose declared flags it does not
+recognize.
+
+Setting a segment-level flag raises a table's reader requirements, so every
+`index_feature_flags` bit ships default-off: no default setting produces it, and
+maintenance operations such as compaction, optimize, and incremental indexing preserve a
+segment's existing form rather than introducing a flag on a table that does not already
+carry one. Turning a bit on by default is a breaking change.
 
 ### Covering-field contracts
 
@@ -229,9 +297,16 @@ The `IndexMetadata` message contains important information about the index segme
   authoritative for what the segment can serve -- see
   [Serving carried columns](#serving-carried-columns) and the legacy interpretation under
   [Covering-field contracts](#covering-field-contracts).
-- `fragment_bitmap`: the set of fragment IDs covered by this index segment.
+- `fragment_bitmap`: the committed fragment IDs covered by this index segment.
+- `local_fragment_aliases`: fragment IDs referenced by the segment's files, mapped
+  to committed fragment IDs. An empty map means no mapping
+  (see [Local fragment aliases](#local-fragment-aliases)).
 - `index_details`: a protobuf `Any` message that contains index-specific details, such as index type,
   parameters, and storage format. This allows different index types to store their own metadata.
+- `index_feature_flags`: capabilities required to use this segment that are independent of
+  its `index_version`. Zero means the segment requires nothing beyond its details type and
+  version. A client that does not recognize every set bit must skip the segment
+  (see [Index feature flags](#index-feature-flags)).
 
 <details>
   <summary>Full protobuf definitions</summary>
@@ -246,6 +321,50 @@ There are both part of the `table.proto` file in the Lance source code.
 
 </details>
 
+### Local fragment aliases
+
+`IndexMetadata.local_fragment_aliases` (field 14) translates fragment IDs
+referenced by a segment's files so a commit retry can reuse prepared index
+files when fragment allocation changes. An empty map means no mapping. An
+entry `{17: 42}` maps fragment 17 to 42, and any unmapped fragment ID keeps
+its original ID. Translation is not transitive: with `{17: 42, 42: 43}`,
+stored 17 resolves to 42, not 43.
+
+The map applies to fragment IDs referenced by the segment's files.
+Apply it once, before any later transformation, including
+[Fragment Reuse Index (FRI)](system/frag_reuse.md) remap. A physical row
+address keeps its 32-bit row offset. Stable logical row IDs and user column
+values are unchanged. With entry `17 -> 42` and FRI translation
+`(42, 5) -> (60, 3)`, stored address `(17, 5)` resolves to `(60, 3)`.
+Retargeting the map directly to fragment 60 would lose the row offset change.
+
+A segment whose files store stable row IDs must not carry local fragment
+aliases. A commit retry can reassign row IDs as well as fragment IDs, and the
+map cannot translate row IDs.
+
+`fragment_bitmap` must hold committed dataset fragment IDs, not local IDs.
+When a commit or rebase changes the committed ID of a fragment referenced
+through `local_fragment_aliases`, it must update `fragment_bitmap` and the
+aliases together. The index files do not need to be rewritten. For example,
+local fragment 17 committing as dataset fragment 42 records
+`local_fragment_aliases: {17: 42}` and `fragment_bitmap: {42}`. If conflict
+resolution rebases that fragment to 43, the manifest updates to
+`local_fragment_aliases: {17: 43}` and `fragment_bitmap: {43}`.
+
+Operations that retain index files must retain their aliases. Index rewrites
+and merges must resolve aliases before writing replacement files.
+
+Keys and values must be less than `2^32 - 1`. `u32::MAX` (`2^32 - 1`) is
+reserved for `RowAddress::TOMBSTONE_FRAG`. Two stored fragment IDs in the same
+segment must not resolve to the same final fragment ID. `{17: 42}` is invalid
+when the segment also stores 42 and leaves 42 unmapped.
+
+A nonempty map requires `FLAG_LOCAL_FRAGMENT_ALIASES` (`2^20`) in both reader
+and writer [feature flags](../table/versioning.md#feature-flags). Both bits
+are set while any retained segment has a nonempty map, including when
+`fragment_bitmap` is empty, and cleared when none do. The flag is reserved.
+Readers and writers reject it until alias support lands.
+
 ### Index Segment Metadata
 
 Like `Manifest.table_metadata`, `IndexMetadata.metadata` is a `map<string, string>`
@@ -258,6 +377,46 @@ must remain valid after changes to the segment.
 
 A nonempty map requires `FLAG_OBJECT_METADATA` (`1 << 17`) in
 `writer_feature_flags`. Readers may ignore it.
+
+### Minor version
+
+`IndexMetadata.minor_version` tells maintenance that a segment is stale. It is not a
+capability declaration: readers must ignore it, and must not reject a segment for its minor
+version, lower or higher than they know. An absent value reads as 0.
+
+Each index type numbers minor versions within each `version`. The minor version starts at
+0, never decreases, and increments with each change to the layout the type's writer
+produces that every reader of that `version` can still read, such as an added optional
+column or a writer fix. It resets to 0 when `version` is raised. Segments of one index are
+rebuilt independently, so segments at every minor version of one `version` must remain
+usable together in one index; a layout that cannot be queried beside the earlier ones
+raises `version` instead.
+
+A type may compute its latest minor version from a segment's `index_details`, so that a
+change to one layout the details select, such as a full text search posting format, leaves
+segments with other details current.
+
+A writer records the minor version of the layout it wrote; callers do not choose it.
+
+- A segment built from source rows records the latest minor version for its `version` and
+  details.
+- A segment built from the contents of other segments without rereading source rows, such
+  as a remap after compaction or a merge of segments, records the lowest minor version
+  among them, or the latest one the writer produces if that is lower: a writer may
+  re-encode the contents in its own layout. A writer that rewrote the contents in its
+  latest layout records that minor version instead. A `Rewrite` transaction states it in
+  `RewrittenIndex.new_minor_version`; a remapped segment whose transaction states none
+  records 0.
+
+A segment is **behind** when its minor version is lower than the latest one the writer
+produces for its `version` and details. An engine may rebuild a behind segment, keeping its
+`version` and details, and should bound how much it rebuilds at a time.
+
+Recording minor versions is opt-in per table, because it refuses older writers. A table
+opts in by setting `FLAG_INDEX_MINOR_VERSIONS` (`1 << 25`) in `writer_feature_flags`,
+which refuses writers that do not record minor versions. A writer sets the flag only when
+the application asks for it, and does not clear it. In a manifest without the flag,
+writers leave `minor_version` absent and maintenance does not use it.
 
 ## Handling deleted and invalidated rows
 

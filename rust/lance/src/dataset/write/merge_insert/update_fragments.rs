@@ -1,13 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use super::adaptive::{self, MatchCounts};
 use super::job::fragment_update_session_context;
-use super::{MAX_FRAGMENT_UPDATE_BATCH_BYTES, analysis};
+use super::{MergeInsertBudget, analysis};
 use super::{MergeInsertJob, PatchedFragments};
 use crate::dataset::rowids::load_spilled_row_lineage;
 use crate::dataset::utils::SchemaAdapter;
 use crate::dataset::write::cleanup_data_fragments;
-use crate::dataset::write::seeds::SeedCollector;
+use crate::dataset::write::seeds::collect_write_seeds;
 use crate::dataset::write::{
     TargetBaseInfo, WriteParams, write_fragments_internal, write_fragments_internal_impl,
 };
@@ -44,7 +45,7 @@ use lance_datafusion::{
     chunker::chunk_stream,
     dataframe::BatchStreamGrouper,
     exec::{HardCapBatchSizeExec, LanceExecutionOptions, provider_to_stream},
-    utils::reader_to_stream,
+    utils::{from_datafusion_stream, reader_to_stream},
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
@@ -139,6 +140,9 @@ impl MergeInsertJob {
     /// `source` must carry `_rowaddr` plus the columns to write. A null
     /// `_rowaddr` routes the row to a new fragment. Join columns in `on` are
     /// written for new rows but preserved in existing fragments.
+    ///
+    /// With `may_move_rows`, the matched rows are instead rewritten whole into
+    /// new fragments when that writes fewer bytes than patching; see [`adaptive`].
     #[allow(
         clippy::too_many_arguments,
         reason = "Partial updates carry operation-scoped spill resources and caller file-write parameters"
@@ -152,6 +156,7 @@ impl MergeInsertJob {
         versions: (u64, ConcreteFileVersion),
         on: &[String],
         write_params: Arc<WriteParams>,
+        may_move_rows: bool,
     ) -> Result<PatchedFragments> {
         let (current_version, write_version) = versions;
         // Fully stage the joined updates before starting the fragment sort. An
@@ -163,9 +168,16 @@ impl MergeInsertJob {
         // in-memory allowance would weaken the operation's bounded-memory
         // contract.
         let staged_source = analysis::replay(source, 0, spill_session_context).await?;
-        provider_to_stream(staged_source.clone())
+        let counts = provider_to_stream(staged_source.clone())
             .await?
-            .try_for_each(|_| async { Ok::<(), DataFusionError>(()) })
+            .try_fold(MatchCounts::default(), |mut counts, batch| async move {
+                if may_move_rows {
+                    counts
+                        .observe(&batch)
+                        .map_err(|error| DataFusionError::External(Box::new(error)))?;
+                }
+                Ok::<_, DataFusionError>(counts)
+            })
             .await?;
         let source = provider_to_stream(staged_source).await?;
         let source_schema = source.schema();
@@ -210,7 +222,7 @@ impl MergeInsertJob {
                         .map(|c| {
                             Arc::new(HardCapBatchSizeExec::new(
                                 c.clone(),
-                                MAX_FRAGMENT_UPDATE_BATCH_BYTES,
+                                MergeInsertBudget::MAX_BATCH_BYTES,
                             )) as Arc<dyn ExecutionPlan>
                         })
                         .collect();
@@ -231,12 +243,25 @@ impl MergeInsertJob {
         };
         let mut group_stream = BatchStreamGrouper::new(capped_stream, "_fragment_id".into());
 
+        if may_move_rows && adaptive::prefers_moving(&dataset, &source_schema, on, &counts).await? {
+            return adaptive::move_rows(
+                &dataset,
+                &source_schema,
+                on,
+                group_stream,
+                write_version,
+                &write_params,
+                &target_bases_info,
+            )
+            .await;
+        }
+
         // Can update the fragments in parallel.
         let patched = Arc::new(PatchSink::default());
         let diagnostics = analysis::scope(spill_session_context);
         let new_fragments = Arc::new(Mutex::new(Vec::new()));
         let mut tasks = JoinSet::new();
-        let task_limit = dataset.object_store.as_ref().io_parallelism();
+        let task_limit = dataset.table_state.object_store.as_ref().io_parallelism();
         let reservation =
             MemoryConsumer::new("MergeInsert").register(session_ctx.task_ctx().memory_pool());
 
@@ -254,8 +279,8 @@ impl MergeInsertJob {
             tasks.shutdown().await;
             let written = new_fragments.lock().unwrap().clone();
             cleanup_data_fragments(
-                &dataset.object_store,
-                &dataset.base,
+                &dataset.table_state.object_store,
+                &dataset.table_state.base,
                 target_bases_info.as_deref(),
                 &written,
             )
@@ -281,7 +306,7 @@ impl MergeInsertJob {
                 versions: (u64, ConcreteFileVersion),
                 diagnostics: Option<Arc<analysis::AnalysisScope>>,
             ) -> Result<usize> {
-                let mut metadata = fragment.metadata.clone();
+                let mut metadata = fragment.metadata().clone();
                 let (current_version, write_version) = versions;
                 // batches still have _rowaddr
                 let write_schema = batches[0]
@@ -374,13 +399,8 @@ impl MergeInsertJob {
                     // Exact, deletion-free coverage can be written directly because the
                     // batches are sorted by row address.
 
-                    let mut seeds = SeedCollector::for_write(
-                        write_version,
-                        Some(&dataset),
-                        &write_schema,
-                        true,
-                    )
-                    .await?;
+                    let mut seeds =
+                        collect_write_seeds(write_version, &dataset, &write_schema).await?;
                     let mut writer =
                         versions::open_update_writer(write_version, &dataset, &write_schema, false)
                             .await?;
@@ -578,20 +598,39 @@ impl MergeInsertJob {
                 let reader = RecordBatchIterator::new(batches, write_schema.clone());
                 let stream = reader_to_stream(Box::new(reader));
 
-                let write_schema = dataset.schema().project_by_schema(
-                    write_schema.as_ref(),
-                    OnMissing::Error,
-                    OnTypeMismatch::Error,
-                )?;
+                let write_schema = dataset
+                    .schema()
+                    .project_by_schema(
+                        write_schema.as_ref(),
+                        OnMissing::Error,
+                        OnTypeMismatch::Error,
+                    )
+                    .or_else(|error| {
+                        if !versions::writes_blob_v2(write_version) {
+                            return Err(error);
+                        }
+                        // Promote Blob items for projection while retaining the
+                        // target's list tags and field IDs. The Blob v2 writer
+                        // converts the original byte arrays.
+                        let source =
+                            lance_core::datatypes::Schema::try_from(write_schema.as_ref())?;
+                        let (source, target) =
+                            lance_table_runtime::write::blob_write_comparison_schemas(
+                                &source,
+                                dataset.schema(),
+                                write_version,
+                            )?;
+                        target.project_by_schema(&source, OnMissing::Error, OnTypeMismatch::Error)
+                    })?;
 
                 let (fragments, _) = if let Some(scope) = diagnostics {
                     write_fragments_internal_impl(
                         write_version,
                         Some(dataset.as_ref()),
-                        dataset.object_store.clone(),
-                        &dataset.base,
+                        dataset.table_state.object_store.clone(),
+                        &dataset.table_state.base,
                         write_schema,
-                        stream,
+                        from_datafusion_stream(stream),
                         write_params.as_ref().clone(),
                         (*target_bases_info).clone(),
                         None,
@@ -606,8 +645,8 @@ impl MergeInsertJob {
                     write_fragments_internal(
                         write_version,
                         Some(dataset.as_ref()),
-                        dataset.object_store.clone(),
-                        &dataset.base,
+                        dataset.table_state.object_store.clone(),
+                        &dataset.table_state.base,
                         write_schema,
                         stream,
                         write_params.as_ref().clone(),
@@ -794,6 +833,8 @@ impl MergeInsertJob {
             new_fragments,
             fields_modified: all_fields_updated.into_iter().collect(),
             matched_offsets: UpdatedFragmentOffsets(matched_offsets),
+            removed_fragment_ids: Vec::new(),
+            moved_rows: None,
         })
     }
 }
@@ -875,6 +916,7 @@ mod tests {
             ),
             &[],
             Arc::new(WriteParams::default()),
+            false,
         )
         .await
         .unwrap_err();

@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_core::{ROW_ADDR, ROW_ADDR_FIELD};
 
 #[rstest::rstest]
 #[case::or(Operator::Or, None, vec![0, 1, 2])]
@@ -31,7 +32,7 @@ async fn flat_bm25_batches_preserve_full_corpus_scores(
     .collect::<Vec<_>>();
     let mut batch = arrow_array::record_batch!(
         ("text", Utf8, docs),
-        ("_rowid", UInt64, vec![0_u64, 1, 2, 3, 4, 5])
+        ("_rowaddr", UInt64, vec![0_u64, 1, 2, 3, 4, 5])
     )
     .unwrap();
     if document_granularity.is_list_element() {
@@ -86,7 +87,7 @@ async fn flat_bm25_batches_preserve_full_corpus_scores(
     let mut actual_rows = Vec::new();
     for batch in batches {
         assert_eq!(batch.num_rows(), 1);
-        let row = batch[ROW_ID].as_primitive::<UInt64Type>().value(0);
+        let row = batch[ROW_ADDR].as_primitive::<UInt64Type>().value(0);
         actual_rows.push(row);
         if document_granularity.is_list_element() {
             let coordinates = batch.column(1).as_list::<i32>().value(0);
@@ -121,7 +122,7 @@ async fn flat_bm25_batches_preserve_full_corpus_scores(
 async fn flat_bm25_empty_input_preserves_base_statistics(#[values(false, true)] empty_batch: bool) {
     let batch = arrow_array::record_batch!(
         ("text", Utf8, Vec::<String>::new()),
-        ("_rowid", UInt64, Vec::<u64>::new())
+        ("_rowaddr", UInt64, Vec::<u64>::new())
     )
     .unwrap();
     let input = Box::pin(RecordBatchStreamAdapter::new(
@@ -175,7 +176,7 @@ async fn test_ngram_phrase_preserves_positions_indexed_and_flat(
         .num_workers(1);
     let batch = arrow_array::record_batch!(
         ("doc", Utf8, vec![Some("abcd"), Some("zz"), None, Some("")]),
-        ("_rowid", UInt64, vec![1_u64, 2, 3, 4])
+        ("_rowaddr", UInt64, vec![1_u64, 2, 3, 4])
     )
     .unwrap();
     let tmpdir = TempObjDir::default();
@@ -262,7 +263,7 @@ async fn test_ngram_phrase_preserves_positions_indexed_and_flat(
     let batches: Vec<_> = result.try_collect().await.unwrap();
     let scored_flat_rows = batches
         .iter()
-        .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values())
+        .flat_map(|batch| batch[ROW_ADDR].as_primitive::<UInt64Type>().values())
         .copied()
         .collect::<Vec<_>>();
     assert_eq!(
@@ -309,7 +310,7 @@ async fn test_ngram_match_requires_all_terms_indexed_and_flat(
                 Some("")
             ]
         ),
-        ("_rowid", UInt64, (1..=9).collect::<Vec<u64>>())
+        ("_rowaddr", UInt64, (1..=9).collect::<Vec<u64>>())
     )
     .unwrap();
     let tmpdir = TempObjDir::default();
@@ -404,7 +405,7 @@ async fn test_ngram_match_requires_all_terms_indexed_and_flat(
             None,
         )
         .unwrap();
-        let mut flat_row_ids = result[ROW_ID]
+        let mut flat_row_ids = result[ROW_ADDR]
             .as_primitive::<UInt64Type>()
             .values()
             .to_vec();
@@ -461,7 +462,11 @@ async fn test_document_lengths_indexed_and_flat(
     docs.extend([None, Some("")]);
     let batch = arrow_array::record_batch!(
         ("doc", Utf8, docs.clone()),
-        ("_rowid", UInt64, (0..docs.len() as u64).collect::<Vec<_>>())
+        (
+            "_rowaddr",
+            UInt64,
+            (0..docs.len() as u64).collect::<Vec<_>>()
+        )
     )
     .unwrap();
     let query_tokens = Arc::new(Tokens::new(vec!["get".to_string()], DocType::Text));
@@ -544,7 +549,7 @@ async fn flat_bm25_search_stream_with_metrics_records_elapsed_compute() {
 
     // Tiny stream of one batch containing the query term in two rows.
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("text", DataType::Utf8, false),
     ]));
     let batch = RecordBatch::try_new(
@@ -599,7 +604,7 @@ async fn flat_bm25_search_stream_with_metrics_records_elapsed_compute() {
 async fn flat_bm25_phrase_honors_positions_slop_and_repeated_terms() {
     async fn search(query: &str, slop: u32) -> Vec<u64> {
         let schema = Arc::new(Schema::new(vec![
-            ROW_ID_FIELD.clone(),
+            ROW_ADDR_FIELD.clone(),
             Field::new("text", DataType::Utf8, false),
         ]));
         let batch = RecordBatch::try_new(
@@ -645,7 +650,7 @@ async fn flat_bm25_phrase_honors_positions_slop_and_repeated_terms() {
             .await
             .unwrap()
             .iter()
-            .flat_map(|batch| batch[ROW_ID].as_primitive::<UInt64Type>().values())
+            .flat_map(|batch| batch[ROW_ADDR].as_primitive::<UInt64Type>().values())
             .copied()
             .collect()
     }
@@ -658,7 +663,7 @@ async fn flat_bm25_phrase_honors_positions_slop_and_repeated_terms() {
 #[test]
 fn flat_full_text_search_supports_phrase_queries() {
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("text", DataType::Utf8, false),
     ]));
     let batch = RecordBatch::try_new(
@@ -689,7 +694,7 @@ fn flat_full_text_search_supports_phrase_queries() {
 #[tokio::test]
 async fn flat_bm25_skips_zero_token_documents_from_corpus_stats() {
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("text", DataType::Utf8, true),
     ]));
     let batch = RecordBatch::try_new(
@@ -729,7 +734,9 @@ async fn flat_bm25_skips_zero_token_documents_from_corpus_stats() {
 
     assert_eq!(counted_input.num_rows(), 1);
     assert_eq!(
-        counted_input[ROW_ID].as_primitive::<UInt64Type>().values(),
+        counted_input[ROW_ADDR]
+            .as_primitive::<UInt64Type>()
+            .values(),
         &[5]
     );
     let scorer = initialize_scorer(None, query_tokens.as_ref(), &counted_input);
@@ -748,7 +755,7 @@ async fn flat_bm25_skips_zero_token_documents_from_corpus_stats() {
 async fn flat_bm25_preserves_zero_token_list_element_documents() {
     let coordinate_column = doc_index_storage_column(0);
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new(&coordinate_column, DataType::UInt32, false),
         Field::new("text", DataType::Utf8, true),
     ]));
@@ -801,20 +808,24 @@ async fn flat_bm25_preserves_zero_token_list_element_documents() {
     assert_eq!(scorer.num_docs_containing_token("hello"), 1);
 }
 
+#[rstest::rstest]
+#[case::plain("alpha", "alpha", "alpha filler filler filler")]
+#[case::stemming("RUNNING", "run", "runs filler filler filler")]
 #[tokio::test]
-async fn flat_bm25_search_uses_full_document_length_for_normalization() {
+async fn flat_bm25_search_uses_full_document_length_for_normalization(
+    #[case] query: &str,
+    #[case] short: &str,
+    #[case] long: &str,
+) {
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("text", DataType::Utf8, false),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
         vec![
-            Arc::new(UInt64Array::from(vec![0u64, 1])),
-            Arc::new(StringArray::from(vec![
-                "alpha",
-                "alpha filler filler filler filler filler filler filler filler filler",
-            ])),
+            Arc::new(UInt64Array::from(vec![0u64, 1, 2])),
+            Arc::new(StringArray::from(vec![short, long, "filler filler"])),
         ],
     )
     .unwrap();
@@ -823,14 +834,12 @@ async fn flat_bm25_search_uses_full_document_length_for_normalization() {
         schema.clone(),
         stream::iter(vec![Ok(batch)]),
     ));
-    let tokenizer: Box<dyn LanceTokenizer> = Box::new(TextTokenizer::new(
-        TextAnalyzer::builder(SimpleTokenizer::default()).build(),
-    ));
+    let tokenizer = InvertedIndexParams::default().build().unwrap();
 
     let result_stream = flat_bm25_search_stream_with_metrics(
         input,
         "text".to_string(),
-        "alpha".to_string(),
+        query.to_string(),
         tokenizer,
         None,
         100,
@@ -840,10 +849,18 @@ async fn flat_bm25_search_uses_full_document_length_for_normalization() {
     .unwrap();
     let batches: Vec<_> = result_stream.try_collect().await.unwrap();
     let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
-    let row_ids = scored[ROW_ID].as_primitive::<UInt64Type>();
+    let row_ids = scored[ROW_ADDR].as_primitive::<UInt64Type>();
     let scores = scored[SCORE_COL].as_primitive::<Float32Type>();
 
     assert_eq!(row_ids.values(), &[0, 1]);
+    // Three nonempty documents, seven tokens, and two documents containing
+    // the query term. The nonmatching row contributes to both N and avgdl.
+    let idf = (1.0_f32 + 1.5 / 2.5).ln();
+    for (row, length) in [1.0_f32, 4.0].into_iter().enumerate() {
+        let norm = 1.2 * (0.25 + 0.75 * length / (7.0 / 3.0));
+        let expected = idf * 2.2 / (1.0 + norm);
+        assert!((scores.value(row) - expected).abs() < 1e-6);
+    }
     assert!(
         scores.value(0) > scores.value(1),
         "same term frequency should score shorter document higher; short={}, long={}",
@@ -852,8 +869,12 @@ async fn flat_bm25_search_uses_full_document_length_for_normalization() {
     );
 }
 
+#[rstest::rstest]
+#[case::utf8(DataType::new_list(DataType::Utf8, true))]
+#[case::utf8_view(DataType::new_list(DataType::Utf8View, true))]
+#[case::large_list_utf8_view(DataType::new_large_list(DataType::Utf8View, true))]
 #[tokio::test]
-async fn flat_bm25_search_treats_string_lists_as_row_documents() {
+async fn flat_bm25_search_treats_string_lists_as_row_documents(#[case] data_type: DataType) {
     let mut docs_builder = GenericListBuilder::<i32, _>::new(GenericStringBuilder::<i32>::new());
     docs_builder.values().append_value("alpha");
     docs_builder.values().append_value("alpha beta");
@@ -865,10 +886,10 @@ async fn flat_bm25_search_treats_string_lists_as_row_documents() {
     docs_builder.append(true);
     docs_builder.append(false);
 
-    let docs = Arc::new(docs_builder.finish()) as ArrayRef;
+    let docs = arrow::compute::cast(&docs_builder.finish(), &data_type).unwrap();
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
-        Field::new("text", docs.data_type().clone(), true),
+        ROW_ADDR_FIELD.clone(),
+        Field::new("text", data_type, true),
     ]));
     let batch = RecordBatch::try_new(
         schema.clone(),
@@ -900,7 +921,7 @@ async fn flat_bm25_search_treats_string_lists_as_row_documents() {
     .unwrap();
     let batches: Vec<_> = result_stream.try_collect().await.unwrap();
     let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
-    let row_ids = scored[ROW_ID].as_primitive::<UInt64Type>();
+    let row_ids = scored[ROW_ADDR].as_primitive::<UInt64Type>();
 
     assert_eq!(row_ids.values(), &[0]);
 }
@@ -908,7 +929,7 @@ async fn flat_bm25_search_treats_string_lists_as_row_documents() {
 #[tokio::test]
 async fn flat_bm25_search_code_and_uses_position_groups() {
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("code", DataType::Utf8, false),
     ]));
     let batch = RecordBatch::try_new(
@@ -949,7 +970,7 @@ async fn flat_bm25_search_code_and_uses_position_groups() {
 
     let batches: Vec<_> = result_stream.try_collect().await.unwrap();
     let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
-    let mut row_ids = scored[ROW_ID]
+    let mut row_ids = scored[ROW_ADDR]
         .as_primitive::<UInt64Type>()
         .values()
         .to_vec();
@@ -986,7 +1007,11 @@ async fn flat_phrase_code_uses_position_groups(
         Some(""),
     ];
     let batch = arrow_array::record_batch!(
-        ("_rowid", UInt64, (0..docs.len() as u64).collect::<Vec<_>>()),
+        (
+            "_rowaddr",
+            UInt64,
+            (0..docs.len() as u64).collect::<Vec<_>>()
+        ),
         ("code", Utf8, docs.to_vec())
     )
     .unwrap();
@@ -1031,7 +1056,7 @@ async fn flat_phrase_code_uses_position_groups(
     let batches = result_stream.try_collect::<Vec<_>>().await.unwrap();
     let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
     assert_eq!(
-        scored[ROW_ID].as_primitive::<UInt64Type>().values(),
+        scored[ROW_ADDR].as_primitive::<UInt64Type>().values(),
         expected
     );
 }
@@ -1039,7 +1064,7 @@ async fn flat_phrase_code_uses_position_groups(
 #[tokio::test]
 async fn flat_bm25_search_code_and_counts_repeated_subwords() {
     let schema = Arc::new(Schema::new(vec![
-        ROW_ID_FIELD.clone(),
+        ROW_ADDR_FIELD.clone(),
         Field::new("code", DataType::Utf8, false),
     ]));
     let batch = RecordBatch::try_new(
@@ -1075,7 +1100,165 @@ async fn flat_bm25_search_code_and_counts_repeated_subwords() {
 
     let batches: Vec<_> = result_stream.try_collect().await.unwrap();
     let scored = arrow::compute::concat_batches(&FTS_SCHEMA, &batches).unwrap();
-    let row_ids = scored[ROW_ID].as_primitive::<UInt64Type>().values();
+    let row_ids = scored[ROW_ADDR].as_primitive::<UInt64Type>().values();
 
     assert_eq!(row_ids, &[0]);
+}
+
+#[tokio::test]
+async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
+    let docs = vec![
+        "aapa foo",
+        "abpa bar",
+        "acpa baz",
+        "alpha beta",
+        "alpa beta",
+        "unrelated doc",
+    ];
+    let schema = Arc::new(Schema::new(vec![
+        ROW_ADDR_FIELD.clone(),
+        Field::new("text", DataType::Utf8, false),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(UInt64Array::from_iter_values(0..docs.len() as u64)),
+            Arc::new(StringArray::from(docs)),
+        ],
+    )
+    .unwrap();
+
+    // 1. max_expansions = 2 picks lex-smallest ["aapa", "abpa"] for "alpa~1".
+    let run_fuzzy = |query: &str,
+                     fuzziness: Option<u32>,
+                     max_expansions: usize,
+                     prefix_length: u32,
+                     operator: Operator,
+                     prepared: Option<Arc<PreparedBm25Query>>| {
+        let batch = batch.clone();
+        let schema = schema.clone();
+        let query = query.to_string();
+        async move {
+            let input: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                schema,
+                stream::iter(vec![Ok(batch)]),
+            ));
+            let doc_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+            let query_tok = InvertedIndexParams::default().stem(false).build().unwrap();
+            let (result_stream, scorer, _prepared) = flat_bm25_search_stream_with_fuzzy_and_scorer(
+                input,
+                "text".to_string(),
+                query,
+                doc_tok,
+                query_tok,
+                &[],
+                None,
+                FlatBm25SearchOptions {
+                    target_batch_size: 100,
+                    elapsed_compute: None,
+                    document_granularity: DocumentGranularity::Row,
+                    operator,
+                    boost: 1.0,
+                    phrase_slop: None,
+                },
+                FlatBm25FuzzyOptions {
+                    fuzziness,
+                    max_expansions,
+                    prefix_length,
+                    prepared_query: prepared,
+                },
+            )
+            .await?;
+            let batches = result_stream.try_collect::<Vec<_>>().await?;
+            let scored = if batches.is_empty() {
+                RecordBatch::new_empty(FTS_SCHEMA.clone())
+            } else {
+                arrow::compute::concat_batches(&FTS_SCHEMA, &batches)?
+            };
+            Ok::<_, datafusion_common::DataFusionError>((scored, scorer))
+        }
+    };
+
+    let (capped, scorer) = run_fuzzy("alpa", Some(1), 2, 0, Operator::Or, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        capped[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+        &[0, 1],
+        "max_expansions=2 must keep only lex-smallest ['aapa', 'abpa']"
+    );
+    assert_eq!(scorer.num_docs, 6);
+    assert_eq!(scorer.token_docs.get("aapa"), Some(&1));
+    assert_eq!(scorer.token_docs.get("abpa"), Some(&1));
+    assert_eq!(scorer.token_docs.get("acpa"), None);
+
+    for terms in ["alpa beta", "beta alpa"] {
+        let (hits, corpus) = run_fuzzy(terms, Some(1), 2, 0, Operator::And, None)
+            .await
+            .unwrap();
+        assert_eq!(hits[ROW_ADDR].as_primitive::<UInt64Type>().values(), &[4]);
+        assert_eq!(
+            corpus.token_docs,
+            HashMap::from([("alpa".into(), 1), ("beta".into(), 2)])
+        );
+    }
+
+    // 2. prefix_length = 2 requires "al" prefix -> ["alpa", "alpha"] (rows 3, 4).
+    let (prefixed, _) = run_fuzzy("alpa", Some(1), 50, 2, Operator::Or, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        prefixed[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+        &[3, 4]
+    );
+
+    // 3. Operator::And satisfied ("alpa betz~1" matches rows 3 and 4) vs unsatisfied.
+    let (and_ok, _) = run_fuzzy("alpa betz", Some(1), 50, 0, Operator::And, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        and_ok[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+        &[3, 4]
+    );
+
+    let (and_empty, _) = run_fuzzy("alpa zzzzz", Some(1), 50, 0, Operator::And, None)
+        .await
+        .unwrap();
+    assert_eq!(and_empty.num_rows(), 0);
+
+    // 4. AUTO fuzziness (`None`) on 4-char token "alpa" uses edit distance 1.
+    let (auto_res, _) = run_fuzzy("alpa", None, 50, 0, Operator::Or, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        auto_res[ROW_ADDR].as_primitive::<UInt64Type>().values(),
+        &[0, 1, 2, 3, 4]
+    );
+
+    // 5. PreparedBm25Query replay matches capped scores identically.
+    let prepared = Arc::new(PreparedBm25Query::from_parts(
+        Arc::new(
+            Tokens::try_from_parts(
+                vec!["aapa".into(), "abpa".into()],
+                vec![0, 0],
+                vec![0, 0],
+                crate::scalar::inverted::document_tokenizer::DocType::Text,
+            )
+            .unwrap(),
+        ),
+        Arc::new(scorer),
+        true,
+    ));
+    let (replayed, _) = run_fuzzy("alpa", Some(1), 2, 0, Operator::Or, Some(prepared))
+        .await
+        .unwrap();
+    assert_eq!(replayed, capped);
+
+    // 6. Excessive fuzziness fails cleanly (5+ char ASCII token with fuzziness=10
+    // exceeds the Levenshtein DFA state budget).
+    assert!(
+        run_fuzzy("quick", Some(10), 50, 0, Operator::Or, None)
+            .await
+            .is_err()
+    );
 }

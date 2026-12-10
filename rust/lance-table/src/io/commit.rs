@@ -22,13 +22,15 @@
 //! terms of a lock. The trait [CommitLock] can be implemented as a simpler
 //! alternative to [CommitHandler].
 
+use std::fmt::Debug;
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::{fmt::Debug, fs::DirEntry};
 
 use super::manifest::write_manifest;
+use bytes::{Bytes, BytesMut};
 use chrono::{DateTime, Utc};
 use futures::Stream;
 use futures::future::Either;
@@ -40,17 +42,22 @@ use futures::{
 use lance_file::format::{MAGIC, MAJOR_VERSION, MINOR_VERSION};
 use lance_io::object_writer::{ObjectWriter, WriteResult, get_etag};
 use object_store::ObjectStoreExt as OSObjectStoreExt;
-use object_store::PutOptions;
-use object_store::{Error as ObjectStoreError, ObjectStore as OSObjectStore, path::Path};
+use object_store::{
+    Error as ObjectStoreError, GetOptions, GetRange, ObjectStore as OSObjectStore, path::Path,
+};
+use object_store::{ObjectMeta, PutOptions};
 use tracing::{debug, info};
 use url::Url;
 
 #[cfg(feature = "dynamodb")]
 pub mod dynamodb;
 pub mod external_manifest;
+mod local_initial;
+#[doc(hidden)]
+pub use local_initial::InitialHistoryLock;
 
 use lance_core::{Error, Result};
-use lance_io::object_store::{ObjectStore, ObjectStoreExt, ObjectStoreParams};
+use lance_io::object_store::{CommitHandlerType, ObjectStore, ObjectStoreExt, ObjectStoreParams};
 use lance_io::traits::{WriteExt, Writer};
 
 use crate::format::{IndexMetadata, Manifest, Transaction, is_detached_version};
@@ -60,7 +67,9 @@ use {
     self::external_manifest::{ExternalManifestCommitHandler, ExternalManifestStore},
     aws_credential_types::provider::ProvideCredentials,
     aws_credential_types::provider::error::CredentialsError,
-    lance_io::object_store::{StorageOptions, providers::aws::build_aws_credential},
+    lance_io::object_store::{
+        StorageOptions, providers::aws::build_aws_credential_with_storage_options,
+    },
     object_store::aws::AmazonS3ConfigKey,
     object_store::aws::AwsCredentialProvider,
     std::borrow::Cow,
@@ -70,6 +79,9 @@ use {
 pub const VERSIONS_DIR: &str = "_versions";
 const MANIFEST_EXTENSION: &str = "manifest";
 const DETACHED_VERSION_PREFIX: &str = "d";
+/// Two keys cover the usual ordered V2 lookup and a commit probe with one
+/// intervening write. Older writers may need the normal-sized continuation.
+const MANIFEST_FIRST_PAGE_LIMIT: NonZeroUsize = NonZeroUsize::new(2).unwrap();
 /// File name for the JSON version hint file, stored under `_versions/`.
 ///
 /// The file contains `{"version":N}` where `N` is the latest committed version
@@ -174,8 +186,7 @@ impl ManifestNamingScheme {
 /// And it should also run until completion before resuming other operations.
 pub async fn migrate_scheme_to_v2(object_store: &ObjectStore, dataset_base: &Path) -> Result<()> {
     object_store
-        .inner
-        .list(Some(&dataset_base.clone().join(VERSIONS_DIR)))
+        .list_objects(Some(&dataset_base.clone().join(VERSIONS_DIR)))
         .try_filter(|res| {
             let res = if let Some(filename) = res.location.filename() {
                 ManifestNamingScheme::detect_scheme(filename) == Some(ManifestNamingScheme::V1)
@@ -188,7 +199,7 @@ pub async fn migrate_scheme_to_v2(object_store: &ObjectStore, dataset_base: &Pat
             let filename = meta.location.filename().unwrap();
             let version = ManifestNamingScheme::V1.parse_version(filename).unwrap();
             let path = ManifestNamingScheme::V2.manifest_path(dataset_base, version);
-            object_store.inner.rename(&meta.location, &path).await?;
+            object_store.rename(&meta.location, &path).await?;
             Ok(())
         })
         .await?;
@@ -280,6 +291,30 @@ pub struct ManifestLocation {
     pub last_modified: Option<DateTime<Utc>>,
 }
 
+impl ManifestLocation {
+    /// Build a location from an external store's registered final or staging path.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{ManifestLocation, ManifestNamingScheme};
+    /// let location = ManifestLocation::from_external_path(3, "table/_versions/3.manifest")?;
+    /// assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+    /// # Ok::<(), lance_core::Error>(())
+    /// ```
+    pub fn from_external_path(version: u64, path: &str) -> Result<Self> {
+        let path = Path::parse(path).map_err(|e| Error::invalid_input(e.to_string()))?;
+        let naming_scheme = external_manifest::detect_naming_scheme_from_path(&path)?;
+        Ok(Self {
+            version,
+            path,
+            naming_scheme,
+            size: None,
+            e_tag: None,
+            identity: None,
+            last_modified: None,
+        })
+    }
+}
+
 impl TryFrom<object_store::ObjectMeta> for ManifestLocation {
     type Error = Error;
 
@@ -320,6 +355,30 @@ async fn current_manifest_path(
     if object_store.has_direct_local_paths() {
         if let Ok(Some(location)) = current_manifest_local(base) {
             return Ok(location);
+        }
+    } else if let Some(filenames) = object_store
+        .scoped_local_file_names(&base.clone().join(VERSIONS_DIR))
+        .await?
+    {
+        if let Ok(Some((version, _, naming_scheme))) =
+            latest_local_manifest(filenames.into_iter().map(Ok))
+        {
+            let path = naming_scheme.manifest_path(base, version);
+            match object_store.stat(&path).await {
+                Ok(meta) => {
+                    return Ok(ManifestLocation {
+                        version,
+                        path,
+                        size: Some(meta.size),
+                        naming_scheme,
+                        e_tag: meta.e_tag,
+                        identity: None,
+                        last_modified: None,
+                    });
+                }
+                Err(ObjectStoreError::NotFound { .. }) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
     } else if uses_version_hint(object_store)
         && let Some(location) = read_version_hint_and_probe(object_store, base).await
@@ -414,7 +473,7 @@ async fn read_version_from_hint(object_store: &ObjectStore, base: &Path) -> Opti
 /// # }
 /// ```
 pub async fn read_version_hint(object_store: &ObjectStore, base: &Path) -> Result<Option<u64>> {
-    let result = match object_store.inner.get(&version_hint_path(base)).await {
+    let result = match object_store.read_object(&version_hint_path(base)).await {
         Ok(result) => result,
         Err(ObjectStoreError::NotFound { .. }) => return Ok(None),
         Err(error) => return Err(error.into()),
@@ -490,16 +549,14 @@ async fn probe_versions_upward(
     // Newer datasets use V2; fall back to V1 if the V2 path is not found.
     let mut scheme = ManifestNamingScheme::V2;
     let meta = match object_store
-        .inner
-        .head(&scheme.manifest_path(base, from_version))
+        .stat(&scheme.manifest_path(base, from_version))
         .await
     {
         Ok(meta) => meta,
         Err(ObjectStoreError::NotFound { .. }) => {
             scheme = ManifestNamingScheme::V1;
             match object_store
-                .inner
-                .head(&scheme.manifest_path(base, from_version))
+                .stat(&scheme.manifest_path(base, from_version))
                 .await
             {
                 Ok(meta) => meta,
@@ -514,11 +571,7 @@ async fn probe_versions_upward(
     let mut version = from_version;
     loop {
         let next = version + 1;
-        match object_store
-            .inner
-            .head(&scheme.manifest_path(base, next))
-            .await
-        {
+        match object_store.stat(&scheme.manifest_path(base, next)).await {
             Ok(meta) => {
                 probed.push((next, meta));
                 version = next;
@@ -594,8 +647,7 @@ async fn list_manifests_since_version_with_hint(
             futures::stream::iter((since_version + 1)..hint_version)
                 .map(|version| async move {
                     object_store
-                        .inner
-                        .head(&scheme.manifest_path(base, version))
+                        .stat(&scheme.manifest_path(base, version))
                         .await
                         .map(|meta| ManifestLocation {
                             version,
@@ -623,87 +675,34 @@ async fn resolve_version_from_listing(
     object_store: &ObjectStore,
     base: &Path,
 ) -> Result<ManifestLocation> {
-    let manifest_files = object_store.list(Some(base.clone().join(VERSIONS_DIR)));
+    let versions_dir = base.clone().join(VERSIONS_DIR);
+    let probe = object_store
+        .try_list_with_first_page_limit(versions_dir.clone(), MANIFEST_FIRST_PAGE_LIMIT);
+    let mut manifests =
+        list_manifests_with_v2_probe(probe, || object_store.list(Some(versions_dir.clone())));
+    let mut latest = manifests
+        .try_next()
+        .await?
+        .ok_or_else(|| Error::not_found(versions_dir.to_string()))?;
 
-    let mut valid_manifests = manifest_files.try_filter_map(|res| {
-        let filename = res.location.filename().unwrap();
-        if let Some(scheme) = ManifestNamingScheme::detect_scheme(filename) {
-            // Only include if we can parse a version (skip detached versions)
-            if scheme.parse_version(filename).is_some() {
-                future::ready(Ok(Some((scheme, res))))
-            } else {
-                future::ready(Ok(None))
+    // The first attached V2 key on a lexically ordered store is the newest.
+    // V1 names and unordered listings require comparing numeric versions.
+    if latest.naming_scheme != ManifestNamingScheme::V2 || !object_store.list_is_lexically_ordered {
+        while let Some(location) = manifests.try_next().await? {
+            if location.naming_scheme != latest.naming_scheme {
+                return Err(Error::internal(format!(
+                    "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
+                     Use `migrate_manifest_paths_v2` to migrate the directory.",
+                    latest.naming_scheme, location.naming_scheme
+                )));
             }
-        } else {
-            future::ready(Ok(None))
-        }
-    });
-
-    let first = valid_manifests.next().await.transpose()?;
-    match (first, object_store.list_is_lexically_ordered) {
-        // If the first valid manifest we see is V2, we can assume that we are using
-        // V2 naming scheme for all manifests.
-        //
-        // V2 filenames are `u64::MAX - version` zero-padded to 20 digits, so on a
-        // lexically ordered store the first entry is the newest version and nothing
-        // after it can change the answer. We stop there rather than validating the
-        // entries behind it: that check was bounded in *valid manifests*, not keys,
-        // so a directory holding anything the filter drops made it spill into
-        // further listing pages on every open.
-        (Some((scheme @ ManifestNamingScheme::V2, meta)), true) => {
-            let version = scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-
-            Ok(ManifestLocation {
-                version,
-                path: meta.location,
-                size: Some(meta.size),
-                naming_scheme: scheme,
-                e_tag: meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
-        }
-        // If the list is not lexically ordered, we need to iterate all manifests
-        // to find the latest version. This works for both V1 and V2 schemes.
-        (Some((first_scheme, meta)), _) => {
-            let mut current_version = first_scheme
-                .parse_version(meta.location.filename().unwrap())
-                .unwrap();
-            let mut current_meta = meta;
-            let scheme = first_scheme;
-
-            while let Some((entry_scheme, meta)) = valid_manifests.next().await.transpose()? {
-                if entry_scheme != scheme {
-                    return Err(Error::internal(format!(
-                        "Found multiple manifest naming schemes in the same directory: {:?} and {:?}. \
-                         Use `migrate_manifest_paths_v2` to migrate the directory.",
-                        scheme, entry_scheme
-                    )));
-                }
-                let version = entry_scheme
-                    .parse_version(meta.location.filename().unwrap())
-                    .unwrap();
-                if version > current_version {
-                    current_version = version;
-                    current_meta = meta;
-                }
+            if location.version > latest.version {
+                latest = location;
             }
-            Ok(ManifestLocation {
-                version: current_version,
-                path: current_meta.location,
-                size: Some(current_meta.size),
-                naming_scheme: scheme,
-                e_tag: current_meta.e_tag,
-                identity: None,
-                last_modified: None,
-            })
         }
-        (None, _) => Err(Error::not_found(
-            base.clone().join(VERSIONS_DIR).to_string(),
-        )),
     }
+    latest.last_modified = None;
+    Ok(latest)
 }
 
 // This is an optimized function that searches for the latest manifest. In
@@ -711,17 +710,30 @@ async fn resolve_version_from_listing(
 // method only gets the metadata for the found latest manifest.
 fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocation>> {
     let path = lance_io::local::to_local_path(&base.clone().join(VERSIONS_DIR));
-    let entries = std::fs::read_dir(path)?;
+    let filenames = std::fs::read_dir(&path)?
+        .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()));
+    let Some((version, filename, naming_scheme)) = latest_local_manifest(filenames)? else {
+        return Ok(None);
+    };
+    let metadata = std::fs::symlink_metadata(std::path::Path::new(&path).join(filename))?;
+    Ok(Some(ManifestLocation {
+        version,
+        path: naming_scheme.manifest_path(base, version),
+        size: Some(metadata.len()),
+        naming_scheme,
+        e_tag: Some(get_etag(&metadata)),
+        identity: None,
+        last_modified: None,
+    }))
+}
 
-    let mut latest_entry: Option<(u64, DirEntry, ManifestNamingScheme)> = None;
-
-    let mut scheme: Option<ManifestNamingScheme> = None;
-
-    for entry in entries {
-        let entry = entry?;
-        let filename_raw = entry.file_name();
-        let filename = filename_raw.to_string_lossy();
-
+fn latest_local_manifest(
+    filenames: impl Iterator<Item = io::Result<String>>,
+) -> io::Result<Option<(u64, String, ManifestNamingScheme)>> {
+    let mut latest: Option<(u64, String, ManifestNamingScheme)> = None;
+    let mut scheme = None;
+    for filename in filenames {
+        let filename = filename?;
         let Some(entry_scheme) = ManifestNamingScheme::detect_scheme(&filename) else {
             // Need to ignore temporary files, such as
             // .tmp_7.manifest_9c100374-3298-4537-afc6-f5ee7913666d
@@ -746,45 +758,56 @@ fn current_manifest_local(base: &Path) -> std::io::Result<Option<ManifestLocatio
             continue;
         };
 
-        if let Some((latest_version, _, _)) = &latest_entry {
-            if version > *latest_version {
-                latest_entry = Some((version, entry, entry_scheme));
-            }
-        } else {
-            latest_entry = Some((version, entry, entry_scheme));
+        if latest
+            .as_ref()
+            .is_none_or(|(latest, _, _)| version > *latest)
+        {
+            latest = Some((version, filename, entry_scheme));
         }
     }
-
-    if let Some((version, entry, naming_scheme)) = latest_entry {
-        let metadata = entry.metadata()?;
-        Ok(Some(ManifestLocation {
-            version,
-            path: naming_scheme.manifest_path(base, version),
-            size: Some(metadata.len()),
-            naming_scheme,
-            e_tag: Some(get_etag(&metadata)),
-            identity: None,
-            last_modified: None,
-        }))
-    } else {
-        Ok(None)
-    }
+    Ok(latest)
 }
 
 fn list_manifests<'a>(
     base_path: &Path,
     object_store: &'a dyn OSObjectStore,
-) -> impl Stream<Item = Result<ManifestLocation>> + 'a {
-    object_store
-        .read_dir_all(&base_path.clone().join(VERSIONS_DIR), None)
-        .filter_map(|obj_meta| {
-            futures::future::ready(
-                obj_meta
-                    .map(|m| ManifestLocation::try_from(m).ok())
-                    .transpose(),
-            )
-        })
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    attached_manifest_locations(
+        object_store.read_dir_all(&base_path.clone().join(VERSIONS_DIR), None),
+    )
+}
+
+fn attached_manifest_locations(
+    objects: BoxStream<'_, Result<ObjectMeta>>,
+) -> BoxStream<'_, Result<ManifestLocation>> {
+    objects
+        .try_filter_map(|meta| future::ready(Ok(ManifestLocation::try_from(meta).ok())))
         .boxed()
+}
+
+fn list_manifests_with_v2_probe<'a>(
+    probe: Option<BoxStream<'a, Result<ObjectMeta>>>,
+    list: impl FnOnce() -> BoxStream<'a, Result<ObjectMeta>> + Send + 'a,
+) -> BoxStream<'a, Result<ManifestLocation>> {
+    let Some(probe) = probe else {
+        return attached_manifest_locations(list());
+    };
+    let mut manifests = attached_manifest_locations(probe).peekable();
+    futures::stream::once(async move {
+        // A V1 continuation can skip a concurrent commit that sorts before its
+        // cursor while returning a newer version that sorts after it. Restart
+        // with the ordinary page size before interpreting any V1 history.
+        if matches!(
+            Pin::new(&mut manifests).peek().await,
+            Some(Ok(location)) if location.naming_scheme == ManifestNamingScheme::V1
+        ) {
+            Either::Left(attached_manifest_locations(list()))
+        } else {
+            Either::Right(manifests)
+        }
+    })
+    .flatten()
+    .boxed()
 }
 
 /// Convert object metadata to ManifestLocation for detached manifests.
@@ -840,12 +863,18 @@ pub(crate) fn default_list_manifest_locations<'a>(
     object_store: &'a ObjectStore,
     sorted_descending: bool,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
-    let underlying_stream = list_manifests(base_path, &object_store.inner);
-
-    if !sorted_descending {
-        return underlying_stream.boxed();
+    let locations = list_manifests(base_path, &object_store.inner);
+    if sorted_descending {
+        latest_first(locations, object_store.list_is_lexically_ordered)
+    } else {
+        locations
     }
+}
 
+fn latest_first(
+    locations: BoxStream<'_, Result<ManifestLocation>>,
+    list_is_lexically_ordered: bool,
+) -> BoxStream<'_, Result<ManifestLocation>> {
     async fn sort_stream(
         input_stream: impl futures::Stream<Item = Result<ManifestLocation>> + Unpin,
     ) -> Result<impl Stream<Item = Result<ManifestLocation>> + Unpin> {
@@ -856,9 +885,9 @@ pub(crate) fn default_list_manifest_locations<'a>(
 
     // If the object store supports lexicographically ordered lists and
     // the naming scheme is V2, we can use an optimized list operation.
-    if object_store.list_is_lexically_ordered {
+    if list_is_lexically_ordered {
         // We don't know the naming scheme until we see the first manifest.
-        let mut peekable = underlying_stream.peekable();
+        let mut peekable = locations.peekable();
 
         futures::stream::once(async move {
             let naming_scheme = match Pin::new(&mut peekable).peek().await {
@@ -883,7 +912,7 @@ pub(crate) fn default_list_manifest_locations<'a>(
         // we need to sort the manifests in memory. Systems where this isn't
         // supported (local fs, S3 express) are typically fast enough
         // that this is not a problem.
-        futures::stream::once(sort_stream(underlying_stream))
+        futures::stream::once(sort_stream(locations))
             .try_flatten()
             .boxed()
     }
@@ -895,7 +924,15 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     since_version: u64,
 ) -> BoxStream<'a, Result<ManifestLocation>> {
     if !uses_version_hint(object_store) {
-        return default_list_manifest_locations(base_path, object_store, true)
+        let versions_dir = base_path.clone().join(VERSIONS_DIR);
+        let probe = object_store.try_read_dir_all_with_first_page_limit(
+            versions_dir.clone(),
+            MANIFEST_FIRST_PAGE_LIMIT,
+        );
+        let manifests = list_manifests_with_v2_probe(probe, move || {
+            object_store.read_dir_all(&versions_dir, None)
+        });
+        return latest_first(manifests, object_store.list_is_lexically_ordered)
             .try_take_while(move |loc| future::ready(Ok(loc.version > since_version)))
             .boxed();
     }
@@ -922,6 +959,16 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
     .boxed()
 }
 
+/// What a handler has established about its entire initial publication call.
+#[doc(hidden)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum InitialManifestPublication {
+    #[default]
+    Unverified,
+    NotPublished,
+    Published,
+}
+
 /// Handle commits that prevent conflicting writes.
 ///
 /// Commit implementations ensure that if there are multiple concurrent writers
@@ -933,6 +980,36 @@ pub(crate) fn default_list_manifest_locations_since<'a>(
 #[async_trait::async_trait]
 #[allow(clippy::too_many_arguments)]
 pub trait CommitHandler: Debug + Send + Sync {
+    /// A successful commit returns the generation from the final-path write.
+    #[doc(hidden)]
+    fn returns_written_manifest_etag(&self) -> bool {
+        false
+    }
+
+    /// Reject a write before the commit stages transaction or manifest files.
+    /// A read-only handler can return its usual write error here.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.check_can_commit().is_ok());
+    /// ```
+    fn check_can_commit(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Whether a pending write to a manifest key can never replace an existing manifest.
+    /// This lets a writer reclaim its files after reading another writer's manifest.
+    /// A lock around an unconditional PUT is insufficient: a timed-out PUT can finish
+    /// after the lock is released.
+    ///
+    /// ```
+    /// use lance_table::io::commit::{CommitHandler, ConditionalPutCommitHandler};
+    /// assert!(ConditionalPutCommitHandler.is_manifest_write_once());
+    /// ```
+    fn is_manifest_write_once(&self) -> bool {
+        false
+    }
+
     /// Whether a not-found result from [`Self::resolve_version_location`] is
     /// definitive immediately after a commit attempt.
     ///
@@ -969,6 +1046,45 @@ pub trait CommitHandler: Debug + Send + Sync {
         object_store: &dyn OSObjectStore,
     ) -> Result<ManifestLocation> {
         default_resolve_version(base_path, version, object_store).await
+    }
+
+    /// Resolve a specific version's manifest location and optionally fuse a
+    /// suffix `GET` of the manifest tail in the same round-trip.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_version_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let _ = fetch_tail;
+        let location = self
+            .resolve_version_location(base_path, version, &object_store.inner)
+            .await?;
+        Ok((location, None))
+    }
+
+    /// Resolve the latest manifest location and optionally fuse a suffix `GET`
+    /// of the manifest tail when `should_fetch_tail(version)` returns `true`.
+    ///
+    /// Custom commit handlers keep this default, which delegates directly to
+    /// [`Self::resolve_latest_location`] without fetching any body bytes.
+    #[doc(hidden)]
+    async fn resolve_latest_location_with_tail(
+        &self,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        should_fetch_tail: &(dyn Fn(u64) -> bool + Sync),
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        let _ = should_fetch_tail;
+        let location = self
+            .resolve_latest_location(base_path, object_store)
+            .await?;
+        Ok((location, None))
     }
 
     /// Check whether an attached manifest version exists without loading it.
@@ -1060,6 +1176,10 @@ pub trait CommitHandler: Debug + Send + Sync {
     ///
     /// This function should return an [CommitError::CommitConflict] if another
     /// transaction has already been committed to the path.
+    ///
+    /// Lance's own commit paths call [`Self::commit_with_transaction_id`]
+    /// instead, which defaults to this method. Override that method to learn
+    /// which transaction is being published.
     async fn commit(
         &self,
         manifest: &mut Manifest,
@@ -1070,6 +1190,110 @@ pub trait CommitHandler: Debug + Send + Sync {
         naming_scheme: ManifestNamingScheme,
         transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError>;
+
+    /// Like [`Self::commit`], and additionally told which transaction this
+    /// attempt publishes.
+    ///
+    /// At each publication attempt, Lance passes the uuid and read version of
+    /// the transaction being attempted (after any rebase for that attempt),
+    /// whether or not that transaction is inlined into the manifest.
+    ///
+    /// `transaction` keeps the meaning it has in [`Self::commit`]: `Some`
+    /// embeds the transaction in the manifest, `None` leaves the transaction
+    /// section empty because the transaction was written to its own file. An
+    /// override must pass it on unchanged and must never substitute `Some` for
+    /// `None`.
+    ///
+    /// The default forwards to [`Self::commit`]. A handler that overrides this
+    /// method must still implement [`Self::commit`], which remains required and
+    /// is still called by callers that publish without a transaction identity.
+    /// A handler that wraps another handler must forward this method as well;
+    /// otherwise the inner handler only sees [`Self::commit`]. There is no
+    /// counterpart for [`Self::commit_after`].
+    async fn commit_with_transaction_id(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        _transaction_uuid: &str,
+        _read_version: u64,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        self.commit(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+        )
+        .await
+    }
+
+    /// Whether this handler uses the built-in native filesystem publication path
+    /// when the resolved store supports it. A wrapper must own its whole
+    /// initial publication before reporting a conclusive outcome.
+    #[doc(hidden)]
+    fn uses_native_initial_publication(&self) -> bool {
+        false
+    }
+
+    /// Publish the first attached manifest of a new history, including a clone
+    /// whose first version is greater than one.
+    ///
+    /// The default preserves the handler's normal commit and makes no claim
+    /// about the outcome of an error. A custom handler must not report a
+    /// conclusive loss based on just the last of several publication attempts.
+    #[doc(hidden)]
+    async fn commit_new_history(
+        &self,
+        manifest: &mut Manifest,
+        indices: Option<Vec<IndexMetadata>>,
+        base_path: &Path,
+        object_store: &ObjectStore,
+        manifest_writer: ManifestWriter,
+        naming_scheme: ManifestNamingScheme,
+        transaction: Option<Transaction>,
+        transaction_uuid: &str,
+        read_version: u64,
+        publication: &mut InitialManifestPublication,
+        initial_lock: Option<&InitialHistoryLock>,
+    ) -> std::result::Result<ManifestLocation, CommitError> {
+        if self.uses_native_initial_publication()
+            && let Some(fsync) = object_store.native_initial_manifest_fsync()
+        {
+            return local_initial::commit(
+                manifest,
+                indices,
+                base_path,
+                object_store,
+                manifest_writer,
+                naming_scheme,
+                transaction,
+                fsync,
+                publication,
+                initial_lock,
+            )
+            .await;
+        }
+
+        self.commit_with_transaction_id(
+            manifest,
+            indices,
+            base_path,
+            object_store,
+            manifest_writer,
+            naming_scheme,
+            transaction,
+            transaction_uuid,
+            read_version,
+        )
+        .await
+    }
 
     /// Whether [`Self::commit_after`] is available.
     fn supports_predecessor_condition(&self) -> bool {
@@ -1183,6 +1407,139 @@ async fn default_resolve_version(
         Err(e) => Err(e.into()),
     }
 }
+
+/// A prefetched manifest tail block returned by a fused suffix `GET`.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct PrefetchedManifestTail {
+    /// Raw trailing bytes from the manifest object.
+    pub bytes: Bytes,
+    /// Authoritative committed byte length from an external manifest store
+    /// (e.g. DynamoDB), when known. Any retry on a large manifest must still
+    /// verify the observed object size matches this length.
+    pub expected_size: Option<u64>,
+}
+
+#[doc(hidden)]
+pub enum ManifestSuffixRead {
+    Ok {
+        meta: ObjectMeta,
+        bytes: Bytes,
+    },
+    NotFound {
+        path: String,
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    Fallback,
+}
+
+async fn collect_byte_stream(
+    mut stream: lance_io::traits::ByteStream,
+) -> object_store::Result<Bytes> {
+    let Some(first) = stream.try_next().await? else {
+        return Ok(Bytes::new());
+    };
+    let Some(second) = stream.try_next().await? else {
+        return Ok(first);
+    };
+    let mut buf = BytesMut::with_capacity(first.len() + second.len());
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(chunk) = stream.try_next().await? {
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf.freeze())
+}
+
+#[doc(hidden)]
+pub async fn read_manifest_suffix(
+    object_store: &ObjectStore,
+    path: &Path,
+) -> Result<ManifestSuffixRead> {
+    let suffix_len = object_store.block_size().max(20) as u64;
+    let options = GetOptions {
+        range: Some(GetRange::Suffix(suffix_len)),
+        ..Default::default()
+    };
+    match object_store.read_object_stream(path, options).await {
+        Ok((meta, range, stream)) => {
+            let bytes = collect_byte_stream(stream).await?;
+            let expected_len = range.end.saturating_sub(range.start);
+            if range.end != meta.size || bytes.len() as u64 != expected_len {
+                return Ok(ManifestSuffixRead::Fallback);
+            }
+            Ok(ManifestSuffixRead::Ok { meta, bytes })
+        }
+        Err(ObjectStoreError::NotFound { path, source }) => {
+            Ok(ManifestSuffixRead::NotFound { path, source })
+        }
+        Err(ObjectStoreError::NotSupported { .. } | ObjectStoreError::NotImplemented { .. }) => {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(ObjectStoreError::Generic { ref source, .. })
+            if {
+                let msg = source.to_string();
+                msg.contains("416") || msg.contains("InvalidRange") || msg.contains("invalid range")
+            } =>
+        {
+            Ok(ManifestSuffixRead::Fallback)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+async fn default_resolve_version_with_tail(
+    base_path: &Path,
+    version: u64,
+    object_store: &ObjectStore,
+    fetch_tail: bool,
+) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+    if !fetch_tail || is_detached_version(version) {
+        let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+        return Ok((location, None));
+    }
+
+    let v2_path = ManifestNamingScheme::V2.manifest_path(base_path, version);
+    match read_manifest_suffix(object_store, &v2_path).await? {
+        ManifestSuffixRead::Ok { meta, bytes } => Ok((
+            ManifestLocation {
+                version,
+                path: v2_path,
+                size: Some(meta.size),
+                naming_scheme: ManifestNamingScheme::V2,
+                e_tag: meta.e_tag,
+                identity: None,
+                last_modified: None,
+            },
+            Some(PrefetchedManifestTail {
+                bytes,
+                expected_size: None,
+            }),
+        )),
+        ManifestSuffixRead::NotFound { .. } => {
+            // Preserve `default_resolve_version`'s V1 fallback semantics:
+            // explicit V1 resolution does not probe or populate `size`/`e_tag`
+            // here; the subsequent manifest read opens the V1 path directly.
+            let scheme = ManifestNamingScheme::V1;
+            Ok((
+                ManifestLocation {
+                    version,
+                    path: scheme.manifest_path(base_path, version),
+                    size: None,
+                    naming_scheme: scheme,
+                    e_tag: None,
+                    identity: None,
+                    last_modified: None,
+                },
+                None,
+            ))
+        }
+        ManifestSuffixRead::Fallback => {
+            let location = default_resolve_version(base_path, version, &object_store.inner).await?;
+            Ok((location, None))
+        }
+    }
+}
 /// Adapt an object_store credentials into AWS SDK creds
 #[cfg(feature = "dynamodb")]
 #[derive(Debug)]
@@ -1248,43 +1605,71 @@ async fn build_dynamodb_external_store(
     }
     let client = Client::from_conf(dynamodb_config.build());
 
-    DynamoDBExternalManifestStore::new_external_store(client.into(), table_name, app_name).await
+    // Boxed so the AWS SDK's future is not inlined into every caller's future type.
+    Box::pin(DynamoDBExternalManifestStore::new_external_store(
+        client.into(),
+        table_name,
+        app_name,
+    ))
+    .await
 }
 
+/// Resolve a commit handler using the URL scheme or local path.
+///
+/// Use [`commit_handler_from_url_and_store`] when operating on a resolved store.
+///
+/// ```
+/// # use lance_core::Result;
+/// # use lance_table::io::commit::commit_handler_from_url;
+/// # async fn example() -> Result<()> {
+/// let handler = commit_handler_from_url("memory://", &None).await?;
+/// # Ok(())
+/// # }
+/// ```
 pub async fn commit_handler_from_url(
     url_or_path: &str,
-    // This looks unused if dynamodb feature disabled
-    #[allow(unused_variables)] options: &Option<ObjectStoreParams>,
+    options: &Option<ObjectStoreParams>,
 ) -> Result<Arc<dyn CommitHandler>> {
-    let local_handler: Arc<dyn CommitHandler> = if cfg!(windows) {
-        Arc::new(RenameCommitHandler)
-    } else {
-        Arc::new(ConditionalPutCommitHandler)
-    };
+    resolve_commit_handler(url_or_path, options, None).await
+}
 
-    let url = match Url::parse(url_or_path) {
-        Ok(url) if url.scheme().len() == 1 && cfg!(windows) => {
-            // On Windows, the drive is parsed as a scheme
-            return Ok(local_handler);
-        }
-        Ok(url) => url,
-        Err(_) => {
-            return Ok(local_handler);
-        }
-    };
+/// Resolve the default commit handler for the store that will publish manifests.
+///
+/// A store with no bound policy uses the same defaults as
+/// [`commit_handler_from_url`]. An `s3+ddb://` URL explicitly selects DynamoDB
+/// coordination regardless of the store's policy.
+///
+/// ```
+/// # use lance_core::Result;
+/// # use lance_io::object_store::ObjectStore;
+/// # use lance_table::io::commit::commit_handler_from_url_and_store;
+/// # async fn example() -> Result<()> {
+/// let uri = "memory://";
+/// let (store, _) = ObjectStore::from_uri(uri).await?;
+/// let handler = commit_handler_from_url_and_store(uri, &None, &store).await?;
+/// # Ok(())
+/// # }
+/// ```
+pub async fn commit_handler_from_url_and_store(
+    url_or_path: &str,
+    options: &Option<ObjectStoreParams>,
+    object_store: &ObjectStore,
+) -> Result<Arc<dyn CommitHandler>> {
+    resolve_commit_handler(url_or_path, options, object_store.commit_handler_type()).await
+}
 
-    match url.scheme() {
-        "file" | "file-object-store" => Ok(local_handler),
-        "s3" | "gs" | "az" | "abfss" | "memory" | "oss" | "tos" | "shared-memory" | "goosefs" => {
-            Ok(Arc::new(ConditionalPutCommitHandler))
-        }
-        "cos" => Ok(Arc::new(TencentCosCommitHandler)),
+async fn resolve_commit_handler(
+    url_or_path: &str,
+    #[allow(unused_variables)] options: &Option<ObjectStoreParams>,
+    store_handler_type: Option<CommitHandlerType>,
+) -> Result<Arc<dyn CommitHandler>> {
+    match Url::parse(url_or_path) {
         #[cfg(not(feature = "dynamodb"))]
-        "s3+ddb" => Err(Error::invalid_input_source(
+        Ok(url) if url.scheme() == "s3+ddb" => Err(Error::invalid_input_source(
             "`s3+ddb://` scheme requires `dynamodb` feature to be enabled".into(),
         )),
         #[cfg(feature = "dynamodb")]
-        "s3+ddb" => {
+        Ok(url) if url.scheme() == "s3+ddb" => {
             if url.query_pairs().count() != 1 {
                 return Err(Error::invalid_input_source(
                     "`s3+ddb://` scheme and expects exactly one query `ddbTableName`".into(),
@@ -1320,13 +1705,14 @@ pub async fn commit_handler_from_url(
 
             let provider_scheme = storage_options_raw.aws_provider_scheme()?;
 
-            let (aws_creds, region) = build_aws_credential(
+            let (aws_creds, region) = build_aws_credential_with_storage_options(
                 options.s3_credentials_refresh_offset,
                 options.aws_credentials.clone(),
                 Some(&storage_options),
                 region,
                 accessor,
                 provider_scheme,
+                &storage_options_raw,
             )
             .await?;
 
@@ -1341,15 +1727,24 @@ pub async fn commit_handler_from_url(
                 .await?,
             }))
         }
-        // Default for unrecognized schemes: prefer the conflict-safe
-        // put-if-not-exists handler over `UnsafeCommitHandler`. Most object
-        // stores (including out-of-tree providers registered at runtime) back
-        // onto storage that supports atomic create-if-not-exists, so this makes
-        // concurrent commits fail loudly with a conflict instead of silently
-        // clobbering each other's manifests. A store that genuinely lacks
-        // conditional-put support can still opt back into `UnsafeCommitHandler`
-        // explicitly (e.g. via a caller-supplied commit handler).
-        _ => Ok(Arc::new(ConditionalPutCommitHandler)),
+        url => {
+            let handler_type = store_handler_type.unwrap_or_else(|| {
+                let scheme = url.as_ref().map_or("file", Url::scheme);
+                match scheme {
+                    "cos" | "cosn" => CommitHandlerType::TencentCos,
+                    "file" | "file-object-store" if cfg!(windows) => CommitHandlerType::Rename,
+                    // On Windows, a drive letter parses as a one-character scheme.
+                    scheme if cfg!(windows) && scheme.len() == 1 => CommitHandlerType::Rename,
+                    _ => CommitHandlerType::ConditionalPut,
+                }
+            });
+            Ok(match handler_type {
+                CommitHandlerType::ConditionalPut => Arc::new(ConditionalPutCommitHandler),
+                CommitHandlerType::Rename => Arc::new(RenameCommitHandler),
+                CommitHandlerType::TencentCos => Arc::new(TencentCosCommitHandler),
+                CommitHandlerType::Unsafe => Arc::new(UnsafeCommitHandler),
+            })
+        }
     }
 }
 
@@ -1403,6 +1798,16 @@ impl CommitHandler for UnsafeCommitHandler {
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1556,7 +1961,7 @@ where
         let lease = LeaseGuard::new(self.lock(manifest.version).await?);
 
         // Head the location and make sure it's not already committed
-        match object_store.inner.head(&path).await {
+        match object_store.stat(&path).await {
             Ok(_) => {
                 // The path already exists, so it's already committed
                 // Release the lock
@@ -1638,12 +2043,30 @@ pub struct RenameCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for RenameCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1664,11 +2087,7 @@ impl CommitHandler for RenameCommitHandler {
 
         let res = manifest_writer(object_store, manifest, indices, &tmp_path, transaction).await?;
 
-        match object_store
-            .inner
-            .rename_if_not_exists(&tmp_path, &path)
-            .await
-        {
+        match object_store.rename_if_not_exists(&tmp_path, &path).await {
             Ok(_) => {
                 // Successfully committed
                 write_version_hint(object_store, base_path, manifest.version).await;
@@ -1714,12 +2133,34 @@ pub struct ConditionalPutCommitHandler;
 
 #[async_trait::async_trait]
 impl CommitHandler for ConditionalPutCommitHandler {
+    fn uses_native_initial_publication(&self) -> bool {
+        true
+    }
+
+    fn returns_written_manifest_etag(&self) -> bool {
+        true
+    }
+
+    fn is_manifest_write_once(&self) -> bool {
+        true
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
     }
 
     fn propagate_commit_error_after_success(&self) -> bool {
         false
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1747,8 +2188,7 @@ impl CommitHandler for ConditionalPutCommitHandler {
         let dummy_data = memory_store.read_one_all(&dummy_path.into()).await?;
         let size = dummy_data.len() as u64;
         let res = object_store
-            .inner
-            .put_opts(
+            .put_payload_opts(
                 &path,
                 dummy_data.into(),
                 PutOptions {
@@ -1793,10 +2233,34 @@ impl Debug for ConditionalPutCommitHandler {
 /// conflict.
 struct TencentCosCommitHandler;
 
+impl TencentCosCommitHandler {
+    fn write_error() -> Error {
+        Error::not_supported(
+            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
+             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
+             distributed commit_lock in Python or a custom CommitHandler in Rust.",
+        )
+    }
+}
+
 #[async_trait::async_trait]
 impl CommitHandler for TencentCosCommitHandler {
+    fn check_can_commit(&self) -> Result<()> {
+        Err(Self::write_error())
+    }
+
     fn is_version_not_found_definitive(&self) -> bool {
         true
+    }
+
+    async fn resolve_version_location_with_tail(
+        &self,
+        base_path: &Path,
+        version: u64,
+        object_store: &ObjectStore,
+        fetch_tail: bool,
+    ) -> Result<(ManifestLocation, Option<PrefetchedManifestTail>)> {
+        default_resolve_version_with_tail(base_path, version, object_store, fetch_tail).await
     }
 
     async fn commit(
@@ -1809,11 +2273,7 @@ impl CommitHandler for TencentCosCommitHandler {
         _naming_scheme: ManifestNamingScheme,
         _transaction: Option<Transaction>,
     ) -> std::result::Result<ManifestLocation, CommitError> {
-        Err(CommitError::OtherError(Error::not_supported(
-            "Default writes to Tencent COS are disabled because COS does not reliably enforce \
-             put-if-not-exists after bucket versioning has ever been enabled. Provide a \
-             distributed commit_lock in Python or a custom CommitHandler in Rust.",
-        )))
+        Err(CommitError::OtherError(Self::write_error()))
     }
 }
 
@@ -1863,8 +2323,8 @@ mod tests {
         CountingObjectStore, ProxyObjectStore, ProxyObjectStorePolicy,
     };
     use object_store::{
-        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, PutMultipartOptions,
+        PutOptions, PutPayload, PutResult,
     };
     use tracing::instrument::WithSubscriber;
     use tracing_mock::{expect, subscriber};
@@ -2027,8 +2487,7 @@ mod tests {
             versions_dir.clone().join("irrelevant"),
         ];
         let actual_files = object_store
-            .inner
-            .list(Some(&versions_dir))
+            .list_objects(Some(&versions_dir))
             .map_ok(|res| res.location)
             .try_collect::<Vec<_>>()
             .await
@@ -2587,6 +3046,25 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_commit_handler_from_url_and_store_preserves_dynamodb_validation() {
+        let (store, _) = ObjectStore::from_uri("memory://").await.unwrap();
+        let uri = "s3+ddb://example-bucket/dataset";
+        let legacy_error = commit_handler_from_url(uri, &None).await.unwrap_err();
+        let error = commit_handler_from_url_and_store(uri, &None, &store)
+            .await
+            .unwrap_err();
+        let expected = if cfg!(feature = "dynamodb") {
+            "expects exactly one query `ddbTableName`"
+        } else {
+            "requires `dynamodb` feature to be enabled"
+        };
+        for error in [legacy_error, error] {
+            assert!(matches!(error, Error::InvalidInput { .. }));
+            assert!(error.to_string().contains(expected), "{error}");
+        }
+    }
+
     /// A [CommitLock] whose lease records whether it was released, so we can
     /// assert the lock does not leak when the commit future is cancelled.
     #[derive(Debug)]
@@ -2693,9 +3171,12 @@ mod tests {
         )
     }
 
+    #[rstest::rstest]
+    #[case::cos("cos")]
+    #[case::cosn("cosn")]
     #[tokio::test]
-    async fn test_cos_commit_requires_custom_handler() {
-        let handler = commit_handler_from_url("cos://bucket-a/ds", &None)
+    async fn test_cos_commit_requires_custom_handler(#[case] scheme: &str) {
+        let handler = commit_handler_from_url(&format!("{scheme}://bucket-a/ds"), &None)
             .await
             .unwrap();
         assert_eq!(format!("{:?}", handler), "TencentCosCommitHandler");

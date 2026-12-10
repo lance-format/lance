@@ -9,20 +9,22 @@ use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, UInt32Type, UInt64Type};
 use arrow_array::{
-    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, StructArray, record_batch,
 };
+use arrow_schema::{DataType, Field};
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::physical_plan::ExecutionPlan;
+use datafusion::physical_plan::{ChildrenPropertiesMode, ExecutionPlan, ReplaceChildrenOptions};
 use futures::TryStreamExt;
-use lance_core::ROW_ID;
 use lance_core::utils::address::RowAddress;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::execute_plan;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::FullTextSearchQuery;
 use lance_index::scalar::inverted::document_tokenizer::DocType;
 use lance_index::scalar::inverted::query::{
-    FtsQuery, FtsSearchParams, MatchQuery, Operator, PhraseQuery, Tokens,
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
+    MultiMatchQuery, Occur, Operator, PhraseQuery, Tokens,
 };
 use lance_index::scalar::inverted::{
     DOC_INDEX_COL, DocumentGranularity, InvertedIndex, InvertedIndexParams, MemBM25Scorer,
@@ -31,16 +33,19 @@ use lance_index::scalar::inverted::{
 use lance_select::{RowAddrMask, RowAddrTreeMap};
 use lance_table::format::IndexMetadata;
 use lance_table::format::overlay::OverlayCoverage;
+use prost::Message;
 use roaring::RoaringBitmap;
 use rstest::rstest;
 
 use super::dataset_overlay_index_masking::commit_overlay;
 use crate::Dataset;
+use crate::dataset::scanner::{HitRelation, MetadataRequest, TotalHits, TrackTotalHits};
 use crate::dataset::{WriteMode, WriteParams};
 use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
 use crate::io::exec::PreFilterSource;
 use crate::io::exec::fts::{
-    FlatMatchQueryExec, MatchQueryExec, PhraseQueryExec, SharedFtsScorerExec,
+    CombinedFieldsQueryExec, CompoundQueryExec, FlatCombinedFieldsExec, FlatMatchQueryExec,
+    MatchQueryExec, PhraseQueryExec, SharedFtsScorerExec,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +117,9 @@ macro_rules! restore_leaf {
             )
         }
         .with_external_mask(exec.external_mask().cloned());
+        if let Some(index_name) = exec.index_name() {
+            rebuilt = rebuilt.with_index_name(index_name).unwrap();
+        }
         if let Some(mask) = exec.overlay_block() {
             rebuilt = rebuilt.with_overlay_block(mask.clone());
         }
@@ -160,6 +168,11 @@ fn restore_plan(plan: Arc<dyn ExecutionPlan>) -> Arc<dyn ExecutionPlan> {
                     Arc::new(restore_leaf!(exec, PhraseQueryExec)) as Arc<dyn ExecutionPlan>,
                 ));
             }
+            if let Some(exec) = plan.downcast_ref::<CompoundQueryExec>() {
+                return Ok(Transformed::yes(
+                    Arc::new(compound::restore(exec)) as Arc<dyn ExecutionPlan>
+                ));
+            }
             Ok(Transformed::no(plan))
         },
     )
@@ -176,7 +189,12 @@ async fn results(plan: Arc<dyn ExecutionPlan>) -> Vec<(u64, Vec<u32>, f32)> {
     let mut documents: Vec<_> = batches
         .iter()
         .flat_map(|batch| {
-            let ids = batch[ROW_ID].as_primitive::<UInt64Type>();
+            // An FTS node identifies its hits by `_rowaddr`; a whole scanner
+            // plan above one projects the `_rowid` the caller asked for.
+            let ids = batch
+                .column_by_name(ROW_ADDR)
+                .unwrap_or_else(|| &batch[ROW_ID])
+                .as_primitive::<UInt64Type>();
             let scores = batch["_score"].as_primitive::<Float32Type>();
             (0..batch.num_rows())
                 .map(|row| {
@@ -206,8 +224,14 @@ fn row_id(row: u32, is_stable: bool) -> u64 {
     if is_stable {
         u64::from(row)
     } else {
-        RowAddress::new_from_parts(row / 2, row % 2).into()
+        row_addr(row)
     }
+}
+
+/// The fixture's physical address for `row`, which is what an FTS node emits
+/// (two rows per fragment).
+fn row_addr(row: u32) -> u64 {
+    RowAddress::new_from_parts(row / 2, row % 2).into()
 }
 
 async fn write(batch: RecordBatch, is_stable: bool) -> Dataset {
@@ -255,6 +279,519 @@ async fn build_segments(
         .await
         .unwrap();
     segments
+}
+
+async fn named_fts_dataset(indexed_rows: usize) -> Dataset {
+    let batch = record_batch!(
+        ("id", Int32, vec![0, 1, 2, 3, 4, 5]),
+        (
+            "text",
+            Utf8,
+            vec![
+                Some("hello world"),
+                Some("hello"),
+                None,
+                Some("hello world"),
+                Some("hello"),
+                Some("other")
+            ]
+        ),
+        ("other", Utf8, vec!["hello"; 6])
+    )
+    .unwrap();
+    let mut dataset = write(batch.slice(0, indexed_rows), true).await;
+    for (name, tokenizer) in [("simple_idx", "simple"), ("raw_idx", "raw")] {
+        let params = InvertedIndexParams::default()
+            .with_position(true)
+            .stem(false)
+            .remove_stop_words(false)
+            .base_tokenizer(tokenizer.into());
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    if indexed_rows < batch.num_rows() {
+        let residual = batch.slice(indexed_rows, batch.num_rows() - indexed_rows);
+        dataset
+            .append(
+                RecordBatchIterator::new(vec![Ok(residual.clone())], residual.schema()),
+                Some(WriteParams {
+                    mode: WriteMode::Append,
+                    max_rows_per_file: 2,
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+}
+
+#[rstest]
+#[case::match_query(MatchQuery::new("hello".into()).into())]
+#[case::fuzzy(MatchQuery::new("helo".into()).with_fuzziness(Some(1)).into())] // spellchecker:disable-line
+#[case::phrase(PhraseQuery::new("hello".into()).into())]
+#[case::boolean(BooleanQuery::new([(Occur::Must, MatchQuery::new("hello".into()).into())]).into())]
+#[case::boost(BoostQuery::new(MatchQuery::new("hello".into()).into(), MatchQuery::new("other".into()).into(), Some(0.5)).into())]
+#[case::multi_match(MultiMatchQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
+#[case::combined_fields(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().into())]
+#[case::combined_fields_boost(CombinedFieldsQuery::try_new("hello".into(), vec!["text".into()]).unwrap().try_with_boost(2.5).unwrap().into())]
+#[tokio::test]
+async fn named_fts_scanner_query_and_reconstruction(
+    #[case] query: FtsQuery,
+    #[values(0, 2, 6)] indexed_rows: usize,
+) {
+    let dataset = named_fts_dataset(indexed_rows).await;
+    assert_eq!(dataset.fragments().len(), 3);
+    let mut scanner = dataset.scan();
+    scanner.project(&["id"]).unwrap().with_row_id();
+    scanner.with_fts_index_name("raw_idx").unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 4]);
+    // Removing the competing index gives an unnamed oracle with identical
+    // indexed and residual coverage, including the existing scoring behavior.
+    let mut control = dataset.clone();
+    control.drop_index("simple_idx").await.unwrap();
+    let mut unnamed = control.scan();
+    unnamed.project(&["id"]).unwrap().with_row_id();
+    unnamed
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    assert_eq!(
+        results(unnamed.create_plan().await.unwrap()).await,
+        expected
+    );
+    // Residual scanner inputs are consumable; reconstruct a fresh plan before
+    // executing it instead of replaying the already-drained input streams.
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+    // Recursive query shapes retain local/approximate scoring when coverage is
+    // partial, so their exact score oracle is the same-layout control above.
+    if indexed_rows < 6
+        && matches!(
+            &query,
+            FtsQuery::Match(_) | FtsQuery::Phrase(_) | FtsQuery::CombinedFields(_)
+        )
+    {
+        let reference = named_fts_dataset(6).await;
+        let mut fully_indexed = reference.scan();
+        fully_indexed.project(&["id"]).unwrap().with_row_id();
+        fully_indexed.with_fts_index_name("raw_idx").unwrap();
+        fully_indexed
+            .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+            .unwrap();
+        assert_eq!(
+            results(fully_indexed.create_plan().await.unwrap()).await,
+            expected
+        );
+    }
+    let rebuilt = scanner
+        .create_plan()
+        .await
+        .unwrap()
+        .transform_up(|plan| {
+            let children = plan.children().into_iter().cloned().collect();
+            Ok(Transformed::yes(plan.replace_children(
+                children,
+                ReplaceChildrenOptions::new(ChildrenPropertiesMode::Recompute),
+            )?))
+        })
+        .unwrap()
+        .data;
+    assert_eq!(results(rebuilt).await, expected);
+
+    // Replacing a core query preserves its selected logical index.
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.clone()))
+        .unwrap();
+    assert_eq!(
+        results(scanner.create_plan().await.unwrap()).await,
+        expected
+    );
+    scanner.fast_search();
+    assert_eq!(
+        results(scanner.create_plan().await.unwrap())
+            .await
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [1, 4]
+            .into_iter()
+            .filter(|row| *row < indexed_rows as u64)
+            .collect::<Vec<_>>()
+    );
+
+    // Omission keeps the first compatible index in metadata order.
+    let mut default_scanner = dataset.scan();
+    default_scanner.project(&["id"]).unwrap().with_row_id();
+    let query = match query {
+        FtsQuery::Match(query) => query.with_column(Some("text".into())).into(),
+        FtsQuery::Phrase(query) => query.with_column(Some("text".into())).into(),
+        query => lance_index::scalar::inverted::query::fill_fts_query_column(
+            &query,
+            &["text".into()],
+            false,
+        )
+        .unwrap(),
+    };
+    default_scanner
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    assert_eq!(
+        results(default_scanner.create_plan().await.unwrap())
+            .await
+            .iter()
+            .map(|row| row.0)
+            .collect::<Vec<_>>(),
+        [0, 1, 3, 4]
+    );
+}
+
+#[rstest]
+#[case::simple("simple_idx", 4)]
+#[case::raw("raw_idx", 2)]
+#[tokio::test]
+async fn named_fts_scanner_metadata(#[case] index_name: &str, #[case] count: u64) {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name(index_name).unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("hello".into()))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    let mut stream = scanner
+        .try_into_stream_with_metadata(
+            MetadataRequest::new().track_total_hits(TrackTotalHits::Exact),
+        )
+        .await
+        .unwrap();
+    while stream.try_next().await.unwrap().is_some() {}
+    assert_eq!(
+        stream.metadata().unwrap().total_hits,
+        Some(TotalHits {
+            value: count,
+            relation: HitRelation::Exact
+        })
+    );
+
+    let encoded = scanner.fts_global_statistics().await.unwrap();
+    let statistics = crate::pb::FtsGlobalStatisticsProto::decode(encoded.as_slice()).unwrap();
+    assert_eq!(statistics.corpora.len(), 1);
+    let corpus = &statistics.corpora[0];
+    assert_eq!(corpus.index_name, index_name);
+    assert_eq!(corpus.column, "text");
+    let segments = dataset.load_indices_by_name(index_name).await.unwrap();
+    assert_eq!(
+        corpus.segment_uuids,
+        segments
+            .iter()
+            .map(|segment| segment.uuid.as_bytes().to_vec())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(corpus.terms.len(), 1);
+    assert_eq!(corpus.terms[0].document_frequency, Some(count));
+    assert_eq!(statistics.terms, ["hello"]);
+    assert_eq!(scanner.fts_global_statistics().await.unwrap(), encoded);
+}
+
+#[rstest]
+#[tokio::test]
+async fn named_fts_scanner_overlay_and_deletion(#[values(Kind::Match, Kind::Phrase)] kind: Kind) {
+    let dataset = named_fts_dataset(6).await;
+    let mut dataset = commit_overlay(
+        dataset,
+        "named_fts",
+        0,
+        &[1],
+        OverlayCoverage::dense(RoaringBitmap::from_iter([0])),
+        vec![Arc::new(StringArray::from(vec!["hello"]))],
+    )
+    .await;
+    dataset.delete("id = 1").await.unwrap();
+    let query = match kind {
+        Kind::Match => MatchQuery::new("hello".into()).into(),
+        Kind::Phrase => PhraseQuery::new("hello".into()).into(),
+    };
+    let mut scanner = dataset.scan();
+    scanner
+        .project(&["id"])
+        .unwrap()
+        .with_row_id()
+        .with_fts_index_name("raw_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [0, 4]);
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+}
+
+#[rstest]
+#[case::empty_name("", "empty", None)]
+#[case::missing("missing_idx", "missing_idx", None)]
+#[case::wrong_field("raw_idx", "raw_idx", Some(MatchQuery::new("hello".into()).with_column(Some("other".into())).into()))]
+#[case::wrong_granularity("raw_idx", "raw_idx", Some(MatchQuery::new("hello".into()).with_document_granularity(DocumentGranularity::ListElement).into()))]
+#[case::multiple_fields("raw_idx", "raw_idx", Some(MultiMatchQuery::try_new("hello".into(), vec!["text".into(), "other".into()]).unwrap().into()))]
+#[tokio::test]
+async fn named_fts_scanner_rejects_invalid_selection(
+    #[case] index_name: &str,
+    #[case] message: &str,
+    #[case] query: Option<FtsQuery>,
+    #[values(false, true)] empty_fragments: bool,
+) {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(
+            query.unwrap_or_else(|| MatchQuery::new("hello".into()).into()),
+        ))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    if empty_fragments {
+        scanner.with_fragments(vec![]);
+    }
+    let error = match scanner.with_fts_index_name(index_name) {
+        Err(error) => error,
+        Ok(_) => scanner.create_plan().await.unwrap_err(),
+    };
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[tokio::test]
+async fn named_fts_scanner_rejects_name_without_fts() {
+    let dataset = named_fts_dataset(6).await;
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name("raw_idx").unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("index_name"), "{error}");
+}
+
+#[rstest]
+#[case::non_fts(false, "not an FTS index")]
+#[case::no_positions(true, "positions")]
+#[tokio::test]
+async fn named_fts_scanner_rejects_incompatible_index(#[case] is_fts: bool, #[case] message: &str) {
+    let mut dataset = named_fts_dataset(6).await;
+    if is_fts {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some("incompatible_idx".into()),
+                &InvertedIndexParams::default().with_position(false),
+                false,
+            )
+            .await
+            .unwrap();
+    } else {
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::NGram,
+                Some("incompatible_idx".into()),
+                &lance_index::scalar::ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut scanner = dataset.scan();
+    scanner.with_fts_index_name("incompatible_idx").unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(
+            PhraseQuery::new("hello".into()).into(),
+        ))
+        .unwrap();
+    scanner.limit(Some(0), None).unwrap();
+    scanner.with_fragments(vec![]);
+    let error = scanner.create_plan().await.unwrap_err();
+    assert!(
+        matches!(error, lance_core::Error::InvalidInput { .. }),
+        "{error}"
+    );
+    assert!(error.to_string().contains("incompatible_idx"), "{error}");
+    assert!(error.to_string().contains(message), "{error}");
+}
+
+#[tokio::test]
+async fn named_fts_scanner_infers_list_document_granularity() {
+    let mut text = ListBuilder::new(StringBuilder::new());
+    for row in [
+        Some(vec![Some("hello world"), Some("hello")]),
+        None,
+        Some(vec![]),
+        Some(vec![None]),
+        Some(vec![None, Some("hello")]),
+    ] {
+        if let Some(items) = row {
+            for item in items {
+                text.values().append_option(item);
+            }
+            text.append(true);
+        } else {
+            text.append(false);
+        }
+    }
+    let mut dataset = write(
+        RecordBatch::try_from_iter([("text", Arc::new(text.finish()) as ArrayRef)]).unwrap(),
+        true,
+    )
+    .await;
+    for (name, granularity) in [
+        ("row_idx", DocumentGranularity::Row),
+        ("element_idx", DocumentGranularity::ListElement),
+    ] {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer("raw".into())
+            .document_granularity(granularity);
+        dataset
+            .create_index(
+                &["text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .with_fts_index_name("element_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new("hello".into()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let expected = results(plan).await;
+    assert_eq!(
+        expected
+            .iter()
+            .map(|(id, coordinates, _)| (*id, coordinates.clone()))
+            .collect::<Vec<_>>(),
+        [(0, vec![1]), (4, vec![1])]
+    );
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
+}
+
+#[rstest]
+#[case::canonical("Document.Text")]
+#[case::case_alias("document.text")]
+#[case::quoted("`Document`.`Text`")]
+#[tokio::test]
+async fn named_fts_combined_fields_canonicalizes_nested_column(#[case] column: &str) {
+    let document = StructArray::from(vec![(
+        Arc::new(Field::new("Text", DataType::Utf8, true)),
+        Arc::new(StringArray::from(vec![
+            Some("hello world"),
+            Some("hello"),
+            None,
+            Some("hello"),
+        ])) as ArrayRef,
+    )]);
+    let batch = RecordBatch::try_from_iter([("Document", Arc::new(document) as ArrayRef)]).unwrap();
+    let mut dataset = write(batch.slice(0, 2), true).await;
+    for (name, tokenizer) in [("simple_idx", "simple"), ("raw_idx", "raw")] {
+        let params = InvertedIndexParams::default()
+            .base_tokenizer(tokenizer.into())
+            .stem(false)
+            .remove_stop_words(false);
+        dataset
+            .create_index(
+                &["Document.Text"],
+                IndexType::Inverted,
+                Some(name.into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(batch.slice(2, 2))], batch.schema()),
+            None,
+        )
+        .await
+        .unwrap();
+    let query = CombinedFieldsQuery::try_new("hello".into(), vec![column.into()])
+        .unwrap()
+        .try_with_boosts(vec![3.0])
+        .unwrap()
+        .try_with_boost(2.5)
+        .unwrap()
+        .with_operator(Operator::And);
+    let mut scanner = dataset.scan();
+    scanner
+        .with_row_id()
+        .with_fts_index_name("raw_idx")
+        .unwrap();
+    scanner
+        .full_text_search(FullTextSearchQuery::new_query(query.into()))
+        .unwrap();
+    let plan = scanner.create_plan().await.unwrap();
+    let mut leaves = 0;
+    plan.apply(|node| {
+        let query = if let Some(exec) = node.downcast_ref::<CombinedFieldsQueryExec>() {
+            assert_eq!(exec.index_name(), Some("raw_idx"));
+            Some(exec.query())
+        } else if let Some(exec) = node.downcast_ref::<FlatCombinedFieldsExec>() {
+            assert_eq!(exec.index_name(), Some("raw_idx"));
+            Some(exec.query())
+        } else {
+            None
+        };
+        if let Some(query) = query {
+            leaves += 1;
+            assert_eq!(query.terms(), "hello");
+            assert_eq!(query.operator(), Operator::And);
+            assert_eq!(query.boost(), 2.5);
+            assert_eq!(
+                query.weighted_columns().collect::<Vec<_>>(),
+                [("Document.Text", 3.0)]
+            );
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })
+    .unwrap();
+    assert!(leaves > 0);
+    let expected = results(plan).await;
+    assert_eq!(expected.iter().map(|row| row.0).collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(
+        results(restore_plan(scanner.create_plan().await.unwrap())).await,
+        expected
+    );
 }
 
 #[rstest]
@@ -490,7 +1027,7 @@ async fn indexed_fts_state_list_granularity(
         keys,
         expected_rows
             .into_iter()
-            .map(|(row, doc)| (row_id(row, is_stable), vec![doc]))
+            .map(|(row, doc)| (row_addr(row), vec![doc]))
             .collect::<Vec<_>>()
     );
 }

@@ -1,0 +1,931 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright The Lance Authors
+
+//! Column repacking, the compaction task that rewrites some of one fragment's
+//! columns into fewer data files without moving rows.
+//!
+//! Every `add_columns` backfill gives each fragment one more data file, and no
+//! rewrite trigger counts files, so they pile up. A
+//! [`CompactionTaskKind::RepackColumns`] task reads some of the fragment's
+//! columns, writes them to new files, and commits the files as an
+//! `Operation::DataReplacement` with `data_change: false`: the fragment id,
+//! row addresses, deletions, overlays and index coverage are left as they are.
+//!
+//! [`CompactionTaskKind::RepackColumns`]: super::CompactionTaskKind::RepackColumns
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use lance_core::datatypes::{Field as LanceField, Schema, format_field_path};
+use lance_core::memory::{ObservedOperation, OperationScope, StageReporter};
+use lance_file::version::ConcreteFileVersion;
+use lance_file::writer::FileWriterOptions;
+use lance_table::format::{DataFile, Fragment};
+use serde::{Deserialize, Serialize};
+
+use lance_core::{Error, Result};
+use lance_table::transaction::{DataReplacementGroup, Operation, TransactionBuilder};
+
+use super::column_layout::is_dead_user_slot;
+use super::commit::{CompactionPhaseOutcome, publish_compaction};
+use super::execution::compaction_snapshot;
+use super::reader::with_io_schedulers;
+use super::{
+    CompactionHooks, CompactionMetrics, CompactionOptions, RepackedFiles, RewriteResult, TaskData,
+};
+use crate::blob::BlobPayloadInventory;
+use crate::fragment::read_defaults::{get_default_batch_size, io_buffer_size};
+use crate::fragment::validate_write_version;
+use crate::write::{PRIMARY_BASE_ID, TargetBaseInfo, cleanup_data_fragments};
+use crate::{FileFragment, FragReadConfig, Table, WriteSeedHook};
+
+/// The ids of the leaf fields at and beneath `field`. The planner places a
+/// column by where its leaves are: a V2.0 file can keep a struct's header
+/// after the struct's last child in it was dropped.
+fn leaf_ids(field: &LanceField, ids: &mut HashSet<i32>) {
+    if field.children.is_empty() {
+        ids.insert(field.id);
+    }
+    for child in &field.children {
+        leaf_ids(child, ids);
+    }
+}
+
+fn holds_blob(field: &LanceField) -> bool {
+    field.is_blob() || field.is_blob_v2() || field.children.iter().any(holds_blob)
+}
+
+fn supports_v2_repack(fragment: &Fragment) -> bool {
+    fragment.files.iter().all(|file| {
+        file.file_version()
+            .is_ok_and(|version| version != ConcreteFileVersion::V1)
+    })
+}
+
+/// What a commit of one new file holding `columns` (top-level field ids) leaves
+/// of `fragment`, or `None` when the commit would refuse that file. The file
+/// stands in for the one a repack writes: it has no path and takes the version
+/// of the fragment's first file.
+fn propose(schema: &Schema, fragment: &Fragment, columns: &BTreeSet<i32>) -> Option<Fragment> {
+    let columns: Vec<i32> = columns.iter().copied().collect();
+    let fields = schema.project_by_ids(&columns, true).field_ids();
+    let column_indices = (0..fields.len() as i32).collect();
+    let version = fragment.files.first()?.file_version().ok()?;
+    let file = DataFile::new("", fields, column_indices, version, None, None);
+    fragment.replace_files(schema, &[file]).ok()
+}
+
+/// Pick the first mixed file whose live columns can move without changing any
+/// other live file. The same projection and replacement rules apply at commit.
+pub(super) fn plan_fragment_reclaim(
+    schema: &Schema,
+    schema_ids: &HashSet<i32>,
+    shared_paths: &HashSet<&str>,
+    fragment: &Fragment,
+) -> Option<Vec<Vec<i32>>> {
+    if !supports_v2_repack(fragment) {
+        return None;
+    }
+    let spilled = fragment.spilled_row_lineage_field_ids();
+    let is_live = |file: &DataFile| file.fields.iter().any(|id| schema_ids.contains(id));
+    fragment.files.iter().enumerate().find_map(|(index, file)| {
+        if file.base_id.is_some()
+            || shared_paths.contains(file.path.as_str())
+            || !is_live(file)
+            || file.fields.iter().any(|id| spilled.contains(id))
+            || !file
+                .fields
+                .iter()
+                .any(|id| is_dead_user_slot(*id, schema_ids))
+        {
+            return None;
+        }
+
+        let coverage = file.covered_field_ids(schema);
+        let mut columns = BTreeSet::new();
+        for field in &schema.fields {
+            let mut leaves = HashSet::new();
+            leaf_ids(field, &mut leaves);
+            if leaves.is_disjoint(&coverage) {
+                continue;
+            }
+            if !leaves.is_subset(&coverage) || holds_blob(field) {
+                return None;
+            }
+            columns.insert(field.id);
+        }
+        if columns.is_empty() {
+            return None;
+        }
+        let after = propose(schema, fragment, &columns)?;
+        let other_live_files =
+            fragment
+                .files
+                .iter()
+                .enumerate()
+                .filter_map(|(other_index, other)| {
+                    (other_index != index && is_live(other)).then_some(other)
+                });
+        let surviving_live_files = after
+            .files
+            .iter()
+            .filter(|file| !file.path.is_empty() && is_live(file));
+        if after
+            .files
+            .iter()
+            .any(|remaining| remaining.path == file.path && remaining.base_id.is_none())
+            || !surviving_live_files.eq(other_live_files)
+        {
+            return None;
+        }
+        Some(vec![columns.into_iter().collect()])
+    })
+}
+
+/// The new files a repack of `fragment` should write, each the top-level
+/// field ids it holds, or `None` when no repack is due. One is due when
+/// `live_files`, the fragment's [`FragmentColumnLayoutStats::live_file_count`],
+/// is above `max_files` and at least two files can be emptied together.
+///
+/// Each proposal merges whole files and is applied with
+/// [`Fragment::replace_files`], as the commit will apply it; it takes only the
+/// files the commit drops. Unless the limit is 1 or a file must stay anyway,
+/// one file is kept when a proposal can leave one: a proposal leaving the
+/// largest file in place wins, then the one leaving the fewest live files.
+///
+/// [`FragmentColumnLayoutStats::live_file_count`]: super::column_layout::FragmentColumnLayoutStats::live_file_count
+#[doc(hidden)]
+pub fn plan_fragment_repack(
+    schema: &Schema,
+    fragment: &Fragment,
+    live_files: usize,
+    max_files: usize,
+) -> Option<Vec<Vec<i32>>> {
+    if live_files <= max_files {
+        return None;
+    }
+    // A V1 file cannot tombstone single fields.
+    if !supports_v2_repack(fragment) {
+        return None;
+    }
+    let schema_ids: HashSet<i32> = schema.fields_pre_order().map(|field| field.id).collect();
+    let is_live = |file: &DataFile| file.fields.iter().any(|id| schema_ids.contains(id));
+    let spilled = fragment.spilled_row_lineage_field_ids();
+    let live: Vec<(&DataFile, HashSet<i32>)> = fragment
+        .files
+        .iter()
+        .filter(|file| is_live(file))
+        .map(|file| (file, file.covered_field_ids(schema)))
+        .collect();
+    let covered: HashSet<i32> = live.iter().flat_map(|(_, ids)| ids).copied().collect();
+    let column_leaves: Vec<(i32, HashSet<i32>)> = schema
+        .fields
+        .iter()
+        .map(|field| {
+            let mut ids = HashSet::new();
+            leaf_ids(field, &mut ids);
+            (field.id, ids)
+        })
+        .collect();
+    let movable: HashSet<i32> = schema
+        .fields
+        .iter()
+        .zip(&column_leaves)
+        .filter(|(field, (_, leaves))| {
+            !leaves.is_disjoint(&covered) && !holds_blob(field) && leaves.is_subset(&covered)
+        })
+        .map(|(field, _)| field.id)
+        .collect();
+    // The top-level columns each live file holds data for.
+    let file_columns: Vec<BTreeSet<i32>> = live
+        .iter()
+        .map(|(_, coverage)| {
+            column_leaves
+                .iter()
+                .filter(|(_, leaves)| !leaves.is_disjoint(coverage))
+                .map(|(column, _)| *column)
+                .collect()
+        })
+        .collect();
+    let holds_lineage = |file: &DataFile| file.fields.iter().any(|id| spilled.contains(id));
+    let lineage_columns: BTreeSet<i32> = live
+        .iter()
+        .zip(&file_columns)
+        .filter(|((file, _), _)| holds_lineage(file))
+        .flat_map(|(_, columns)| columns.iter().copied())
+        .collect();
+    // The live files a merge may take: every column can move (no blob, all of
+    // its leaves in the fragment's files), and moving them takes nothing out
+    // of a file holding spilled lineage, which the new files do not carry.
+    let candidates: Vec<usize> = (0..live.len())
+        .filter(|index| {
+            let columns = &file_columns[*index];
+            !columns.is_empty()
+                && !holds_lineage(live[*index].0)
+                && columns.is_disjoint(&lineage_columns)
+                && columns.iter().all(|column| movable.contains(column))
+        })
+        .collect();
+    let columns_of = |files: &[usize]| -> BTreeSet<i32> {
+        files
+            .iter()
+            .flat_map(|index| file_columns[*index].iter().copied())
+            .collect()
+    };
+    // Shrinks `files` to those the commit of moving all their columns drops,
+    // and returns them with the post-image; `None` once fewer than two are
+    // left or the commit would refuse one new file holding all their columns.
+    // A file can hold the struct header of a column it has no data for, so
+    // taking one file out of the set can keep another alive.
+    let merge = |mut files: Vec<usize>| loop {
+        if files.len() < 2 {
+            return None;
+        }
+        let after = propose(schema, fragment, &columns_of(&files))?;
+        let dropped: Vec<usize> = files
+            .iter()
+            .copied()
+            .filter(|index| {
+                !after
+                    .files
+                    .iter()
+                    .any(|file| file.path == live[*index].0.path)
+            })
+            .collect();
+        if dropped.len() == files.len() {
+            return Some((files, after));
+        }
+        files = dropped;
+    };
+
+    let (all, _) = merge(candidates)?;
+    let holding = file_columns.iter().filter(|c| !c.is_empty()).count();
+    let merged = if all.len() < holding || max_files == 1 {
+        all
+    } else {
+        let mut by_size = all.clone();
+        by_size.sort_by_key(|index| {
+            std::cmp::Reverse((
+                live[*index].0.file_size_bytes.get().map(|size| size.get()),
+                file_columns[*index].len(),
+            ))
+        });
+        let largest = by_size[0];
+        // For each file kept: merge the files sharing no column with it,
+        // which leaves its data in place, or every other file as long as the
+        // kept file keeps a column.
+        let proposals = by_size.iter().flat_map(|kept| {
+            let untouched = all
+                .iter()
+                .copied()
+                .filter(|index| file_columns[*index].is_disjoint(&file_columns[*kept]))
+                .collect();
+            let others = merge(all.iter().copied().filter(|i| i != kept).collect())
+                .filter(|(files, _)| !file_columns[*kept].is_subset(&columns_of(files)));
+            [merge(untouched), others].into_iter().flatten()
+        });
+        let mut best: Option<((bool, usize), Vec<usize>)> = None;
+        for (files, after) in proposals {
+            let live_after = after.files.iter().filter(|file| is_live(file)).count();
+            let score = (files.contains(&largest), live_after);
+            if best
+                .as_ref()
+                .is_none_or(|(best_score, _)| score < *best_score)
+            {
+                best = Some((score, files));
+            }
+            // Every proposal leaves at least the new file and the file kept.
+            if score == (false, 2) {
+                break;
+            }
+        }
+        best.map_or(all, |(_, files)| files)
+    };
+    Some(vec![columns_of(&merged).into_iter().collect()])
+}
+
+/// Specification of one output data file in an explicit column repack task.
+///
+/// `columns` lists the top-level Lance field IDs written together into the new
+/// data file. `output_base_id` selects a registered non-primary base (`Some`)
+/// or the dataset's primary storage (`None`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepackFileSpec {
+    /// Top-level field IDs placed into this output file.
+    pub columns: Vec<i32>,
+    /// Optional registered non-primary output base ID (`None` = primary storage).
+    pub output_base_id: Option<u32>,
+}
+
+/// Caller request describing how to repack columns of one fragment into
+/// explicit output files and optional registered bases.
+///
+/// Because Lance data files are immutable, repacking only a subset of columns
+/// from a single-file fragment tombstones those columns in the original file
+/// without reclaiming its bytes on hot storage. To move cold columns off hot
+/// storage and drop the original combined file, cover all live top-level
+/// columns across `files` (for example, one hot file and one cold file).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepackFragmentRequest {
+    /// Target fragment ID in the current snapshot.
+    pub fragment_id: u64,
+    /// New column-group files to write for this fragment.
+    pub files: Vec<RepackFileSpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct RepackTask {
+    fragment: Fragment,
+    files: Vec<RepackFileSpec>,
+}
+
+/// A plan for repacking columns into explicit files and registered bases.
+///
+/// Its serialized form is scoped to this API. Apply the whole plan with
+/// [execute_repack_plan_with_output_bases] so file writes and the commit use
+/// one dataset handle. As with other compaction plans, transaction properties
+/// are only carried by the in-memory plan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RepackPlanWithOutputBases {
+    tasks: Vec<RepackTask>,
+    read_version: u64,
+    options: CompactionOptions,
+}
+
+impl RepackPlanWithOutputBases {
+    /// Number of fragments to repack.
+    pub fn num_tasks(&self) -> usize {
+        self.tasks.len()
+    }
+
+    /// Dataset version this plan was built against.
+    pub fn read_version(&self) -> u64 {
+        self.read_version
+    }
+
+    /// Compaction options carried by this plan.
+    pub fn options(&self) -> &CompactionOptions {
+        &self.options
+    }
+}
+
+// This API writes one file per explicit column group, in sequence. Limit
+// options to those the repack reader, encoder, and commit actually consume.
+fn validate_repack_options(options: &CompactionOptions) -> Result<()> {
+    let supported = CompactionOptions {
+        batch_size: options.batch_size,
+        io_buffer_size: options.io_buffer_size,
+        data_cache_bytes: options.data_cache_bytes,
+        data_storage_version: options.data_storage_version,
+        transaction_properties: options.transaction_properties.clone(),
+        ..Default::default()
+    };
+    if *options != supported {
+        return Err(Error::invalid_input(
+            "explicit column repacks only support batch_size, io_buffer_size, data_cache_bytes, \
+             data_storage_version, and transaction_properties overrides",
+        ));
+    }
+    if let Some(size) = options.batch_size
+        && (size == 0 || u32::try_from(size).is_err())
+    {
+        return Err(Error::invalid_input(format!(
+            "explicit column repack batch_size must be in 1..={}, got {size}",
+            u32::MAX
+        )));
+    }
+    if options.io_buffer_size == Some(0) {
+        return Err(Error::invalid_input(
+            "explicit column repack io_buffer_size must be greater than zero",
+        ));
+    }
+    Ok(())
+}
+
+/// The fragment a task targets, taken from `snapshot` rather than from the
+/// task. The data written replaces the snapshot's files under
+/// `data_change: false`, so a task planned against another table, branch,
+/// or version must be refused instead of copying its files' values.
+fn snapshot_fragment<'a>(snapshot: &'a Table, planned: &Fragment) -> Result<&'a Fragment> {
+    let fragment = snapshot.view().find_fragment(planned.id).ok_or_else(|| {
+        Error::invalid_input(format!(
+            "column repack fragment {} is not present in snapshot version {}",
+            planned.id, snapshot.manifest.version
+        ))
+    })?;
+    if fragment != planned {
+        return Err(Error::invalid_input(format!(
+            "column repack task for fragment {} does not match snapshot version {}; \
+             it was planned against a different table, branch, or version",
+            planned.id, snapshot.manifest.version
+        )));
+    }
+    Ok(fragment)
+}
+
+fn validate_repack_output_base(dataset: &Table, base_id: u32) -> Result<()> {
+    if base_id == PRIMARY_BASE_ID || !dataset.manifest.base_paths.contains_key(&base_id) {
+        return Err(Error::invalid_input(format!(
+            "column repack output base ID {base_id} must be a registered non-primary base"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_repack_fragment_spec(
+    dataset: &Table,
+    fragment: &Fragment,
+    files: &[RepackFileSpec],
+    options: &CompactionOptions,
+) -> Result<()> {
+    let write_version = options.write_version(dataset);
+    validate_write_version(
+        dataset.manifest.data_storage_format.lance_file_format(),
+        write_version,
+    )?;
+    if write_version == ConcreteFileVersion::V1 {
+        return Err(Error::not_supported_source(
+            "explicit column repacks require a V2 file version".into(),
+        ));
+    }
+    if !supports_v2_repack(fragment) {
+        return Err(Error::not_supported_source(
+            format!(
+                "cannot repack fragment {} because it contains legacy V1 data files",
+                fragment.id
+            )
+            .into(),
+        ));
+    }
+    if files.is_empty() {
+        return Err(Error::invalid_input(format!(
+            "column repack request for fragment {} must specify at least one output file",
+            fragment.id
+        )));
+    }
+    let schema = dataset.schema();
+    let spilled = fragment.spilled_row_lineage_field_ids();
+    let mut assigned = HashSet::new();
+    let mut simulated = fragment.clone();
+    for spec in files {
+        if spec.columns.is_empty() {
+            return Err(Error::invalid_input(format!(
+                "column repack file spec for fragment {} must include at least one column field ID",
+                fragment.id
+            )));
+        }
+        if let Some(base_id) = spec.output_base_id {
+            validate_repack_output_base(dataset, base_id)?;
+        }
+        let mut spec_set = BTreeSet::new();
+        for &col_id in &spec.columns {
+            let Some(field) = schema.fields.iter().find(|field| field.id == col_id) else {
+                return Err(Error::invalid_input(format!(
+                    "column repack field ID {col_id} is not a top-level field in the table schema"
+                )));
+            };
+            if holds_blob(field) {
+                return Err(Error::not_supported_source(
+                    format!(
+                        "column repack with output bases does not support Blob column '{}' (field ID {col_id})",
+                        field.name
+                    )
+                    .into(),
+                ));
+            }
+            if spilled.contains(&col_id) {
+                return Err(Error::not_supported_source(
+                    format!("column repack cannot move spilled row-lineage field ID {col_id}")
+                        .into(),
+                ));
+            }
+            if !assigned.insert(col_id) {
+                return Err(Error::invalid_input(format!(
+                    "column repack for fragment {} repeats top-level field ID {col_id}",
+                    fragment.id
+                )));
+            }
+            spec_set.insert(col_id);
+        }
+        let next = propose(schema, &simulated, &spec_set).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "column repack for fragment {} with columns {:?} would not form a valid replacement",
+                fragment.id, spec.columns
+            ))
+        })?;
+        simulated = next;
+    }
+    Ok(())
+}
+
+/// Plan explicit per-fragment column repacks with optional registered output bases.
+pub fn plan_repack_columns_with_output_bases(
+    dataset: &Table,
+    requests: Vec<RepackFragmentRequest>,
+    options: CompactionOptions,
+) -> Result<RepackPlanWithOutputBases> {
+    validate_repack_options(&options)?;
+    let write_version = options.write_version(dataset);
+    validate_write_version(
+        dataset.manifest.data_storage_format.lance_file_format(),
+        write_version,
+    )?;
+
+    let mut seen_fragments = HashSet::with_capacity(requests.len());
+    let mut tasks = Vec::with_capacity(requests.len());
+    let mut plan_options = options;
+    plan_options.data_storage_version = Some(write_version.to_selector());
+
+    for request in requests {
+        if !seen_fragments.insert(request.fragment_id) {
+            return Err(Error::invalid_input(format!(
+                "duplicate fragment ID {} in explicit column repack plan",
+                request.fragment_id
+            )));
+        }
+        let fragment = dataset
+            .view()
+            .find_fragment(request.fragment_id)
+            .ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "fragment {} is not present in snapshot version {}",
+                    request.fragment_id, dataset.manifest.version
+                ))
+            })?;
+        validate_repack_fragment_spec(dataset, fragment, &request.files, &plan_options)?;
+        tasks.push(RepackTask {
+            fragment: fragment.clone(),
+            files: request.files,
+        });
+    }
+
+    Ok(RepackPlanWithOutputBases {
+        tasks,
+        read_version: dataset.manifest.version,
+        options: plan_options,
+    })
+}
+
+/// Execute and commit an explicit column-repack plan with per-file registered output bases.
+pub async fn execute_repack_plan_with_output_bases(
+    table: &mut Table,
+    plan: RepackPlanWithOutputBases,
+    hooks: &CompactionHooks<'_>,
+) -> Result<CompactionMetrics> {
+    validate_repack_options(&plan.options)?;
+    if plan.tasks.is_empty() {
+        return Ok(CompactionMetrics::default());
+    }
+    let scope = OperationScope::start(ObservedOperation::Compaction, || None)?;
+    let stages = scope.stages();
+    let snapshot = compaction_snapshot(table, plan.read_version).await?;
+
+    let mut fragments = Vec::with_capacity(plan.tasks.len());
+    let mut seen = HashSet::with_capacity(plan.tasks.len());
+    let mut base_ids = BTreeSet::new();
+    for task in &plan.tasks {
+        if !seen.insert(task.fragment.id) {
+            return Err(Error::invalid_input(format!(
+                "duplicate fragment ID {} in explicit column repack plan",
+                task.fragment.id
+            )));
+        }
+        let fragment = snapshot_fragment(snapshot.as_ref(), &task.fragment)?;
+        validate_repack_fragment_spec(snapshot.as_ref(), fragment, &task.files, &plan.options)?;
+        base_ids.extend(task.files.iter().filter_map(|spec| spec.output_base_id));
+        fragments.push(fragment);
+    }
+
+    let mut target_bases = HashMap::with_capacity(base_ids.len());
+    for base_id in base_ids {
+        let base = &snapshot.manifest.base_paths[&base_id];
+        target_bases.insert(
+            base_id,
+            TargetBaseInfo {
+                base_id,
+                object_store: snapshot.object_store(Some(base_id)).await?,
+                base_dir: snapshot.view().blob_base_path(Some(base_id))?,
+                is_dataset_root: base.is_dataset_root,
+            },
+        );
+    }
+
+    let execution_stage = stages.start("repack_files");
+    let mut results = Vec::with_capacity(plan.tasks.len());
+    for (task, fragment) in plan.tasks.iter().zip(fragments) {
+        match execute_repack_with_targets(
+            snapshot.as_ref(),
+            fragment,
+            &task.files,
+            &target_bases,
+            &plan.options,
+            hooks,
+        )
+        .await
+        {
+            Ok(result) => results.push(result),
+            Err(err) => {
+                let cleanup_bases: Vec<_> = target_bases.values().cloned().collect();
+                let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
+                for done in results {
+                    if let Some(repacked) = done.repacked_files {
+                        discard(
+                            snapshot.as_ref(),
+                            repacked.fragment_id,
+                            repacked.files,
+                            cleanup_ref,
+                        )
+                        .await;
+                    }
+                }
+                return Err(err);
+            }
+        }
+    }
+    drop(snapshot);
+    execution_stage.complete();
+
+    let created_blob_payloads = BlobPayloadInventory::default();
+    let metrics = super::commit::commit_fresh_compaction(
+        table,
+        results,
+        &plan.options,
+        hooks,
+        &stages,
+        &created_blob_payloads,
+        &target_bases,
+    )
+    .await?;
+    scope.finish();
+    Ok(metrics)
+}
+
+/// Write one new file per entry of `files` (the top-level field ids it holds)
+/// for repack task `task`, against `dataset`, which must be at the plan's
+/// read version.
+pub(super) async fn execute_repack(
+    dataset: &Table,
+    task: &TaskData,
+    files: &[Vec<i32>],
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+) -> Result<RewriteResult> {
+    let [fragment] = task.fragments.as_slice() else {
+        return Err(Error::invalid_input(format!(
+            "a RepackColumns task names exactly one fragment, got {}",
+            task.fragments.len()
+        )));
+    };
+    if task.output_clustering_id.is_some() || !task.output_metadata.is_empty() {
+        return Err(Error::invalid_input(
+            "a RepackColumns task writes no new fragment, so it takes no output_clustering_id \
+             or output_metadata",
+        ));
+    }
+    let specs: Vec<RepackFileSpec> = files
+        .iter()
+        .map(|columns| RepackFileSpec {
+            columns: columns.clone(),
+            output_base_id: None,
+        })
+        .collect();
+    execute_repack_with_targets(dataset, fragment, &specs, &HashMap::new(), options, hooks).await
+}
+
+async fn execute_repack_with_targets(
+    dataset: &Table,
+    fragment: &Fragment,
+    files: &[RepackFileSpec],
+    target_bases: &HashMap<u32, TargetBaseInfo>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+) -> Result<RewriteResult> {
+    let write_version = options.write_version(dataset);
+    validate_write_version(
+        dataset.manifest.data_storage_format.lance_file_format(),
+        write_version,
+    )?;
+
+    // Copy the base values of every physical row, deleted ones included,
+    // as `data_change: false` requires. The overlays and the deletion file
+    // stay on the fragment and keep applying to the new files.
+    let mut base = fragment.clone();
+    base.overlays.clear();
+    base.deletion_file = None;
+    let source = FileFragment::new(Arc::new(dataset.clone()), base);
+    let schema = dataset.schema();
+    let batch_size = options.batch_size.map(|size| size as u32);
+    let file_writer_options = options.file_writer_options();
+    let read_config = task_read_config(dataset, options);
+
+    let cleanup_bases: Vec<_> = target_bases.values().cloned().collect();
+    let cleanup_ref = (!cleanup_bases.is_empty()).then_some(cleanup_bases.as_slice());
+
+    let mut written: Vec<DataFile> = Vec::with_capacity(files.len());
+    for spec in files {
+        let paths: Vec<_> = schema
+            .fields
+            .iter()
+            .filter(|field| spec.columns.contains(&field.id))
+            .map(|field| format_field_path(&[&field.name]))
+            .collect();
+        let names: Vec<_> = paths.iter().map(String::as_str).collect();
+        let target_base = match spec.output_base_id {
+            Some(base_id) => Some(target_bases.get(&base_id).cloned().ok_or_else(|| {
+                Error::internal(format!(
+                    "repack output base ID {base_id} was not resolved before execution"
+                ))
+            })?),
+            None => None,
+        };
+        let file = write_one_file(
+            &source,
+            schema,
+            &names,
+            batch_size,
+            write_version,
+            &file_writer_options,
+            &read_config,
+            hooks.write_seeds.clone(),
+            target_base,
+        )
+        .await;
+        match file {
+            Ok(file) => written.push(file),
+            Err(err) => {
+                discard(dataset, fragment.id, written, cleanup_ref).await;
+                return Err(err);
+            }
+        }
+    }
+
+    let after = match fragment.replace_files(schema, &written) {
+        Ok(after) => after,
+        Err(err) => {
+            discard(dataset, fragment.id, written, cleanup_ref).await;
+            return Err(err);
+        }
+    };
+    let metrics = CompactionMetrics {
+        files_added: written.len(),
+        files_removed: fragment.files.len() + written.len() - after.files.len(),
+        ..Default::default()
+    };
+    Ok(RewriteResult {
+        metrics,
+        new_fragments: Vec::new(),
+        read_version: dataset.manifest.version,
+        original_fragments: Vec::new(),
+        row_addrs: None,
+        repacked_files: Some(RepackedFiles {
+            fragment_id: fragment.id,
+            files: written,
+        }),
+    })
+}
+
+/// Delete the files a repack task of fragment `fragment_id` wrote before it
+/// failed.
+async fn discard(
+    dataset: &Table,
+    fragment_id: u64,
+    files: Vec<DataFile>,
+    target_bases: Option<&[TargetBaseInfo]>,
+) {
+    let partial = Fragment {
+        files,
+        ..Fragment::new(fragment_id)
+    };
+    cleanup_data_fragments(
+        &dataset.state.object_store,
+        &dataset.state.base,
+        target_bases,
+        &[partial],
+    )
+    .await;
+}
+
+/// How a repack task reads its fragment: through one scheduler for the
+/// dataset's own files and one per base for files in other bases, such as the
+/// source of a shallow clone. Repack reads are not admitted by a read memory
+/// limit, so they keep their I/O buffer.
+fn task_read_config(table: &Table, options: &CompactionOptions) -> FragReadConfig {
+    with_io_schedulers(
+        FragReadConfig::default(),
+        &table.state.object_store,
+        io_buffer_size(options.io_buffer_size, false),
+    )
+}
+
+/// Write `columns` of `source` to one new data file.
+#[allow(clippy::too_many_arguments)]
+async fn write_one_file(
+    source: &FileFragment,
+    schema: &Schema,
+    columns: &[&str],
+    batch_size: Option<u32>,
+    write_version: ConcreteFileVersion,
+    file_writer_options: &FileWriterOptions,
+    read_config: &FragReadConfig,
+    seed_hook: Option<Arc<dyn WriteSeedHook>>,
+    target_base: Option<TargetBaseInfo>,
+) -> Result<DataFile> {
+    let write_schema = schema.project(columns)?;
+    let mut updater = source
+        .updater_with_version(
+            Some(columns),
+            Some((write_schema, schema.clone())),
+            batch_size,
+            None,
+            write_version,
+            || get_default_batch_size().unwrap_or(1024),
+            read_config.clone(),
+        )
+        .await?;
+    if let Some(hook) = seed_hook {
+        updater = updater.with_seed_hook(hook);
+    }
+    if let Some(target_base) = target_base {
+        updater = updater.with_target_base(target_base);
+    }
+    updater.set_file_writer_options(file_writer_options.clone());
+    let finished: Result<Fragment> = async {
+        while let Some(batch) = updater.next().await?.cloned() {
+            updater.update(batch).await?;
+        }
+        updater.finish().await
+    }
+    .await;
+    let mut fragment = match finished {
+        Ok(fragment) => fragment,
+        Err(err) => {
+            updater.cleanup_unfinished_writer().await;
+            return Err(err);
+        }
+    };
+    // The updater appends the file it wrote, and writes none for no rows.
+    fragment
+        .files
+        .split_off(source.metadata().files.len())
+        .pop()
+        .ok_or_else(|| Error::invalid_input(format!("fragment {} has no rows", fragment.id)))
+}
+
+/// Commit the files of repack results as one `DataReplacement` that moves
+/// values without changing them. Each result applies to its fragment as it
+/// stands at commit. The commit goes through `base`; if it lands, `dataset`
+/// is set to it.
+pub(super) async fn commit_repacked_files(
+    dataset: &mut Table,
+    base: Table,
+    results: Vec<RewriteResult>,
+    options: &CompactionOptions,
+    hooks: &CompactionHooks<'_>,
+    stages: &StageReporter,
+    outcome: &mut CompactionPhaseOutcome,
+) -> Result<CompactionMetrics> {
+    let mut metrics = CompactionMetrics::default();
+    let mut read_version = u64::MAX;
+    let mut replacements = Vec::new();
+    for result in results {
+        let Some(repacked) = result.repacked_files else {
+            continue;
+        };
+        metrics += result.metrics;
+        read_version = read_version.min(result.read_version);
+        replacements.extend(
+            repacked
+                .files
+                .into_iter()
+                .map(|file| DataReplacementGroup(repacked.fragment_id, file)),
+        );
+    }
+    if replacements.is_empty() {
+        return Ok(CompactionMetrics::default());
+    }
+    let transaction = TransactionBuilder::new(
+        // The earliest version a repack read, so the conflict check covers
+        // every write since, as for rewrites.
+        read_version,
+        Operation::DataReplacement {
+            replacements,
+            data_change: false,
+        },
+    )
+    .transaction_properties(options.transaction_properties.clone())
+    .build();
+    // Like a rewrite's, a repack result can be retried after an ambiguous
+    // success, so this layer leaves its files for GC; `commit_fresh_compaction`
+    // deletes those of a call that produced them.
+    let commit_stage = stages.start("commit");
+    *dataset = publish_compaction(
+        &base,
+        transaction,
+        hooks,
+        Default::default(),
+        Some((outcome, &metrics)),
+    )
+    .await?;
+    commit_stage.complete();
+    Ok(metrics)
+}

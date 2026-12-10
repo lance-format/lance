@@ -337,7 +337,7 @@ class LanceFileSession:
         keep_original_array : bool, optional
             If True, retain original arrays in the writer (advanced/diagnostic).
         max_page_bytes : int, optional
-            Target max page size in bytes.
+            Best-effort target page size in bytes.
 
         Returns
         -------
@@ -353,6 +353,7 @@ class LanceFileSession:
         )
         return LanceFileWriter(
             None,  # pyright: ignore[reportArgumentType]
+            schema,
             _inner_writer=inner,
         )
 
@@ -482,6 +483,25 @@ class LanceFileSession:
         """
         return self._session.read_range(path, offset, length)
 
+    def size(self, path: str) -> int:
+        """
+        Return the size in bytes of a file (relative to this session's base path).
+
+        Issues a single metadata request and reads no data. A missing object
+        raises ``OSError``, consistent with ``read_range``.
+
+        Parameters
+        ----------
+        path : str
+            Path relative to `base_path`.
+
+        Returns
+        -------
+        int
+            The object size in bytes.
+        """
+        return self._session.size(path)
+
     def delete_file(self, path: str) -> None:
         """
         Delete a file (relative to this session's base path).
@@ -586,9 +606,9 @@ class LanceFileWriter:
             The table identifier within the namespace.
             Must be provided together with namespace_client.
         max_page_bytes : optional, int
-            The maximum size of a page in bytes, if a single array would create a
-            page larger than this then it will be split into multiple pages. The
-            default value is 32MB.
+            Best-effort target page size in bytes, with a default of 32 MiB. In
+            2.1 and later, this option splits pages on write only for eligible
+            wide variable-width values.
         """
         if _inner_writer is not None:
             self._writer = _inner_writer
@@ -608,6 +628,8 @@ class LanceFileWriter:
             )
         self.closed = False
         self.size_bytes: Optional[int] = None
+        # A writer opened without a schema takes it from the first batch.
+        self._schema_known = schema is not None
 
     def write_batch(self, batch: Union[pa.RecordBatch, pa.Table]) -> None:
         """
@@ -619,10 +641,17 @@ class LanceFileWriter:
             The data to write to the file
         """
         if isinstance(batch, pa.Table):
-            for batch in batch.to_batches():
-                self._writer.write_batch(batch)
+            batches = batch.to_batches()
+            if not batches and not self._schema_known:
+                # An empty table can have no batches. Still pass its schema to
+                # a writer that has none yet, or the file cannot be created.
+                batches = [pa.RecordBatch.from_pylist([], schema=batch.schema)]
+            for record_batch in batches:
+                self._writer.write_batch(record_batch)
+                self._schema_known = True
         else:
             self._writer.write_batch(batch)
+            self._schema_known = True
 
     def close(self) -> Optional[int]:
         """
