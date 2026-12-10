@@ -83,7 +83,8 @@ impl TencentStoreProvider {
             ));
         }
 
-        // Never combine a vended secret ID/key with an ambient session token.
+        // Explicit session tokens override the environment. Without one,
+        // preserve the documented environment-based configuration.
         let secret_id = config.remove("cos_secret_id");
         let secret_key = config.remove("cos_secret_key");
         let token = config.remove("cos_security_token");
@@ -91,9 +92,9 @@ impl TencentStoreProvider {
             (Some(id), Some(key)) => {
                 config.insert("secret_id".to_string(), id);
                 config.insert("secret_key".to_string(), key);
-                config.remove("security_token");
-                config.remove("token");
-                config.insert("disable_config_load".to_string(), "true".to_string());
+                if token.is_some() {
+                    config.insert("disable_config_load".to_string(), "true".to_string());
+                }
             }
             (None, None) => {}
             _ => {
@@ -227,7 +228,7 @@ mod tests {
 
         options.remove("cos_security_token");
         let config = TencentStoreProvider::normalize_cos_config(&options).unwrap();
-        assert!(!config.contains_key("security_token"));
+        assert_eq!(config["security_token"], "ambient-token");
 
         options.insert(
             "cos_endpoint".to_string(),

@@ -738,10 +738,10 @@ parameter; explicit `storage_options` override environment variables:
 | Key | Description |
 |-----|-------------|
 | `cos_endpoint` | COS endpoint (for example, `https://cos.ap-guangzhou.myqcloud.com`). Can also be set via `COS_ENDPOINT`. If omitted, a region is required. |
-| `cos_region` | COS region (for example, `ap-guangzhou`), used to construct the default endpoint. |
+| `cos_region` | COS region (for example, `ap-guangzhou`), used to construct the default endpoint. Can also be set via `COS_REGION` or `TENCENTCLOUD_REGION`. |
 | `cos_secret_id` | Secret ID used for COS authentication. Optional if credentials are provided by environment. |
 | `cos_secret_key` | Secret key used for COS authentication. Optional if credentials are provided by environment. |
-| `cos_security_token` | Session token for temporary COS credentials. Optional. |
+| `cos_security_token` | Session token for temporary COS credentials. Can also be supplied via `TENCENTCLOUD_SECURITY_TOKEN`. |
 | `cos_enable_versioning` | Whether to enable object versioning on the bucket. Optional. |
 
 !!! warning
