@@ -645,6 +645,13 @@ impl LanceCache {
         Self::with_backend(Arc::new(MokaCacheBackend::no_cache()))
     }
 
+    /// Return the canonical namespace used to build keys for this handle.
+    /// Independent backends can use the same namespace.
+    #[doc(hidden)]
+    pub fn namespace(&self) -> CacheNamespace {
+        self.namespace
+    }
+
     /// Derive a child namespace for all keys in the returned cache handle.
     ///
     /// Each call adds one framed hierarchy segment. Consequently,

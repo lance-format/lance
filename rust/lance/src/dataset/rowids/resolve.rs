@@ -726,10 +726,9 @@ async fn prepare_shared(
         source: key.source,
         deletion: None,
     };
-    let build = dataset
-        .session()
-        .row_id_fragment_registry
-        .for_fragment(&dataset.table_state.uri, &source_key)?;
+    let registry = &dataset.session.row_id_fragment_registry;
+    let namespace = dataset.index_cache.namespace();
+    let build = registry.for_fragment(namespace, &source_key)?;
     let mut slot = build.lock().await;
     if let Some(active) = slot.as_ref()
         && active.usable_without_validation(fragment, key.deletion)
@@ -807,11 +806,7 @@ async fn prepare_shared(
                 .await;
         }
     }
-    dataset.session().row_id_fragment_registry.prepared(
-        &dataset.table_state.uri,
-        &source_key,
-        &active,
-    )?;
+    registry.prepared(namespace, &source_key, &active)?;
     *slot = Some(active.clone());
     Ok(active)
 }
@@ -1090,7 +1085,7 @@ mod tests {
     use super::*;
     use crate::dataset::rowids::{RowLineage, get_row_id_index, place_row_lineage};
     use crate::dataset::write::CommitBuilder;
-    use crate::dataset::{ProjectionRequest, WriteParams};
+    use crate::dataset::{DatasetRuntimeConfig, ProjectionRequest, WriteParams};
     use crate::session::Session;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -2264,7 +2259,7 @@ mod tests {
             deletion: deletion_identity(&dataset, fragment, true).unwrap(),
         };
         let cold = registry
-            .for_fragment(&dataset.table_state.uri, &key)
+            .for_fragment(dataset.index_cache.namespace(), &key)
             .unwrap();
         let _cold_guard = cold.lock().await;
         let pending = resolve_row_ids(&dataset, &[31], true);
@@ -2315,7 +2310,7 @@ mod tests {
                 dataset
                     .session
                     .row_id_fragment_registry
-                    .for_fragment(&dataset.table_state.uri, &unrelated)
+                    .for_fragment(dataset.index_cache.namespace(), &unrelated)
                     .unwrap(),
             );
         }
@@ -2337,6 +2332,52 @@ mod tests {
         drop(held);
         assert!(weak.upgrade().is_none());
         assert_eq!(dataset.index_cache.size_bytes().await, 0);
+    }
+
+    #[tokio::test]
+    async fn active_fragment_preparation_respects_cache_identity() {
+        // Disable admission so sharing requires the active preparation registry.
+        let dataset = cold_dataset(super::super::cache::tests::dataset(false).await, 0, 0);
+        let session = dataset.session();
+        let prepare = async |session| {
+            let dataset = dataset
+                .reconfigure(DatasetRuntimeConfig {
+                    session: Some(Arc::new(session)),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let fragment = &dataset.manifest.fragments[0];
+            let key = PreparedRowIdFragmentKey {
+                source: sequence_identity(&dataset, fragment).unwrap(),
+                deletion: None,
+            };
+            let prepared = prepare_shared(&dataset, fragment, &key, &[0])
+                .await
+                .unwrap();
+            assert!(prepared.lookup.is_some());
+            prepared
+        };
+
+        let known = prepare(session.with_cache_identity(Some("first"))).await;
+        let same = prepare(session.with_cache_identity(Some("first"))).await;
+        let other = prepare(session.with_cache_identity(Some("second"))).await;
+        assert!(Arc::ptr_eq(&known, &same));
+        assert!(!Arc::ptr_eq(&known, &other));
+
+        let unknown = session.with_cache_identity(None);
+        let another_unknown = session.with_cache_identity(None);
+        let active = prepare(unknown.clone()).await;
+        let clone = prepare(unknown.clone()).await;
+        let independent = prepare(another_unknown.clone()).await;
+        assert!(Arc::ptr_eq(&active, &clone));
+        assert!(!Arc::ptr_eq(&active, &independent));
+
+        let nested = prepare(unknown.with_cache_identity(Some("first"))).await;
+        let other_nested = prepare(another_unknown.with_cache_identity(Some("first"))).await;
+        assert!(!Arc::ptr_eq(&nested, &known));
+        assert!(!Arc::ptr_eq(&nested, &active));
+        assert!(!Arc::ptr_eq(&nested, &other_nested));
     }
 
     #[tokio::test]
