@@ -105,17 +105,15 @@ impl TryFrom<&str> for SourceBudgetMode {
 /// indices during compaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IndexRemapMode {
-    /// Store a compact remap and compute row-address mappings during lookup.
+    /// Store per-fragment rank data and compute row-address mappings during
+    /// lookup. This is the default.
     ///
-    /// Best for large compactions where peak memory is the constraint. Uses
-    /// less memory, but each lookup does extra bitmap/range computation.
-    Compact,
-    /// Store the full row-address remap in memory for fast direct lookups.
-    ///
-    /// Best when the remap fits comfortably in memory and remap speed is the
-    /// priority. Uses more peak memory because every rewritten/deleted row has
-    /// a materialized mapping entry.
+    /// Uses less peak memory because no per-row mapping entry is materialized.
     #[default]
+    Compact,
+    /// Materialize a mapping entry for every rewritten or deleted row.
+    ///
+    /// Uses more peak memory. Remains supported when selected explicitly.
     Direct,
 }
 
@@ -211,7 +209,7 @@ pub struct CompactionOptions {
     /// explicitly remap the indices and clean up the fragment reuse index first.
     pub defer_index_remap: bool,
     /// How the old-to-new row-address mapping used to remap indices is built.
-    /// Defaults to [`IndexRemapMode::Direct`].
+    /// Defaults to [`IndexRemapMode::Compact`].
     #[serde(default)]
     pub index_remap_mode: IndexRemapMode,
     /// The compaction mode to use. When set, this takes priority over the
@@ -372,7 +370,7 @@ impl Default for CompactionOptions {
             batch_size: None,
             io_buffer_size: None,
             defer_index_remap: false,
-            index_remap_mode: IndexRemapMode::Direct,
+            index_remap_mode: IndexRemapMode::Compact,
             compaction_mode: None,
             enable_binary_copy: false,
             enable_binary_copy_force: false,
