@@ -149,10 +149,10 @@ impl MemTableDedupScanExec {
                     })
                 })();
                 async move {
-                    if matches!(result, Ok(None)) {
-                        // Remain cancellable even if every batch is filtered.
-                        tokio::task::yield_now().await;
-                    }
+                    // A count can poll consecutive ready batches in one turn.
+                    // Yield between them so cancellation is observed even if
+                    // every batch produces rows.
+                    tokio::task::yield_now().await;
                     result
                 }
             })

@@ -1184,6 +1184,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_count_stops_before_probing_the_next_matching_batch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::Poll;
+
+        use crate::dataset::mem_wal::index::MemIndexSpec;
+        use crate::dataset::mem_wal::index::test_plugin::wrapped_with_key_probes;
+
+        let schema = pk_schema();
+        let probes = Arc::new(AtomicUsize::new(0));
+        let spec = wrapped_with_key_probes(MemIndexSpec::btree("id", 0, "id"), probes.clone());
+        let mut index = IndexStore::from_specs(
+            &[spec],
+            &lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap(),
+            8,
+            1,
+        )
+        .unwrap();
+        index.enable_pk_index(&[("id".into(), 0)]);
+        let store = BatchStore::with_capacity(8);
+        for id in 0..3 {
+            let batch = id_pk_batch(&[id]);
+            let (position, offset, _) = store.append(batch.clone()).unwrap();
+            index
+                .insert_with_batch_position(&batch, offset, Some(position))
+                .unwrap();
+        }
+        let store = Arc::new(store);
+        let index = Arc::new(index);
+        let batch_ref = Arc::downgrade(&store);
+        let index_ref = Arc::downgrade(&index);
+        let shard = Uuid::new_v4();
+        let scanner =
+            LsmScanner::without_base_table(schema.clone(), "memory://t", vec![], vec!["id".into()])
+                .with_in_memory_memtables(
+                    shard,
+                    InMemoryMemTables {
+                        active: InMemoryMemTableRef {
+                            batch_store: store,
+                            index_store: index,
+                            schema,
+                            generation: 1,
+                        },
+                        frozen: vec![],
+                    },
+                )
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 1,
+                        active_batch_count: 3,
+                    },
+                );
+
+        probes.store(0, Ordering::Relaxed);
+        let mut count = Box::pin(scanner.count_rows());
+        assert!(matches!(futures::poll!(count.as_mut()), Poll::Pending));
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+
+        drop(count);
+        drop(scanner);
+        tokio::task::yield_now().await;
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+        assert!(batch_ref.upgrade().is_none());
+        assert!(index_ref.upgrade().is_none());
+    }
+
+    #[tokio::test]
     async fn overfetch_factor_only_applies_to_searches() {
         // Plain scans refill exactly via LocalLimitExec, so overfetch_factor is
         // search-only and must not affect scan planning.

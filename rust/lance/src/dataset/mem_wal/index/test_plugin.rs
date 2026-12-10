@@ -5,6 +5,7 @@
 //! testing what the memtable assumes about plugins it does not know.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use arrow_array::RecordBatch;
 use datafusion::common::ScalarValue;
@@ -74,6 +75,19 @@ pub fn wrapped_with_flush_params(
             inner: spec.plugin.clone(),
             deviation,
             flush_params,
+            key_probes: None,
+        }),
+        ..spec
+    }
+}
+
+pub fn wrapped_with_key_probes(spec: MemIndexSpec, key_probes: Arc<AtomicUsize>) -> MemIndexSpec {
+    MemIndexSpec {
+        plugin: Arc::new(Wrapped {
+            inner: spec.plugin.clone(),
+            deviation: Deviation::None,
+            flush_params: None,
+            key_probes: Some(key_probes),
         }),
         ..spec
     }
@@ -84,6 +98,7 @@ struct Wrapped {
     inner: Arc<dyn MemIndexPlugin>,
     deviation: Deviation,
     flush_params: Option<ScalarIndexParams>,
+    key_probes: Option<Arc<AtomicUsize>>,
 }
 
 #[async_trait::async_trait]
@@ -126,6 +141,7 @@ impl MemIndexPlugin for Wrapped {
         Ok(Arc::new(WrappedIndex {
             inner: self.inner.create(ctx)?,
             deviation: self.deviation,
+            key_probes: self.key_probes.clone(),
         }))
     }
 }
@@ -134,6 +150,7 @@ impl MemIndexPlugin for Wrapped {
 struct WrappedIndex {
     inner: Arc<dyn MemIndex>,
     deviation: Deviation,
+    key_probes: Option<Arc<AtomicUsize>>,
 }
 
 /// A probe rather than a real search: a vector search for no neighbours, or a
@@ -216,15 +233,23 @@ impl MemIndex for WrappedIndex {
     fn as_primary_key(self: Arc<Self>) -> Option<Arc<dyn PrimaryKeyIndex>> {
         let key = self.inner.clone().as_primary_key()?;
         match self.deviation {
-            Deviation::FreshKeyCapability => Some(Arc::new(KeyCapability(key))),
             Deviation::NotAKeyIndex => None,
+            _ if self.key_probes.is_some() || self.deviation == Deviation::FreshKeyCapability => {
+                Some(Arc::new(KeyCapability {
+                    index: key,
+                    probes: self.key_probes.clone(),
+                }))
+            }
             _ => Some(key),
         }
     }
 }
 
 /// A primary-key capability allocated afresh, around the same index.
-struct KeyCapability(Arc<dyn PrimaryKeyIndex>);
+struct KeyCapability {
+    index: Arc<dyn PrimaryKeyIndex>,
+    probes: Option<Arc<AtomicUsize>>,
+}
 
 impl PrimaryKeyIndex for KeyCapability {
     fn insert_and_report_existing(
@@ -232,15 +257,18 @@ impl PrimaryKeyIndex for KeyCapability {
         batch: &RecordBatch,
         row_offset: RowPosition,
     ) -> Result<bool> {
-        self.0.insert_and_report_existing(batch, row_offset)
+        self.index.insert_and_report_existing(batch, row_offset)
     }
     fn newest_visible(&self, key: &ScalarValue, max_visible: RowPosition) -> Option<RowPosition> {
-        self.0.newest_visible(key, max_visible)
+        if let Some(probes) = &self.probes {
+            probes.fetch_add(1, Ordering::Relaxed);
+        }
+        self.index.newest_visible(key, max_visible)
     }
     fn training_batches(&self, batch_size: usize) -> Result<Vec<RecordBatch>> {
-        self.0.training_batches(batch_size)
+        self.index.training_batches(batch_size)
     }
     fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.index.is_empty()
     }
 }
