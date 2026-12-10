@@ -54,6 +54,8 @@ pub struct FailControls {
     get_paths: StdMutex<Vec<String>>,
     /// Fail every write whose path contains this substring.
     fail_writes_under: StdMutex<Option<String>>,
+    /// Hold only writes to the selected object path until released.
+    hold_write_path: StdMutex<Option<Path>>,
 }
 
 impl FailControls {
@@ -64,8 +66,12 @@ impl FailControls {
         self.block_sstable_puts.store(true, Ordering::SeqCst);
     }
     pub fn release_sstable_puts(&self) {
+        self.hold_write_path.lock().unwrap().take();
         self.block_sstable_puts.store(false, Ordering::SeqCst);
         self.sstable_put_release.notify_waiters();
+    }
+    pub fn hold_write_to(&self, path: Path) {
+        *self.hold_write_path.lock().unwrap() = Some(path);
     }
     pub fn sstable_attempts(&self) -> usize {
         self.sstable_put_attempts.load(Ordering::SeqCst)
@@ -79,7 +85,8 @@ impl FailControls {
         let released = self.sstable_put_release.notified();
         tokio::pin!(released);
         released.as_mut().enable();
-        if self.block_sstable_puts.load(Ordering::SeqCst) {
+        let hold_path = self.hold_write_path.lock().unwrap().as_ref() == Some(location);
+        if self.block_sstable_puts.load(Ordering::SeqCst) || hold_path {
             released.await;
         }
         if self

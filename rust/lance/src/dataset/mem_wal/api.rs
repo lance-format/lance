@@ -859,32 +859,10 @@ impl DatasetMemWalExt for Dataset {
         config.shard_spec_id = resolve_writer_shard_spec_id(&details, config.shard_spec_id)?;
         let index_specs = maintained_index_specs(self, &details, &config).await?;
 
-        // Set shard_id in config
         config.shard_id = shard_id;
         config.dir_id = details.dir_id.clone();
 
-        // Inject the dataset's store params + session so the flusher opens the
-        // base + generations with the same store the base was resolved with.
-        config.store_params = self.store_params().cloned();
-        config.session = Some(self.session());
-
-        // Reuse the dataset's own object store + base path; `ObjectStore::from_uri`
-        // would discard the store params the dataset was opened with, signing WAL
-        // writes with the ambient identity. Mirrors `list_mem_wal_latest_shard_ids`.
-        let base_uri = self.uri();
-        let store = self.object_store(None).await?;
-        let base_path = self.branch_location().path;
-
-        // Create ShardWriter
-        ShardWriter::open(
-            store,
-            base_path,
-            base_uri,
-            config,
-            Arc::new(super::arrow_schema_with_field_ids(self.schema())),
-            index_specs,
-        )
-        .await
+        ShardWriter::open_with_dataset(self, config, index_specs).await
     }
 
     async fn refresh_mem_wal_index_configs(
