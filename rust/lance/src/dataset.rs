@@ -3028,40 +3028,23 @@ impl Dataset {
         Ok(counts.iter().sum())
     }
 
-    /// Resolves fragments for the given ids without scanning the manifest.
+    /// Resolves fragments for the given ids.
     ///
-    /// The ids do not need to be sorted or deduplicated. Each id is resolved
-    /// independently via the fragment bitmap.
+    /// The ids do not need to be sorted or deduplicated.
     pub fn get_frags_from_ordered_ids(&self, ordered_ids: &[u32]) -> Vec<Option<FileFragment>> {
         let dataset = Arc::new(self.clone());
-        let table = Arc::new(self.table_view().to_table());
-        ordered_ids
-            .iter()
-            .map(|id| {
-                if !self.table_state.fragment_bitmap.contains(*id) {
-                    return None;
-                }
-                let fragment_index = self.table_state.fragment_bitmap.rank(*id) as usize - 1;
-                let fragment = self.manifest.fragments.get(fragment_index)?;
-                debug_assert_eq!(
-                    fragment.id, *id as u64,
-                    "fragment_bitmap rank({id}) resolved to fragment {}, but fragment_bitmap and manifest.fragments are expected to stay in sync",
-                    fragment.id
-                );
-                Some(FileFragment::from_table(dataset.clone(), table.clone(), fragment.clone()))
+        let view = self.table_view();
+        let table = Arc::new(view.to_table());
+        view.find_fragments(ordered_ids)
+            .map(|opt| {
+                opt.map(|frag| {
+                    FileFragment::from_table(dataset.clone(), table.clone(), frag.clone())
+                })
             })
             .collect()
     }
 
     /// Look up the fragment with `id` in the manifest.
-    ///
-    /// `Manifest::fragments` is kept sorted by id, so this binary searches
-    /// rather than scanning. Two kinds of manifest predate that invariant and
-    /// are still readable: those written before fragments were forced into id
-    /// order (Lance 0.10 and earlier), and those with duplicate fragment ids
-    /// (Lance 0.16 and earlier). Neither is rejected on read, so the search
-    /// result is checked and a scan takes over when it does not match --
-    /// returning some other fragment's data would be silent corruption.
     pub(crate) fn find_fragment(&self, id: u64) -> Option<&Fragment> {
         self.table_view().find_fragment(id)
     }
