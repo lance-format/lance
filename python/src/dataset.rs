@@ -49,7 +49,9 @@ use lance::dataset::scanner::{
     MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
-use lance::dataset::{ColumnAlteration, ProjectionRequest, validate_dataset_root_for_drop};
+use lance::dataset::{
+    ColumnAlteration, MissingRowPolicy, ProjectionRequest, validate_dataset_root_for_drop,
+};
 use lance::dataset::{CommitBuilder, NewColumnTransform, WriteDestination};
 use lance::dataset::{
     Dataset as LanceDataset, DatasetRuntimeConfig, DeleteBuilder, ReadParams, UpdateBuilder,
@@ -1828,14 +1830,24 @@ impl Dataset {
         batch.to_pyarrow(self_.py())
     }
 
-    #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, ignore_deletions = false))]
+    #[pyo3(signature=(row_indices, columns = None, columns_with_transform = None, ignore_deletions = false, missing_row_policy = "ignore"))]
     fn take_rows<'py>(
         self_: PyRef<'py, Self>,
         row_indices: &Bound<'py, PyAny>,
         columns: Option<Vec<String>>,
         columns_with_transform: Option<Vec<(String, String)>>,
         ignore_deletions: bool,
+        missing_row_policy: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
+        let missing_row_policy = match missing_row_policy {
+            "ignore" => MissingRowPolicy::Ignore,
+            "error" => MissingRowPolicy::Error,
+            value => {
+                return Err(PyValueError::new_err(format!(
+                    "missing_row_policy must be one of 'ignore' or 'error', got '{value}'"
+                )));
+            }
+        };
         let row_ids = extract_take_row_ids(row_indices)?;
         let projection = match (columns, columns_with_transform) {
             (Some(_), Some(_)) => {
@@ -1855,10 +1867,24 @@ impl Dataset {
             .ds
             .take_builder(&row_ids, projection)
             .infer_error()?
-            .with_ignore_deletions(ignore_deletions);
-        let batch = rt()
-            .block_on(Some(self_.py()), builder.execute())?
-            .map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?;
+            .with_ignore_deletions(ignore_deletions)
+            .with_missing_row_policy(missing_row_policy);
+        let result = rt().block_on(Some(self_.py()), builder.execute())?;
+        // Default takes keep their historical OSError; the opt-in strict
+        // policy reports invalid input, including missing rows, as ValueError.
+        // A deleted row in an output that needs one row per address fails the
+        // take with NotSupported, which strict mode also reports as missing.
+        let batch = match missing_row_policy {
+            MissingRowPolicy::Ignore => {
+                result.map_err(|err: lance::Error| PyIOError::new_err(err.to_string()))?
+            }
+            MissingRowPolicy::Error => match result {
+                Err(err @ lance::Error::NotSupported { .. }) => {
+                    return Err(PyValueError::new_err(err.to_string()));
+                }
+                result => result.infer_error()?,
+            },
+        };
 
         batch.to_pyarrow(self_.py())
     }

@@ -164,6 +164,7 @@ use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::io::deletion::relative_deletion_file_path;
 use lance_table::rowids::{RowIdSequence, write_row_ids};
+pub use lance_table_runtime::MissingRowPolicy;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
@@ -1720,6 +1721,9 @@ impl Dataset {
     /// Take Rows by the internal ROW ids.
     ///
     /// In Lance format, each row has a unique `u64` id, which is used to identify the row globally.
+    /// Rows come back in request order with duplicates. See
+    /// [`TakeBuilder::with_missing_row_policy`] for deleted and unknown IDs in each row-ID mode
+    /// and for failing instead.
     ///
     /// ```rust
     /// # use std::sync::Arc;
