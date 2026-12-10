@@ -5678,9 +5678,6 @@ async fn test_get_fragment_on_legacy_manifest(#[case] ids: Vec<u64>) {
     assert!(dataset.get_fragment(4).is_none());
 }
 
-/// Bitmap rank is an index into `manifest.fragments`. On a legacy unsorted
-/// or duplicate-id manifest that index names a different fragment, and a
-/// release build skips the `debug_assert_eq!` that would catch it.
 #[rstest]
 #[case::unsorted(vec![3, 1, 2, 0])]
 #[case::duplicate_ids(vec![0, 0, 2, 3])]

@@ -677,7 +677,27 @@ impl<'a> TableView<'a> {
         if !u32::try_from(id).is_ok_and(|id| self.state.fragment_bitmap.contains(id)) {
             return None;
         }
-        self.manifest.fragment_by_id(id)
+        self.manifest.find_present_fragment(id)
+    }
+
+    /// Look up fragments for the given ids.
+    ///
+    /// The ids do not need to be sorted or deduplicated.
+    pub fn find_fragments<'b>(
+        &'b self,
+        ids: &'b [u32],
+    ) -> impl Iterator<Item = Option<&'a Fragment>> + 'b {
+        ids.iter().map(|&id| {
+            if !self.state.fragment_bitmap.contains(id) {
+                return None;
+            }
+            let index = self.state.fragment_bitmap.rank(id) as usize - 1;
+            self.manifest
+                .fragments
+                .get(index)
+                .filter(|fragment| fragment.id == u64::from(id))
+                .or_else(|| self.manifest.find_present_fragment(u64::from(id)))
+        })
     }
 
     /// Atomically reserve a branch name against an existing version.
