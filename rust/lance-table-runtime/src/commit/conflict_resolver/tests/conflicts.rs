@@ -1402,7 +1402,7 @@ async fn test_data_overlay_finish_conflicts_with_row_moving_update(
 }
 
 /// Which form a side of [`test_overlay_against_a_row_moving_update_across_forms`]
-/// takes, and whether it is the one committing over the other.
+/// takes.
 #[derive(Debug, Clone, Copy)]
 enum Side {
     LegacyOverlay,
@@ -1428,7 +1428,7 @@ async fn test_overlay_against_a_row_moving_update_across_forms(
         (Side::ActionUpdate, Side::ActionOverlay)
     )]
     sides: (Side, Side),
-    #[values((vec![0u32], true), (vec![3u32], true))] coverage: (Vec<u32>, bool),
+    #[values(vec![0u32], vec![3u32])] coverage: Vec<u32>,
 ) {
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
     use lance_table::transaction::action::{
@@ -1438,7 +1438,6 @@ async fn test_overlay_against_a_row_moving_update_across_forms(
     use lance_table::transaction::{DataOverlayGroup, UpdateMode};
 
     let (ours, theirs) = sides;
-    let (coverage, expect_conflict) = coverage;
     let dataset = test_dataset(5, 1).await;
     let mut fragment = dataset.fragments().as_slice()[0].clone();
     let deleted = apply_deletion(&[0], &mut fragment, &dataset).await;
@@ -1545,19 +1544,11 @@ async fn test_overlay_against_a_row_moving_update_across_forms(
 
     commit(&dataset, theirs, stage(theirs)).await.unwrap();
     let result = commit(&dataset, ours, stage(ours)).await;
-    if expect_conflict {
-        assert!(
-            matches!(result, Err(Error::RetryableCommitConflict { .. })),
-            "{ours:?} over {theirs:?}: an overlay covering the moved row conflicts, got \
-             {result:?}"
-        );
-    } else {
-        assert!(
-            result.is_ok(),
-            "{ours:?} over {theirs:?}: an overlay disjoint from the moved row lands, got \
-             {result:?}"
-        );
-    }
+    assert!(
+        matches!(result, Err(Error::RetryableCommitConflict { .. })),
+        "{ours:?} over {theirs:?}: an overlay on a fragment rows moved out of conflicts, got \
+         {result:?}"
+    );
 }
 
 #[rstest::rstest]
