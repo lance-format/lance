@@ -1445,7 +1445,12 @@ impl ObjectStore {
         self.require_fixed_hf_revision()?;
         let mutation_backend = self.selected_mutation_backend();
         let commit_handler_type = self.commit_handler_type();
-        let local_directory = if let Some(operations) = &self.local_dir_operations {
+        // Providers may replace the native backend before the registry scopes it.
+        // In that case reads must go through the selected backend.
+        let local_directory = if mutation_backend.is_none() && !self.has_wrapper() {
+            self.local_dir_operations = None;
+            None
+        } else if let Some(operations) = &self.local_dir_operations {
             Some(operations.directory_to_filesystem(root)?)
         } else if self.has_absolute_local_mapping() {
             Some(PathBuf::from(super::local::to_local_path(root)))

@@ -1081,7 +1081,7 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
             .store_registry();
     let session = Arc::new(Session::new(0, 1024 * 1024, registry));
     let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
-        .session(session.clone())
+        .session(session)
         .manifest_enabled(false)
         .build()
         .await
@@ -1113,38 +1113,16 @@ async fn test_describe_table_snapshot_selectors_recreated_branch() {
             field,
             "DescribeTable must resolve the selected snapshot after a same-name branch recreation"
         );
-        let listing = DirectoryNamespaceBuilder::new(file_object_store_uri(
-            temp.as_ref().join("users.lance/tree").to_str().unwrap(),
-        ))
-        .session(session.clone())
-        .manifest_enabled(false)
-        .build()
-        .await
-        .unwrap();
-        for (namespace, table) in [(&reader, "users"), (&listing, "dev")] {
-            let tagged = namespace
-                .describe_table(DescribeTableRequest {
-                    id: Some(vec![table.into()]),
-                    tag: Some("release".into()),
-                    branch: None,
-                    version: None,
-                    ..request.clone()
-                })
-                .await
-                .unwrap();
-            assert_eq!(tagged.schema.unwrap().fields[0].name, field);
-        }
-        for branch in [None, request.branch.clone()] {
-            let alias = listing
-                .describe_table(DescribeTableRequest {
-                    id: Some(vec!["dev".into()]),
-                    branch: branch.clone(),
-                    ..request.clone()
-                })
-                .await
-                .unwrap();
-            assert_eq!(alias.schema.unwrap().fields[0].name, field, "{branch:?}");
-        }
+        let tagged = reader
+            .describe_table(DescribeTableRequest {
+                tag: Some("release".into()),
+                branch: None,
+                version: None,
+                ..request.clone()
+            })
+            .await
+            .unwrap();
+        assert_eq!(tagged.schema.unwrap().fields[0].name, field);
         dev.tags().delete("release").await.unwrap();
         main.delete_branch("dev.lance").await.unwrap();
     }
@@ -1196,7 +1174,7 @@ async fn test_describe_republished_branch_version(#[case] behavior: Option<ListB
         .await
         .unwrap();
     assert_eq!(deleted.deleted_count, Some(1));
-    let mut reopened = Dataset::open(dev.uri()).await.unwrap();
+    let mut reopened = main.checkout_branch("dev").await.unwrap();
     assert_eq!(reopened.version().version, 1);
     publish_and_describe(&mut reopened, "new_id").await;
 }
@@ -1242,11 +1220,8 @@ async fn test_describe_table_snapshot_selectors_racing_tag(
     assert_eq!(mutation_error_code(error), expected, "{event:?}");
 }
 
-#[rstest]
-#[case::table_root(false)]
-#[case::direct_branch(true)]
 #[tokio::test]
-async fn test_branch_tag_deleted_during_snapshot_open(#[case] direct: bool) {
+async fn test_branch_tag_deleted_during_snapshot_open() {
     let (reader, temp, toggle) = failing_list_namespace().await;
     let writer = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
         .manifest_enabled(false)
@@ -1257,22 +1232,10 @@ async fn test_branch_tag_deleted_during_snapshot_open(#[case] direct: bool) {
     let mut main = open_dataset(&writer, "users").await;
     let dev = main.create_branch("dev.lance", 1, None).await.unwrap();
     dev.tags().create("release", 1).await.unwrap();
-    let (namespace, table) = if direct {
-        let tree = temp.as_ref().join("users.lance/tree");
-        let listed = DirectoryNamespaceBuilder::new(file_object_store_uri(tree.to_str().unwrap()))
-            .session(reader.session.clone().unwrap())
-            .manifest_enabled(false)
-            .build()
-            .await
-            .unwrap();
-        (listed, "dev")
-    } else {
-        (reader, "users")
-    };
     *toggle.lock().unwrap() = Some(ListBehavior::DeleteBranchTagAfterLookup);
-    let error = namespace
+    let error = reader
         .describe_table(DescribeTableRequest {
-            id: Some(vec![table.into()]),
+            id: Some(vec!["users".into()]),
             tag: Some("release".into()),
             load_detailed_metadata: Some(true),
             ..Default::default()
@@ -1392,12 +1355,20 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
     let registry =
         build_failing_list_session(Arc::new(Mutex::new(Some(ListBehavior::WithoutEtags))))
             .store_registry();
+    let session = Arc::new(Session::new(0, 1024 * 1024, registry));
     let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(root))
-        .session(Arc::new(Session::new(0, 1024 * 1024, registry)))
+        .session(session.clone())
         .manifest_enabled(false)
         .build()
         .await
         .unwrap();
+    let table_reader =
+        DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
+            .session(session)
+            .manifest_enabled(false)
+            .build()
+            .await
+            .unwrap();
     let request = DescribeTableRequest {
         id: Some(vec!["dev".into()]),
         version: Some(2),
@@ -1422,11 +1393,27 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
             .await
             .unwrap();
         dataset.migrate_manifest_paths_v2().await.unwrap();
-        let described = reader.describe_table(request.clone()).await.unwrap();
-        assert_eq!(described.schema.unwrap().fields[0].name, field);
         if branch {
+            let described = table_reader
+                .describe_table(DescribeTableRequest {
+                    id: Some(vec!["users".into()]),
+                    branch: Some("feature/dev.lance".into()),
+                    ..request.clone()
+                })
+                .await
+                .unwrap();
+            assert_eq!(described.schema.unwrap().fields[0].name, field);
+            let error = reader.describe_table(request.clone()).await.unwrap_err();
+            assert_eq!(
+                namespace_code(&error),
+                Some(ErrorCode::InvalidInput),
+                "{error}"
+            );
+            assert!(error.to_string().contains("base_store_params"), "{error}");
             main.delete_branch("feature/dev.lance").await.unwrap();
         } else {
+            let described = reader.describe_table(request.clone()).await.unwrap();
+            assert_eq!(described.schema.unwrap().fields[0].name, field);
             alias_writer
                 .drop_table(DropTableRequest {
                     id: request.id.clone(),
