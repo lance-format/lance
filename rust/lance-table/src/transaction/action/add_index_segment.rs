@@ -169,8 +169,8 @@ impl AddIndexSegment {
         self.parts
     }
 
-    /// Stop covering committed fragment `fragment`, whose rows a reader then
-    /// scans, as a column rewrite landing after the segment prunes it.
+    /// Stop covering committed fragment `fragment`; a reader scans its rows
+    /// instead.
     pub(super) fn forget_covered_fragment(&mut self, fragment: u64) {
         if let Some(covered) = &mut self.parts.covered_fragments {
             covered.retain(|covered| *covered != Ref::Committed(fragment));
@@ -336,27 +336,19 @@ impl AddIndexSegment {
     }
 
     /// A claim on the logical index (what it is, and which fragments the new
-    /// segment describes), plus a record of the data it was built from.
+    /// segment describes), plus the fields it depends on.
     ///
     /// An index is derived state whose segments the query path unions, so two
     /// writers may extend the same index at once. What they may not do is
     /// describe the same fragment twice, which would double-count rows, or
     /// disagree about what the index is.
     ///
-    /// A segment that has fallen behind is pruned rather than being wrong, but
-    /// only the commit that does the changing can prune: a rewrite rebinds the
-    /// field and drops it from every segment the manifest carries. A segment
-    /// arriving *after* the rewrite prunes nothing, and the format gives a
-    /// reader no way to catch it -- an in-place column rewrite "cannot be
-    /// detected just by examining metadata", so a reader trusts
-    /// `fragment_bitmap` as it finds it. So the build records the data it read,
-    /// and a segment landing after a rewrite of it is rebased to give up the
-    /// rewritten fragments (see `transaction::coverage_repair`). Deletions,
-    /// overlays and the removal of a whole fragment are excluded on purpose:
-    /// each leaves a trace a reader can act on, so each may still run
-    /// alongside a build. A compaction under the segment is an overlap too,
-    /// which the resolver settles by whether the fragment reuse history
-    /// recorded the move.
+    /// A rewrite prunes the fragment from every segment the manifest carries,
+    /// but a segment landing after it is not pruned and a reader cannot tell,
+    /// so the resolver withdraws the rewritten fragments after the check (see
+    /// `transaction::coverage_repair`). Deletions, overlays and whole-fragment
+    /// removals leave a trace a reader can act on, so they may still run
+    /// alongside a build.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.claim_index_segment(
             self.parts.name.clone(),
@@ -368,20 +360,16 @@ impl AddIndexSegment {
             self.parts.covered_fragments.clone(),
         );
 
-        // Keyed and carried columns alike: a carried column can be rewritten
-        // while the keyed one is untouched, and the segment would then answer
-        // from an obsolete carried value.
-        let dependencies: Vec<FieldRef> = self
-            .parts
-            .fields
-            .iter()
-            .chain(self.parts.covering_fields.iter())
-            .copied()
-            .collect();
         // A drop landing first would leave the segment over a field the
         // manifest no longer has. Landing second, it discards the segment as it
         // applies.
-        for field in dependencies.iter().copied() {
+        for field in self
+            .parts
+            .fields
+            .iter()
+            .chain(&self.parts.covering_fields)
+            .copied()
+        {
             footprint.require_field(field);
         }
     }
