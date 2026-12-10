@@ -394,9 +394,8 @@ impl<'a> TransactionRebase<'a> {
     }
 
     /// The untagged counterpart of the tagged lineage. Skipped when the
-    /// transaction writes the fragment reuse index itself, which
-    /// `finish_create_index` checks, or the MemWAL index, which covers no
-    /// fragments.
+    /// transaction writes the fragment reuse index itself, which is settled
+    /// elsewhere, or the MemWAL index, which covers no fragments.
     async fn load_untagged_reuse(
         &mut self,
         dataset: &Table,
