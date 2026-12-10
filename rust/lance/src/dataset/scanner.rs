@@ -615,6 +615,9 @@ pub struct Scanner {
     /// ordered index read serves the ordering by reading rows in key order.
     ordering: Option<Vec<ColumnOrdering>>,
 
+    /// Allow the scanner's explicit sort to use Arrow View keys.
+    use_sort_key_views: bool,
+
     nearest: Option<Query>,
     /// When set, score coarse candidates in this separate vector space.
     nearest_refine: Option<vector::VectorRefinement>,

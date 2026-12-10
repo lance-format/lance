@@ -91,6 +91,7 @@ impl Scanner {
             offset: None,
             pagination: None,
             ordering: None,
+            use_sort_key_views: true,
             nearest: None,
             nearest_refine: None,
             probe_params: ProbeParams::default(),
@@ -1496,6 +1497,17 @@ impl Scanner {
             }
         }
         self.ordering = ordering;
+        Ok(self)
+    }
+
+    pub(crate) fn order_by_for_index_training(
+        &mut self,
+        column: ColumnOrdering,
+    ) -> Result<&mut Self> {
+        self.order_by(Some(vec![column]))?;
+        // View projections can add repartitions that share the bounded training
+        // pool. Keep the original plan so the external sorter can spill.
+        self.use_sort_key_views = false;
         Ok(self)
     }
 
