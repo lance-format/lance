@@ -295,7 +295,8 @@ must honor that state. A legacy manifest sets neither value. An activated manife
 that sets only one is invalid. The reader flag for non-reusable field IDs must remain unset because the
 feature does not change read behavior.
 
-A dataset changes to non-reusable field IDs only through an explicit migration commit. Before activation,
+A dataset changes to non-reusable field IDs through an explicit migration commit or atomically
+when allocating a clustering definition. Before activation,
 operators must ensure that all clients that can write to the dataset enforce writer feature flags,
 rejecting writes when they do not support a required flag. Clients that ignore these flags must no
 longer write to the dataset: they may discard the high-water mark and allow field IDs to be reused.

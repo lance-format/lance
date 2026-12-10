@@ -33,7 +33,7 @@ package lance.transaction;
  *
  * 2. `Ref = Committed | Local` (and `FieldRef`, its field-id form). A
  *    minting action cannot know its
- *    counter-allocated id (field, fragment, base) until commit, and gets a
+ *    counter-allocated id (field, fragment, base, clustering) until commit, and gets a
  *    different one on replay onto another target, so it names the id with
  *    a `Local` token resolved against the target's counters at apply. A
  *    writer that must bake an id into a file it writes in the same commit
@@ -69,11 +69,11 @@ package lance.transaction;
  */
 
 /*
- * A reference to a counter-allocated fragment or base id that may not be
- * committed yet. Field ids use `FieldRef`.
+ * A reference to a counter-allocated fragment, base, or clustering id that
+ * may not be committed yet. Field ids use `FieldRef`.
  *
  * `committed` is an already-assigned id. `local` is a placeholder token minted
- * by an `AddFragment` or `AddBase` action earlier in the same
+ * by an `AddFragment`, `AddBase`, or `AddClustering` action earlier in the same
  * `CompositeOperation`; it resolves to a freshly-allocated committed id at
  * apply, and re-resolves against the target's counters on merge/rebase. `local` tokens are scoped to a single
  * `CompositeOperation` and must be distinct within it per id space; apply
@@ -148,6 +148,7 @@ message Action {
     AddFragment add_fragment = 1;
     AddField add_field = 3;
     AddBase add_base = 4;
+    AddClustering add_clustering = 25;
     // -- Fragment / data-file deltas --
     AddDataFile add_data_file = 2;
     TombstoneFieldData tombstone_field_data = 5;
@@ -209,8 +210,8 @@ message AddFragment {
    * operation's read version, not one in the same operation: reservations are
    * taken after the operation's mints.
    *
-   * AddField and AddBase have no Committed form, because no reservation
-   * mechanism exists for field or base ids.
+   * AddField, AddBase, and AddClustering have no Committed form, because no
+   * reservation mechanism exists for field, base, or clustering ids.
    */
   Ref id = 1;
   // Number of physical rows (including rows later tombstoned).
@@ -242,12 +243,13 @@ message AddFragment {
    */
   bool data_unchanged = 9;
   /*
-   * The clustering definition used to organize this fragment. When present,
-   * this is a non-zero id in the resulting Manifest.clustering list. Absent
-   * means the writer makes no clustering claim. Carried unchanged into the
-   * DataFragment; it is not a transaction-local id and is not remapped.
+   * The clustering definition used to organize this fragment. Committed names
+   * a non-zero definition allocated by the read version and still present at
+   * apply; Local names an earlier AddClustering in this operation. Apply
+   * stores the resolved id in DataFragment.clustering_id. Absent means the
+   * writer makes no clustering claim. Replacement objects do not inherit it.
    */
-  optional uint32 clustering_id = 10;
+  optional Ref clustering_id = 10;
   /*
    * Generic fragment metadata, carried unchanged into DataFragment.metadata,
    * including unknown keys. Empty means the writer supplies no metadata.
@@ -316,6 +318,33 @@ message AddBase {
   uint32 local = 1;
   // Base path; its `id` is ignored and stamped in at apply.
   lance.table.BasePath base = 2;
+}
+
+/*
+ * Mint an immutable clustering definition in Manifest.clustering.
+ *
+ * Allocate Manifest.max_clustering_id + 1, starting at 1, and advance the
+ * watermark in the same commit; reject allocation when the uint32 space is
+ * exhausted. Replay allocates against the target's watermark. ResetTable
+ * retains definitions and never rewinds this watermark.
+ *
+ * Persisting a definition activates non-reusable schema field IDs, so its
+ * columns cannot later name unrelated fields. Definitions and object labels
+ * follow clustering.md's object-metadata writer-flag rules.
+ */
+message AddClustering {
+  // Placeholder token for the new clustering id, in its own id space.
+  uint32 local = 1;
+  /*
+   * Ordered, non-empty list of distinct schema fields. Committed references
+   * must retain their type identity across concurrent commits; Local references name
+   * earlier AddField actions. Apply stores the resolved field IDs as columns.
+   */
+  repeated FieldRef columns = 2;
+  // Non-empty, case-sensitive clustering implementation name.
+  string provider = 3;
+  // Non-zero provider-assigned layout/configuration version.
+  uint64 version = 4;
 }
 
 /*
@@ -572,12 +601,13 @@ message AddIndexSegment {
    */
   optional uint32 minor_version = 13;
   /*
-   * The clustering definition used to build this segment. When present,
-   * this is a non-zero id in the resulting Manifest.clustering list. Absent
-   * means the writer makes no clustering claim. Carried unchanged into the
-   * IndexMetadata; it is not a transaction-local id and is not remapped.
+   * The clustering definition used to build this segment. Committed names
+   * a non-zero definition allocated by the read version and still present at
+   * apply; Local names an earlier AddClustering in this operation. Apply
+   * stores the resolved id in IndexMetadata.clustering_id. Absent means the
+   * writer makes no clustering claim. Replacement objects do not inherit it.
    */
-  optional uint32 clustering_id = 14;
+  optional Ref clustering_id = 14;
   /*
    * Generic segment metadata, carried unchanged into IndexMetadata.metadata,
    * including unknown keys. Empty means the writer supplies no metadata.
@@ -715,8 +745,8 @@ message TrimFragReuse {}
  *
  * Drops the entire schema, schema metadata, all fragments, and all indices,
  * including the fragment reuse history;
- * preserves table config, table metadata, and base paths (change those via
- * ConfigUpdate / AddBase in the same operation). A concurrent change that
+ * preserves table config, table metadata, base paths, and clustering
+ * definitions. A concurrent change that
  * landed before it is overwritten; one that read before it and lands after
  * it conflicts.
  *
@@ -724,8 +754,9 @@ message TrimFragReuse {}
  * changes to the schema, fragments, and indices. A committed reference after
  * it to a fragment from before it is rejected.
  *
- * It discards objects but never rewinds the id counters: fragment, field, and
- * row ids minted afterwards stay above every id the table has handed out.
+ * It discards objects but never rewinds the id counters: fragment, field,
+ * row, and clustering ids minted afterwards stay above every id the table
+ * has handed out.
  */
 message ResetTable {}
 

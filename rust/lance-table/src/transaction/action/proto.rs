@@ -10,10 +10,9 @@
 //! Reading is fail-closed: an action this build does not recognize is an error,
 //! never a silently skipped element. The commit path collects concurrent
 //! transactions with `try_collect`, so a transaction carrying an unknown action
-//! must abort the commit rather than be treated as a no-op. Every specified action
-//! is implemented, so an unrecognized one can only come from a newer Lance --
-//! which protobuf decodes as no variant at all, since it drops the field it does
-//! not know.
+//! must abort the commit rather than be treated as a no-op. A specified action
+//! without runtime support is also rejected. Protobuf drops unknown fields, so
+//! an action from a newer vocabulary decodes as no variant.
 
 use super::{Action, CompositeOperation, FieldRef, Ref, UserStep};
 use crate::format::pb_actions;
@@ -149,6 +148,9 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
+                    Some(pb_actions::action::Action::AddClustering(_)) => Err(Error::not_supported(
+                        "AddClustering actions are not supported by this version of Lance",
+                    )),
                     // An action written by a newer Lance decodes to no known
                     // variant, because protobuf drops the field it does not
                     // know. Reject rather than skip: silently dropping an
@@ -186,6 +188,7 @@ mod tests {
     use chrono::DateTime;
     use lance_core::datatypes::Field;
     use lance_file::version::ConcreteFileVersion;
+    use prost::Message;
     use roaring::RoaringBitmap;
     use rstest::rstest;
     use std::sync::Arc;
@@ -406,6 +409,50 @@ mod tests {
             !RemoveFragment::try_from(rearrangement)
                 .unwrap()
                 .is_data_change()
+        );
+    }
+
+    #[test]
+    fn test_clustering_action_is_rejected_until_implemented() {
+        let message = pb_actions::Action {
+            action: Some(pb_actions::action::Action::AddClustering(
+                pb_actions::AddClustering {
+                    local: 0,
+                    columns: vec![FieldRef::Committed(0).into()],
+                    provider: "org.example.cluster".into(),
+                    version: 1,
+                },
+            )),
+        };
+        let decoded = pb_actions::Action::decode(message.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded, message);
+        let error = Action::try_from(decoded).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("AddClustering"), "{error}");
+    }
+
+    #[rstest]
+    #[case::absent(None)]
+    #[case::committed(Some(Ref::Committed(7)))]
+    #[case::local(Some(Ref::Local(0)))]
+    fn test_clustering_refs_round_trip_on_the_wire(#[case] clustering_id: Option<Ref>) {
+        let fragment = pb_actions::AddFragment {
+            clustering_id: clustering_id.map(Into::into),
+            ..Default::default()
+        };
+        let segment = pb_actions::AddIndexSegment {
+            clustering_id: clustering_id.map(Into::into),
+            minor_version: Some(2),
+            metadata: std::collections::HashMap::from([("key".into(), "value".into())]),
+            ..Default::default()
+        };
+        assert_eq!(
+            pb_actions::AddFragment::decode(fragment.encode_to_vec().as_slice()).unwrap(),
+            fragment,
+        );
+        assert_eq!(
+            pb_actions::AddIndexSegment::decode(segment.encode_to_vec().as_slice()).unwrap(),
+            segment,
         );
     }
 

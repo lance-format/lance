@@ -143,11 +143,11 @@ impl ::prost::Name for KeyExistenceFilter {
     }
 }
 ///
-/// A reference to a counter-allocated fragment or base id that may not be
-/// committed yet. Field ids use `FieldRef`.
+/// A reference to a counter-allocated fragment, base, or clustering id that
+/// may not be committed yet. Field ids use `FieldRef`.
 ///
 /// `committed` is an already-assigned id. `local` is a placeholder token minted
-/// by an `AddFragment` or `AddBase` action earlier in the same
+/// by an `AddFragment`, `AddBase`, or `AddClustering` action earlier in the same
 /// `CompositeOperation`; it resolves to a freshly-allocated committed id at
 /// apply, and re-resolves against the target's counters on merge/rebase. `local` tokens are scoped to a single
 /// `CompositeOperation` and must be distinct within it per id space; apply
@@ -274,7 +274,7 @@ impl ::prost::Name for UserStep {
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 3, 4, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -289,6 +289,8 @@ pub mod action {
         AddField(super::AddField),
         #[prost(message, tag = "4")]
         AddBase(super::AddBase),
+        #[prost(message, tag = "25")]
+        AddClustering(super::AddClustering),
         /// -- Fragment / data-file deltas --
         #[prost(message, tag = "2")]
         AddDataFile(super::AddDataFile),
@@ -379,8 +381,8 @@ pub struct AddFragment {
     /// operation's read version, not one in the same operation: reservations are
     /// taken after the operation's mints.
     ///
-    /// AddField and AddBase have no Committed form, because no reservation
-    /// mechanism exists for field or base ids.
+    /// AddField, AddBase, and AddClustering have no Committed form, because no
+    /// reservation mechanism exists for field, base, or clustering ids.
     #[prost(message, optional, tag = "1")]
     pub id: ::core::option::Option<Ref>,
     /// Number of physical rows (including rows later tombstoned).
@@ -391,12 +393,13 @@ pub struct AddFragment {
     #[prost(bool, tag = "9")]
     pub data_unchanged: bool,
     ///
-    /// The clustering definition used to organize this fragment. When present,
-    /// this is a non-zero id in the resulting Manifest.clustering list. Absent
-    /// means the writer makes no clustering claim. Carried unchanged into the
-    /// DataFragment; it is not a transaction-local id and is not remapped.
-    #[prost(uint32, optional, tag = "10")]
-    pub clustering_id: ::core::option::Option<u32>,
+    /// The clustering definition used to organize this fragment. Committed names
+    /// a non-zero definition allocated by the read version and still present at
+    /// apply; Local names an earlier AddClustering in this operation. Apply
+    /// stores the resolved id in DataFragment.clustering_id. Absent means the
+    /// writer makes no clustering claim. Replacement objects do not inherit it.
+    #[prost(message, optional, tag = "10")]
+    pub clustering_id: ::core::option::Option<Ref>,
     ///
     /// Generic fragment metadata, carried unchanged into DataFragment.metadata,
     /// including unknown keys. Empty means the writer supplies no metadata.
@@ -557,6 +560,45 @@ impl ::prost::Name for AddBase {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AddBase".into()
+    }
+}
+///
+/// Mint an immutable clustering definition in Manifest.clustering.
+///
+/// Allocate Manifest.max_clustering_id + 1, starting at 1, and advance the
+/// watermark in the same commit; reject allocation when the uint32 space is
+/// exhausted. Replay allocates against the target's watermark. ResetTable
+/// retains definitions and never rewinds this watermark.
+///
+/// Persisting a definition activates non-reusable schema field IDs, so its
+/// columns cannot later name unrelated fields. Definitions and object labels
+/// follow clustering.md's object-metadata writer-flag rules.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct AddClustering {
+    /// Placeholder token for the new clustering id, in its own id space.
+    #[prost(uint32, tag = "1")]
+    pub local: u32,
+    ///
+    /// Ordered, non-empty list of distinct schema fields. Committed references
+    /// must retain their type identity across concurrent commits; Local references name
+    /// earlier AddField actions. Apply stores the resolved field IDs as columns.
+    #[prost(message, repeated, tag = "2")]
+    pub columns: ::prost::alloc::vec::Vec<FieldRef>,
+    /// Non-empty, case-sensitive clustering implementation name.
+    #[prost(string, tag = "3")]
+    pub provider: ::prost::alloc::string::String,
+    /// Non-zero provider-assigned layout/configuration version.
+    #[prost(uint64, tag = "4")]
+    pub version: u64,
+}
+impl ::prost::Name for AddClustering {
+    const NAME: &'static str = "AddClustering";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.AddClustering".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.AddClustering".into()
     }
 }
 ///
@@ -932,12 +974,13 @@ pub struct AddIndexSegment {
     #[prost(uint32, optional, tag = "13")]
     pub minor_version: ::core::option::Option<u32>,
     ///
-    /// The clustering definition used to build this segment. When present,
-    /// this is a non-zero id in the resulting Manifest.clustering list. Absent
-    /// means the writer makes no clustering claim. Carried unchanged into the
-    /// IndexMetadata; it is not a transaction-local id and is not remapped.
-    #[prost(uint32, optional, tag = "14")]
-    pub clustering_id: ::core::option::Option<u32>,
+    /// The clustering definition used to build this segment. Committed names
+    /// a non-zero definition allocated by the read version and still present at
+    /// apply; Local names an earlier AddClustering in this operation. Apply
+    /// stores the resolved id in IndexMetadata.clustering_id. Absent means the
+    /// writer makes no clustering claim. Replacement objects do not inherit it.
+    #[prost(message, optional, tag = "14")]
+    pub clustering_id: ::core::option::Option<Ref>,
     ///
     /// Generic segment metadata, carried unchanged into IndexMetadata.metadata,
     /// including unknown keys. Empty means the writer supplies no metadata.
@@ -1154,8 +1197,8 @@ impl ::prost::Name for TrimFragReuse {
 ///
 /// Drops the entire schema, schema metadata, all fragments, and all indices,
 /// including the fragment reuse history;
-/// preserves table config, table metadata, and base paths (change those via
-/// ConfigUpdate / AddBase in the same operation). A concurrent change that
+/// preserves table config, table metadata, base paths, and clustering
+/// definitions. A concurrent change that
 /// landed before it is overwritten; one that read before it and lands after
 /// it conflicts.
 ///
@@ -1163,8 +1206,9 @@ impl ::prost::Name for TrimFragReuse {
 /// changes to the schema, fragments, and indices. A committed reference after
 /// it to a fragment from before it is rejected.
 ///
-/// It discards objects but never rewinds the id counters: fragment, field, and
-/// row ids minted afterwards stay above every id the table has handed out.
+/// It discards objects but never rewinds the id counters: fragment, field,
+/// row, and clustering ids minted afterwards stay above every id the table
+/// has handed out.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ResetTable {}
 impl ::prost::Name for ResetTable {

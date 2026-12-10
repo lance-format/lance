@@ -673,7 +673,7 @@ becomes one step, so the transaction history still shows what each statement
 did, while all of the steps' actions apply as one atomic change.
 
 Actions are deltas rather than post-images, and an action that allocates a new
-identifier (a field, fragment, or base id) names it with a local placeholder.
+identifier (a field, fragment, base, or clustering id) names it with a local placeholder.
 When building the manifest before commit, the local placeholders are translated
 into concrete identifiers. Both properties, true deltas and local placeholders,
 are what let a composite operation be replayed against a newer version, or onto
@@ -682,9 +682,9 @@ a different branch, without rewriting it.
 A committed identifier, by contrast, must have been allocated by the
 operation's read version: it is at or below the read version's high-water mark
 for that id space, either naming an existing object or, for a fragment, an id
-an earlier commit reserved. Apply rejects a committed fragment, field, or base
-id above the mark, since a concurrent commit may have minted it for an
-unrelated object in the meantime.
+an earlier commit reserved. Apply rejects a committed fragment, field, base,
+or clustering id above the mark, since a concurrent commit may have minted it
+for an unrelated object in the meantime.
 
 The full action vocabulary and the reasoning behind its shape are defined in
 `protos/transaction/actions.proto`.
@@ -719,25 +719,6 @@ apply cannot verify that the values are unchanged, and those assertions guard
 correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
-
-### Fragment and Index Segment Metadata
-
-`AddFragment` and `AddIndexSegment` carry an optional `clustering_id` and a
-generic string-to-string `metadata` map. Apply preserves these values in the
-new `DataFragment` or `IndexMetadata`, including metadata keys it does not
-understand. An absent clustering ID makes no clustering claim; an empty map
-supplies no generic metadata. New objects do not inherit either field from
-objects they replace.
-
-A present clustering ID must be non-zero and reference a definition in the
-resulting manifest's [clustering list](clustering.md). It is a table-local ID,
-not a transaction-local placeholder, and remains unchanged when an action set
-is replayed. A commit must reject a reference whose definition is no longer
-present in the snapshot it commits on top of.
-
-The resulting snapshot requires `FLAG_OBJECT_METADATA` in its writer feature
-flags whenever a retained fragment or index segment has a clustering ID or
-nonempty metadata. These fields require no additional reader flag.
 
 ### Fragment Reuse History
 
