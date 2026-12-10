@@ -87,8 +87,8 @@ pub struct UpdateBuilder {
     dataset: Arc<Dataset>,
     /// The condition to apply to find matching rows to update. If None, all rows are updated.
     condition: Option<Expr>,
-    /// The updates to apply to matching rows.
-    updates: HashMap<String, Expr>,
+    /// Original SQL assignments, replanned against each attempt's schema.
+    updates: HashMap<String, String>,
     /// Number of times to retry on commit conflicts.
     conflict_retries: u32,
     /// Total timeout for retries.
@@ -203,52 +203,12 @@ impl UpdateBuilder {
             ));
         }
 
-        let schema: Arc<ArrowSchema> = Arc::new(self.dataset.schema().into());
-        let planner = Planner::new(schema.clone());
-        let mut expr = planner
-            .parse_expr(value)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-
-        let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
-        let src_type = expr
-            .get_type(&df_schema)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
-        // Cast expression to the column's data type if necessary. Blob v2 fields
-        // take bytes or an external reference struct, which `apply_updates` lays
-        // out in the logical layout.
-        let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
-            .data_type()
-            .clone();
-        // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
-        // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
-        let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
-            && matches!(
-                &src_type,
-                DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
-            );
-        if dest_type != src_type && !is_json_string {
-            // DataFusion rejects casting a nullable nested field to a non-nullable
-            // one at plan time, whatever the values. Cast to the column type with
-            // nested fields relaxed; `apply_updates` restores the declared type and
-            // Arrow rejects real nulls there.
-            expr = expr
-                .cast_to(&relax_nested_nullability(&dest_type), &df_schema)
-                .map_err(box_error)
-                .context(InvalidInputSnafu {})?;
-        }
-
-        // Optimize the expression. For example, this might apply the cast on
-        // literals. (Expr.cast_to() only wraps the expression in a Cast node,
-        // it doesn't actually apply the cast to the literals.)
-        let expr = planner
-            .optimize_expr(expr)
-            .map_err(box_error)
-            .context(InvalidInputSnafu {})?;
+        // Validate eagerly, but retain SQL because parsing and optimization can
+        // bake in types that a concurrent schema change invalidates on retry.
+        assignment_expr(self.dataset.schema(), field, value)?;
 
         // Key by the resolved name: `column` may be quoted.
-        self.updates.insert(field.name.clone(), expr);
+        self.updates.insert(field.name.clone(), value.to_owned());
         Ok(self)
     }
 
@@ -344,7 +304,7 @@ pub struct UpdateData {
 pub struct UpdateJob {
     dataset: Arc<Dataset>,
     condition: Option<Expr>,
-    updates: Arc<HashMap<String, Expr>>,
+    updates: Arc<HashMap<String, String>>,
     conflict_retries: u32,
     retry_timeout: Duration,
     write_version: ConcreteFileVersion,
@@ -363,7 +323,28 @@ struct UpdatePlan {
 }
 
 impl UpdatePlan {
-    fn try_new(dataset: &Dataset, updates: &HashMap<String, Expr>) -> Result<Self> {
+    fn try_new(dataset: &Dataset, updates: &HashMap<String, String>) -> Result<Self> {
+        let updates = updates
+            .iter()
+            .map(|(column, value)| {
+                let field = dataset
+                    .schema()
+                    .fields
+                    .iter()
+                    .find(|field| &field.name == column)
+                    .ok_or_else(|| {
+                        Error::invalid_input(format!(
+                            "Column '{column}' does not exist in dataset schema: {:?}",
+                            dataset.schema()
+                        ))
+                    })?;
+                Ok((
+                    column.clone(),
+                    assignment_expr(dataset.schema(), field, value)?,
+                ))
+            })
+            .collect::<Result<HashMap<_, _>>>()?;
+
         // Blob fields come from the dataset schema: scans drop their extension
         // metadata, so a scanned field cannot tell blob v2 apart.
         let blob_columns = updates
@@ -374,7 +355,7 @@ impl UpdatePlan {
                     .then(|| (column.clone(), Arc::new(Field::from(field))))
             })
             .collect::<HashMap<_, _>>();
-        for (column, expr) in updates {
+        for (column, expr) in &updates {
             if let Some(read) = expr
                 .column_refs()
                 .into_iter()
@@ -422,6 +403,50 @@ impl UpdatePlan {
             scan_schema,
         })
     }
+}
+
+fn assignment_expr(dataset_schema: &LanceSchema, field: &LanceField, value: &str) -> Result<Expr> {
+    let schema: Arc<ArrowSchema> = Arc::new(dataset_schema.into());
+    let planner = Planner::new(schema.clone());
+    let mut expr = planner
+        .parse_expr(value)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
+
+    let df_schema = DFSchema::try_from(schema.as_ref().clone())?;
+    let src_type = expr
+        .get_type(&df_schema)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})?;
+    // Cast expression to the column's data type if necessary. Blob v2 fields
+    // take bytes or an external reference struct, which `apply_updates` lays
+    // out in the logical layout.
+    let dest_type = assignment_field(&Field::from(field), Some(&src_type), &field.name)?
+        .data_type()
+        .clone();
+    // A string assigned to a JSON field is logical JSON, not its LargeBinary storage.
+    // Keep it as UTF-8 here so `apply_updates` can validate and encode it as JSONB.
+    let is_json_string = schema.field_with_name(&field.name).is_ok_and(is_json_field)
+        && matches!(
+            &src_type,
+            DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View
+        );
+    if dest_type != src_type && !is_json_string {
+        // DataFusion rejects casting a nullable nested field to a non-nullable
+        // one at plan time, whatever the values. Cast to the column type with
+        // nested fields relaxed; `apply_updates` restores the declared type and
+        // Arrow rejects real nulls there.
+        expr = expr
+            .cast_to(&relax_nested_nullability(&dest_type), &df_schema)
+            .map_err(box_error)
+            .context(InvalidInputSnafu {})?;
+    }
+
+    // Optimization applies casts to literals as well as coercing arithmetic.
+    planner
+        .optimize_expr(expr)
+        .map_err(box_error)
+        .context(InvalidInputSnafu {})
 }
 
 /// `data_type` with every nested field made nullable.
@@ -1202,7 +1227,7 @@ mod tests {
         INLINE_ROW_LINEAGE_MAX_BYTES_CONFIG_KEY, SPILL_ROW_LINEAGE_CONFIG_KEY,
         read_spilled_row_ids, read_spilled_versions,
     };
-    use crate::dataset::{NewColumnTransform, WriteDestination, WriteMode};
+    use crate::dataset::{ColumnAlteration, NewColumnTransform, WriteDestination, WriteMode};
     use crate::index::CreateIndexBuilder;
     use crate::index::DatasetIndexExt;
     use crate::index::vector::VectorIndexParams;
@@ -4312,9 +4337,13 @@ mod tests {
     }
 
     /// A quoted column name assigns the field it resolves to.
+    #[rstest]
+    #[case::simple("a", "`a`")]
+    #[case::space("a b", "`a b`")]
+    #[case::backtick("a`b", "`a``b`")]
     #[tokio::test]
-    async fn update_quoted_column_name() {
-        let batch = record_batch!(("a", Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap();
+    async fn update_quoted_column_name(#[case] column: &str, #[case] quoted_column: &str) {
+        let batch = record_batch!((column, Int32, [1, 2]), ("b", Int32, [10, 20])).unwrap();
         let ds = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             "memory://",
@@ -4323,17 +4352,24 @@ mod tests {
         .await
         .unwrap();
         let result = UpdateBuilder::new(Arc::new(ds))
-            .set("`a`", "b + 1")
+            .set(quoted_column, "b + 1")
             .unwrap()
             .build()
             .unwrap()
             .execute()
             .await
             .unwrap();
-        let actual = result.new_dataset.scan().try_into_batch().await.unwrap();
+        let actual = result
+            .new_dataset
+            .scan()
+            .project_with_schema(result.new_dataset.schema())
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
         assert_eq!(
             actual,
-            record_batch!(("a", Int32, [11, 21]), ("b", Int32, [10, 20])).unwrap()
+            record_batch!((column, Int32, [11, 21]), ("b", Int32, [10, 20])).unwrap()
         );
     }
 
@@ -4387,6 +4423,63 @@ mod tests {
             record_batch!(("b", Int32, [10, 20]), ("c", Int32, [10, 20]))
         };
         assert_eq!(actual, expected.unwrap());
+    }
+
+    #[rstest]
+    #[case::null("NULL", vec![Some(1), None, None])]
+    #[case::literal("5", vec![Some(1), Some(5), Some(5)])]
+    #[case::arithmetic("x + 1", vec![Some(1), Some(3), None])]
+    #[case::explicit_cast("CAST(5 AS INT)", vec![Some(1), Some(5), Some(5)])]
+    #[tokio::test]
+    async fn update_retries_after_column_cast(
+        #[case] value: &str,
+        #[case] expected: Vec<Option<i64>>,
+        #[values(false, true)] enable_stable_row_ids: bool,
+    ) {
+        let batch = record_batch!(
+            ("id", Int64, [1, 2, 3]),
+            ("x", Int32, [Some(1), Some(2), None])
+        )
+        .unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .with_params(&WriteParams {
+                max_rows_per_file: 2,
+                enable_stable_row_ids,
+                ..Default::default()
+            })
+            .execute(vec![batch])
+            .await
+            .unwrap();
+        assert_eq!(ds.get_fragments().len(), 2);
+        let job = UpdateBuilder::new(Arc::new(ds.clone()))
+            .update_where("id > 1")
+            .unwrap()
+            .set("x", value)
+            .unwrap()
+            .build()
+            .unwrap();
+
+        ds.alter_columns(&[ColumnAlteration::new("x".into()).cast_to(DataType::Int64)])
+            .await
+            .unwrap();
+
+        let result = job.execute().await.unwrap();
+        assert_eq!(result.rows_updated, 2);
+        let actual = result
+            .new_dataset
+            .scan()
+            .scan_in_order(true)
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(
+            actual["id"].as_primitive::<Int64Type>().values(),
+            &[1, 2, 3]
+        );
+        assert_eq!(
+            actual["x"].as_primitive::<Int64Type>(),
+            &Int64Array::from(expected)
+        );
     }
 
     /// Assigning every column of a blob v2 table from literals scans only row ids.
