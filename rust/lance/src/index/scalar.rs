@@ -39,7 +39,7 @@ use crate::session::index_caches::ProstAny;
 use crate::{
     Dataset,
     dataset::{
-        index::LanceIndexStoreExt,
+        index::{IndexReadSchedulers, LanceIndexStoreExt, open_index_store},
         scanner::{ColumnOrdering, RowAddrMask, RowAddrTreeMap},
     },
 };
@@ -631,6 +631,13 @@ pub(super) async fn build_scalar_index(
 
     let index_store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
 
+    let index_store = if let Some(params) = &inverted_params {
+        let ids = super::fts_covering::resolve(dataset, &params.covering_columns)?;
+        inverted::bind_document_columns(dataset, index_store, &ids).await?
+    } else {
+        index_store
+    };
+
     let plugin = SCALAR_INDEX_PLUGIN_REGISTRY.get_plugin_by_name(&params.index_type)?;
     let trainer = plugin.basic_trainer().ok_or_else(|| {
         Error::invalid_input_source(
@@ -879,11 +886,12 @@ pub async fn load_scalar_segment_params(
     if details.supports_fts() {
         let inverted_details = InvertedIndexDetails::decode(details.0.value.as_slice())?;
         let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
-        return InvertedIndex::load_training_params(
+        let params = InvertedIndex::load_training_params(
             &store,
             inverted_details.document_granularity.try_into()?,
         )
-        .await;
+        .await?;
+        return inverted::covering_training_params(dataset, params, &segment.covering_fields);
     }
 
     open_scalar_index(dataset, &column, segment, &NoOpMetricsCollector)
@@ -964,6 +972,49 @@ pub(crate) async fn open_scalar_index_with_plan(
     open_scalar_index_with_remapping(dataset, column, index, resolved, metrics).await
 }
 
+/// These pruning plugins open one file. A known size avoids the HEAD request
+/// issued outside the index store's range-read scheduler.
+pub(crate) fn fragment_pruning_has_file_size(index: &IndexMetadata) -> bool {
+    let Some(plugin) = index.index_details.as_ref().and_then(|details| {
+        SCALAR_INDEX_PLUGIN_REGISTRY
+            .get_plugin_by_details(details.as_ref())
+            .ok()
+    }) else {
+        return false;
+    };
+    let filename = match plugin.name() {
+        "ZoneMap" => ZONEMAP_INDEX_FILENAME,
+        "BloomFilter" => BLOOMFILTER_FILENAME,
+        _ => return false,
+    };
+    index.files.as_ref().is_some_and(|files| {
+        files
+            .iter()
+            .any(|file| file.path == filename && file.size_bytes > 0)
+    })
+}
+
+pub(crate) async fn open_scalar_index_for_pruning(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    shared: Option<&IndexReadSchedulers>,
+) -> Result<Arc<dyn ScalarIndex>> {
+    let metrics = &NoOpMetricsCollector;
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
+        dataset,
+        index,
+        stored,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
+    let store = open_index_store(dataset, index, shared).await?;
+    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+}
+
 pub(super) async fn open_scalar_index_with_remapping(
     dataset: &Dataset,
     column: &str,
@@ -971,8 +1022,20 @@ pub(super) async fn open_scalar_index_with_remapping(
     resolved: Option<(Uuid, ResolvedRemapping)>,
     metrics: &dyn MetricsCollector,
 ) -> Result<Arc<dyn ScalarIndex>> {
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, index).await?;
+    load_scalar_index(dataset, column, index, resolved, metrics, store).await
+}
+
+async fn load_scalar_index(
+    dataset: &Dataset,
+    column: &str,
+    index: &IndexMetadata,
+    resolved: Option<(Uuid, ResolvedRemapping)>,
+    metrics: &dyn MetricsCollector,
+    store: LanceIndexStore,
+) -> Result<Arc<dyn ScalarIndex>> {
     let index_uuid = index.uuid;
-    let index_store = Arc::new(LanceIndexStore::from_dataset_for_existing(dataset, index).await?);
+    let index_store = Arc::new(store);
 
     let mut index_details = fetch_index_details(dataset, column, index).await?;
     if list_element::is_list_element(&index_details) {

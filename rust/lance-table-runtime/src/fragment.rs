@@ -26,7 +26,7 @@ use lance_core::datatypes::Schema;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
 use lance_file::version::ConcreteFileVersion;
-use lance_table::format::{DataFile, DeletionFile, Fragment};
+use lance_table::format::{DataFile, DeletionFile, Fragment, Manifest};
 use lance_table::io::deletion::deletion_file_path;
 
 use crate::Table;
@@ -47,6 +47,17 @@ pub use updater::Updater;
 pub use write::FragmentCreateBuilder;
 #[doc(hidden)]
 pub use write::generate_random_filename;
+
+/// Return the cached physical row count when the manifest's writer metadata is trustworthy.
+///
+/// Early writers could record incorrect counts without a writer version (issue #1531).
+/// A missing writer version or physical row count returns `None` so readers can fall
+/// back to file metadata and scan planners can avoid advertising physical row slices.
+#[doc(hidden)]
+pub fn trusted_manifest_physical_rows(manifest: &Manifest, fragment: &Fragment) -> Option<usize> {
+    manifest.writer_version.as_ref()?;
+    fragment.physical_rows
+}
 
 /// A fragment bound to the table snapshot that supplies its schema and storage.
 #[derive(Debug, Clone)]
@@ -144,20 +155,12 @@ impl FileFragment {
     /// Fails if the fragment does not have the physical row count in the metadata.  This method should
     /// only be called in new workflows which are not run on old versions of Lance.
     pub fn fast_physical_rows(&self) -> Result<usize> {
-        if self.table.manifest.writer_version.is_some() {
-            let Some(physical_rows) = self.metadata.physical_rows else {
-                return Err(Error::internal(format!(
-                    "The method fast_physical_rows was called on a fragment that does not have the physical row count in the metadata. Fragment id: {}",
-                    self.id()
-                )));
-            };
-            Ok(physical_rows)
-        } else {
-            Err(Error::internal(format!(
+        trusted_manifest_physical_rows(self.table.manifest(), &self.metadata).ok_or_else(|| {
+            Error::internal(format!(
                 "The method fast_physical_rows was called on a fragment that does not have the physical row count in the metadata. Fragment id: {}",
                 self.id()
-            )))
-        }
+            ))
+        })
     }
 
     /// Get the number of deleted rows in the fragment synchronously
@@ -220,13 +223,8 @@ impl FileFragment {
     /// # }
     /// ```
     pub async fn physical_rows(&self) -> Result<usize> {
-        // Early versions that did not write the writer version also could write
-        // incorrect `physical_rows` values. So if we don't have a writer version,
-        // we should not use the cached value. On write, we update the values
-        // in the manifest, fixing the issue for future reads.
-        // See: https://github.com/lance-format/lance/issues/1531
-        if self.table.manifest.writer_version.is_some()
-            && let Some(physical_rows) = self.metadata.physical_rows
+        if let Some(physical_rows) =
+            trusted_manifest_physical_rows(self.table.manifest(), &self.metadata)
         {
             return Ok(physical_rows);
         }

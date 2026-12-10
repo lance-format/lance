@@ -13,9 +13,11 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock, Weak};
 
+use super::search_memory::{FtsSearchMemory, PostingAllocations, reserve_bytes};
 use arc_swap::ArcSwapWeak;
 use arrow::buffer::ScalarBuffer;
 use arrow_array::{Array, RecordBatch, UInt32Array, UInt64Array};
+use datafusion_execution::memory_pool::MemoryReservation;
 use lance_core::cache::{CacheKey, CacheLoadOrigin, WeakLanceCache};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
@@ -31,25 +33,8 @@ use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
     DocSet, NUM_TOKEN_COL, count_row_id_runs, dequantize_doc_length, doc_index_storage_column,
-    document_coordinate_rank, quantize_doc_length,
+    quantize_doc_length,
 };
-
-/// [`docs_identity_column`] for an opened docs file, whose schema is a Lance
-/// schema rather than an Arrow one.
-pub fn docs_identity_column_of(
-    reader: &dyn lance_index_core::scalar::IndexReader,
-) -> Result<&'static str> {
-    if reader.schema().field(ROW_ADDR).is_some() {
-        Ok(ROW_ADDR)
-    } else if reader.schema().field(ROW_ID).is_some() {
-        Ok(ROW_ID)
-    } else {
-        Err(Error::invalid_input(format!(
-            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
-             documents"
-        )))
-    }
-}
 
 /// The column holding each document's identity in a `docs.lance` file.
 ///
@@ -63,10 +48,10 @@ pub fn docs_identity_column_of(
 /// `u64` either way, so a file whose column disagrees with its declared
 /// version fails here on a missing column instead of silently reinterpreting
 /// addresses as ids.
-pub fn docs_identity_column(schema: &arrow_schema::Schema) -> Result<&'static str> {
-    if schema.column_with_name(ROW_ADDR).is_some() {
+pub(super) fn docs_identity_column_of(reader: &dyn IndexReader) -> Result<&'static str> {
+    if reader.schema().field(ROW_ADDR).is_some() {
         Ok(ROW_ADDR)
-    } else if schema.column_with_name(ROW_ID).is_some() {
+    } else if reader.schema().field(ROW_ID).is_some() {
         Ok(ROW_ID)
     } else {
         Err(Error::invalid_input(format!(
@@ -209,6 +194,26 @@ impl DocLengths {
 
     pub(crate) fn total_tokens(&self) -> u64 {
         self.total_tokens
+    }
+
+    pub(super) fn pin_for_search(
+        self: &Arc<Self>,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<Vec<Arc<MemoryReservation>>> {
+        let Some(memory) = memory else {
+            return Ok(Vec::new());
+        };
+        let mut allocations = PostingAllocations::default();
+        let buffer = self.values.inner();
+        allocations.add(buffer.data_ptr().as_ptr() as usize, buffer.capacity());
+        allocations.add(
+            Arc::as_ptr(self) as usize,
+            2 * size_of::<usize>() + size_of::<Self>()
+            // This shared slot can be populated by scoring on any clone.
+            + if self.quantized_scoring { self.values.len() } else { 0 },
+        );
+        let mut pins = memory.pin_postings(&[allocations])?;
+        Ok(pins.pop().unwrap_or_default())
     }
 
     #[inline]
@@ -562,7 +567,7 @@ impl SharedAddressReservations {
         )
         .register(pool);
         if bytes > 0 {
-            reservation.try_grow(bytes)?;
+            reserve_bytes(Some(&reservation), bytes)?;
         }
         let reservation = Arc::new(reservation);
         self.by_pool.push((pool_ptr, Arc::downgrade(&reservation)));
@@ -1477,19 +1482,6 @@ pub(super) struct PartitionDocuments {
     reverse_lookup_pause_hook: Arc<ReverseLookupPauseHook>,
     #[cfg(test)]
     live_hull_pause_hook: Arc<ReverseLookupPauseHook>,
-    #[cfg(test)]
-    cold_reserve_pause_hook: Arc<AsyncPauseHook>,
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct AsyncPauseHook(std::sync::Mutex<Option<futures::future::BoxFuture<'static, ()>>>);
-
-#[cfg(test)]
-impl std::fmt::Debug for AsyncPauseHook {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("AsyncPauseHook")
-    }
 }
 
 #[cfg(test)]
@@ -1560,13 +1552,16 @@ impl PartitionDocumentStore {
         }
     }
 
-    pub(crate) async fn stats(&self) -> Result<PartitionStats> {
+    pub(crate) async fn stats_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<PartitionStats> {
         match self {
             Self::Legacy(docs) => Ok(PartitionStats {
                 num_docs: docs.len(),
                 total_tokens: docs.total_tokens_num(),
             }),
-            Self::Modern(docs) => docs.stats().await,
+            Self::Modern(docs) => docs.stats_with_io_stats(io_stats).await,
         }
     }
 
@@ -1617,10 +1612,18 @@ impl PartitionDocumentStore {
 
     /// This partition's documents keyed by row address; see
     /// [`AddressKeyedDocuments`].
+    #[cfg(test)]
     pub(crate) async fn address_keyed(&self) -> Result<AddressKeyedDocuments> {
+        self.address_keyed_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_keyed_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<AddressKeyedDocuments> {
         match self {
             Self::Legacy(docs) => Ok(AddressKeyedDocuments::from_docset(docs.clone())),
-            Self::Modern(docs) => docs.address_keyed().await,
+            Self::Modern(docs) => docs.address_keyed_with_io_stats(io_stats).await,
         }
     }
 }
@@ -1840,8 +1843,7 @@ impl PartitionDocuments {
                 })
             })
             .transpose()?;
-        let coordinate_rank =
-            document_coordinate_rank(&arrow_schema::Schema::from(reader.schema()));
+        let coordinate_rank = super::stored_document_coordinates(reader.schema()).len();
         let identity_column = docs_identity_column_of(reader)?;
         Ok(Self {
             store,
@@ -1866,8 +1868,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
             #[cfg(test)]
             live_hull_pause_hook: Arc::new(ReverseLookupPauseHook::default()),
-            #[cfg(test)]
-            cold_reserve_pause_hook: Arc::new(AsyncPauseHook::default()),
         })
     }
 
@@ -1945,8 +1945,6 @@ impl PartitionDocuments {
             reverse_lookup_pause_hook: self.reverse_lookup_pause_hook.clone(),
             #[cfg(test)]
             live_hull_pause_hook: self.live_hull_pause_hook.clone(),
-            #[cfg(test)]
-            cold_reserve_pause_hook: self.cold_reserve_pause_hook.clone(),
         }
     }
 
@@ -1963,21 +1961,6 @@ impl PartitionDocuments {
     #[cfg(test)]
     pub(crate) fn live_hull_pause_hook(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.live_hull_pause_hook.0.lock().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_cold_reserve_pause_hook(
-        &self,
-        hook: Option<futures::future::BoxFuture<'static, ()>>,
-    ) {
-        *self.cold_reserve_pause_hook.0.lock().unwrap() = hook;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn take_cold_reserve_pause_hook(
-        &self,
-    ) -> Option<futures::future::BoxFuture<'static, ()>> {
-        self.cold_reserve_pause_hook.0.lock().unwrap().take()
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -2129,11 +2112,32 @@ impl PartitionDocuments {
     }
 
     async fn reader(&self) -> Result<Arc<dyn IndexReader>> {
-        self.store.open_index_file(&self.path).await
+        self.reader_with_io_stats(None).await
+    }
+
+    async fn reader_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        match io_stats {
+            Some(stats) => {
+                self.store
+                    .open_index_file_with_io_stats(&self.path, stats)
+                    .await
+            }
+            None => self.store.open_index_file(&self.path).await,
+        }
     }
 
     async fn row_ids_column(&self) -> Result<Arc<UInt64Array>> {
-        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None)
+        self.row_ids_column_with_io_stats(None).await
+    }
+
+    async fn row_ids_column_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<UInt64Array>> {
+        self.row_ids_column_with_cache_and_reservation(&self.index_cache, None, io_stats)
             .await
             .map(|(row_ids, _)| row_ids)
     }
@@ -2145,6 +2149,7 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         Arc<UInt64Array>,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -2159,7 +2164,10 @@ impl PartitionDocuments {
                     partition_id: self.partition_id,
                 },
                 || async move {
-                    let reader = store.open_index_file(&path).await?;
+                    let reader = match io_stats {
+                        Some(stats) => store.open_index_file_with_io_stats(&path, stats).await?,
+                        None => store.open_index_file(&path).await?,
+                    };
                     let batch = reader.read_range(0..num_docs, Some(&[identity])).await?;
                     let row_ids = required_u64_column(&batch, identity, &path)?;
                     if row_ids.null_count() != 0 {
@@ -2222,10 +2230,18 @@ impl PartitionDocuments {
         )?))
     }
 
+    #[cfg(test)]
     pub(crate) async fn stats(&self) -> Result<PartitionStats> {
+        self.stats_with_io_stats(None).await
+    }
+
+    pub(crate) async fn stats_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<PartitionStats> {
         let total_tokens = match self.persisted_total_tokens {
             Some(total_tokens) => total_tokens,
-            None => self.lengths().await?.total_tokens(),
+            None => self.lengths_with_io_stats(io_stats).await?.total_tokens(),
         };
         Ok(PartitionStats {
             num_docs: self.num_docs,
@@ -2243,9 +2259,16 @@ impl PartitionDocuments {
     }
 
     pub(crate) async fn lengths(&self) -> Result<Arc<DocLengths>> {
+        self.lengths_with_io_stats(None).await
+    }
+
+    pub(crate) async fn lengths_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Arc<DocLengths>> {
         self.lengths
             .get_or_try_init(|| async {
-                let reader = self.reader().await?;
+                let reader = self.reader_with_io_stats(io_stats).await?;
                 let batch = reader
                     .read_range(0..self.num_docs, Some(&[NUM_TOKEN_COL]))
                     .await?;
@@ -2324,30 +2347,42 @@ impl PartitionDocuments {
     }
 
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation(&self.index_cache, None)
+        self.address_projection_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_projection_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<ResidentAddressProjection> {
+        self.address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
             .await
             .map(|(proj, _)| proj)
     }
 
-    pub(crate) async fn address_projection_with_pool_reservation(
+    pub(super) async fn address_projection_with_pool_reservation(
         &self,
         pool_reservation: Option<(
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
     )> {
-        self.address_projection_with_cache_and_reservation(&self.index_cache, pool_reservation)
-            .await
+        self.address_projection_with_cache_and_reservation(
+            &self.index_cache,
+            pool_reservation,
+            io_stats,
+        )
+        .await
     }
 
     async fn address_projection_with_cache(
         &self,
         index_cache: &WeakLanceCache,
     ) -> Result<ResidentAddressProjection> {
-        self.address_projection_with_cache_and_reservation(index_cache, None)
+        self.address_projection_with_cache_and_reservation(index_cache, None, None)
             .await
             .map(|(proj, _)| proj)
     }
@@ -2359,6 +2394,7 @@ impl PartitionDocuments {
             &Arc<dyn datafusion_execution::memory_pool::MemoryPool>,
             Arc<datafusion_execution::memory_pool::MemoryReservation>,
         )>,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<(
         ResidentAddressProjection,
         Option<Arc<datafusion_execution::memory_pool::MemoryReservation>>,
@@ -2404,7 +2440,7 @@ impl PartitionDocuments {
         }
 
         let (row_ids, chosen_reservation) = self
-            .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation)
+            .row_ids_column_with_cache_and_reservation(index_cache, pool_reservation, io_stats)
             .await?;
         let projection = self
             .projection
@@ -2430,31 +2466,47 @@ impl PartitionDocuments {
             })
             .await
             .cloned()?;
-        let bound_reservation = match &projection.addresses {
-            AddressValues::Shared { .. } => chosen_reservation.clone(),
+        // An owned projection stays in the partition's OnceCell. Its cold
+        // reservation covers construction, including remapping scratch that
+        // has already been freed. A shared raw column stays pinned by readers.
+        let shared_reservation = match &projection.addresses {
+            AddressValues::Shared { .. } => chosen_reservation,
             AddressValues::Owned(_) => None,
         };
         let resident = projection
-            .resident_with_reservation(Some(row_ids), bound_reservation)
+            .resident_with_reservation(Some(row_ids), shared_reservation.clone())
             .ok_or_else(|| {
                 Error::internal(format!(
                     "address projection for {} could not bind its cache-managed ROW_ID column",
                     self.path
                 ))
             })?;
-        Ok((resident, chosen_reservation))
+        Ok((resident, shared_reservation))
     }
 
+    #[cfg(test)]
     pub(crate) async fn visibility(
         &self,
         mask: Arc<RowAddrMask>,
         materialize_selected: bool,
     ) -> Result<DocVisibility> {
+        self.visibility_with_io_stats(mask, materialize_selected, None)
+            .await
+    }
+
+    pub(crate) async fn visibility_with_io_stats(
+        &self,
+        mask: Arc<RowAddrMask>,
+        materialize_selected: bool,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<DocVisibility> {
         if let Some(visibility) = self.immediate_visibility(mask.clone(), materialize_selected) {
             return Ok(visibility);
         }
 
-        let projection = self.address_projection().await?;
+        let (projection, _) = self
+            .address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
+            .await?;
         if mask.is_select_all() {
             return Ok(DocVisibility::Selected(projection.live_doc_ids()));
         }
@@ -2528,7 +2580,18 @@ impl PartitionDocuments {
     }
 
     /// Resolve final global top-k DocIds to current row addresses.
+    #[cfg(test)]
     pub(crate) async fn resolve_addresses(&self, doc_ids: &[DocId]) -> Result<Vec<u64>> {
+        self.resolve_addresses_with_io_stats(doc_ids, None).await
+    }
+
+    /// Resolve final global top-k DocIds to current row addresses, attributing
+    /// any cold document file reads to `io_stats` when provided.
+    pub(crate) async fn resolve_addresses_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u64>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2537,7 +2600,9 @@ impl PartitionDocuments {
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
         if self.remapper.is_some() || self.batch_remapper.is_some() {
-            let projection = self.address_projection().await?;
+            let (projection, _) = self
+                .address_projection_with_cache_and_reservation(&self.index_cache, None, io_stats)
+                .await?;
             return self.resolve_projected_addresses(&projection, doc_ids);
         }
         // Only use sparse uncached `read_ranges` for genuinely large cold
@@ -2565,7 +2630,7 @@ impl PartitionDocuments {
                 .collect::<Vec<_>>();
             let identity = self.identity_column;
             let batch = self
-                .reader()
+                .reader_with_io_stats(io_stats)
                 .await?
                 .read_ranges(&ranges, Some(&[identity]))
                 .await?;
@@ -2584,7 +2649,7 @@ impl PartitionDocuments {
             return Ok(row_ids.values().to_vec());
         }
 
-        let row_ids = self.row_ids_column().await?;
+        let row_ids = self.row_ids_column_with_io_stats(io_stats).await?;
         Ok(doc_ids
             .iter()
             .map(|doc_id| row_ids.value(doc_id.as_usize()))
@@ -2597,7 +2662,17 @@ impl PartitionDocuments {
     /// selective staged queries read only candidate rows; resident or dense
     /// queries reuse/populate the normal full-column cache. Returned values
     /// exactly match [`DocLengths::scoring`], including the quantized V3 path.
+    #[cfg(test)]
     pub(crate) async fn resolve_scoring_lengths(&self, doc_ids: &[DocId]) -> Result<Vec<u32>> {
+        self.resolve_scoring_lengths_with_io_stats(doc_ids, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_scoring_lengths_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<Vec<u32>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -2609,7 +2684,7 @@ impl PartitionDocuments {
                 .collect());
         }
         if !self.prefer_sparse_document_read(doc_ids.len()) {
-            let lengths = self.lengths().await?;
+            let lengths = self.lengths_with_io_stats(io_stats).await?;
             return Ok(doc_ids
                 .iter()
                 .map(|&doc_id| lengths.scoring(doc_id))
@@ -2624,7 +2699,7 @@ impl PartitionDocuments {
             })
             .collect::<Vec<_>>();
         let batch = self
-            .reader()
+            .reader_with_io_stats(io_stats)
             .await?
             .read_ranges(&ranges, Some(&[NUM_TOKEN_COL]))
             .await?;
@@ -2660,9 +2735,19 @@ impl PartitionDocuments {
     /// opening and scheduling the same document file twice during staged
     /// cross-column execution. Asymmetric cache states continue to reuse the
     /// resident side through the existing typed resolvers.
+    #[cfg(test)]
     pub(crate) async fn resolve_scoring_documents(
         &self,
         doc_ids: &[DocId],
+    ) -> Result<Vec<(u32, u64, u32)>> {
+        self.resolve_scoring_documents_with_io_stats(doc_ids, None)
+            .await
+    }
+
+    pub(crate) async fn resolve_scoring_documents_with_io_stats(
+        &self,
+        doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<(u32, u64, u32)>> {
         if doc_ids.is_empty() {
             return Ok(Vec::new());
@@ -2684,7 +2769,7 @@ impl PartitionDocuments {
                     index..index + 1
                 })
                 .collect::<Vec<_>>();
-            let reader = self.reader().await?;
+            let reader = self.reader_with_io_stats(io_stats).await?;
             let identity = self.identity_column;
             let batch = reader
                 .read_ranges(&ranges, Some(&[identity, NUM_TOKEN_COL]))
@@ -2724,8 +2809,8 @@ impl PartitionDocuments {
         }
 
         let (row_addresses, scoring_lengths) = futures::try_join!(
-            self.resolve_addresses(doc_ids),
-            self.resolve_scoring_lengths(doc_ids)
+            self.resolve_addresses_with_io_stats(doc_ids, io_stats.clone()),
+            self.resolve_scoring_lengths_with_io_stats(doc_ids, io_stats)
         )?;
         if row_addresses.len() != doc_ids.len() || scoring_lengths.len() != doc_ids.len() {
             return Err(Error::internal(format!(
@@ -2750,12 +2835,16 @@ impl PartitionDocuments {
             <= (SPARSE_DOCUMENT_READ_PERCENT as u128).saturating_mul(self.num_docs as u128)
     }
 
-    /// Resolve final global top-k DocIds to their logical FTS document keys.
+    /// Resolve final global top-k DocIds to their logical FTS document keys,
+    /// attributing any cold document file reads to `io_stats` when provided.
     pub(crate) async fn resolve_document_keys(
         &self,
         doc_ids: &[DocId],
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
     ) -> Result<Vec<(u64, Vec<u32>)>> {
-        let row_ids = self.resolve_addresses(doc_ids).await?;
+        let row_ids = self
+            .resolve_addresses_with_io_stats(doc_ids, io_stats.clone())
+            .await?;
         if self.coordinate_rank == 0 {
             return Ok(row_ids
                 .into_iter()
@@ -2778,7 +2867,7 @@ impl PartitionDocuments {
             .map(String::as_str)
             .collect::<Vec<_>>();
         let batch = self
-            .reader()
+            .reader_with_io_stats(io_stats)
             .await?
             .read_ranges(&ranges, Some(&projection))
             .await?;
@@ -2884,8 +2973,19 @@ impl PartitionDocuments {
     /// four `Arc` clones and no IO, CPU-pool work or per-query allocation. A cold
     /// partition reads the two columns concurrently, since it needs both whatever
     /// the outcome.
+    #[cfg(test)]
     pub(crate) async fn address_keyed(&self) -> Result<AddressKeyedDocuments> {
-        let (lengths, projection) = futures::try_join!(self.lengths(), self.address_projection())?;
+        self.address_keyed_with_io_stats(None).await
+    }
+
+    pub(crate) async fn address_keyed_with_io_stats(
+        &self,
+        io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+    ) -> Result<AddressKeyedDocuments> {
+        let (lengths, projection) = futures::try_join!(
+            self.lengths_with_io_stats(io_stats.clone()),
+            self.address_projection_with_io_stats(io_stats)
+        )?;
         let doc_ids_by_address = projection.doc_ids_by_address().await?;
         let strictly_ascending = self.strictly_ascending_addresses(&projection).await?;
         Ok(AddressKeyedDocuments(AddressKeyedSource::Modern {
@@ -4010,6 +4110,119 @@ mod tests {
         assert_eq!(lengths.total_tokens(), 10);
         assert_eq!(lengths.scoring_norms().unwrap().len(), 3);
         assert_eq!(lengths.deep_size_of() - before_norms, 3);
+    }
+
+    #[rstest::rstest]
+    #[case::row_id(ROW_ID)]
+    #[case::row_address(ROW_ADDR)]
+    #[tokio::test]
+    async fn covering_document_roles_keep_payload_out_of_scoring_and_list_coordinates(
+        #[case] identity: &'static str,
+    ) {
+        let (_directory, store, cache) = test_store();
+        let numbers = Arc::new(UInt32Array::from(vec![3, 5])) as ArrayRef;
+        let strings =
+            Arc::new(arrow_array::StringArray::from(vec![Some("three"), None])) as ArrayRef;
+        for (path, name, values, nullable, declaration, rank, covers) in [
+            (
+                "payload.lance",
+                "id",
+                numbers.clone(),
+                true,
+                Some("7"),
+                0,
+                true,
+            ),
+            (
+                "reserved.lance",
+                "_doc_index_0",
+                numbers.clone(),
+                false,
+                Some("7"),
+                0,
+                false,
+            ),
+            (
+                "bad-id.lance",
+                "_doc_index_0",
+                strings.clone(),
+                true,
+                Some("invalid"),
+                0,
+                false,
+            ),
+            (
+                "missing.lance",
+                "_doc_index_0",
+                strings,
+                true,
+                None,
+                0,
+                false,
+            ),
+            (
+                "nullable.lance",
+                "_doc_index_0",
+                numbers.clone(),
+                true,
+                None,
+                0,
+                false,
+            ),
+            (
+                "gap.lance",
+                "_doc_index_1",
+                numbers.clone(),
+                false,
+                None,
+                0,
+                false,
+            ),
+            ("list.lance", "_doc_index_0", numbers, false, None, 1, false),
+        ] {
+            let metadata = declaration
+                .map(|ids| ("covering_field_ids".to_string(), ids.to_string()))
+                .into_iter()
+                .collect();
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![
+                    Field::new(identity, DataType::UInt64, false),
+                    Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+                    Field::new(name, values.data_type().clone(), nullable),
+                ],
+                metadata,
+            ));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt64Array::from(vec![11, 12])),
+                    Arc::new(UInt32Array::from(vec![1, 2])),
+                    values,
+                ],
+            )
+            .unwrap();
+            let mut writer = store.new_index_file(path, schema).await.unwrap();
+            writer.write_record_batch(batch).await.unwrap();
+            writer.finish().await.unwrap();
+            let reader = store.open_index_file(path).await.unwrap();
+            assert_eq!(
+                super::super::covering_document_fields(reader.schema(), &[7, 8]).is_some(),
+                covers,
+                "{path}"
+            );
+            let docs = DocSet::load(reader, false, None).await.unwrap();
+            assert_eq!((docs.row_id(1), docs.total_tokens_num()), (12, 3));
+            assert_eq!(docs.identity_column(), identity);
+            assert_eq!(docs.coordinate_rank(), rank, "{path}");
+            if rank != 0 {
+                assert_eq!(docs.doc_index(1), vec![5]);
+            }
+            let lazy = open_documents(store.clone(), path, cache.as_ref(), None)
+                .await
+                .unwrap();
+            assert_eq!(lazy.identity_column(), identity);
+            assert_eq!(lazy.coordinate_rank, rank, "{path}");
+        }
     }
 
     #[tokio::test]

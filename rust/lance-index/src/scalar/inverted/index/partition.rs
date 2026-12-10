@@ -5,8 +5,12 @@ use super::*;
 use crate::scalar::inverted::builder::inverted_list_schema_for_version_with_block_size;
 use crate::scalar::inverted::document_tokenizer::DocType;
 use crate::scalar::inverted::index::posting_prewarm::ChunkPostingMode;
+use crate::scalar::inverted::search_memory::{FtsSearchMemory, FtsSearchResults, reserve_bytes};
+use datafusion_execution::memory_pool::MemoryReservation;
 use smallvec::SmallVec;
 use std::collections::VecDeque;
+
+mod search_union;
 
 const UNICODE_LEVENSHTEIN_STATE_LIMIT: usize = 10_000;
 
@@ -777,7 +781,8 @@ impl InvertedPartition {
         terms: &[String],
         metrics: Option<&dyn MetricsCollector>,
     ) -> Result<(usize, Vec<usize>)> {
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let num_rows = docs.num_distinct_rows();
         let one_document_per_row = num_rows == docs.len();
         let is_legacy = self.is_legacy();
@@ -833,7 +838,8 @@ impl InvertedPartition {
                     .to_string(),
             ));
         };
-        let docs = self.docs.address_keyed().await?;
+        let io_stats = metrics.and_then(|m| m.io_stats().map(|s| s.recorder()));
+        let docs = self.docs.address_keyed_with_io_stats(io_stats).await?;
         let mut total_tokens = 0u64;
         let mut stale = RoaringTreemap::new();
         for address in addresses {
@@ -934,10 +940,12 @@ impl InvertedPartition {
     ) -> Result<Self> {
         let docs_path_owned = docs_path.to_string();
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -959,7 +967,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: Arc::new(tokens),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
@@ -980,10 +988,12 @@ impl InvertedPartition {
         let posting_path = posting_file_path(id);
         let docs_path = doc_file_path(id);
         let (tokens, mut inverted_list, docs_reader) = tokio::try_join!(
-            async {
-                let token_file = store.open_index_file(&token_path).await?;
-                TokenSet::load(token_file, token_set_format).await
-            },
+            TokenSet::load_partition_dictionary(
+                index_cache,
+                store.as_ref(),
+                &token_path,
+                token_set_format
+            ),
             async {
                 let invert_list_file = store.open_index_file(&posting_path).await?;
                 PostingListReader::try_new(invert_list_file, index_cache).await
@@ -1005,7 +1015,7 @@ impl InvertedPartition {
         Ok(Self {
             id,
             store,
-            tokens: tokens.into(),
+            tokens,
             inverted_list: Arc::new(inverted_list),
             docs: PartitionDocumentStore::Modern(Arc::new(docs)),
             token_set_format,
@@ -1432,10 +1442,10 @@ impl InvertedPartition {
         options: PostingLoadOptions,
     ) -> Result<LoadedPostings> {
         match self
-            .fetch_posting_lists(tokens, params, operator, metrics, options, None)
+            .fetch_posting_lists(tokens, params, operator, metrics, options, None, None)
             .await?
         {
-            Some(fetched) => fetched.into_loaded(tokens, impact_scorer),
+            Some(fetched) => fetched.into_loaded(tokens, impact_scorer, None),
             None => Ok(LoadedPostings::empty()),
         }
     }
@@ -1446,6 +1456,7 @@ impl InvertedPartition {
     /// `term_ids`, when present, replaces the dictionary lookup of every final
     /// token with ids resolved earlier against this partition's dictionary.
     #[instrument(name = "load_posting_lists", level = "debug", skip_all)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn fetch_posting_lists(
         &self,
         tokens: &Tokens,
@@ -1454,6 +1465,7 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         options: PostingLoadOptions,
         term_ids: Option<PartitionTermIds<'_>>,
+        memory: Option<&FtsSearchMemory>,
     ) -> Result<Option<FetchedPostings>> {
         let PostingLoadOptions {
             read_policy: requested_read_policy,
@@ -1534,7 +1546,7 @@ impl InvertedPartition {
         // A leaf usually reads a handful of postings; joining them directly
         // avoids a stream task allocation per read. Larger expansions keep the
         // store's read concurrency bound.
-        let loaded_postings = if token_count <= io_parallelism {
+        let mut loaded_postings = if token_count <= io_parallelism {
             futures::future::try_join_all(reads).await?
         } else {
             stream::iter(reads)
@@ -1555,13 +1567,32 @@ impl InvertedPartition {
             return Ok(None);
         }
 
+        if let Some(memory) = memory {
+            // The joined leaf first has a complete view of its backing here.
+            // The preceding source reads and decoder staging belong to the reader.
+            let allocations = loaded_postings
+                .iter()
+                .map(|(_, _, _, posting)| match posting {
+                    PostingList::Compressed(posting) => posting.allocations(),
+                    PostingList::Plain(_) => Default::default(),
+                })
+                .collect::<Vec<_>>();
+            let pins = memory.pin_postings(&allocations)?;
+            for ((_, _, _, posting), pins) in loaded_postings.iter_mut().zip(pins) {
+                if let PostingList::Compressed(posting) = posting {
+                    posting.pin_for_query(pins);
+                }
+            }
+        }
+
         // Only AND and phrase merge same-position postings; OR scores each
         // expansion separately and never needs union lengths.
         let docs_for_union = if has_same_position && (is_and_query || is_phrase_query) {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             Some(match &self.docs {
                 PartitionDocumentStore::Legacy(docs) => LoadedDocLengths::Legacy(docs.clone()),
                 PartitionDocumentStore::Modern(documents) => {
-                    LoadedDocLengths::Modern(documents.lengths().await?)
+                    LoadedDocLengths::Modern(documents.lengths_with_io_stats(io_stats).await?)
                 }
             })
         } else {
@@ -1601,11 +1632,14 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            None,
+            None,
         )
     }
 
     /// `shared_norm_addends` is used only with `impact_scorer`, and must be
     /// shared only by searches that pass the same impact scorer.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn bm25_search_modern(
         &self,
@@ -1630,6 +1664,8 @@ impl InvertedPartition {
             metrics,
             shared_threshold,
             None,
+            None,
+            None,
         )
     }
 
@@ -1646,6 +1682,8 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<DocId>>> {
         if visibility.is_all() {
             let documents = ModernWandDocuments::all(lengths);
@@ -1659,6 +1697,8 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                memory,
+                candidates,
             )
         } else {
             let documents = ModernWandDocuments::filtered(lengths, visibility);
@@ -1672,6 +1712,8 @@ impl InvertedPartition {
                 metrics,
                 shared_threshold,
                 search_after,
+                memory,
+                candidates,
             )
         }
     }
@@ -1689,6 +1731,8 @@ impl InvertedPartition {
         metrics: &dyn MetricsCollector,
         shared_threshold: Arc<AtomicU32>,
         search_after: Option<SearchAfterConfig<'_>>,
+        memory: Option<&FtsSearchMemory>,
+        candidates: Option<&MemoryReservation>,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         if postings.is_empty() {
             return Ok(Vec::new());
@@ -1703,7 +1747,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.search(params, metrics)?
+            wand.with_memory(memory, candidates)?
+                .search(params, metrics)?
         } else {
             let scorer = IndexBM25Scorer::new(std::iter::once(self));
             let mut wand = Wand::new(operator, postings.into_iter(), documents, scorer)
@@ -1711,7 +1756,8 @@ impl InvertedPartition {
             if let Some(search_after) = search_after {
                 wand = wand.with_search_after(search_after);
             }
-            wand.search(params, metrics)?
+            wand.with_memory(memory, candidates)?
+                .search(params, metrics)?
         };
         Ok(hits)
     }
@@ -1993,6 +2039,8 @@ impl InvertedPartition {
             dest_store,
             &docs,
             doc_path,
+            None,
+            None,
         )
         .await?;
 
@@ -2102,6 +2150,7 @@ impl FetchedPostings {
         self,
         tokens: &Tokens,
         impact_scorer: &MemBM25Scorer,
+        memory: Option<&FtsSearchMemory>,
     ) -> Result<LoadedPostings> {
         let Self {
             postings: loaded_postings,
@@ -2145,13 +2194,14 @@ impl FetchedPostings {
                             posting,
                             num_docs,
                         );
-                        if needs_scorer_upper_bound {
+                        let posting = if needs_scorer_upper_bound {
                             posting.with_scorer_upper_bound()
                         } else {
                             posting
-                        }
+                        };
+                        posting.with_memory(memory)
                     })
-                    .collect(),
+                    .collect::<Result<Vec<_>>>()?,
                 grouped_expansions: Vec::new(),
                 impact_safe,
                 exact_scoring_required,
@@ -2203,7 +2253,8 @@ impl FetchedPostings {
                     query_weight,
                     posting,
                     num_docs,
-                );
+                )
+                .with_memory(memory)?;
                 postings.push(if needs_scorer_upper_bound {
                     posting.with_scorer_upper_bound()
                 } else {
@@ -2239,15 +2290,20 @@ impl FetchedPostings {
             } else {
                 let token_id = group[0].0;
                 let token = tokens.get_token(group[0].1).to_owned();
-                let terms = group
-                    .iter()
-                    .map(|(_, token_index, posting)| {
-                        GroupedTermScorer::new(
-                            impact_scorer.query_weight(tokens.get_token(*token_index)),
-                            posting,
-                        )
-                    })
-                    .collect::<Vec<_>>();
+                let mut terms = FtsSearchResults::with_capacity(group.len(), memory)?;
+                for (_, token_index, posting) in &group {
+                    terms.rows.push(GroupedTermScorer::for_query(
+                        impact_scorer.query_weight(tokens.get_token(*token_index)),
+                        posting,
+                        memory,
+                    )?);
+                }
+                let terms_memory = memory.map(FtsSearchMemory::reservation);
+                reserve_bytes(
+                    terms_memory.as_ref(),
+                    2 * size_of::<usize>() + terms.len() * size_of::<GroupedTermScorer>(),
+                )?;
+                let (terms, _vec_memory) = terms.into_parts();
                 let terms = Arc::<[GroupedTermScorer]>::from(terms);
                 let score_upper_bound =
                     GroupedScoreUpperBound::new(terms.iter().map(GroupedTermScorer::query_weight));
@@ -2255,6 +2311,7 @@ impl FetchedPostings {
                 grouped_expansions.push(GroupedExpansionTerms {
                     position,
                     terms: terms.clone(),
+                    _terms_memory: terms_memory,
                 });
                 let postings = group
                     .into_iter()
@@ -2263,13 +2320,24 @@ impl FetchedPostings {
                 let docs = docs_for_union.as_ref().ok_or_else(|| {
                     Error::index("union docs were not loaded for grouped query terms".to_string())
                 })?;
-                let posting = InvertedPartition::union_posting_lists(
-                    postings,
-                    docs,
-                    is_phrase_query,
-                    score_upper_bound,
-                    impact_scorer,
-                )?;
+                let posting = if let Some(memory) = memory {
+                    InvertedPartition::union_compressed_posting_lists_with_memory(
+                        postings,
+                        docs,
+                        is_phrase_query,
+                        score_upper_bound,
+                        impact_scorer,
+                        memory,
+                    )?
+                } else {
+                    InvertedPartition::union_posting_lists(
+                        postings,
+                        docs,
+                        is_phrase_query,
+                        score_upper_bound,
+                        impact_scorer,
+                    )?
+                };
                 if posting.is_empty() && (is_and_query || is_phrase_query) {
                     return Ok(LoadedPostings::empty());
                 }
@@ -2282,7 +2350,8 @@ impl FetchedPostings {
                         posting,
                         num_docs,
                     )
-                    .with_grouped_terms(terms),
+                    .with_grouped_terms(terms)
+                    .with_memory(memory)?,
                 );
                 continue;
             };
@@ -2303,7 +2372,8 @@ impl FetchedPostings {
                 query_weight,
                 posting,
                 num_docs,
-            );
+            )
+            .with_memory(memory)?;
             grouped_postings.push(if needs_scorer_upper_bound {
                 posting.with_scorer_upper_bound()
             } else {

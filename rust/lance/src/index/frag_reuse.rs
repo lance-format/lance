@@ -30,7 +30,6 @@ pub(crate) use table_fri::{decode_frag_reuse_ledger_from_content, extract_raw_fr
 
 #[cfg(test)]
 use lance_table::transaction::RewriteGroup;
-use object_store::path::Path;
 #[cfg(test)]
 use prost::Message;
 use roaring::RoaringBitmap;
@@ -468,6 +467,16 @@ pub(crate) async fn resolve_query_segment_coverages(
     dataset: &Dataset,
     segments: &[&IndexMetadata],
 ) -> lance_core::Result<Vec<RoaringBitmap>> {
+    let stored = super::loading::load_all_indices(dataset).await?;
+    resolve_query_segment_coverages_from_metadata(dataset, segments, &stored).await
+}
+
+/// Resolve query coverage using the unfiltered index listing for this snapshot.
+pub(crate) async fn resolve_query_segment_coverages_from_metadata(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+    stored: &[IndexMetadata],
+) -> lance_core::Result<Vec<RoaringBitmap>> {
     let direct = |segment: &IndexMetadata| {
         segment
             .effective_fragment_bitmap(&dataset.table_state.fragment_bitmap)
@@ -479,7 +488,6 @@ pub(crate) async fn resolve_query_segment_coverages(
             })
     };
 
-    let stored = super::loading::load_all_indices(dataset).await?;
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -497,7 +505,7 @@ pub(crate) async fn resolve_query_segment_coverages(
     }
 
     let mapping = super::frag_reuse_reader::FragmentReuseIndex::open(dataset, fri).await?;
-    let plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+    let plan = fri_query_plan(dataset, fri, stored, &mapping).await?;
     let stored_by_uuid: HashMap<Uuid, &IndexMetadata> =
         stored.iter().map(|entry| (entry.uuid, entry)).collect();
     segments
@@ -996,6 +1004,18 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
+    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+}
+
+/// Resolve the remapper using the unfiltered index listing for this snapshot.
+pub(super) async fn open_row_id_remapping_from_metadata(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -1004,7 +1024,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     };
     super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(
         &dataset.manifest,
-        &stored,
+        stored,
         index,
     )?;
     if fri.index_version == 0 {
@@ -1040,7 +1060,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping).await?;
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it
@@ -1192,13 +1212,6 @@ pub(crate) async fn load_raw_frag_reuse_content(
     table_fri::load_raw_frag_reuse_content(&dataset.table_view().to_table(), entry).await
 }
 
-pub(crate) async fn collect_tagged_row_map_paths(
-    dataset: &Dataset,
-    entry: &IndexMetadata,
-) -> lance_core::Result<Vec<(String, Path)>> {
-    table_fri::collect_tagged_row_map_paths(&dataset.table_view().to_table(), entry).await
-}
-
 /// Build the complete tagged history a rewrite on this snapshot proposes.
 /// Existing records retain their original bytes. The commit binds the added
 /// transitions to the rewrite groups and assembles them against the landing
@@ -1299,6 +1312,7 @@ mod tests {
     use lance_table::system_index::frag_reuse::ledger::{FragReuseLedger, Mapping};
     use lance_table::system_index::frag_reuse::metadata::is_tagged;
     use lance_table::transaction::{Operation, Transaction};
+    use object_store::path::Path;
     use roaring::RoaringTreemap;
     use std::collections::HashSet;
 
@@ -3762,7 +3776,7 @@ mod tests {
             let map_dirs = list_fri_map_dirs(&parent).await;
             assert_eq!(map_dirs.len(), 1);
 
-            let child_uri = if with_branch {
+            let child = if with_branch {
                 let version = parent.manifest.version;
                 let child = parent.create_branch("child", version, None).await.unwrap();
                 // The branch's relocated entry reads the parent's row map in
@@ -3774,7 +3788,7 @@ mod tests {
                 assert_eq!(entry.base_id, None);
                 let ledger = decode_entry(&child, &entry).await;
                 assert_eq!(stable_partition_bases(&ledger), vec![Some(0)]);
-                Some(child.uri().to_string())
+                Some(child)
             } else {
                 None
             };
@@ -3813,11 +3827,14 @@ mod tests {
             .await
             .unwrap();
 
-            if let Some(child_uri) = child_uri {
+            if let Some(child) = child {
                 // The branch pins the row map, and the child (opened fresh,
                 // no warm caches) still translates through it.
                 assert_eq!(list_fri_map_dirs(&parent).await, map_dirs);
-                let child = Dataset::open(child_uri.as_str()).await.unwrap();
+                let child = crate::utils::test::reopen_with_base_bindings(&child)
+                    .load()
+                    .await
+                    .unwrap();
                 assert_eq!(sorted_values(&child).await, before);
                 assert_eq!(filtered_values(&child, "i = 3").await, vec![3]);
                 assert_eq!(filtered_values(&child, "i >= 4").await, vec![4, 5, 6, 7]);
@@ -4027,8 +4044,8 @@ mod tests {
                 None,
             );
             let error = crate::io::commit::commit_new_dataset(
-                &dataset.table_state.object_store,
-                None,
+                &clone.table_state.object_store,
+                Some(&dataset.table_state.object_store),
                 &dataset.table_state.commit_handler,
                 &clone.table_state.base,
                 clone.uri(),

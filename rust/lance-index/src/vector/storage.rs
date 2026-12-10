@@ -3380,7 +3380,10 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         coalesce_gap: Option<u64>,
         io_stats: Option<&IoStats>,
     ) -> Result<RecordBatch> {
-        let origin = IoStats::new();
+        let origin = match io_stats {
+            Some(io_stats) => IoStats::with_recorder(io_stats.recorder()),
+            None => IoStats::new(),
+        };
         let batch = self
             .read_plane_with_stats(
                 part_id,
@@ -3396,9 +3399,6 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         stats.origin_sparse_requests.add(read.iops);
         stats.origin_sparse_bytes.add(read.bytes_read);
         stats.origin_sparse_rows.add(rows.len() as u64);
-        if let Some(io_stats) = io_stats {
-            io_stats.add_scan_stats(&read);
-        }
         batch
     }
 

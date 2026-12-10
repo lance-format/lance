@@ -18,7 +18,7 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::{displayable, projection::ProjectionExec};
 use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
-use lance_core::ROW_ADDR;
+use lance_core::{ROW_ADDR, ROW_ID};
 use lance_datafusion::exec::{ExecutionSummaryCounts, execute_plan};
 use lance_datafusion::utils::INDEX_SEGMENTS_SKIPPED_METRIC;
 use lance_datagen::{BatchCount, Dimension, RowCount, array, gen_batch};
@@ -29,7 +29,9 @@ use lance_index::vector::ApproxMode;
 use lance_index::vector::DIST_COL;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::{RQBuildParams, RQRotationType};
+use lance_index::vector::hnsw::builder::HnswBuildParams;
 use lance_index::vector::ivf::IvfBuildParams;
+use lance_index::vector::pq::PQBuildParams;
 use lance_index::vector::sq::builder::SQBuildParams;
 use lance_linalg::distance::MetricType;
 use rstest::rstest;
@@ -39,7 +41,7 @@ use crate::dataset::scanner::test_dataset::assert_query_index_field;
 use crate::dataset::transaction::Operation;
 use crate::dataset::{Dataset, WriteDestination, WriteParams};
 use crate::index::DatasetIndexExt;
-use crate::index::vector::VectorIndexParams;
+use crate::index::vector::{IndexFileVersion, VectorIndexParams};
 use crate::io::exec::{ANNIvfSubIndexExec, QUERY_INDEX_COL};
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
 
@@ -495,6 +497,295 @@ enum CosineSearchTail {
     None,
     Appended,
     Overlay,
+}
+
+enum CosineIndexMetadata {
+    Matching,
+    Legacy,
+    DeclaredFlat,
+}
+
+#[rstest]
+#[case::pq(IndexType::IvfPq, CosineIndexMetadata::Matching)]
+#[case::legacy_pq(IndexType::IvfPq, CosineIndexMetadata::Legacy)]
+#[case::pq_declared_flat(IndexType::IvfPq, CosineIndexMetadata::DeclaredFlat)]
+#[case::sq(IndexType::IvfSq, CosineIndexMetadata::Matching)]
+#[case::hnsw_pq(IndexType::IvfHnswPq, CosineIndexMetadata::Matching)]
+#[case::hnsw_pq_declared_flat(IndexType::IvfHnswPq, CosineIndexMetadata::DeclaredFlat)]
+#[case::hnsw_sq(IndexType::IvfHnswSq, CosineIndexMetadata::Matching)]
+#[tokio::test]
+async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
+    #[case] index_type: IndexType,
+    #[case] metadata: CosineIndexMetadata,
+) {
+    const DIM: usize = 8;
+    const X: [f32; 16] = [
+        1.0, 0.96, 0.94, 0.92, 0.90, 0.88, 0.86, 0.84, 0.67, 0.63, 0.58, 0.54, 0.48, 0.34, 0.20,
+        0.05,
+    ];
+    let vectors = |coordinates: &[f32]| {
+        FixedSizeListArray::try_new_from_values(
+            Float32Array::from_iter_values(coordinates.iter().flat_map(|&x| {
+                let mut vector = [0.0; DIM];
+                vector[0] = x;
+                vector[1] = (1.0 - x * x).sqrt();
+                vector
+            })),
+            DIM as i32,
+        )
+        .unwrap()
+    };
+    let rows = RecordBatch::try_from_iter([("vec", Arc::new(vectors(&X)) as ArrayRef)]).unwrap();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(rows.clone())], rows.schema()),
+        "memory://",
+        None,
+    )
+    .await
+    .unwrap();
+    let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+    // Two sub-vectors. The first has a codeword for each known residual;
+    // the second contains only zeros, as do the last four vector coordinates.
+    let mut codebook = vec![0.0; 256 * DIM];
+    for (code, residual) in codebook[..256 * (DIM / 2)].chunks_mut(DIM / 2).enumerate() {
+        let x = X[code % X.len()];
+        residual[0] = x;
+        residual[1] = (1.0 - x * x).sqrt() - 1.0;
+    }
+    let pq = PQBuildParams::with_codebook(2, 8, Arc::new(Float32Array::from(codebook)));
+    let metric = MetricType::Cosine;
+    let hnsw = HnswBuildParams::default();
+    let sq = SQBuildParams::default();
+    let mut params = match index_type {
+        IndexType::IvfPq => VectorIndexParams::with_ivf_pq_params(metric, ivf, pq),
+        IndexType::IvfSq => VectorIndexParams::with_ivf_sq_params(metric, ivf, sq),
+        IndexType::IvfHnswPq => VectorIndexParams::with_ivf_hnsw_pq_params(metric, ivf, hnsw, pq),
+        IndexType::IvfHnswSq => VectorIndexParams::with_ivf_hnsw_sq_params(metric, ivf, hnsw, sq),
+        _ => unreachable!(),
+    };
+    if matches!(metadata, CosineIndexMetadata::Legacy) {
+        params.version(IndexFileVersion::Legacy);
+    }
+    dataset
+        .create_index(
+            &["vec"],
+            IndexType::Vector,
+            Some("idx".into()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+    if !matches!(metadata, CosineIndexMetadata::Matching) {
+        let original = dataset.load_indices_by_name("idx").await.unwrap().remove(0);
+        let index_details = matches!(metadata, CosineIndexMetadata::DeclaredFlat).then(|| {
+            Arc::new(crate::index::vector::details::vector_index_details(
+                &VectorIndexParams::ivf_flat(1, MetricType::Cosine),
+                Some(X.len()),
+            ))
+        });
+        let modified = lance_table::format::IndexMetadata {
+            index_details,
+            ..original.clone()
+        };
+        dataset = Dataset::commit(
+            WriteDestination::Dataset(Arc::new(dataset.clone())),
+            Operation::CreateIndex {
+                new_indices: vec![modified],
+                removed_indices: vec![original],
+            },
+            Some(dataset.version().version),
+            None,
+            None,
+            Default::default(),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let keys = vectors(&[1.0, 1.0]);
+    let key = keys.value(0);
+    let scan = |dataset: &Dataset, query: &dyn Array, k, lower, upper| {
+        let mut scan = dataset.scan();
+        scan.nearest("vec", query, k)
+            .unwrap()
+            .distance_metric(metric)
+            .nprobes(1)
+            .ef(64)
+            .approx_mode(ApproxMode::Accurate)
+            .distance_range(lower, upper)
+            .with_row_id()
+            .project::<&str>(&[])
+            .unwrap();
+        scan
+    };
+    let scores = |batch: &RecordBatch| {
+        batch[ROW_ID]
+            .as_primitive::<arrow::datatypes::UInt64Type>()
+            .values()
+            .iter()
+            .copied()
+            .zip(
+                batch[DIST_COL]
+                    .as_primitive::<Float32Type>()
+                    .values()
+                    .iter()
+                    .copied(),
+            )
+            .collect::<Vec<_>>()
+    };
+
+    let all = scan(&dataset, key.as_ref(), X.len(), None, None);
+    let plan = all.create_plan().await.unwrap();
+    let mut raw_topk = None;
+    assert!(
+        plan.exists(|node| {
+            let is_raw_topk = node
+                .downcast_ref::<SortExec>()
+                .is_some_and(|sort| sort.input().is::<ANNIvfSubIndexExec>());
+            if is_raw_topk {
+                raw_topk = Some(node.clone());
+            }
+            Ok(is_raw_topk)
+        })
+        .unwrap(),
+        "{}",
+        displayable(plan.as_ref()).indent(false)
+    );
+    let raw_topk = raw_topk.unwrap();
+    let raw_schema = raw_topk.schema();
+    let raw_batches = execute_plan(raw_topk, all.execution_options())
+        .unwrap()
+        .try_collect::<Vec<_>>()
+        .await
+        .unwrap();
+    let raw = scores(&arrow::compute::concat_batches(&raw_schema, &raw_batches).unwrap());
+    let public = scores(&all.try_into_batch().await.unwrap());
+    assert_eq!(raw.len(), X.len());
+    assert_eq!(
+        public,
+        raw.iter().map(|&(id, d)| (id, d * 0.5)).collect::<Vec<_>>()
+    );
+    for &(id, distance) in &public {
+        assert!(
+            (distance - (1.0 - X[id as usize])).abs() < 0.015,
+            "{public:?}"
+        );
+    }
+
+    // Use actual scores for exact endpoint membership. The first eight
+    // indexed candidates are too close; a post-top-k filter would lose the page.
+    let (lower, upper) = (public[8].1, public[11].1);
+    let bounded = scan(&dataset, key.as_ref(), 4, Some(lower), Some(upper))
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert_eq!(scores(&bounded), public[8..11]);
+
+    let batch = scan(&dataset, &keys, 3, Some(0.30), Some(0.50));
+    assert_eq!(
+        batch
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch"),
+        matches!(index_type, IndexType::IvfPq | IndexType::IvfSq)
+            && !matches!(metadata, CosineIndexMetadata::Legacy)
+    );
+    let batch = batch.try_into_batch().await.unwrap();
+    for query_index in 0..2 {
+        let hits = scores(&rows_for_query(&batch, query_index));
+        assert_eq!(
+            hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            [8, 9, 10]
+        );
+        for (id, distance) in hits {
+            assert!((distance - (1.0 - X[id as usize])).abs() < 0.015);
+        }
+    }
+    let exact = scan(&dataset, key.as_ref(), 3, Some(0.30), Some(0.50))
+        .refine(2)
+        .try_into_batch()
+        .await
+        .unwrap();
+    let hits = scores(&exact);
+    assert_eq!(
+        hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+        [8, 9, 10]
+    );
+    for (id, distance) in hits {
+        assert!((distance - (1.0 - X[id as usize])).abs() < 1e-6);
+    }
+
+    let fresh_id = if index_type == IndexType::IvfSq {
+        let fragment = dataset.get_fragment(0).unwrap();
+        let field_id = dataset.schema().field_id("vec").unwrap();
+        let mut writer = fragment
+            .write_overlay(&dataset.schema().project_by_ids(&[field_id], true))
+            .await
+            .unwrap();
+        writer
+            .write_batch(
+                &RecordBatch::try_from_iter([
+                    (ROW_ADDR, Arc::new(UInt64Array::from(vec![12])) as ArrayRef),
+                    ("vec", Arc::new(vectors(&[0.65]))),
+                ])
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let group = writer.finish().await.unwrap().unwrap();
+        dataset = Dataset::commit(
+            WriteDestination::Dataset(Arc::new(dataset.clone())),
+            Operation::DataOverlay {
+                groups: vec![group],
+            },
+            Some(dataset.version().version),
+            None,
+            None,
+            Default::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        12_u64
+    } else {
+        let appended =
+            RecordBatch::try_from_iter([("vec", Arc::new(vectors(&[0.65])) as ArrayRef)]).unwrap();
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(appended.clone())], appended.schema()),
+                None,
+            )
+            .await
+            .unwrap();
+        lance_core::utils::address::RowAddress::new_from_parts(
+            dataset.get_fragments().last().unwrap().id() as u32,
+            0,
+        )
+        .into()
+    };
+    let mixed_scan = scan(&dataset, key.as_ref(), 3, Some(0.30), Some(0.50));
+    let check_mixed = |batch: &RecordBatch, tolerance| {
+        let hits = scores(batch);
+        assert_eq!(
+            hits.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            [8, fresh_id, 9]
+        );
+        for ((_, distance), expected) in hits.into_iter().zip([0.33_f32, 0.35, 0.37]) {
+            assert!((distance - expected).abs() < tolerance);
+        }
+    };
+    check_mixed(&mixed_scan.try_into_batch().await.unwrap(), 1e-6);
+    if index_type == IndexType::IvfSq {
+        let quantized = scan(&dataset, key.as_ref(), 3, Some(0.30), Some(0.50))
+            .quantized_refine(2)
+            .try_into_batch()
+            .await
+            .unwrap();
+        check_mixed(&quantized, 0.015);
+    }
 }
 
 #[tokio::test]

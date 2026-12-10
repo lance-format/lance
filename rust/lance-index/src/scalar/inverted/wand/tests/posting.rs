@@ -2,6 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::FtsSearchMemory;
+use datafusion_common::DataFusionError;
+use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 
 #[test]
 fn find_next_geq_candidates_match_partition_point_for_full_u32_domain() {
@@ -131,17 +134,57 @@ fn test_shared_position_cursors_use_independent_scratch(
         SharedPositionStream::new(codec, vec![0], bytes::Bytes::from(encoded)),
     ));
 
-    let posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1);
+    let fixed_bytes = 2 * list.block_size * size_of::<u32>() + "term".len();
+    let tight_pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(fixed_bytes));
+    let tight_memory = FtsSearchMemory::for_pool(&tight_pool).unwrap();
+    let tight = PostingIterator::new(String::from("term"), 0, 0, posting_list.clone(), 1)
+        .with_memory(Some(&tight_memory))?;
+    let error = tight.position_cursor().unwrap_err();
+    assert!(
+        matches!(&error, lance_core::Error::External { source }
+        if matches!(source.downcast_ref::<DataFusionError>(), Some(DataFusionError::ResourcesExhausted(message))
+            if message.contains("FTS search"))),
+        "{error:?}"
+    );
+    drop(tight);
+    assert_eq!(tight_pool.reserved(), 0);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(fixed_bytes + 4096));
+    let memory = FtsSearchMemory::for_pool(&pool).unwrap();
+    let posting = PostingIterator::new(String::from("term"), 0, 0, posting_list, 1)
+        .with_memory(Some(&memory))?;
     let first = posting.position_cursor()?;
+    let single_cursor_bytes = pool.reserved();
     let second = posting.position_cursor()?;
+    let simultaneous_bytes = pool.reserved();
+    assert!(simultaneous_bytes > single_cursor_bytes);
 
     assert_eq!(second.positions.as_slice(), &[1, 3, 10]);
     assert_eq!(first.positions.as_slice(), &[1, 3, 10]);
+    let returned_buffer = second.positions.as_slice().as_ptr();
+    assert_ne!(first.positions.as_slice().as_ptr(), returned_buffer);
     assert!(posting.position_scratch.borrow().is_none());
     drop(second);
-    assert!(posting.position_scratch.borrow().is_some());
+    assert_eq!(pool.reserved(), simultaneous_bytes);
     drop(first);
-    assert!(posting.position_scratch.borrow().is_some());
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+
+    // The iterator keeps the first returned allocation, even after both
+    // cursors have gone away. The next cursor borrows that allocation again.
+    {
+        let storage = posting.position_scratch.borrow();
+        let scratch = storage.as_ref().unwrap();
+        assert_eq!(scratch.as_ptr(), returned_buffer);
+        assert!(scratch.capacity() >= 3);
+    }
+    let reused = posting.position_cursor()?;
+    assert_eq!(reused.positions.as_slice(), &[1, 3, 10]);
+    assert_eq!(reused.positions.as_slice().as_ptr(), returned_buffer);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+    drop(reused);
+    assert_eq!(pool.reserved(), single_cursor_bytes);
+    drop(posting);
+    assert_eq!(pool.reserved(), 0);
     Ok(())
 }
 

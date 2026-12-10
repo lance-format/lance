@@ -27,6 +27,10 @@ from lance_namespace import (
     AlterTransactionRequest,
     AlterTransactionResponse,
     AnalyzeTableQueryPlanRequest,
+    BatchCommitTablesRequest,
+    BatchCommitTablesResponse,
+    BatchCreateTableVersionsRequest,
+    BatchCreateTableVersionsResponse,
     BatchDeleteTableVersionsRequest,
     BatchDeleteTableVersionsResponse,
     CountTableRowsRequest,
@@ -1163,6 +1167,48 @@ class RestNamespace(LanceNamespace):
             request = request.model_dump()
         response_dict = self._inner.batch_delete_table_versions(request)
         return BatchDeleteTableVersionsResponse.from_dict(response_dict)
+
+    def batch_create_table_versions(
+        self, request: Union[BatchCreateTableVersionsRequest, Mapping[str, Any]]
+    ) -> BatchCreateTableVersionsResponse:
+        """Create versions of several tables atomically.
+
+        Parameters
+        ----------
+        request : BatchCreateTableVersionsRequest or Mapping
+            Request with one entry per table version to create
+
+        Returns
+        -------
+        BatchCreateTableVersionsResponse
+            Response with the created versions, in the order of the request's
+            entries, and optional transaction id
+        """
+        if isinstance(request, BatchCreateTableVersionsRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_create_table_versions(request)
+        return BatchCreateTableVersionsResponse.from_dict(response_dict)
+
+    def batch_commit_tables(
+        self, request: Union[BatchCommitTablesRequest, Mapping[str, Any]]
+    ) -> BatchCommitTablesResponse:
+        """Commit operations on several tables atomically.
+
+        Parameters
+        ----------
+        request : BatchCommitTablesRequest or Mapping
+            Request with the operations to commit together
+
+        Returns
+        -------
+        BatchCommitTablesResponse
+            Response with one result per operation, in the order of the
+            request's operations, and optional transaction id
+        """
+        if isinstance(request, BatchCommitTablesRequest):
+            request = request.model_dump()
+        response_dict = self._inner.batch_commit_tables(request)
+        return BatchCommitTablesResponse.from_dict(response_dict)
 
     # Data manipulation operations
 

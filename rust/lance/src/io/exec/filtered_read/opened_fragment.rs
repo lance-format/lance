@@ -49,6 +49,9 @@ impl FragmentOpener {
         // The reader expects sorted ranges and it may be possible to get non-sorted ranges if
         // the row ids are not contiguous
         fragment_read_task.ranges.sort_by_key(|r| r.start);
+        if selected_offsets.is_none() {
+            reader.observe_widths_for_full_read(&fragment_read_task.ranges);
+        }
 
         Ok(Arc::new(OpenedFragmentRead {
             dataset: self.dataset.clone(),
@@ -136,11 +139,10 @@ impl OpenedFragmentRead {
         splitter.next_unit(&self.reader, scan).await
     }
 
-    /// The rows and estimate of all of the planned ranges.
-    pub(super) async fn estimate_all(&self) -> Result<(u64, ReadEstimate)> {
-        let estimate = self
-            .reader
-            .estimate_read(self.ranges.clone().into())
+    /// The rows and estimates of all of the planned ranges.
+    pub(super) async fn estimate_all(&self, scan: &ScanBudget) -> Result<(u64, ReadEstimates)> {
+        let estimate = scan
+            .estimate_read(&self.reader, self.ranges.clone().into())
             .await?;
         Ok((read_budget::range_rows(&self.ranges), estimate))
     }

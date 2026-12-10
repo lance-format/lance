@@ -4737,16 +4737,8 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
     let mut query = vec![0.0; DIM];
     query[0] = 1.0;
     let query = Float32Array::from(query);
-    let scale = if metric == DistanceType::Cosine
-        && !exact_refine
-        && !matches!(index, RefinementIndex::Rq(_))
-    {
-        2.0
-    } else {
-        1.0
-    };
     // Fixture ranges are expressed as 1 - cos. L2 on unit vectors is twice
-    // that. SQ scores also retain their native units without exact refinement.
+    // that.
     let metric_scale = if metric == DistanceType::L2 { 2.0 } else { 1.0 };
     let mut exact = dataset.scan();
     exact
@@ -4777,10 +4769,7 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         scanner.refine(2);
     }
     if let Some((lower, upper)) = range {
-        scanner.distance_range(
-            Some(lower * metric_scale * scale),
-            Some(upper * metric_scale * scale),
-        );
+        scanner.distance_range(Some(lower * metric_scale), Some(upper * metric_scale));
     }
     let plan = scanner.explain_plan(false).await.unwrap();
     if exact_refine {
@@ -4807,13 +4796,11 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         .enumerate()
     {
         if let Some((lower, upper)) = range {
-            assert!(
-                (lower * metric_scale * scale..upper * metric_scale * scale).contains(distance)
-            );
+            assert!((lower * metric_scale..upper * metric_scale).contains(distance));
         }
         if RowAddress::from(ids[row]).fragment_id() == 4 {
             let offset = RowAddress::from(ids[row]).row_offset();
-            let expected_distance = (1.0 - (0.7 + offset as f32 * 0.0001)) * metric_scale * scale;
+            let expected_distance = (1.0 - (0.7 + offset as f32 * 0.0001)) * metric_scale;
             assert!((distance - expected_distance).abs() < 1e-5);
         } else {
             assert!(

@@ -663,6 +663,40 @@ def test_vector_transform_cosine(tmpdir, small_rand_dataset, small_rand_pq):
     assert LanceFileReader(uri).metadata().num_rows == SMALL_NUM_ROWS
 
 
+def test_vector_transform_dot_codes_nearest_codeword(tmpdir, small_float32_dataset):
+    # Dot PQ codes must go to the nearest codeword, as in create_index. They
+    # went to the codeword with the largest dot product, which scored rows by
+    # the wrong codewords once the index was loaded.
+    centroids = np.random.default_rng(42).random(DIMENSION * 4).astype(np.float32)
+    ivf = IvfModel(pa.FixedSizeListArray.from_arrays(centroids, DIMENSION), "dot")
+    codebook = np.random.default_rng(7).random(DIMENSION * 256).astype(np.float32)
+    pq = PqModel(NUM_SUBVECTORS, pa.FixedSizeListArray.from_arrays(codebook, DIMENSION))
+
+    builder = IndicesBuilder(small_float32_dataset, "vectors")
+    uri = str(tmpdir / "transformed")
+    builder.transform_vectors(ivf, pq, uri, fragments=None)
+    data = LanceFileReader(uri).read_all().to_table()
+
+    vectors = small_float32_dataset.to_table(with_row_address=True)
+    by_addr = dict(
+        zip(
+            vectors["_rowaddr"].to_pylist(),
+            vectors["vectors"].to_numpy(zero_copy_only=False),
+        )
+    )
+    rows = np.stack([by_addr[row_id] for row_id in data["_rowid"].to_pylist()])
+    rows = rows.astype(np.float64)
+    codes = np.stack(data["__pq_code"].to_numpy(zero_copy_only=False))
+
+    sub_dim = DIMENSION // NUM_SUBVECTORS
+    codewords = codebook.astype(np.float64).reshape(NUM_SUBVECTORS, 256, sub_dim)
+    for sub in range(NUM_SUBVECTORS):
+        sub_rows = rows[:, sub * sub_dim : (sub + 1) * sub_dim]
+        dists = ((sub_rows[:, None, :] - codewords[sub][None, :, :]) ** 2).sum(-1)
+        chosen = dists[np.arange(len(rows)), codes[:, sub]]
+        np.testing.assert_allclose(chosen, dists.min(axis=1), rtol=1e-5)
+
+
 def test_vector_transform_codebook_of_another_value_type(tmpdir, small_float32_dataset):
     # The column is f32 and the codebook f16: the length check passed and
     # quantization panicked reading the codebook as f32.

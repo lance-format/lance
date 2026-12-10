@@ -598,8 +598,10 @@ def test_ndarray():
 
 def test_ndarray_explicit_width():
     vectors = np.arange(12, dtype=np.float32).reshape(3, 4).T
+    expected = vectors.tolist()
     table = vec_to_table(vectors, ndim=3)
-    assert table["vector"].to_pylist() == vectors.tolist()
+    vectors[:] = -1
+    assert table["vector"].to_pylist() == expected
     with pytest.raises(ValueError, match="Expected 2 dimensions but got 3"):
         vec_to_table(vectors, ndim=2)
 

@@ -33,6 +33,7 @@ pub(crate) use filter_schema::TableFilterSchema;
 
 pub use aggregate::{AggregateExpr, AggregateExprBuilder};
 pub use lance_index::scalar::inverted::FtsSearchAfter;
+pub use lance_table_runtime::read_budget::DecodedColumnWidths;
 pub use metadata::{
     HitRelation, MetadataAccessError, MetadataExecutionError, MetadataHandle, MetadataRequest,
     QueryMetadata, QueryResult, TotalHits, TrackTotalHits,
@@ -582,6 +583,9 @@ pub struct Scanner {
     /// is approximately this value. When both limits are set, the scanner uses
     /// the smaller row count selected by either limit.
     batch_size_bytes: Option<u64>,
+
+    /// Caller estimates used by the read budget where page metadata has no width.
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
 
     /// Number of batches to decode concurrently
     batch_readahead: usize,
