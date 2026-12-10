@@ -302,7 +302,7 @@ impl<'a> IndexedFtsSearch<'a> {
             };
 
         let hits = search_segments_after(
-            &surviving_indices,
+            surviving_indices,
             prepared,
             Arc::new(params),
             operator,
@@ -329,7 +329,7 @@ impl<'a> IndexedFtsSearch<'a> {
 
 #[allow(clippy::too_many_arguments)]
 async fn search_segments_after(
-    indices: &[Arc<InvertedIndex>],
+    indices: Vec<Arc<InvertedIndex>>,
     prepared: Arc<PreparedBm25Query>,
     params: Arc<FtsSearchParams>,
     operator: Operator,
@@ -343,7 +343,8 @@ async fn search_segments_after(
     memory: Option<Arc<FtsSearchMemory>>,
 ) -> Result<FtsSearchResults<(u64, f32)>> {
     if indices.len() == 1 {
-        let mut results = indices[0]
+        let index = indices.into_iter().next().expect("checked len == 1");
+        let mut results = index
             .bm25_search_prepared_after_with_memory(
                 prepared,
                 params,
@@ -361,40 +362,37 @@ async fn search_segments_after(
         return Ok(results);
     }
 
-    let searches: Vec<_> = indices
-        .iter()
-        .map(|index| {
-            let index = Arc::clone(index);
-            let prepared = Arc::clone(&prepared);
-            let params = Arc::clone(&params);
-            let pre_filter = Arc::clone(&pre_filter);
-            let metrics = Arc::clone(&metrics);
-            let row_id_to_addr = row_id_to_addr.clone();
-            let memory_pool = memory_pool.clone();
-            let memory = memory.clone();
-            async move {
-                index
-                    .bm25_search_prepared_after_with_memory(
-                        prepared,
-                        params,
-                        operator,
-                        pre_filter,
-                        metrics,
-                        after,
-                        boost,
-                        row_id_to_addr,
-                        memory_pool,
-                        memory,
-                    )
-                    .await
-            }
-        })
-        .collect();
+    let merge_memory = memory.clone();
+    let searches = indices.into_iter().map(move |index| {
+        let prepared = Arc::clone(&prepared);
+        let params = Arc::clone(&params);
+        let pre_filter = Arc::clone(&pre_filter);
+        let metrics = Arc::clone(&metrics);
+        let row_id_to_addr = row_id_to_addr.clone();
+        let memory_pool = memory_pool.clone();
+        let memory = memory.clone();
+        async move {
+            index
+                .bm25_search_prepared_after_with_memory(
+                    prepared,
+                    params,
+                    operator,
+                    pre_filter,
+                    metrics,
+                    after,
+                    boost,
+                    row_id_to_addr,
+                    memory_pool,
+                    memory,
+                )
+                .await
+        }
+    });
 
     let mut result_stream =
         stream::iter(searches).buffer_unordered(get_num_compute_intensive_cpus());
 
-    let mut heap = FtsCursorHeap::new(limit, after, memory.as_deref());
+    let mut heap = FtsCursorHeap::new(limit, after, merge_memory.as_deref());
     while let Some(segment_hits) = result_stream.try_next().await? {
         heap.merge(segment_hits)?;
     }
