@@ -241,17 +241,14 @@ pub fn rebuild_segment<'a>(
             fragment_bitmap: Some(fragments),
             index_details: Some(Arc::new(built.index_details)),
             index_version: built.index_version as i32,
-            files: None,
+            files: Some(built.files),
             ..reference.clone()
         };
-        let files =
-            match super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment)
-                .await?
-            {
-                Some(finalized) => finalized,
-                None => built.files,
-            };
-        segment.files = Some(lance_index::scalar::index_files_to_table(files));
+        if let Some(finalized) =
+            super::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
+        {
+            segment.files = Some(finalized);
+        }
         record_build(&mut segment, dataset).await?;
         Ok(segment)
     })
