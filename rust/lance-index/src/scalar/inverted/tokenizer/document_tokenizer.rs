@@ -377,6 +377,13 @@ struct JsonStringQuery {
     query: String,
 }
 
+pub(crate) fn is_json_path_query(text: &str) -> bool {
+    // Ordinary text can start with this prefix. Validate the payload before
+    // treating the query as a JSON-path match.
+    text.strip_prefix(JSON_QUERY_PREFIX)
+        .is_some_and(|payload| serde_json::from_str::<JsonStringQuery>(payload).is_ok())
+}
+
 pub(crate) fn encode_json_query(json_path: &str, query: &str) -> lance_core::Result<String> {
     let query = JsonStringQuery {
         json_path: json_path.to_owned(),

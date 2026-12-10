@@ -148,8 +148,10 @@ class MatchQuery(FullTextQuery):
         json_path : str, optional
             JSON field path to search. When set, ``query`` is literal string
             content, so commas and semicolons do not need triplet escaping.
-            Use an empty path for a root JSON string. Requires a JSON column,
-            ``fuzziness=0``, and ``prefix_length=0``.
+            Use an empty path for a root JSON string. Requires a whole-column
+            JSON ``INVERTED`` index, ``fuzziness=0``, and ``prefix_length=0``.
+            Without that index, the current flat-search fallback does not enforce
+            the JSON path.
 
         Examples
         --------

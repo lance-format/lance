@@ -103,8 +103,7 @@ use crate::namespace::extract_namespace_arc;
 use crate::rowids::extract_take_row_ids;
 use crate::rt;
 use crate::scanner::{
-    PyFullTextQuery, PySearchFilter, ScanStatistics, validate_json_query_columns,
-    vector_query_params_from_dict,
+    PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
 };
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::session::Session;
@@ -1403,7 +1402,6 @@ impl Dataset {
                 .map_err(|err| PyValueError::new_err(err.to_string()))?;
         }
         if let Some(qf) = search_filter {
-            validate_json_query_columns(self_.ds.schema(), &qf.json_path_columns)?;
             if let Some(index_name) = qf.index_name {
                 scanner
                     .with_fts_index_name(index_name)
@@ -1427,7 +1425,6 @@ impl Dataset {
                     .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;
                 if let Ok(query) = query_value.cast::<PyFullTextQuery>() {
                     let query = query.borrow();
-                    validate_json_query_columns(self_.ds.schema(), &query.json_path_columns)?;
                     FullTextSearchQuery::new_query(query.inner.clone())
                 } else {
                     let mut query = query_value.extract::<String>()?;
@@ -1499,7 +1496,6 @@ impl Dataset {
                 }
             } else if let Ok(query) = full_text_query.cast::<PyFullTextQuery>() {
                 let query = query.borrow();
-                validate_json_query_columns(self_.ds.schema(), &query.json_path_columns)?;
                 FullTextSearchQuery::new_query(query.inner.clone())
             } else {
                 return Err(PyValueError::new_err(

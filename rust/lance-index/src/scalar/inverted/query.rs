@@ -2,8 +2,11 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::scalar::inverted::DocumentGranularity;
-use crate::scalar::inverted::document_tokenizer::{DocType, encode_json_query};
+use crate::scalar::inverted::document_tokenizer::{DocType, encode_json_query, is_json_path_query};
 use crate::scalar::inverted::tokenizer::document_tokenizer::LanceTokenizer;
+use arrow_schema::Field as ArrowField;
+use lance_arrow::json::JsonEncoding;
+use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
@@ -276,6 +279,72 @@ impl FtsQueryNode for FtsQuery {
 }
 
 impl FtsQuery {
+    /// Validate the targets of literal JSON-path match queries against a schema.
+    ///
+    /// Resolve missing query columns before calling this method. It checks every
+    /// match leaf, including negative clauses and per-column multi-match queries,
+    /// so all execution paths reject JSON-path queries against ordinary text.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::{FtsQuery, MatchQuery};
+    /// # fn example(schema: &lance_core::datatypes::Schema) -> lance_core::Result<()> {
+    /// let query: FtsQuery = MatchQuery::new("x;y".to_owned())
+    ///     .with_column(Some("document".to_owned()))
+    ///     .with_json_path("a,b")?
+    ///     .into();
+    /// query.validate_json_path_targets(schema)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn validate_json_path_targets(&self, schema: &Schema) -> Result<()> {
+        fn validate_match(query: &MatchQuery, schema: &Schema) -> Result<()> {
+            if !is_json_path_query(&query.terms) {
+                return Ok(());
+            }
+            let column = query
+                .column
+                .as_deref()
+                .ok_or_else(|| Error::invalid_input("json_path requires a target column"))?;
+            let field = schema.field(column).ok_or_else(|| {
+                Error::invalid_input(format!("json_path target column {column:?} does not exist"))
+            })?;
+            let field = ArrowField::from(field);
+            if JsonEncoding::of_field(&field).is_none() {
+                return Err(Error::invalid_input(format!(
+                    "json_path requires a JSON column; column {column:?} has type {}",
+                    field.data_type()
+                )));
+            }
+            Ok(())
+        }
+
+        match self {
+            Self::Match(query) => validate_match(query, schema),
+            Self::MultiMatch(query) => {
+                for child in &query.match_queries {
+                    validate_match(child, schema)?;
+                }
+                Ok(())
+            }
+            Self::Boost(query) => {
+                query.positive.validate_json_path_targets(schema)?;
+                query.negative.validate_json_path_targets(schema)
+            }
+            Self::Boolean(query) => {
+                for child in query
+                    .must
+                    .iter()
+                    .chain(&query.should)
+                    .chain(&query.must_not)
+                {
+                    child.validate_json_path_targets(schema)?;
+                }
+                Ok(())
+            }
+            Self::Phrase(_) | Self::CombinedFields(_) => Ok(()),
+        }
+    }
+
     pub fn query(&self) -> String {
         match self {
             Self::Match(query) => query.terms.clone(),
@@ -506,7 +575,9 @@ impl MatchQuery {
     ///
     /// The path and text may contain commas, semicolons, and quotes. This form
     /// requires exact matching (`fuzziness=Some(0)` and `prefix_length=0`) and
-    /// must target a JSON column. It uses the existing index token encoding.
+    /// must target a JSON column with a whole-column INVERTED index. Without
+    /// that index, the current flat-search fallback does not enforce the JSON
+    /// path. It uses the existing index token encoding.
     ///
     /// ```
     /// use lance_index::scalar::inverted::query::MatchQuery;

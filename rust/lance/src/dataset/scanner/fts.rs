@@ -1138,6 +1138,9 @@ impl Scanner {
             resolved.query = fill_fts_query_column(&resolved.query, &indexed_columns, false)?;
             Self::set_missing_query_granularity(&mut resolved.query, DocumentGranularity::Row);
         }
+        resolved
+            .query
+            .validate_json_path_targets(self.dataset.schema())?;
         apply_dataset_planner_auto_fuzziness_compatibility_gate(&mut resolved.query);
         if self.fts_index_name().is_none() {
             resolved.query = self
