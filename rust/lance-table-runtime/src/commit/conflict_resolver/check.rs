@@ -125,7 +125,7 @@ impl<'a> TransactionRebase<'a> {
         // On a retry `since` is newer than what this transaction read, but it
         // was already checked against what came before.
         if matches!(self.transaction.operation, Operation::CompositeOperation(_)) {
-            let pending = Footprint::of(&self.transaction, since);
+            let pending = self.pending_footprint(since);
             let overlaps = self.check_window(&pending, since, latest, committed, |_| true)?;
             return self.rebase_past(&overlaps, since, committed);
         }
@@ -139,7 +139,7 @@ impl<'a> TransactionRebase<'a> {
         // most named commits skip building it.
         let mut windowed = false;
         if (0..committed.len()).any(is_action_set) {
-            let pending = Footprint::of(&self.transaction, since);
+            let pending = self.pending_footprint(since);
             windowed = !pending.is_opaque();
             if windowed {
                 let overlaps =
@@ -176,6 +176,18 @@ impl<'a> TransactionRebase<'a> {
     /// [`Self::needs_committed_history`].
     pub fn record_history(&mut self, history: CommittedHistory) {
         self.coverage_repair.history = Some(history);
+    }
+
+    /// This transaction's footprint, as read from `since`. Without affected
+    /// rows its deletions cannot merge with concurrent ones, so they count as
+    /// replaced and the window check reports the conflict.
+    fn pending_footprint(&self, since: &Manifest) -> Footprint {
+        let pending = Footprint::of(&self.transaction, since);
+        if self.affected_rows.is_none() {
+            pending.without_merged_deletions()
+        } else {
+            pending
+        }
     }
 
     /// Check `pending`, this transaction's footprint, against the change from
@@ -258,9 +270,7 @@ impl<'a> TransactionRebase<'a> {
             return Ok(());
         };
         for overlap in overlaps {
-            if !self.flag_rows_to_check(overlap, since) {
-                return Err(self.retryable_conflict_err(last, last_version));
-            }
+            self.flag_rows_to_check(overlap, since);
         }
         match &mut self.transaction.operation {
             _ if overlaps.is_empty() => Ok(()),
@@ -288,28 +298,20 @@ impl<'a> TransactionRebase<'a> {
 
     /// Flag a fragment whose deletions `overlap` merges for `finish` to check
     /// row by row, as the legacy checks flag one through `initial_fragments`.
-    ///
-    /// Returns false where the overlap cannot be resolved: this transaction
-    /// does not say which rows it deleted, or the fragment is not in `since`.
-    fn flag_rows_to_check(&mut self, overlap: &Overlap, since: &Manifest) -> bool {
+    fn flag_rows_to_check(&mut self, overlap: &Overlap, since: &Manifest) {
         let Overlap::Deletions { fragment } = *overlap;
-        if self.affected_rows.is_none() {
-            return false;
-        }
         if let Some((_, flagged)) = self.initial_fragments.get_mut(&fragment) {
             *flagged = true;
-            return true;
+            return;
         }
         // This transaction's deletion file was built on the deletions at
         // `since`: on a first attempt those it read, and on a retry either
         // those the previous attempt merged in or, had it nothing to merge,
-        // the same ones it read.
-        let Some(initial) = since.fragment_by_id(fragment) else {
-            return false;
-        };
-        self.initial_fragments
-            .insert(fragment, (initial.clone(), true));
-        true
+        // the same ones it read. The window names only fragments in `since`.
+        if let Some(initial) = since.fragment_by_id(fragment) {
+            self.initial_fragments
+                .insert(fragment, (initial.clone(), true));
+        }
     }
 
     /// A committed fragment this transaction newly covers that a commit in
