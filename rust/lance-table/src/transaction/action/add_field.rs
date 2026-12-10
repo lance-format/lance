@@ -3,7 +3,7 @@
 
 //! Mint a new schema field.
 
-use super::apply::{ApplyError, ApplyResult, ApplyState};
+use super::apply::{ApplyError, ApplyResult, WorkingManifest};
 use super::proto::required;
 use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
@@ -59,7 +59,7 @@ impl AddField {
         &self.def
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+    pub(super) fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
         let id = state.mint_field(self.local)?;
         let parent_id = self
             .parent

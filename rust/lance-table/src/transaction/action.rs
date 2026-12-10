@@ -144,7 +144,7 @@ pub use add_overlays::AddOverlays;
 pub use adjust_index_coverage::{AdjustIndexCoverage, AdjustIndexCoverageParts};
 pub use alter_field::AlterField;
 pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMapping};
-pub use apply::ApplyError;
+pub use apply::{ApplyError, WorkingManifest};
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
@@ -165,7 +165,7 @@ pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
-use apply::{ApplyResult, ApplyState};
+use apply::ApplyResult;
 use lance_core::FieldId;
 use lance_core::deepsize::DeepSizeOf;
 
@@ -416,7 +416,7 @@ macro_rules! define_action {
             }
 
             /// Fold this action into the state the next manifest is built from.
-            fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
+            fn apply(&self, state: &mut WorkingManifest) -> ApplyResult<()> {
                 match self {
                     $(Self::$variant(action) => action.apply(state),)*
                 }
