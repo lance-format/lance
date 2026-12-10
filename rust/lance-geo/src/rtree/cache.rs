@@ -27,7 +27,8 @@ pub enum RTreeCacheKey {
     Nulls,
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub(super) struct DecodedRTreePage {
     minx: Box<[f64]>,
     miny: Box<[f64]>,
@@ -193,13 +194,15 @@ fn decode_null_map_exact(bytes: &[u8]) -> Result<RowAddrTreeMap> {
     Ok(null_map)
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 enum RTreeCacheEntry {
     Page(DecodedRTreePage),
     Nulls(Arc<RowAddrTreeMap>),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
 pub struct RTreeCacheValue(RTreeCacheEntry);
 
 impl RTreeCacheValue {
