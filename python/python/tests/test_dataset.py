@@ -202,6 +202,28 @@ def test_pydantic_enum_fields_store_enum_values(tmp_path: Path, entry_point):
     ]
 
 
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_inferred_schema_uses_field_names(tmp_path: Path, entry_point):
+    from pydantic import ConfigDict, Field
+
+    class Reading(BaseModel):
+        model_config = ConfigDict(serialize_by_alias=True)
+        score: int | None = Field(serialization_alias="points")
+
+    rows = [Reading(score=value) for value in (7, None, 9)]
+    if entry_point == "from_pydantic_model":
+        ds = lance.LanceDataset.from_pydantic_model(
+            Reading, rows, uri=tmp_path, max_rows_per_file=2
+        )
+    else:
+        ds = lance.write_dataset(rows, tmp_path, max_rows_per_file=2)
+        schema = pa.schema([("points", pa.int64())])
+        explicit = lance.write_dataset(rows, tmp_path / "explicit", schema=schema)
+        assert explicit.to_table().to_pydict() == {"points": [7, None, 9]}
+
+    assert ds.to_table().to_pydict() == {"score": [7, None, 9]}
+
+
 def test_from_pydantic_model_rejects_non_model_class(tmp_path: Path):
     uri = str(tmp_path / "not_a_model")
     with pytest.raises(TypeError, match="BaseModel subclass"):
