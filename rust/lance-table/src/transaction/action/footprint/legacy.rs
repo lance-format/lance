@@ -193,18 +193,14 @@ impl Footprint {
                     .did
                     .wrote_values
                     .extend(merged_values_written(fragments, read));
-                footprint.remove_fields(&read.schema, schema);
-                footprint
-                    .did
-                    .replaced_fields
-                    .extend(replaced_fields(&read.schema, schema));
+                footprint.schema_installed(&read.schema, schema);
             }
             // A projection installs the schema it carries, but prunes the files
             // of the fields it drops from the fragments as they are at commit.
             Operation::Project { schema, .. } => {
                 footprint.touch(Part::Schema);
                 footprint.tightenings(&read.schema, schema);
-                footprint.remove_fields(&read.schema, schema);
+                footprint.schema_installed(&read.schema, schema);
             }
             // The MemWAL state is checked against the data it compacted, which
             // no part describes yet. An unknown operation may touch anything.
@@ -266,13 +262,16 @@ impl Footprint {
         }
     }
 
-    /// The fields of `read` that `installed` leaves out.
-    fn remove_fields(&mut self, read: &Schema, installed: &Schema) {
-        for field in read.fields_pre_order() {
-            if installed.field_by_id(field.id).is_none() {
-                self.did.removed_fields.insert(field.id);
-            }
-        }
+    /// The fields `installed` removes from `read` and whether it adds any.
+    /// A merge that does both is taken for a cast, which may rename too.
+    fn schema_installed(&mut self, read: &Schema, installed: &Schema) {
+        let read_ids: HashSet<i32> = read.fields_pre_order().map(|field| field.id).collect();
+        let installed_ids: HashSet<i32> =
+            installed.fields_pre_order().map(|field| field.id).collect();
+        self.did
+            .removed_fields
+            .extend(read_ids.difference(&installed_ids));
+        self.did.adds_field |= !installed_ids.is_subset(&read_ids);
     }
 
     /// The key assertion and MemWAL compaction an `Update` carries.
@@ -370,23 +369,6 @@ fn changed<'a, T: PartialEq>(merged: &'a [T], was: &'a [T]) -> impl Iterator<Ite
     let added = merged.iter().filter(|item| !was.contains(item));
     let removed = was.iter().filter(|item| !merged.contains(item));
     added.chain(removed)
-}
-
-/// The fields of `read` that `installed` replaces, as a cast does: every one
-/// it removes while it adds a field. Names are not matched, as a cast may
-/// rename too, so a merge that drops one field and adds another counts as
-/// replacing it.
-fn replaced_fields(read: &Schema, installed: &Schema) -> Vec<i32> {
-    let adds_field = installed
-        .fields_pre_order()
-        .any(|field| read.field_by_id(field.id).is_none());
-    if !adds_field {
-        return Vec::new();
-    }
-    read.fields_pre_order()
-        .filter(|field| installed.field_by_id(field.id).is_none())
-        .map(|field| field.id)
-        .collect()
 }
 
 /// The fragments in a merge's list that are not the merged form of one it

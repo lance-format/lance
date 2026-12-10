@@ -4,7 +4,7 @@
 //! The commits that landed after a pending transaction read, seen as one
 //! change of state, and the check of a pending [`Footprint`] against it.
 
-use super::{ConfigMap, Conflict, ConflictCause, Footprint, Forbid, Part, Verdict};
+use super::{ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict};
 use crate::format::overlay::DataOverlayFile;
 use crate::format::overlay::staleness::field_affects_index;
 use crate::format::{DataFile, DeletionFile, Fragment, Manifest, RowDatasetVersionMeta, RowIdMeta};
@@ -33,7 +33,16 @@ pub struct Window<'a> {
 impl<'a> Window<'a> {
     /// The change from `since` to `latest`, made by the transactions whose
     /// footprints are `committed`.
-    pub fn new(since: &'a Manifest, latest: &'a Manifest, committed: Vec<Footprint>) -> Self {
+    pub fn new(since: &'a Manifest, latest: &'a Manifest, mut committed: Vec<Footprint>) -> Self {
+        // A committed footprint is stated against `since`, not the manifest
+        // it read, so a field an earlier commit removed looks removed by every
+        // later one too. Each keeps only its own removals.
+        let mut removed_before = HashSet::new();
+        for footprint in &mut committed {
+            let removed = &mut footprint.did.removed_fields;
+            removed.retain(|field| !removed_before.contains(field));
+            removed_before.extend(removed.iter().copied());
+        }
         Self {
             since,
             latest,
@@ -284,23 +293,14 @@ impl Footprint {
         let mut collisions = vec![];
         // The commits that did something a forbid names.
         let mut offenders = BTreeSet::new();
-        // A committed footprint is stated against `since`, so a field an
-        // earlier commit removed looks removed by every later one too.
-        let mut removed_before = HashSet::new();
         for (index, theirs) in committed.iter().enumerate() {
             for (forbid, step) in &self.forbids {
-                if let Forbid::FieldReplaced(field) = forbid
-                    && removed_before.contains(field)
-                {
-                    continue;
-                }
                 if forbid.occurs_in(&theirs.did, &window.since.schema) {
                     steps.extend(*step);
                     offenders.insert(index);
                     collisions.push((forbid.collision(), *step));
                 }
             }
-            removed_before.extend(theirs.did.removed_fields.iter().copied());
         }
 
         // The cause is given only for the steps it explains; the other
