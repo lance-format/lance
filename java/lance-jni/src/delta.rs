@@ -88,9 +88,9 @@ fn inner_native_build<'local>(
     begin_version_obj: JObject<'local>,
     end_version_obj: JObject<'local>,
 ) -> Result<JObject<'local>> {
-    let compared_against = env.get_u64_opt(&compared_against_obj)?;
-    let begin_version = env.get_u64_opt(&begin_version_obj)?;
-    let end_version = env.get_u64_opt(&end_version_obj)?;
+    let compared_against = env.get_u64_bits_opt(&compared_against_obj)?;
+    let begin_version = env.get_u64_bits_opt(&begin_version_obj)?;
+    let end_version = env.get_u64_bits_opt(&end_version_obj)?;
 
     let delta = {
         let dataset_guard =

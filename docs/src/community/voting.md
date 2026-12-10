@@ -86,8 +86,8 @@ taking shape; the voting period starts when you mark it ready for review.
 
 A PR counts as a format-specification change when it modifies the protobuf
 definitions (`protos/**/*.proto`) or the spec documentation (`docs/src/format/**`);
-such PRs are labeled `format-change` automatically. The
-[format spec vote gate](https://github.com/lance-format/lance/blob/main/.github/workflows/format-vote-gate.yml)
+such PRs are labeled `format-change` automatically. The format spec vote gate
+(enforced by the [Lance Format Bot](https://github.com/apps/lance-format-bot) GitHub App)
 blocks merging a `format-change` PR until all of the following hold:
 
 - **Three binding +1 votes.** Three PMC members have approved the PR, excluding
@@ -111,10 +111,9 @@ blocks merging a `format-change` PR until all of the following hold:
 
 The gate is the `format-spec-vote` required status check on protected branches.
 The PMC roster used to count votes is read from
-[`docs/src/community/pmc.yaml`](./pmc.md). It re-evaluates on a 15-minute
-schedule, so the tally comment and the status check trail a review by a few
-minutes; the comment links to a "Run workflow" page for anyone who would rather
-re-check immediately.
+[`docs/src/community/pmc.yaml`](./pmc.md). It re-evaluates immediately on PR
+and review events, and runs a 15-minute sweep so the status check passes once
+the voting period elapses.
 
 For a trivial edit that does not change the format — a typo, wording, or
 formatting fix — a PMC member may apply the `format-waived` label to waive the

@@ -133,7 +133,8 @@ pub(crate) fn validate_segment_index_details(
 /// rescanning the table: the kinds the single-process optimize merges rather
 /// than rebuilds, vector, BTree, Bitmap, BloomFilter, FMIndex, LabelList, NGram,
 /// MinHash LSH, RTree and ZoneMap (`merge_scalar_indices`), and Inverted
-/// (`InvertedIndex::merge_segments`).
+/// (`InvertedIndex::merge_segments`). Includes JSON wrappers over BTree,
+/// Bitmap, and NGram.
 pub(crate) fn segment_has_merge_primitive(segment: &IndexMetadata) -> bool {
     segment_has_vector_details(segment)
         || segment_has_btree_details(segment)
@@ -146,6 +147,11 @@ pub(crate) fn segment_has_merge_primitive(segment: &IndexMetadata) -> bool {
         || segment_has_inverted_details(segment)
         || segment_has_label_list_details(segment)
         || segment_has_zonemap_details(segment)
+        || segment
+            .index_details
+            .as_deref()
+            .and_then(super::scalar::json::merge_target_type)
+            .is_some()
 }
 
 /// Detect vector segments while preserving the legacy pre-details fallback.
@@ -162,6 +168,11 @@ pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
         },
         |details| super::vector::details::is_vector_details_type(&details.type_url),
     )
+}
+
+/// A vector search can try legacy segments without type details.
+pub(crate) fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
+    segment.index_details.is_none() || segment_has_vector_details(segment)
 }
 
 /// Whether this build has a reader for the index's declared type.

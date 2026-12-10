@@ -18,7 +18,7 @@ use lance_index::pb::VectorIndexDetails;
 use lance_index::pb::VectorMetricType;
 use lance_index::pb::index::Implementation;
 use lance_index::pb::vector_index_details::{Compression, FlatCompression, rabit_quantization};
-use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, pb};
+use lance_index::{INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, IndexType, pb};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::traits::Reader;
 use lance_io::utils::{CachedFileSize, read_last_block, read_version};
@@ -474,6 +474,54 @@ pub(in crate::index) fn decoded_vector_index_type(d: &VectorIndexDetails) -> Str
     index_type
 }
 
+/// The scale from exact distances to ANN bounds and the scale from ANN
+/// scores to the unrefined query output.
+pub fn vector_index_distance_scales<'a>(
+    metric: DistanceType,
+    index_types: impl IntoIterator<Item = IndexType>,
+    segments: impl IntoIterator<Item = &'a IndexMetadata>,
+) -> (f32, f32) {
+    if metric != DistanceType::Cosine {
+        return (1.0, 1.0);
+    }
+
+    let mut has_flat = false;
+    for index_type in index_types {
+        match index_type {
+            // These quantizers score cosine as squared L2 on unit vectors.
+            IndexType::IvfRq
+            | IndexType::IvfPq
+            | IndexType::IvfSq
+            | IndexType::IvfHnswPq
+            | IndexType::IvfHnswSq => return (2.0, 0.5),
+            IndexType::IvfFlat | IndexType::IvfHnswFlat => has_flat = true,
+            _ => {}
+        }
+    }
+    // Raw commits can declare a different type from the physical index.
+    if has_flat {
+        return (1.0, 1.0);
+    }
+
+    let quantized_as_l2 = segments.into_iter().any(|segment| {
+        let Some(details) = &segment.index_details else {
+            return false;
+        };
+        matches!(
+            decode_vector_details(details),
+            Ok(Some(VectorIndexDetails {
+                compression: Some(Compression::Pq(_) | Compression::Sq(_) | Compression::Rq(_)),
+                ..
+            }))
+        )
+    });
+    if quantized_as_l2 {
+        (2.0, 1.0)
+    } else {
+        (1.0, 1.0)
+    }
+}
+
 /// Serialize VectorIndexDetails as a JSON string.
 pub fn vector_details_as_json(details: &prost_types::Any) -> Result<String> {
     let Some(details) = decode_vector_details(details)? else {
@@ -565,7 +613,7 @@ pub async fn infer_vector_index_details(
     match (major_version, minor_version) {
         (0, 1) | (0, 0) => {
             // Legacy v0.1: read pb::Index, extract VectorIndex stages
-            let proto = open_index_proto(reader.as_ref()).await?;
+            let (proto, _) = open_index_proto(reader.as_ref()).await?;
             convert_legacy_proto_to_details(&proto)
         }
         _ => {
@@ -1075,6 +1123,42 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::flat_beats_declared_pq(DistanceType::Cosine, &[IndexType::IvfFlat], false, (1.0, 1.0))]
+    #[case::rq_beats_flat(DistanceType::Cosine, &[IndexType::IvfFlat, IndexType::IvfRq], false, (2.0, 0.5))]
+    #[case::physical_pq(DistanceType::Cosine, &[IndexType::IvfPq], false, (2.0, 0.5))]
+    #[case::physical_sq(DistanceType::Cosine, &[IndexType::IvfSq], true, (2.0, 0.5))]
+    #[case::physical_hnsw_pq(DistanceType::Cosine, &[IndexType::IvfHnswPq], false, (2.0, 0.5))]
+    #[case::physical_hnsw_sq(DistanceType::Cosine, &[IndexType::IvfHnswSq], true, (2.0, 0.5))]
+    #[case::l2(DistanceType::L2, &[IndexType::IvfRq], false, (1.0, 1.0))]
+    fn test_vector_index_distance_scales(
+        #[case] metric: DistanceType,
+        #[case] index_types: &[IndexType],
+        #[case] declare_sq: bool,
+        #[case] expected: (f32, f32),
+    ) {
+        let compression = if declare_sq {
+            Compression::Sq(ScalarQuantization { num_bits: 8 })
+        } else {
+            Compression::Pq(ProductQuantization {
+                num_bits: 8,
+                num_sub_vectors: 16,
+            })
+        };
+        let metadata = index_over_field(
+            0,
+            Some(make_details(
+                VectorMetricType::Cosine,
+                None,
+                Some(compression),
+            )),
+        );
+        assert_eq!(
+            vector_index_distance_scales(metric, index_types.iter().copied(), [&metadata]),
+            expected
+        );
+    }
+
     #[test]
     fn test_needs_inference_missing_details_on_vector_field() {
         // Oldest legacy case (<=0.19.2): no details, but the indexed field is a
@@ -1307,6 +1391,7 @@ mod tests {
             SQBuildParams {
                 num_bits: 8,
                 sample_rate: 128,
+                ..Default::default()
             },
         );
         params.skip_transpose = true;
@@ -1458,6 +1543,7 @@ mod tests {
         let sq = SQBuildParams {
             num_bits: 8,
             sample_rate: 128,
+            ..Default::default()
         };
 
         match combo {

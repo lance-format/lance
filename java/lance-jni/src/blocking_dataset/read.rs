@@ -17,7 +17,7 @@ use jni::sys::{jboolean, jbyteArray, jint, jintArray, jlong};
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::ExprFilter;
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
-use lance::dataset::{ProjectionRequest, Version};
+use lance::dataset::{ProjectionRequest, Version, fragment_slice_planning_metadata};
 use lance::table::format::Fragment;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -122,23 +122,34 @@ pub extern "system" fn Java_org_lance_Dataset_nativeGetFragmentStatistics<'a>(
     mut env: JNIEnv<'a>,
     jdataset: JObject,
 ) -> JObject<'a> {
-    ok_or_throw!(env, inner_get_fragment_statistics(&mut env, jdataset))
+    ok_or_throw!(
+        env,
+        inner_get_fragment_statistics(&mut env, jdataset, false)
+    )
 }
 
-/// Returns per-fragment statistics in their final Java primitive arrays.
-///
-/// Row count semantics match Java `FragmentMetadata.getNumRows()`:
-/// physical rows minus deleted rows, with absent values treated as 0.
-/// Data file count is the number of data files in the fragment.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_Dataset_nativeGetFragmentPlanningStatistics<'a>(
+    mut env: JNIEnv<'a>,
+    jdataset: JObject,
+) -> JObject<'a> {
+    ok_or_throw!(env, inner_get_fragment_statistics(&mut env, jdataset, true))
+}
+
+// Bound the native scratch space without paying one JNI call per fragment.
+const FRAGMENT_STATISTICS_CHUNK_SIZE: usize = 4096;
+
 fn inner_get_fragment_statistics<'local>(
     env: &mut JNIEnv<'local>,
     jdataset: JObject,
+    include_planning: bool,
 ) -> Result<JObject<'local>> {
-    let fragments = {
+    let manifest = {
         let dataset =
             unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.fragments().clone()
+        Arc::clone(&dataset.inner.manifest)
     };
+    let fragments = manifest.fragments.as_slice();
     let fragment_count = i32::try_from(fragments.len()).map_err(|_| {
         Error::runtime_error(format!(
             "Fragment statistics contain {} fragments, exceeding the Java array limit of {}",
@@ -146,29 +157,89 @@ fn inner_get_fragment_statistics<'local>(
             i32::MAX
         ))
     })?;
+    let statistics = build_fragment_statistics(env, fragments, fragment_count)?;
+    if !include_planning {
+        return Ok(statistics);
+    }
+
+    let physical_row_counts = env.new_long_array(fragment_count)?;
+    let data_file_sizes = env.new_long_array(fragment_count)?;
+    let row_split_supported = env.new_boolean_array(fragment_count)?;
+    let capacity = FRAGMENT_STATISTICS_CHUNK_SIZE.min(fragments.len());
+    let mut physical_row_count_values = Vec::with_capacity(capacity);
+    let mut data_file_size_values = Vec::with_capacity(capacity);
+    let mut row_split_supported_values = Vec::with_capacity(capacity);
+
+    for (chunk_index, chunk) in fragments.chunks(FRAGMENT_STATISTICS_CHUNK_SIZE).enumerate() {
+        physical_row_count_values.clear();
+        data_file_size_values.clear();
+        row_split_supported_values.clear();
+        for fragment in chunk {
+            let (physical_rows, can_split) = fragment_slice_planning_metadata(&manifest, fragment);
+            physical_row_count_values.push(physical_rows.map_or(-1, |rows| rows as i64));
+            row_split_supported_values.push(jboolean::from(can_split));
+            let data_file_size = fragment.files.iter().try_fold(0_u64, |total, file| {
+                total.checked_add(file.file_size_bytes.get()?.get())
+            });
+            data_file_size_values.push(
+                data_file_size
+                    .and_then(|size| i64::try_from(size).ok())
+                    .unwrap_or(-1),
+            );
+        }
+        // The fragment count was checked against the Java array limit above.
+        let start = (chunk_index * FRAGMENT_STATISTICS_CHUNK_SIZE) as i32;
+        env.set_long_array_region(&physical_row_counts, start, &physical_row_count_values)?;
+        env.set_long_array_region(&data_file_sizes, start, &data_file_size_values)?;
+        env.set_boolean_array_region(&row_split_supported, start, &row_split_supported_values)?;
+    }
+
+    Ok(env.new_object(
+        "org/lance/FragmentPlanningStatistics",
+        "(Lorg/lance/FragmentStatistics;[J[J[Z)V",
+        &[
+            JValue::Object(&statistics),
+            JValue::Object(&physical_row_counts),
+            JValue::Object(&data_file_sizes),
+            JValue::Object(&row_split_supported),
+        ],
+    )?)
+}
+
+fn build_fragment_statistics<'local>(
+    env: &mut JNIEnv<'local>,
+    fragments: &[Fragment],
+    fragment_count: i32,
+) -> Result<JObject<'local>> {
     let ids = env.new_int_array(fragment_count)?;
     let row_counts = env.new_long_array(fragment_count)?;
     let data_file_nums = env.new_int_array(fragment_count)?;
+    let capacity = FRAGMENT_STATISTICS_CHUNK_SIZE.min(fragments.len());
+    let mut id_values = Vec::with_capacity(capacity);
+    let mut row_count_values = Vec::with_capacity(capacity);
+    let mut data_file_num_values = Vec::with_capacity(capacity);
 
-    let mut id_values = Vec::with_capacity(fragments.len());
-    let mut row_count_values = Vec::with_capacity(fragments.len());
-    let mut data_file_num_values = Vec::with_capacity(fragments.len());
-
-    for fragment in fragments.iter() {
-        let physical_rows = fragment.physical_rows.unwrap_or(0) as i64;
-        let deleted_rows = fragment
-            .deletion_file
-            .as_ref()
-            .and_then(|deletion_file| deletion_file.num_deleted_rows)
-            .unwrap_or(0) as i64;
-        id_values.push(fragment.id as i32);
-        row_count_values.push(physical_rows - deleted_rows);
-        data_file_num_values.push(fragment.files.len() as i32);
+    for (chunk_index, chunk) in fragments.chunks(FRAGMENT_STATISTICS_CHUNK_SIZE).enumerate() {
+        id_values.clear();
+        row_count_values.clear();
+        data_file_num_values.clear();
+        for fragment in chunk {
+            // Match FragmentMetadata.getNumRows(), including the legacy defaults.
+            let physical_rows = fragment.physical_rows.unwrap_or(0) as i64;
+            let deleted_rows = fragment
+                .deletion_file
+                .as_ref()
+                .and_then(|deletion_file| deletion_file.num_deleted_rows)
+                .unwrap_or(0) as i64;
+            id_values.push(fragment.id as i32);
+            row_count_values.push(physical_rows - deleted_rows);
+            data_file_num_values.push(fragment.files.len() as i32);
+        }
+        let start = (chunk_index * FRAGMENT_STATISTICS_CHUNK_SIZE) as i32;
+        env.set_int_array_region(&ids, start, &id_values)?;
+        env.set_long_array_region(&row_counts, start, &row_count_values)?;
+        env.set_int_array_region(&data_file_nums, start, &data_file_num_values)?;
     }
-
-    env.set_int_array_region(&ids, 0, &id_values)?;
-    env.set_long_array_region(&row_counts, 0, &row_count_values)?;
-    env.set_int_array_region(&data_file_nums, 0, &data_file_num_values)?;
 
     Ok(env.new_object(
         "org/lance/FragmentStatistics",

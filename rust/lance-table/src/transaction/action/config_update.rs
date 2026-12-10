@@ -3,11 +3,13 @@
 
 //! Apply config and metadata updates.
 
-use super::apply::ApplyState;
-use super::footprint::UnenforcedKey;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
-use super::{ConfigMap, Coordinate, FieldRef, Footprint};
-use crate::feature_flags::{AUTO_CLEANUP_INTERVAL_KEY, ZONE_WRITE_SEEDS_VERSION_KEY};
+use super::{ConfigMap, FieldRef, Footprint};
+use crate::feature_flags::{
+    AUTO_CLEANUP_INTERVAL_KEY, MANAGED_BLOBS_META_KEY, ZONE_WRITE_SEEDS_VERSION_KEY,
+    managed_blobs_enabled,
+};
 use crate::format::pb_actions;
 use crate::transaction::UpdateMap;
 use crate::transaction::update_map::apply_update_map;
@@ -24,8 +26,8 @@ use lance_core::{Error, Result};
 /// [`UpdateMap`]: a list of keys to set or delete, or a wholesale replacement.
 /// Absent means "leave this map alone", which is why every field is optional.
 ///
-/// This is reference-stable rather than a delta -- config keys and field ids are
-/// stable coordinates -- so two operations editing different keys commute.
+/// Config keys and field ids name the same part in every version, so two
+/// operations editing different keys commute.
 ///
 /// Every update is safe to build: apply checks it against the table it lands
 /// on, including the reserved key rules. Start from
@@ -121,7 +123,7 @@ impl ConfigUpdate {
         &self.field_metadata
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         if let Some(updates) = &self.config {
             if updates
                 .update_entries
@@ -145,6 +147,15 @@ impl ConfigUpdate {
         }
         if let Some(updates) = &self.schema_metadata {
             apply_update_map(&mut state.schema_mut().metadata, updates);
+            // Checked here so a later read failure is always committed state's.
+            if updates.replace
+                || updates
+                    .update_entries
+                    .iter()
+                    .any(|entry| entry.key == MANAGED_BLOBS_META_KEY)
+            {
+                managed_blobs_enabled(state.schema()).map_err(ApplyError::rejection)?;
+            }
         }
         if self.field_metadata.is_empty() {
             return Ok(());
@@ -171,7 +182,7 @@ impl ConfigUpdate {
                 .schema_mut()
                 .field_by_id_mut(field_id)
                 .ok_or_else(|| {
-                    Error::invalid_input(format!(
+                    ApplyError::rejected(format!(
                         "ConfigUpdate names field {field_id}, which does not exist"
                     ))
                 })?;
@@ -218,21 +229,11 @@ impl ConfigUpdate {
             // there, and is lost with it if the field is dropped afterwards.
             if let Some(id) = update.field.committed() {
                 footprint.write_map_update(ConfigMap::Field(id), &update.updates);
-                footprint.require_field_definition(update.field);
+                footprint.require_field(update.field);
             }
         }
-        // The reserved keys are declared per field but held once per table, so
-        // two writers declaring one on different fields collide on the key
-        // itself, not on either field's metadata.
-        if self.writes_any(&[
-            LANCE_UNENFORCED_PRIMARY_KEY,
-            LANCE_UNENFORCED_PRIMARY_KEY_POSITION,
-        ]) {
-            footprint.write(Coordinate::UnenforcedKey(UnenforcedKey::Primary));
-        }
-        if self.writes_any(&[LANCE_UNENFORCED_CLUSTERING_KEY_POSITION]) {
-            footprint.write(Coordinate::UnenforcedKey(UnenforcedKey::Clustering));
-        }
+        // The reserved keys are declared per field but held once per table;
+        // apply refuses to change one once set, so a second writer retries.
     }
 
     fn writes_any(&self, keys: &[&str]) -> bool {
@@ -289,17 +290,17 @@ fn reject_reserved_key_change(
     before: &[i32],
     after: &[i32],
     writes_reserved_key: bool,
-) -> Result<()> {
+) -> ApplyResult<()> {
     if !before.is_empty() {
         if writes_reserved_key || after != before {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "the unenforced {which} key is a reserved key and cannot be changed once set"
             )));
         }
     } else if writes_reserved_key && after.is_empty() {
         // A reserved key was written but installed no valid key, e.g. a
         // non-marker flag value or a non-numeric position.
-        return Err(Error::invalid_input(format!(
+        return Err(ApplyError::rejected(format!(
             "the unenforced {which} key is a reserved key and cannot be set to an invalid value"
         )));
     }
@@ -366,7 +367,7 @@ mod tests {
     };
     use crate::format::Manifest;
     use crate::transaction::action::test_support::{
-        added_field, apply, backed_manifest, footprint, one_column_file, unbacked_manifest,
+        added_field, apply, backed_manifest, one_column_file, unbacked_manifest,
     };
     use crate::transaction::action::{
         Action, AddDataFile, AddField, DropField, Ref, TombstoneFieldData,
@@ -892,86 +893,6 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
-    }
-
-    #[test]
-    fn test_edits_to_different_keys_commute() {
-        let update = |key: &str| {
-            vec![Action::ConfigUpdate(
-                ConfigUpdate::default().with_config(merge(&[(key, Some("1"))])),
-            )]
-        };
-
-        assert!(!footprint(update("a")).conflicts_with(&footprint(update("b"))));
-        assert!(footprint(update("a")).conflicts_with(&footprint(update("a"))));
-    }
-
-    #[test]
-    fn test_a_replacement_collides_with_any_edit_to_the_same_map() {
-        let replaced = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default().with_config(replace(&[("a", "1")])),
-        )]);
-        let merged = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default().with_config(merge(&[("untouched-by-name", Some("1"))])),
-        )]);
-        let other_map = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default().with_table_metadata(merge(&[("a", Some("1"))])),
-        )]);
-
-        assert!(replaced.conflicts_with(&merged));
-        // Two clears of the same map name no key at all, and still collide.
-        assert!(replaced.conflicts_with(&replaced.clone()));
-        // A different map is a different coordinate space.
-        assert!(!replaced.conflicts_with(&other_map));
-    }
-
-    #[test]
-    fn test_dropping_a_field_collides_with_updating_its_metadata() {
-        let metadata = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default()
-                .with_field_metadata(FieldRef::Committed(1), merge(&[("comment", Some("x"))])),
-        )]);
-        let dropped = footprint(vec![Action::DropField(DropField::new(
-            FieldRef::Committed(1),
-        ))]);
-        let other = footprint(vec![Action::DropField(DropField::new(
-            FieldRef::Committed(2),
-        ))]);
-
-        // Metadata landing after the drop names a field that is gone; the
-        // drop landing after the metadata takes the metadata with the field.
-        assert!(metadata.conflicts_with(&dropped));
-        assert!(!dropped.conflicts_with(&metadata));
-        assert!(!other.conflicts_with(&metadata));
-        assert!(!metadata.conflicts_with(&other));
-    }
-
-    #[test]
-    fn test_declaring_the_primary_key_on_different_fields_collides() {
-        let primary_key = |field: i32| {
-            footprint(vec![Action::ConfigUpdate(
-                ConfigUpdate::default().with_field_metadata(
-                    FieldRef::Committed(field),
-                    merge(&[(LANCE_UNENFORCED_PRIMARY_KEY, Some("true"))]),
-                ),
-            )])
-        };
-        let clustering_key = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default().with_field_metadata(
-                FieldRef::Committed(3),
-                merge(&[(LANCE_UNENFORCED_CLUSTERING_KEY_POSITION, Some("0"))]),
-            ),
-        )]);
-        let comment = footprint(vec![Action::ConfigUpdate(
-            ConfigUpdate::default()
-                .with_field_metadata(FieldRef::Committed(3), merge(&[("comment", Some("x"))])),
-        )]);
-
-        // The key is one per table, so the fields being different is no help.
-        assert!(primary_key(1).conflicts_with(&primary_key(2)));
-        // A different reserved key, or plain metadata, is a different thing.
-        assert!(!primary_key(1).conflicts_with(&clustering_key));
-        assert!(!primary_key(1).conflicts_with(&comment));
     }
 
     fn mark_blob(field: FieldRef) -> Action {

@@ -3,7 +3,7 @@
 
 //! Remove a field from the schema.
 
-use super::apply::{ApplyState, TOMBSTONED_FIELD};
+use super::apply::{ApplyError, ApplyResult, ApplyState, TOMBSTONED_FIELD};
 use super::proto::required;
 use super::{FieldRef, Footprint};
 use crate::format::pb_actions;
@@ -37,10 +37,10 @@ impl DropField {
         self.field
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let field_id = state.resolve_schema_field(self.field, "DropField")?;
         let field = state.schema().field_by_id(field_id).ok_or_else(|| {
-            Error::invalid_input(format!(
+            ApplyError::rejected(format!(
                 "DropField names field {field_id}, which does not exist"
             ))
         })?;
@@ -50,7 +50,7 @@ impl DropField {
                 .iter()
                 .map(|child| child.id.to_string())
                 .collect::<Vec<_>>();
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "DropField names field {field_id}, which still has children [{}]; drop a \
                  field's children first, deepest first, in the same operation",
                 children.join(", ")
@@ -77,7 +77,8 @@ impl DropField {
                 // file's fields, so even a tombstone would shift its siblings.
                 // The list stays whole, as `Project` leaves it, until no field
                 // in it is live.
-                if file.file_version()? == ConcreteFileVersion::V1 {
+                if file.file_version().map_err(ApplyError::Unsupported)? == ConcreteFileVersion::V1
+                {
                     if !file.fields.iter().any(|id| schema_field_ids.contains(id)) {
                         file.fields = vec![TOMBSTONED_FIELD; file.fields.len()].into();
                     }
@@ -115,22 +116,14 @@ impl DropField {
         true
     }
 
-    /// The field's definition, and nothing else. Anything that depends on the
-    /// field -- data written for it, its metadata, a child added under it --
-    /// requires that definition, so it collides with the drop as `Requires`
-    /// against `Writes`.
+    /// The field's definition. Whatever names the field needs it to still be
+    /// there, so it collides with a drop landing first.
     ///
-    /// That is complete for a struct too, because apply only drops a field
-    /// with no children left: the children were each dropped by their own
-    /// `DropField` in the same operation, which writes their definitions.
-    ///
-    /// Except for a child a concurrent set added after this one read: the
-    /// drop does not name it, and apply would reject the drop for leaving it
-    /// behind. The drop therefore requires that no child was added under the
-    /// field since, so that order is a retryable conflict instead.
+    /// Landing second, the drop tombstones the field everywhere, so data
+    /// written for it concurrently is unread rather than wrong; a child added
+    /// under it changes the definition and collides.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         footprint.write_field_definition(self.field);
-        footprint.require_children_unchanged(self.field);
     }
 }
 

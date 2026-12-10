@@ -146,21 +146,14 @@ pub(crate) async fn remap_index(
     // withdrawal below would otherwise swallow it as an ordinary covered index.
     matched.validate_covering_fields()?;
 
-    // A covered index cannot survive a remap yet. Nothing writes the carried
-    // values in the first place, and each index type's `remap` rewrites only the
-    // schema that type knows about, so the remapped segment would still declare
-    // payload its storage no longer holds. Withdraw it instead, exactly as an
-    // index whose plugin reports `can_remap(details) == false` is withdrawn below: an
-    // absent index costs a fallback scan, whereas a surviving false declaration
-    // is answered from data that is not there. Erroring here would instead block
-    // compaction of the whole table.
-    if !matched.covering_fields.is_empty() {
+    // A remap can preserve stored values only for index layouts that define
+    // how the surviving row selection applies to their physical columns.
+    if !matched.covering_fields.is_empty() && super::fts_covering::stored_fields(matched).is_none()
+    {
         log::warn!(
-            "Index '{}' declares covering fields {:?}, which no index builder \
-             writes or preserves yet, so it is not remapped. Rebuild it to \
-             cover the rewritten fragments.",
+            "Index '{}' cannot carry fields {:?} through a remap",
             matched.name,
-            matched.covering_fields,
+            matched.covering_fields
         );
         return Ok(RemapResult::Drop);
     }
@@ -252,6 +245,10 @@ pub(crate) async fn remap_index(
                         .as_any()
                         .downcast_ref::<lance_index::scalar::inverted::InvertedIndex>()
                         .ok_or(Error::index("expected inverted index".to_string()))?;
+                    if inverted_index.is_legacy() && !matched.covering_fields.is_empty() {
+                        // Legacy documents have no physical carried-column contract.
+                        return Ok(RemapResult::Drop);
+                    }
                     if inverted_index.is_legacy() {
                         log::warn!(
                             "reindex because of legacy format, index_type: {}, index_id: {}, field: {}",
@@ -313,7 +310,13 @@ pub(crate) async fn remap_index(
                         )
                         .await?
                     } else {
-                        scalar_index.remap_streaming(row_id_map, &new_store).await?
+                        inverted_index
+                            .remap_with_columns(
+                                row_id_map.as_ref(),
+                                &new_store,
+                                &matched.covering_fields,
+                            )
+                            .await?
                     }
                 }
                 _ => scalar_index.remap_streaming(row_id_map, &new_store).await?,

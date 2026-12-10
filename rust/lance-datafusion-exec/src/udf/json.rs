@@ -1238,7 +1238,8 @@ mod tests {
     fn create_test_jsonb(json_str: &str) -> Vec<u8> {
         lance_jsonb::parse_value(json_str.as_bytes())
             .unwrap()
-            .to_vec()
+            .try_to_vec()
+            .unwrap()
     }
 
     /// Stored JSON text (as v15.0.0 wrote it) reads as the document, not as a

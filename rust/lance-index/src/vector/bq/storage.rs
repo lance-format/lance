@@ -896,6 +896,8 @@ fn copy_subtract_f32(lhs: &[f32], rhs: &[f32], output: &mut [f32]) {
         let lhs = f32x16::from(&lhs[idx..]);
         let rhs = f32x16::from(&rhs[idx..]);
         let result = lhs - rhs;
+        // SAFETY: simd_len rounds down the shared input/output bound to whole
+        // f32x16 vectors, so this store stays within the exclusive output slice.
         unsafe {
             result.store_unaligned(output.as_mut_ptr().add(idx));
         }
@@ -1418,6 +1420,9 @@ impl<'a> RabitDistCalculator<'a> {
                             dist_table,
                             &mut tile_u32[..tile_len],
                         );
+                        // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                        // elements. MaybeUninit has the element's layout and alignment;
+                        // the stack buffer remains live and is not mutated while borrowed.
                         let q_slice = unsafe {
                             std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                         };
@@ -1438,6 +1443,9 @@ impl<'a> RabitDistCalculator<'a> {
                             dist_table,
                             &mut tile_u16[..tile_len],
                         );
+                        // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                        // elements. MaybeUninit has the element's layout and alignment;
+                        // the stack buffer remains live and is not mutated while borrowed.
                         let q_slice = unsafe {
                             std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                         };
@@ -1648,6 +1656,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -1660,6 +1671,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -1672,6 +1686,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u16[..tile_len],
                 );
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
@@ -1858,7 +1875,8 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(id, code_len));
             });
-        // Every reserved slot was initialized above.
+        // SAFETY: reserve(n) provides capacity after clear(), and the loop
+        // initializes every slot in 0..n before the vector exposes them.
         unsafe { dists.set_len(n) };
     }
 
@@ -1973,7 +1991,9 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(simd_len + id, code_len));
             });
-        // Both the SIMD reconstruction and scalar remainder initialized their slots.
+        // SAFETY: reserve(n) provides capacity after clear(). The quantized
+        // vector has simd_len initialized entries, so the zip fills that prefix;
+        // the remainder loop initializes every slot in simd_len..n.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
             let sum: u32 = if self.has_row_major_codes {
@@ -2067,7 +2087,9 @@ impl<'a> RabitDistCalculator<'a> {
             .for_each(|(id, dist)| {
                 dist.write(self.binary_ip(simd_len + id, code_len));
             });
-        // Both the SIMD reconstruction and scalar remainder initialized their slots.
+        // SAFETY: reserve(n) provides capacity after clear(). The quantized
+        // vector has simd_len initialized entries, so the zip fills that prefix;
+        // the remainder loop initializes every slot in simd_len..n.
         unsafe { dists.set_len(n) };
         self.adjust_remapped_binary_tail(n, code_len, dists, |id| {
             let sum = if self.has_row_major_codes {
@@ -2714,7 +2736,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u32[..tile_len],
                 );
-                // SAFETY: the kernel initialized `tile_u32[..tile_len]`.
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u32.as_ptr().cast::<u32>(), tile_len)
                 };
@@ -2729,7 +2753,9 @@ impl<'a> RabitDistCalculator<'a> {
                     dist_table,
                     &mut tile_u16[..tile_len],
                 );
-                // SAFETY: the kernel initialized `tile_u16[..tile_len]`.
+                // SAFETY: the preceding sum_*_uninit call initializes all tile_len
+                // elements. MaybeUninit has the element's layout and alignment;
+                // the stack buffer remains live and is not mutated while borrowed.
                 let q_slice = unsafe {
                     std::slice::from_raw_parts(tile_u16.as_ptr().cast::<u16>(), tile_len)
                 };
@@ -3112,6 +3138,16 @@ fn blocked_ex_codes_from_sequential(
 /// accepting both the blocked format and the legacy sequential format. Legacy
 /// batches are normalized in place (the sequential column is replaced by the
 /// blocked one), so rewrites — remap, optimize merges — always emit the
+pub(crate) fn validate_rq_rotated_dim(rotated_dim: usize) -> Result<()> {
+    if !rotated_dim.is_multiple_of(8) {
+        return Err(Error::invalid_input(format!(
+            "RabitQ vector dimension must be divisible by 8, got {rotated_dim}. \
+             Rebuild the index."
+        )));
+    }
+    Ok(())
+}
+
 /// blocked format and legacy indexes upgrade on their next rewrite.
 pub(crate) fn load_blocked_ex_codes(
     batch: RecordBatch,
@@ -4100,16 +4136,20 @@ fn build_frag_reuse_mapping(
     row_ids: &UInt64Array,
 ) -> Option<HashMap<u64, Option<u64>>> {
     let fri = fri?;
+    let has_nulls = row_ids.null_count() > 0;
     let mut mapping: HashMap<u64, Option<u64>> = HashMap::new();
-    for row_id in row_ids.values().iter() {
-        match fri.remap_row_id(*row_id) {
-            Some(new_id) if new_id == *row_id => {}
+    for (idx, &row_id) in row_ids.values().iter().enumerate() {
+        if has_nulls && row_ids.is_null(idx) {
+            continue;
+        }
+        match fri.remap_row_id(row_id) {
+            Some(new_id) if new_id == row_id => {}
             mapped => {
-                mapping.insert(*row_id, mapped);
+                mapping.insert(row_id, mapped);
             }
         }
     }
-    if mapping.is_empty() {
+    if mapping.is_empty() && !has_nulls {
         None
     } else {
         Some(mapping)
@@ -4161,12 +4201,7 @@ impl QuantizerStorage for RabitQuantizationStorage {
         // very indices this rejects, and `rotated_dim()` recovers the real
         // dimension from the rotation matrix that `parse_buffer` backfills.
         let rotated_dim = metadata.rotated_dim();
-        if rotated_dim % 8 != 0 {
-            return Err(Error::invalid_input(format!(
-                "RabitQ vector dimension must be divisible by 8, got {rotated_dim}. \
-                 Rebuild the index."
-            )));
-        }
+        validate_rq_rotated_dim(rotated_dim)?;
         let row_ids = batch[ROW_ID].as_primitive::<UInt64Type>().clone();
         let codes = batch[RABIT_CODE_COLUMN].as_fixed_size_list().clone();
         // `rotated_dim() == 0` means the metadata never recorded a code
@@ -4318,7 +4353,11 @@ impl QuantizerStorage for RabitQuantizationStorage {
         let mut new_codes = Vec::with_capacity(codes.len());
 
         let has_row_major_codes = self.has_row_major_codes();
+        let has_nulls = self.row_ids.null_count() > 0;
         for (i, &row_id) in self.row_ids.values().iter().enumerate() {
+            if has_nulls && self.row_ids.is_null(i) {
+                continue;
+            }
             let Some(new_id) = mapping.get(row_id).unwrap_or(Some(row_id)) else {
                 continue;
             };

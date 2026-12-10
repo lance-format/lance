@@ -21,6 +21,7 @@ pub(super) struct BackendCounters {
     disabled_rejections: AtomicU64,
     disabled_bypasses: AtomicU64,
     lost_placeholders: AtomicU64,
+    oversized_rejections: AtomicU64,
     pub weight_saturations: AtomicU64,
 }
 
@@ -37,6 +38,7 @@ impl BackendCounters {
             disabled_rejections: AtomicU64::new(0),
             disabled_bypasses: AtomicU64::new(0),
             lost_placeholders: AtomicU64::new(0),
+            oversized_rejections: AtomicU64::new(0),
             weight_saturations: AtomicU64::new(0),
         }
     }
@@ -69,6 +71,11 @@ impl BackendCounters {
         telemetry::rejection(self.kind, "lost_placeholder");
     }
 
+    pub fn oversized_rejection(&self) {
+        self.oversized_rejections.fetch_add(1, Ordering::Relaxed);
+        telemetry::rejection(self.kind, "oversized");
+    }
+
     pub fn snapshot(
         &self,
         kind: CacheBackendKind,
@@ -95,6 +102,8 @@ impl BackendCounters {
             disabled_bypasses: Some(self.disabled_bypasses.load(Ordering::Relaxed)),
             lost_placeholder_rejections: (kind == CacheBackendKind::Quick)
                 .then(|| self.lost_placeholders.load(Ordering::Relaxed)),
+            oversized_write_rejections: (kind == CacheBackendKind::Quick)
+                .then(|| self.oversized_rejections.load(Ordering::Relaxed)),
             weight_saturations: Some(self.weight_saturations.load(Ordering::Relaxed)),
             ..Default::default()
         }

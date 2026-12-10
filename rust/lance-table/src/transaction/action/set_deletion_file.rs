@@ -3,9 +3,9 @@
 
 //! Set (replace) a fragment's deletion file.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
-use super::{Coordinate, Footprint, Ref};
+use super::{Footprint, Ref};
 use crate::format::{DeletionFile, pb, pb_actions};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{Error, Result};
@@ -23,8 +23,8 @@ use lance_core::{Error, Result};
 ///
 /// TODO: derive the newly-deleted rows by diffing against the read version, so
 /// rebase and conflict detection can merge two deletes on one fragment. Until
-/// then the whole fragment's deletions are one coordinate, and two deletes on
-/// the same fragment always conflict.
+/// then the whole fragment's deletions are one part, and two deletes on the
+/// same fragment always conflict.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct SetDeletionFile {
     fragment: Ref,
@@ -113,7 +113,7 @@ impl SetDeletionFile {
         self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let deletion_file = DeletionFile {
             base_id: self.base.map(|base| state.resolve_base(base)).transpose()?,
             ..self.deletion_file.clone()
@@ -127,7 +127,7 @@ impl SetDeletionFile {
         if let (Some(before), Some(after)) = (deleted_before, deletion_file.num_deleted_rows)
             && after < before
         {
-            return Err(Error::invalid_input(format!(
+            return Err(ApplyError::rejected(format!(
                 "SetDeletionFile for fragment {fragment_id} deletes {after} rows, fewer than \
                  the {before} its current deletion file deletes; deleted rows cannot be \
                  restored"
@@ -142,11 +142,11 @@ impl SetDeletionFile {
         self.data_change
     }
 
-    /// The fragment's deletions, which is a distinct coordinate from the data of
+    /// The fragment's deletions, which are a distinct part from the data of
     /// any field in it: deleting rows and re-encoding a column commute.
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         if let Some(fragment) = self.fragment.committed() {
-            footprint.write(Coordinate::FragmentDeletions(fragment));
+            footprint.add_deletions(fragment);
         }
     }
 }

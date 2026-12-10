@@ -65,6 +65,9 @@ use lance_core::error::LanceOptionExt;
 use chrono::{FixedOffset, Utc};
 use lance_core::{Error, Result};
 
+pub(crate) const IS_VALID_FUNCTION: &str = "is_valid";
+pub(crate) const CAST_LIST_F16_FUNCTION: &str = "_cast_list_f16";
+
 /// Encode a JSON string into a JSONB `LargeBinary` literal expression.
 fn encode_jsonb(json_str: &str) -> Result<Expr> {
     let bytes = lance_arrow::json::encode_json(json_str)
@@ -151,7 +154,7 @@ fn parse_like_escape_char(escape_char: &Option<ValueWithSpan>) -> Result<Option<
 }
 
 #[derive(Debug, Clone, Eq, PartialEq, Hash)]
-struct CastListF16Udf {
+pub(crate) struct CastListF16Udf {
     signature: Signature,
 }
 
@@ -165,7 +168,7 @@ impl CastListF16Udf {
 
 impl ScalarUDFImpl for CastListF16Udf {
     fn name(&self) -> &str {
-        "_cast_list_f16"
+        CAST_LIST_F16_FUNCTION
     }
 
     fn signature(&self) -> &Signature {
@@ -307,7 +310,9 @@ impl ContextProvider for LanceContextProvider {
         match f {
             // TODO: cast should go thru CAST syntax instead of UDF
             // Going thru UDF makes it hard for the optimizer to find no-ops
-            "_cast_list_f16" => Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new()))),
+            CAST_LIST_F16_FUNCTION => {
+                Some(Arc::new(ScalarUDF::new_from_impl(CastListF16Udf::new())))
+            }
             _ => self.with_state(|state| state.scalar_functions().get(f).cloned()),
         }
     }
@@ -788,7 +793,7 @@ impl Planner {
     fn parse_function(&self, function: SQLExpr) -> Result<Expr> {
         if let SQLExpr::Function(function) = &function
             && let Some(ObjectNamePart::Identifier(name)) = &function.name.0.first()
-            && &name.value == "is_valid"
+            && name.value == IS_VALID_FUNCTION
         {
             return self.legacy_parse_function(function);
         }
