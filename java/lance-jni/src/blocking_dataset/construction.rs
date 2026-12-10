@@ -726,7 +726,7 @@ fn inner_open_native<'local>(
     namespace_client_managed_versioning: bool, // Whether namespace manages versioning
 ) -> Result<JObject<'local>> {
     let path_str: String = path.extract(env)?;
-    let version = env.get_u64_opt(&version_obj)?;
+    let version = env.get_u64_bits_opt(&version_obj)?;
     // ReadOptions.Builder rejects setting both, so at most one of them is present.
     let reference = env
         .get_optional(&ref_obj, |env, jref| transform_jref_to_ref(jref, env))?
