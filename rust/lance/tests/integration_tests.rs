@@ -84,16 +84,13 @@ async fn add_columns_udf_rejects_swapped_struct_children() -> Result<()> {
         output_schema,
         result_checkpoint: None,
     });
-    let error = match dataset.add_columns(transform, None, Some(2)).await {
-        Err(error) => error,
-        Ok(()) => {
-            let stored = dataset
-                .scan()
-                .project(&["id", "point"])?
-                .try_into_batch()
-                .await?;
-            panic!("accepted swapped Struct children: {stored:?}");
-        }
+    let Err(error) = dataset.add_columns(transform, None, Some(2)).await else {
+        let stored = dataset
+            .scan()
+            .project(&["id", "point"])?
+            .try_into_batch()
+            .await?;
+        panic!("accepted swapped Struct children: {stored:?}");
     };
     assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
     assert!(
