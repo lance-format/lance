@@ -2032,7 +2032,10 @@ async fn test_append_idempotency_replay_after_lost_acknowledgment(
         .execute(transaction)
         .await;
     if outcome_unknown {
-        assert!(result.unwrap_err().is_commit_status_unknown());
+        let Err(err) = result else {
+            panic!("expected unknown commit status error");
+        };
+        assert!(err.is_commit_status_unknown());
     } else {
         assert_eq!(result.unwrap().version().version, 2);
     }
@@ -2203,6 +2206,270 @@ async fn test_append_idempotency_refuses_missing_history() {
     let latest = Dataset::open(tmp.as_str()).await.unwrap();
     assert_eq!(latest.version().version, 3);
     assert_eq!(latest.count_rows(None).await.unwrap(), 3);
+}
+
+#[rstest::rstest]
+#[case::key_on_tx_verified(false, crate::utils::test::AmbiguousFailure::LandAndConflict, false)]
+#[case::key_on_tx_unknown(
+    false,
+    crate::utils::test::AmbiguousFailure::LandAndErrorWithoutVerification,
+    true
+)]
+#[case::key_on_builder_unknown(
+    true,
+    crate::utils::test::AmbiguousFailure::LandAndErrorWithoutVerification,
+    true
+)]
+#[tokio::test]
+async fn test_batch_append_idempotency_replay_after_lost_acknowledgment(
+    #[case] key_on_builder: bool,
+    #[case] failure: crate::utils::test::AmbiguousFailure,
+    #[case] outcome_unknown: bool,
+) {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let stage = |ds: Arc<Dataset>, val: i32| async move {
+        if key_on_builder {
+            InsertBuilder::new(ds)
+                .with_params(&WriteParams {
+                    mode: WriteMode::Append,
+                    ..Default::default()
+                })
+                .execute_uncommitted(vec![simple_batch(&simple_schema(), vec![val])])
+                .await
+                .unwrap()
+        } else {
+            stage_append(ds, val, "batch-a").await
+        }
+    };
+    let tx1 = stage(dataset.clone(), 1).await;
+    let tx2 = stage(dataset.clone(), 2).await;
+
+    let handler = Arc::new(crate::utils::test::AmbiguousCommitHandler::default());
+    handler.fail_next(failure);
+    let mut first_builder = CommitBuilder::new(dataset.clone())
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .with_commit_handler(handler);
+    if key_on_builder {
+        first_builder = first_builder.with_transaction_properties(HashMap::from([(
+            APPEND_KEY_PROPERTY.to_string(),
+            "batch-a".to_string(),
+        )]));
+    }
+    let result = first_builder
+        .execute_batch(vec![tx1.clone(), tx2.clone()])
+        .await;
+    if outcome_unknown {
+        let Err(err) = result else {
+            panic!("expected unknown commit status error");
+        };
+        assert!(err.is_commit_status_unknown());
+    } else {
+        let committed = result.unwrap();
+        assert_eq!(committed.dataset.version().version, 2);
+        assert_eq!(
+            committed
+                .merged
+                .transaction_properties
+                .as_deref()
+                .and_then(|p| p.get(APPEND_KEY_PROPERTY))
+                .map(String::as_str),
+            Some("batch-a")
+        );
+    }
+
+    // Advance the dataset cleanly with another commit while the caller retries the batch.
+    let other = stage_append(dataset.clone(), 3, "other-job").await;
+    let advanced = CommitBuilder::new(dataset.clone())
+        .execute(other)
+        .await
+        .unwrap();
+    assert_eq!(advanced.version().version, 3);
+
+    let mut replay_builder =
+        CommitBuilder::new(dataset).with_append_idempotency_property(APPEND_KEY_PROPERTY);
+    if key_on_builder {
+        replay_builder = replay_builder.with_transaction_properties(HashMap::from([(
+            APPEND_KEY_PROPERTY.to_string(),
+            "batch-a".to_string(),
+        )]));
+    }
+    let Err(duplicate) = replay_builder.execute_batch(vec![tx1, tx2]).await else {
+        panic!("expected duplicate append error");
+    };
+    assert_eq!(duplicate.append_already_committed_version(), Some(2));
+
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, 3);
+    assert_eq!(
+        latest.scan().try_into_batch().await.unwrap(),
+        simple_batch(&simple_schema(), vec![0, 1, 2, 3]),
+    );
+}
+
+#[rstest::rstest]
+#[case::same_key("batch-a")]
+#[case::distinct_keys("batch-b")]
+#[tokio::test]
+async fn test_batch_append_idempotency_concurrent(#[case] second_key: &str) {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let first_tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let first_tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let second_tx1 = stage_append(dataset.clone(), 3, second_key).await;
+    let second_tx2 = stage_append(dataset.clone(), 4, second_key).await;
+
+    let handler = Arc::new(ConcurrentCommitHandler {
+        version: 2,
+        barrier: tokio::sync::Barrier::new(2),
+    });
+    let same_key = second_key == "batch-a";
+    let retries = if same_key { 0 } else { 4 };
+    let commit = |txs| {
+        CommitBuilder::new(dataset.clone())
+            .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+            .with_commit_handler(handler.clone())
+            .with_max_retries(retries)
+            .with_timeout(Some(Duration::from_secs(5)))
+            .execute_batch(txs)
+    };
+    let results = tokio::join!(
+        commit(vec![first_tx1, first_tx2]),
+        commit(vec![second_tx1, second_tx2])
+    );
+    let (expected_version, expected_rows) = if same_key {
+        let (winner, duplicate) = match results {
+            (Ok(winner), Err(duplicate)) | (Err(duplicate), Ok(winner)) => (winner, duplicate),
+            (Ok(_), Ok(_)) => panic!("expected one duplicate error, got two successes"),
+            (Err(a), Err(b)) => panic!("expected one success, got two errors: {a:?}, {b:?}"),
+        };
+        assert_eq!(winner.dataset.version().version, 2);
+        assert_eq!(duplicate.append_already_committed_version(), Some(2));
+        (2, 3)
+    } else {
+        let mut versions = [
+            results.0.unwrap().dataset.version().version,
+            results.1.unwrap().dataset.version().version,
+        ];
+        versions.sort_unstable();
+        assert_eq!(versions, [2, 3]);
+        (3, 5)
+    };
+
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, expected_version);
+    assert_eq!(latest.count_rows(None).await.unwrap(), expected_rows);
+}
+
+#[tokio::test]
+async fn test_batch_append_idempotency_validation_errors() {
+    let make_tx = |read_version: u64, key: Option<&str>| {
+        let mut tx = Transaction::new(read_version, Operation::Append { fragments: vec![] }, None);
+        tx.transaction_properties = key.map(|value| {
+            Arc::new(HashMap::from([(
+                APPEND_KEY_PROPERTY.to_string(),
+                value.to_string(),
+            )]))
+        });
+        tx
+    };
+
+    // Missing or empty property across batch transactions without builder property.
+    for txs in [
+        vec![make_tx(1, None), make_tx(1, None)],
+        vec![make_tx(1, Some("job-a")), make_tx(1, None)],
+        vec![make_tx(1, Some("")), make_tx(1, Some(""))],
+    ] {
+        let Err(err) = CommitBuilder::new("memory://")
+            .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+            .execute_batch(txs)
+            .await
+        else {
+            panic!("expected invalid input error");
+        };
+        assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+    }
+
+    // Conflicting keys across transactions in the same batch.
+    let Err(err) = CommitBuilder::new("memory://")
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![make_tx(1, Some("job-a")), make_tx(1, Some("job-b"))])
+        .await
+    else {
+        panic!("expected invalid input error");
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // Conflicting key between builder transaction_properties and a staged transaction.
+    let Err(err) = CommitBuilder::new("memory://")
+        .with_transaction_properties(HashMap::from([(
+            APPEND_KEY_PROPERTY.to_string(),
+            "job-b".to_string(),
+        )]))
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![make_tx(1, Some("job-a")), make_tx(1, Some("job-a"))])
+        .await
+    else {
+        panic!("expected invalid input error");
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    // Detached commits or transactions at read_version == 0 are rejected.
+    let Err(err) = CommitBuilder::new("memory://")
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![make_tx(0, Some("job-a")), make_tx(1, Some("job-a"))])
+        .await
+    else {
+        panic!("expected invalid input error");
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+
+    let Err(err) = CommitBuilder::new("memory://")
+        .with_detached(true)
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![make_tx(1, Some("job-a")), make_tx(1, Some("job-a"))])
+        .await
+    else {
+        panic!("expected invalid input error");
+    };
+    assert!(matches!(err, Error::InvalidInput { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn test_batch_append_idempotency_refuses_missing_history() {
+    let tmp = TempStrDir::default();
+    let dataset = create_append_test_dataset(tmp.as_str()).await;
+    let tx1 = stage_append(dataset.clone(), 1, "batch-a").await;
+    let tx2 = stage_append(dataset.clone(), 2, "batch-a").await;
+    let builder =
+        CommitBuilder::new(dataset.clone()).with_append_idempotency_property(APPEND_KEY_PROPERTY);
+    let winner = builder
+        .clone()
+        .execute_batch(vec![tx1.clone(), tx2.clone()])
+        .await
+        .unwrap();
+    let other = stage_append(dataset.clone(), 3, "batch-b").await;
+    assert_eq!(builder.execute(other).await.unwrap().version().version, 3);
+    dataset
+        .table_state
+        .object_store
+        .delete(&winner.dataset.table_state.manifest_location.path)
+        .await
+        .unwrap();
+
+    let latest = Arc::new(Dataset::open(tmp.as_str()).await.unwrap());
+    let Err(error) = CommitBuilder::new(latest)
+        .with_append_idempotency_property(APPEND_KEY_PROPERTY)
+        .execute_batch(vec![tx1, tx2])
+        .await
+    else {
+        panic!("expected missing history conflict error");
+    };
+    assert!(matches!(error, Error::CommitConflict { version: 3, .. }));
+    assert!(error.to_string().contains("missing at versions [2]"));
+    let latest = Dataset::open(tmp.as_str()).await.unwrap();
+    assert_eq!(latest.version().version, 3);
+    assert_eq!(latest.count_rows(None).await.unwrap(), 4);
 }
 
 /// A commit whose manifest lands but is reported as a conflict (the

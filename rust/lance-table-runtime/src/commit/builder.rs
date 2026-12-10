@@ -479,8 +479,9 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This is for non-detached
+    /// appends to an existing dataset, including logical batches committed via
+    /// [`Self::execute_batch`].
     ///
     /// ```
     /// # use lance_table_runtime::CommitBuilder;
@@ -648,7 +649,7 @@ impl<'a> CommitBuilder<'a> {
 
     async fn execute_inner(
         self,
-        transaction: Transaction,
+        mut transaction: Transaction,
         lifecycle: Option<&dyn CommitLifecycleHook>,
         publication: Option<&mut ManifestPublication>,
     ) -> Result<Table> {
@@ -656,6 +657,11 @@ impl<'a> CommitBuilder<'a> {
             index: self.index_hook.as_deref(),
             lifecycle,
         };
+        merge_builder_properties(
+            &mut transaction,
+            self.transaction_properties.as_deref(),
+            self.append_idempotency_property.as_deref(),
+        )?;
         let append_idempotency_key = if let Some(property) =
             self.append_idempotency_property.as_deref()
         {
@@ -1054,6 +1060,11 @@ impl<'a> CommitBuilder<'a> {
 
     /// Commit a set of transactions as a single new version.
     ///
+    /// When [`Self::with_append_idempotency_property`] is configured, all
+    /// transactions must be non-detached appends based on an existing version
+    /// and agree on a nonempty value for that property (either on every
+    /// transaction in the batch or via [`Self::with_transaction_properties`]).
+    ///
     /// <div class="warning">
     ///   Only works for append transactions right now. Other kinds of transactions
     ///   will be supported in the future.
@@ -1068,11 +1079,6 @@ impl<'a> CommitBuilder<'a> {
         transactions: Vec<Transaction>,
         lifecycle: Option<&dyn CommitLifecycleHook>,
     ) -> Result<BatchCommitResult> {
-        if self.append_idempotency_property.is_some() {
-            return Err(Error::invalid_input(
-                "append idempotency requires an individual Append transaction",
-            ));
-        }
         if transactions.is_empty() {
             return Err(Error::invalid_input_source(
                 "No transactions to commit".into(),
@@ -1086,6 +1092,22 @@ impl<'a> CommitBuilder<'a> {
                 "Only append transactions are supported in batch commits".into(),
             ));
         }
+        if self.append_idempotency_property.is_some()
+            && (self.detached
+                || transactions
+                    .iter()
+                    .any(|t| t.read_version == 0 || is_detached_version(t.read_version)))
+        {
+            return Err(Error::invalid_input(
+                "append idempotency requires a non-detached Append based on an existing version",
+            ));
+        }
+
+        let transaction_properties = resolve_batch_transaction_properties(
+            &transactions,
+            self.transaction_properties.as_deref(),
+            self.append_idempotency_property.as_deref(),
+        )?;
 
         let read_version = transactions.iter().map(|t| t.read_version).min().unwrap();
 
@@ -1102,7 +1124,7 @@ impl<'a> CommitBuilder<'a> {
             },
             read_version,
             tag: None,
-            transaction_properties: None,
+            transaction_properties,
         };
         let dataset = self
             .execute_with_lifecycle(merged.clone(), lifecycle)
@@ -1112,6 +1134,104 @@ impl<'a> CommitBuilder<'a> {
             merged,
         })
     }
+}
+
+fn merge_builder_properties(
+    transaction: &mut Transaction,
+    builder_properties: Option<&HashMap<String, String>>,
+    idempotency_property: Option<&str>,
+) -> Result<()> {
+    let Some(builder_props) = builder_properties else {
+        return Ok(());
+    };
+
+    if let Some(property) = idempotency_property
+        && let Some(builder_value) = builder_props.get(property)
+        && let Some(tx_value) = transaction
+            .transaction_properties
+            .as_deref()
+            .and_then(|props| props.get(property))
+        && tx_value != builder_value
+    {
+        return Err(Error::invalid_input(format!(
+            "append idempotency has conflicting values for transaction property {property:?}"
+        )));
+    }
+
+    let props = transaction
+        .transaction_properties
+        .get_or_insert_with(|| Arc::new(HashMap::new()));
+    let map = Arc::make_mut(props);
+    for (k, v) in builder_props {
+        map.insert(k.clone(), v.clone());
+    }
+    Ok(())
+}
+
+fn resolve_batch_transaction_properties(
+    transactions: &[Transaction],
+    builder_properties: Option<&HashMap<String, String>>,
+    idempotency_property: Option<&str>,
+) -> Result<Option<Arc<HashMap<String, String>>>> {
+    let Some(property) = idempotency_property else {
+        return Ok(builder_properties.map(|props| Arc::new(props.clone())));
+    };
+
+    let builder_value =
+        builder_properties.and_then(|props| props.get(property).map(String::as_str));
+    if let Some(value) = builder_value
+        && value.is_empty()
+    {
+        return Err(Error::invalid_input(format!(
+            "append idempotency requires a nonempty transaction property {property:?}"
+        )));
+    }
+
+    let mut seen_tx_value: Option<&str> = None;
+    let mut merged = HashMap::new();
+    for tx in transactions {
+        let tx_value = tx
+            .transaction_properties
+            .as_deref()
+            .and_then(|props| props.get(property).map(String::as_str));
+        if let Some(expected) = builder_value {
+            if let Some(value) = tx_value
+                && value != expected
+            {
+                return Err(Error::invalid_input(format!(
+                    "append idempotency batch has conflicting values for transaction property {property:?}"
+                )));
+            }
+        } else {
+            let value = tx_value.filter(|value| !value.is_empty()).ok_or_else(|| {
+                Error::invalid_input(format!(
+                    "append idempotency requires a nonempty transaction property {property:?}"
+                ))
+            })?;
+            if let Some(prev) = seen_tx_value
+                && prev != value
+            {
+                return Err(Error::invalid_input(format!(
+                    "append idempotency requires a single value for transaction property {property:?} across a batch"
+                )));
+            }
+            seen_tx_value = Some(value);
+        }
+
+        if let Some(props) = &tx.transaction_properties {
+            for (k, v) in props.iter() {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+
+    if let Some(builder_props) = builder_properties {
+        for (k, v) in builder_props {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+
+    Ok(Some(Arc::new(merged)))
 }
 
 /// The snapshot published by a batch commit and its combined transaction.

@@ -371,8 +371,9 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This is for non-detached
+    /// appends to an existing dataset, including logical batches committed via
+    /// [`Self::execute_batch`].
     ///
     /// ```
     /// # use lance::dataset::CommitBuilder;
@@ -490,6 +491,11 @@ impl<'a> CommitBuilder<'a> {
     }
 
     /// Commit a set of transactions as a single new version.
+    ///
+    /// When [`Self::with_append_idempotency_property`] is configured, all
+    /// transactions must be non-detached appends based on an existing version
+    /// and agree on a nonempty value for that property (either on every
+    /// transaction in the batch or via [`Self::with_transaction_properties`]).
     ///
     /// <div class="warning">
     ///   Only works for append transactions right now. Other kinds of transactions
