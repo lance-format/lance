@@ -2039,6 +2039,8 @@ impl InvertedPartition {
             dest_store,
             &docs,
             doc_path,
+            None,
+            None,
         )
         .await?;
 

@@ -48,6 +48,7 @@ pub(super) struct ModernSearchRequest<'a> {
     /// Dictionary lookups already done for `tokens` while preparing the
     /// query's statistics, when they were resolved against this segment.
     pub(super) term_ids: Option<SegmentTermIds<'a>>,
+    pub(super) locations: Option<&'a mut FtsSearchResults<(u64, u32)>>,
     pub(super) memory: Option<Arc<FtsSearchMemory>>,
 }
 

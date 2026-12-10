@@ -3232,6 +3232,150 @@ async fn test_fts_mixed_domain_within_one_index_is_rejected_at_commit() {
     );
 }
 
+#[rstest]
+#[case::single_segment(false)]
+#[case::multiple_partitions_and_segments(true)]
+#[tokio::test]
+async fn covering_match_pages_preserve_tied_rows_across_projections(
+    #[values(false, true)] stable_row_ids: bool,
+    #[case] multiple_segments: bool,
+) -> crate::Result<()> {
+    use crate::index::scalar::{load_segments, open_inverted_index_partitions};
+    use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::scalar::inverted::DocumentGranularity;
+
+    let dir = TempStrDir::default();
+    let first_rows: usize = if multiple_segments { 128 } else { 2 };
+    let total = first_rows + if multiple_segments { 2 } else { 0 };
+    let is_hit = |row: usize| !multiple_segments || row.is_multiple_of(16) || row >= first_rows - 1;
+    // The first fragment has 128 * 64 distinct filler terms. Their 256-byte
+    // prefixes alone occupy 2 MiB in the builder's token buffer, so the single
+    // 1 MiB worker must flush between the first and last tied hits.
+    let prefix = "x".repeat(256);
+    let titles: Vec<_> = (0..total)
+        .map(|row| {
+            let mut title = if is_hit(row) { "needle" } else { "absent" }.to_owned();
+            if multiple_segments {
+                use std::fmt::Write;
+                for term in 0..64 {
+                    write!(title, " {prefix}{row:03}x{term:02}").unwrap();
+                }
+            }
+            title
+        })
+        .collect();
+    let batch = combined_fields_batch(
+        (10..10 + total as i32).collect(),
+        titles.iter().map(String::as_str).collect(),
+        vec!["extra"; total],
+    );
+    let mut ds = write_fts_dataset(
+        &dir,
+        batch.slice(0, first_rows),
+        Some(WriteParams {
+            enable_stable_row_ids: stable_row_ids,
+            ..Default::default()
+        }),
+    )
+    .await;
+    let params = combined_fields_test_params()
+        .num_workers(1)
+        .memory_limit_mb(1)
+        .with_covering_columns(vec!["id".into()]);
+    create_inverted_indices(&mut ds, &["title"], &params).await;
+    if multiple_segments {
+        let first = load_segments(&ds, "title", DocumentGranularity::Row)
+            .await?
+            .unwrap();
+        let [first] = first.as_slice() else {
+            panic!("expected one initial segment")
+        };
+        let index =
+            open_inverted_index_partitions(&ds, "title", &first.uuid, None, &NoOpMetricsCollector)
+                .await?;
+        let partitions = index.partition_ids();
+        assert!(
+            partitions.len() > 1,
+            "expected multiple partitions, got {partitions:?}"
+        );
+        ds = append_fts_dataset(&dir, batch.slice(first_rows, total - first_rows), None).await;
+        ds.optimize_indices(&OptimizeOptions::append()).await?;
+        assert_eq!(
+            load_segments(&ds, "title", DocumentGranularity::Row)
+                .await?
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+    // Exercise both a fixed candidate set and a top-k that grows with the page offset.
+    let query = FullTextSearchQuery::new("needle".into())
+        .with_column("title".into())?
+        .limit((!multiple_segments).then_some(2));
+    let page = async |offset, covered| -> crate::Result<_> {
+        let fields: &[&str] = if covered {
+            &["id", "_score"]
+        } else {
+            &["id", "body", "_score"]
+        };
+        let mut scan = ds.scan();
+        scan.full_text_search(query.clone())?
+            .project(fields)?
+            .with_row_id()
+            .limit(Some(1), Some(offset))?;
+        let plan = scan.explain_plan(false).await?;
+        assert_eq!(plan.contains("FtsCoveringExec"), covered, "{plan}");
+        let batch = scan.try_into_batch().await?;
+        assert_eq!(batch.num_rows(), 1);
+        Ok((
+            batch[ROW_ID].as_primitive::<UInt64Type>().value(0),
+            batch["id"].as_primitive::<Int32Type>().value(0),
+            batch["_score"]
+                .as_primitive::<Float32Type>()
+                .value(0)
+                .to_bits(),
+        ))
+    };
+    let expected: Vec<_> = (0..total)
+        .filter(|&row| is_hit(row))
+        .map(|row| {
+            let row_id = if row >= first_rows && !stable_row_ids {
+                (1u64 << 32) + (row - first_rows) as u64
+            } else {
+                row as u64
+            };
+            (row_id, 10 + row as i32)
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut score_bits = None;
+    for offset in 0..expected.len() {
+        let ordinary = page(offset as i64, false).await?;
+        let covering = page(offset as i64, true).await?;
+        assert_eq!(covering, ordinary, "offset {offset}");
+        let (row_id, payload, score) = if offset.is_multiple_of(2) {
+            covering
+        } else {
+            ordinary
+        };
+        assert_eq!(
+            *score_bits.get_or_insert(score),
+            score,
+            "expected a score tie"
+        );
+        rows.push((row_id, payload));
+    }
+    rows.sort_unstable();
+    assert_eq!(rows, expected);
+    let mut scan = ds.scan();
+    scan.full_text_search(query)?
+        .project(&["id"])?
+        .limit(Some(expected.len() as i64), None)?;
+    let metrics = scan.analyze_plan().await?;
+    assert!(metrics.contains("covering_take_rows=0"), "{metrics}");
+    Ok(())
+}
+
 /// The same pagination guarantee for a large tie. Equal scores across many
 /// short documents are an ordinary FTS case, not a corner one, so the
 /// guarantee cannot rest on holding a bounded number of tied candidates: 131

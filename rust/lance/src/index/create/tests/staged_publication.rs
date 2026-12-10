@@ -185,6 +185,52 @@ async fn test_proven_fts_serializes_finalize_publish_and_rebuild() {
     assert!(fts_document_ids(&build).await.contains(&3));
 }
 
+#[tokio::test]
+async fn staged_fts_copy_rejects_concurrent_source_finalization() {
+    let mut dataset = write_staged_publication_fixture("memory://").await;
+    let params = InvertedIndexParams::default().with_covering_columns(vec!["id".into()]);
+    let input = CreateIndexBuilder::new(&mut dataset, &["text"], IndexType::Inverted, &params)
+        .name("text_idx".to_owned())
+        .fragments(vec![0])
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let uuid = input.uuid;
+    let progress = Arc::new(PauseFtsFinalization::default());
+    progress.copy_allowed.notify_one();
+    let copy = dataset.merge_staged_fts_segments(vec![input.clone()], progress.clone());
+    tokio::pin!(copy);
+    tokio::select! {
+        result = &mut copy => panic!("copy finished before writing its root: {result:?}"),
+        () = progress.root_written.notified() => {},
+    }
+
+    // A coordinator finishes the shared source while the private copy is paused.
+    let mut publisher = dataset.clone();
+    publisher
+        .commit_existing_index_segments("text_idx", "text", vec![input])
+        .await
+        .unwrap();
+    progress.receipt_allowed.notify_one();
+    let error = copy.await.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed since the recorded build"),
+        "{error}"
+    );
+    assert_eq!(
+        dataset
+            .table_state
+            .object_store
+            .read_dir(dataset.indices_dir())
+            .await
+            .unwrap(),
+        [uuid.to_string()]
+    );
+    assert!(fts_document_ids(&publisher).await.contains(&3));
+}
+
 #[rstest]
 #[case::staging(false)]
 #[case::finalized(true)]
@@ -323,9 +369,11 @@ async fn test_proven_fts_finalize_retry(#[case] cleanup_interrupted: bool) {
 }
 
 #[derive(Debug)]
-struct WithoutStagedIdentity;
+struct OverrideStagedIdentity {
+    etag: Option<&'static str>,
+}
 
-impl WrappingObjectStore for WithoutStagedIdentity {
+impl WrappingObjectStore for OverrideStagedIdentity {
     fn wrap(
         &self,
         _prefix: &str,
@@ -334,11 +382,12 @@ impl WrappingObjectStore for WithoutStagedIdentity {
         use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 
         let mut policy = ProxyObjectStorePolicy::new();
+        let etag = self.etag;
         policy.set_obj_meta_policy(
-            "missing file identity",
-            Arc::new(|_, mut meta| {
+            "staged file identity",
+            Arc::new(move |_, mut meta| {
                 if meta.location.as_ref().contains("/staging/") {
-                    meta.e_tag = None;
+                    meta.e_tag = etag.map(str::to_owned);
                     meta.version = None;
                 }
                 Ok(meta)
@@ -359,6 +408,39 @@ impl WrappingObjectStore for WithoutStagedIdentity {
     }
 }
 
+#[tokio::test]
+async fn staged_fts_copy_checks_source_etags_before_writing() {
+    let mut dataset = write_staged_publication_fixture("memory://").await;
+    let input = stage_fts_fragment(&mut dataset, 0).await;
+    let uuid = input.uuid;
+    // The store reports a new generation for the same paths and sizes.
+    let reader = dataset.with_object_store_wrappers([Arc::new(OverrideStagedIdentity {
+        etag: Some("another-generation"),
+    }) as Arc<dyn WrappingObjectStore>]);
+    lance_testing::define_stage_event_progress!(RecordingProgress, IndexBuildProgress, Result<()>);
+    let progress = Arc::new(RecordingProgress::default());
+    let error = reader
+        .merge_staged_fts_segments(vec![input], progress.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("changed since the recorded build"),
+        "{error}"
+    );
+    assert!(progress.recorded_events().is_empty());
+    assert_eq!(
+        reader
+            .table_state
+            .object_store
+            .read_dir(reader.indices_dir())
+            .await
+            .unwrap(),
+        [uuid.to_string()]
+    );
+}
+
 #[rstest]
 #[case::identity_unavailable(false)]
 #[case::claim_unsupported(true)]
@@ -374,7 +456,7 @@ async fn test_proven_fts_keeps_legacy_publication_without_transfer(
     let mut build = write_staged_publication_fixture("memory://").await;
     if !unsupported_claim {
         build = build.with_object_store_wrappers([
-            Arc::new(WithoutStagedIdentity) as Arc<dyn WrappingObjectStore>
+            Arc::new(OverrideStagedIdentity { etag: None }) as Arc<dyn WrappingObjectStore>
         ]);
     }
     let segment = stage_fts_fragment(&mut build, 0).await;

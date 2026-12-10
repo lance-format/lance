@@ -1443,6 +1443,25 @@ impl ScanScheduler {
         self.open_file_with_priority(path, 0, file_size_bytes).await
     }
 
+    /// Open a range reader even when the object fits in one store block.
+    /// Requests can merge adjacent ranges without reading the intervening bytes
+    /// of disjoint ranges.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_io::scheduler::ScanScheduler;
+    /// # use object_store::path::Path;
+    /// # async fn example(scheduler: Arc<ScanScheduler>, path: Path) -> lance_core::Result<()> {
+    /// let file = scheduler.open_file_for_ranges(&path).await?;
+    /// let header = file.submit_single(0..8, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
+        let reader = self.object_store.open(path).await?;
+        Ok(self.open_reader(reader.into()).with_block_size(0))
+    }
+
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
     ///
     /// Unlike [`Self::open_file`], this skips the path lookup and size probe and

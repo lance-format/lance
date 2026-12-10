@@ -172,6 +172,20 @@ async fn remap_index(dataset: &mut Dataset, index_id: &Uuid) -> Result<()> {
         return Ok(());
     }
 
+    if let Some(bitmap) = &mut bitmap_after_remap
+        && index::fts_covering::stored_fields(&curr_index_meta).is_some()
+    {
+        // Validate both indexed and carried columns on each side of every
+        // compact. Withdraw destinations whose source files changed in place.
+        let fresh = index::provenance::fresh_fragments(
+            dataset,
+            &frag_reuse_index,
+            std::slice::from_ref(&curr_index_meta),
+        )
+        .await?;
+        *bitmap &= fresh;
+    }
+
     // Apply the compact version chain directly while rebuilding the index. The
     // remapper passes intermediate moved addresses into later FRI versions and
     // leaves missing mappings unchanged, so no composed per-row map is needed.
@@ -1047,7 +1061,8 @@ pub async fn remap_column_index(
                 index_name, index.fields, index.covering_fields, field.id
             )));
         }
-        if !index.covering_fields.is_empty() {
+        if !index.covering_fields.is_empty() && index::fts_covering::stored_fields(index).is_none()
+        {
             // Same rule as `optimize_indices`, and for the same reason: no
             // index type carries the declared payload through a remap, so the
             // result would still claim values its storage does not hold. The

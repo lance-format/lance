@@ -636,6 +636,7 @@ impl InvertedIndex {
             None,
             initial_score_floor,
             None,
+            None,
             memory,
         )
         .await
@@ -678,6 +679,34 @@ impl InvertedIndex {
         )
         .await
         .map(|results| results.rows)
+    }
+
+    /// Return ranked documents and their immutable (partition ID, doc ordinal)
+    /// locations under the same search budget. Legacy segments have no locations.
+    #[doc(hidden)]
+    pub async fn bm25_search_prepared_with_locations(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        memory: Option<Arc<FtsSearchMemory>>,
+    ) -> Result<(FtsSearchResults<ScoredDoc>, FtsSearchResults<(u64, u32)>)> {
+        let mut locations = FtsSearchResults::unaccounted(Vec::new());
+        let documents = self
+            .bm25_search_prepared_documents_impl(
+                prepared,
+                params,
+                operator,
+                prefilter,
+                metrics,
+                None,
+                Some(&mut locations),
+                memory,
+            )
+            .await?;
+        Ok((documents, locations))
     }
 
     /// Search logical FTS documents with a prepared vocabulary/scorer pair and
@@ -735,6 +764,31 @@ impl InvertedIndex {
         initial_score_floor: Option<f32>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
+        self.bm25_search_prepared_documents_impl(
+            prepared,
+            params,
+            operator,
+            prefilter,
+            metrics,
+            initial_score_floor,
+            None,
+            memory,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn bm25_search_prepared_documents_impl(
+        &self,
+        prepared: Arc<crate::scalar::inverted::PreparedBm25Query>,
+        params: Arc<FtsSearchParams>,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        initial_score_floor: Option<f32>,
+        locations: Option<&mut FtsSearchResults<(u64, u32)>>,
+        memory: Option<Arc<FtsSearchMemory>>,
+    ) -> Result<FtsSearchResults<ScoredDoc>> {
         self.validate_initial_score_floor(initial_score_floor)?;
         if (operator == Operator::And || params.phrase_slop.is_some())
             && !prepared.has_all_query_positions()
@@ -756,6 +810,7 @@ impl InvertedIndex {
             reusable_scorer,
             initial_score_floor,
             term_ids,
+            locations,
             memory,
         )
         .await
@@ -1315,6 +1370,7 @@ impl InvertedIndex {
         prepared_scorer: Option<&Arc<MemBM25Scorer>>,
         initial_score_floor: Option<f32>,
         term_ids: Option<SegmentTermIds<'_>>,
+        locations: Option<&mut FtsSearchResults<(u64, u32)>>,
         memory: Option<Arc<FtsSearchMemory>>,
     ) -> Result<FtsSearchResults<ScoredDoc>> {
         // The wand only consults `scorer.doc_weight`, which is metadata-free.
@@ -1365,6 +1421,7 @@ impl InvertedIndex {
                 limit,
                 initial_score_floor,
                 term_ids,
+                locations,
                 memory,
             })
             .await
@@ -1601,6 +1658,7 @@ impl InvertedIndex {
             limit,
             initial_score_floor,
             term_ids,
+            locations,
             memory,
         } = request;
         if self.partitions.len() > u32::MAX as usize {
@@ -1854,10 +1912,20 @@ impl InvertedIndex {
                 }
             }
         }
-        Ok(FtsSearchResults::from_reserved(
-            ranked.into_sorted_vec(),
-            ranked_memory,
-        ))
+        let ranked = ranked.into_sorted_vec();
+        if let Some(locations) = locations {
+            *locations = FtsSearchResults::collect(
+                ranked.iter().map(|Reverse(hit)| {
+                    let id = hit.document;
+                    (
+                        self.partitions[id.partition_ordinal()].id(),
+                        id.doc_id.get(),
+                    )
+                }),
+                memory.as_deref(),
+            )?;
+        }
+        Ok(FtsSearchResults::from_reserved(ranked, ranked_memory))
     }
 
     fn resolve_resident_modern_candidates(

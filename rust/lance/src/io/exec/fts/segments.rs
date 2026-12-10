@@ -156,20 +156,29 @@ pub async fn translate_legacy_row_ids(
     dataset: &Dataset,
     documents: &mut Vec<ScoredDoc>,
 ) -> Result<()> {
+    translate_legacy_hits(dataset, documents, |doc| doc).await
+}
+
+pub(super) async fn translate_legacy_hits<T>(
+    dataset: &Dataset,
+    documents: &mut Vec<T>,
+    document_mut: impl Fn(&mut T) -> &mut ScoredDoc,
+) -> Result<()> {
     if documents.is_empty() {
         return Ok(());
     }
     let row_id_index = legacy_row_id_index(dataset).await?;
-    let mut translated = Vec::with_capacity(documents.len());
-    for document in documents.drain(..) {
+    // Compact in place so the segment result keeps its reserved allocation.
+    let mut live = 0;
+    for i in 0..documents.len() {
+        let document = document_mut(&mut documents[i]);
         if let Some(address) = row_id_index.get(document.row_id)? {
-            translated.push(ScoredDoc {
-                row_id: u64::from(address),
-                ..document
-            });
+            document.row_id = u64::from(address);
+            documents.swap(live, i);
+            live += 1;
         }
     }
-    *documents = translated;
+    documents.truncate(live);
     Ok(())
 }
 
@@ -509,8 +518,31 @@ pub async fn filter_segments_for_prefilter(
     pre_filter: &dyn PreFilter,
     address_domain: bool,
 ) -> Vec<Arc<InvertedIndex>> {
+    matching_segments(
+        dataset,
+        indices,
+        segments,
+        pre_filter,
+        address_domain,
+        |_, index| index.clone(),
+    )
+    .await
+}
+
+pub(super) async fn matching_segments<T>(
+    dataset: &Dataset,
+    indices: &[Arc<InvertedIndex>],
+    segments: &[IndexMetadata],
+    pre_filter: &dyn PreFilter,
+    address_domain: bool,
+    select: impl Fn(usize, &Arc<InvertedIndex>) -> T,
+) -> Vec<T> {
     if indices.len() != segments.len() {
-        return indices.to_vec();
+        return indices
+            .iter()
+            .enumerate()
+            .map(|(i, index)| select(i, index))
+            .collect();
     }
     let segment_refs: Vec<&IndexMetadata> = segments.iter().collect();
     let coverages = if address_domain {
@@ -538,7 +570,7 @@ pub async fn filter_segments_for_prefilter(
                 address_domain,
             )
         })
-        .map(|(_, index)| index.clone())
+        .map(|(position, index)| select(position, index))
         .collect()
 }
 
@@ -608,18 +640,18 @@ pub(super) async fn combined_columns_the_prefilter_may_match(
 /// segment and a later rank lower: the heap's smallest element is then the
 /// candidate a full heap should evict.
 #[derive(Debug)]
-struct RankedSegmentDoc {
+struct RankedSegmentDoc<D> {
     score: OrderedFloat,
     segment_ordinal: std::cmp::Reverse<usize>,
     rank: std::cmp::Reverse<usize>,
-    document: ScoredDoc,
+    document: D,
     coordinate_charge: Option<MemoryReservation>,
 }
 
-impl RankedSegmentDoc {
-    fn new(segment_ordinal: usize, rank: usize, document: ScoredDoc) -> Self {
+impl<D> RankedSegmentDoc<D> {
+    fn new(segment_ordinal: usize, rank: usize, score: OrderedFloat, document: D) -> Self {
         Self {
-            score: document.score,
+            score,
             segment_ordinal: std::cmp::Reverse(segment_ordinal),
             rank: std::cmp::Reverse(rank),
             document,
@@ -638,21 +670,21 @@ impl RankedSegmentDoc {
     }
 }
 
-impl PartialEq for RankedSegmentDoc {
+impl<D> PartialEq for RankedSegmentDoc<D> {
     fn eq(&self, other: &Self) -> bool {
         self.key() == other.key()
     }
 }
 
-impl Eq for RankedSegmentDoc {}
+impl<D> Eq for RankedSegmentDoc<D> {}
 
-impl Ord for RankedSegmentDoc {
+impl<D> Ord for RankedSegmentDoc<D> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         self.key().cmp(&other.key())
     }
 }
 
-impl PartialOrd for RankedSegmentDoc {
+impl<D> PartialOrd for RankedSegmentDoc<D> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
@@ -664,17 +696,19 @@ impl PartialOrd for RankedSegmentDoc {
 /// Both segment searches route through this. They had separate copies of the
 /// loop before, and only one of them was given a tie key -- which left the
 /// Phrase path deciding ties by whichever segment finished first.
-fn merge_segment_hits(
-    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc>>,
+fn merge_segment_hits<D>(
+    candidates: &mut std::collections::BinaryHeap<std::cmp::Reverse<RankedSegmentDoc<D>>>,
     limit: usize,
     segment_ordinal: usize,
-    documents: FtsSearchResults<ScoredDoc>,
+    documents: FtsSearchResults<D>,
     memory: Option<&MemoryReservation>,
+    scored: impl Fn(&D) -> &ScoredDoc,
 ) -> Result<()> {
     let (documents, segment_memory) = documents.into_parts();
     for (rank, document) in documents.into_iter().enumerate() {
-        let mut document = RankedSegmentDoc::new(segment_ordinal, rank, document);
-        let coordinate_bytes = document.document.doc_index.capacity() * size_of::<u32>();
+        let doc = scored(&document);
+        let coordinate_bytes = doc.doc_index.capacity() * size_of::<u32>();
+        let mut document = RankedSegmentDoc::new(segment_ordinal, rank, doc.score, document);
         let coordinate_memory = segment_memory
             .reservation()
             .filter(|_| coordinate_bytes > 0);
@@ -700,7 +734,8 @@ fn merge_segment_hits(
 
 // Erase the individual search future before combining it with the executor's
 // stream so its Send bound is checked where it owns the segment inputs.
-type SegmentSearch = BoxFuture<'static, Result<(usize, FtsSearchResults<ScoredDoc>)>>;
+pub(super) type SegmentSearch<D = ScoredDoc> =
+    BoxFuture<'static, Result<(usize, FtsSearchResults<D>)>>;
 
 #[allow(clippy::too_many_arguments)]
 pub async fn search_prepared_segments(
@@ -744,6 +779,7 @@ pub async fn search_prepared_segments(
         limit,
         unordered_results,
         memory.as_deref(),
+        |doc| doc,
     )
     .await
 }
@@ -790,15 +826,23 @@ pub(super) async fn search_segments(
             .boxed()
         })
         .collect::<Vec<_>>();
-    merge_segment_results(searches.into_iter(), limit, false, memory.as_deref()).await
+    merge_segment_results(
+        searches.into_iter(),
+        limit,
+        false,
+        memory.as_deref(),
+        |doc| doc,
+    )
+    .await
 }
 
-async fn merge_segment_results(
-    mut searches: impl ExactSizeIterator<Item = SegmentSearch> + Send,
+pub(super) async fn merge_segment_results<D: Send + 'static>(
+    mut searches: impl ExactSizeIterator<Item = SegmentSearch<D>> + Send,
     limit: usize,
     unordered_results: bool,
     memory: Option<&FtsSearchMemory>,
-) -> Result<FtsSearchResults<ScoredDoc>> {
+    scored: impl Fn(&D) -> &ScoredDoc + Send + Sync,
+) -> Result<FtsSearchResults<D>> {
     if searches.len() == 1
         && let Some(search) = searches.next()
     {
@@ -816,6 +860,7 @@ async fn merge_segment_results(
             segment_ordinal,
             documents,
             heap_memory.as_ref(),
+            &scored,
         )?;
     }
     let documents = if unordered_results {
@@ -854,7 +899,7 @@ mod tests {
         const COORDINATE_CAPACITY: usize = 256;
         let coordinate_bytes = COORDINATE_CAPACITY * size_of::<u32>();
         let input_bytes = 4 * size_of::<ScoredDoc>();
-        let heap_bytes = 4 * size_of::<RankedSegmentDoc>();
+        let heap_bytes = 4 * size_of::<RankedSegmentDoc<ScoredDoc>>();
         let output_bytes = limit * size_of::<ScoredDoc>() + 4 * size_of::<MemoryReservation>();
         // Both segments can be live when the heap first allocates. Only the
         // output Vec and its reservation Vec are allocated during the final
@@ -890,9 +935,10 @@ mod tests {
             make_segment(1, [(10, 3, 4.0), (10, 4, 2.0)]),
         ];
         let expected = [(40, 7, 4.0_f32), (10, 3, 4.0), (40, 8, 2.0), (10, 4, 2.0)];
-        let results = merge_segment_results(segments.into_iter(), limit, false, Some(&memory))
-            .await
-            .unwrap();
+        let results =
+            merge_segment_results(segments.into_iter(), limit, false, Some(&memory), |doc| doc)
+                .await
+                .unwrap();
         assert_eq!(results.len(), limit);
         let physical_rows = results.rows.capacity() * size_of::<ScoredDoc>();
         for (hit, &(row_id, coordinate, score)) in results.iter().zip(&expected[..limit]) {

@@ -3078,6 +3078,7 @@ impl Dataset {
                     let allowed_kwargs = [
                         "analyzer",
                         "document_granularity",
+                        "covering_columns",
                         "with_position",
                         "base_tokenizer",
                         "language",
@@ -3113,6 +3114,9 @@ impl Dataset {
                     }
 
                     params = FtsTokenizerOptions::from_kwargs(kwargs)?.apply(params)?;
+                    if let Some(columns) = kwargs.get_item("covering_columns")? {
+                        params = params.with_covering_columns(columns.extract()?);
+                    }
                     if let Some(document_granularity) = kwargs.get_item("document_granularity")? {
                         let document_granularity: String = document_granularity.extract()?;
                         params = params.document_granularity(

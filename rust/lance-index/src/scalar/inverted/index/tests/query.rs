@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::InvertedIndexPlugin;
 use crate::scalar::registry::ScalarIndexPlugin;
+use datafusion_execution::memory_pool::{GreedyMemoryPool, MemoryPool};
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_io::object_store::WrappingObjectStore;
 use object_store::list::PaginatedListStore;
@@ -949,6 +951,57 @@ async fn prepared_results(
     }
     results.sort_unstable();
     results
+}
+
+#[tokio::test]
+async fn test_prepared_locations_follow_hits_and_hold_their_search_memory() {
+    let store = Arc::new(LanceIndexStore::new(
+        ObjectStore::memory().into(),
+        object_store::path::Path::from("index"),
+        Arc::new(LanceCache::no_cache()),
+    ));
+    write_pair_partition(&store, 7, &[("skip", "other", 11), ("alpha", "beta", 12)]).await;
+    write_pair_partition(&store, 42, &[("alpha", "beta", 21), ("skip", "other", 22)]).await;
+    let index = load_test_index(store, vec![7, 42]).await;
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(2)));
+    let prepared = crate::scalar::inverted::prepare_bm25_query(
+        std::slice::from_ref(&index),
+        Tokens::new(vec!["alpha".to_owned()], DocType::Text),
+        &params,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 << 20));
+    let (documents, locations) = index
+        .bm25_search_prepared_with_locations(
+            Arc::new(prepared),
+            params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            FtsSearchMemory::for_pool(&pool),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(documents.len(), 2);
+    assert_eq!(locations.len(), 2);
+    let mut hits: Vec<_> = documents
+        .iter()
+        .zip(locations.iter())
+        .map(|(document, &location)| (document.row_id, location))
+        .collect();
+    hits.sort_unstable();
+    assert_eq!(hits, [(12, (7, 1)), (21, (42, 0))]);
+    drop(documents);
+    assert_eq!(
+        pool.reserved(),
+        locations.rows.capacity() * size_of::<(u64, u32)>()
+    );
+    drop(locations);
+    assert_eq!(pool.reserved(), 0);
 }
 
 #[tokio::test]

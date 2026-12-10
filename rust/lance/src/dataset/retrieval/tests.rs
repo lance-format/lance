@@ -1597,8 +1597,11 @@ async fn test_batch_ivf_rq_preselected_partitions_preserve_per_query_centroid_di
     assert_eq!(batch_q1, single1_pairs);
 }
 
+#[rstest]
 #[tokio::test]
-async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later() {
+async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later(
+    #[values(false, true)] covering: bool,
+) {
     use lance_index::scalar::FullTextSearchQuery;
 
     let schema = Arc::new(Schema::new(vec![
@@ -1641,25 +1644,39 @@ async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later() {
         .new_dataset
         .as_ref()
         .clone();
-    ds.create_index(
-        &["text"],
-        IndexType::Inverted,
-        None,
-        &InvertedIndexParams::default(),
-        true,
-    )
-    .await
-    .unwrap();
+    let mut params = InvertedIndexParams::default();
+    if covering {
+        params = params.with_covering_columns(vec!["id".into()]);
+    }
+    ds.create_index(&["text"], IndexType::Inverted, None, &params, true)
+        .await
+        .unwrap();
 
     let ds = Arc::new(ds);
     let mut scanner = ds.scan();
     scanner
-        .project(&["id"])
+        .full_text_search(
+            FullTextSearchQuery::new("rocket".to_string())
+                .with_column("text".into())
+                .unwrap()
+                .limit(Some(1)),
+        )
         .unwrap()
-        .with_row_id()
-        .full_text_search(FullTextSearchQuery::new("rocket".to_string()).limit(Some(1)))
-        .unwrap();
+        .project(&["id", "_score"])
+        .unwrap()
+        .with_row_id();
+    let plan = scanner.explain_plan(false).await.unwrap();
+    assert_eq!(plan.contains("FtsCoveringExec"), covering, "{plan}");
     let scanner_batch = scanner.try_into_batch().await.unwrap();
+    let payload = scanner_batch["id"]
+        .as_any()
+        .downcast_ref::<Int32Array>()
+        .unwrap();
+    assert_eq!(payload.values().as_ref(), &[1]);
+    let scores = scanner_batch["_score"]
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
     let scanner_row_ids: Vec<u64> = scanner_batch[ROW_ID]
         .as_any()
         .downcast_ref::<UInt64Array>()
@@ -1697,6 +1714,8 @@ async fn test_fts_cutoff_tie_matches_scanner_when_stable_row_id_moves_later() {
         hits.row_ids, scanner_row_ids,
         "retrieval FTS tie cutoff must match Scanner physical-address tie-breaking"
     );
+
+    assert_eq!(hits.scores[0].to_bits(), scores.value(0).to_bits());
 
     // Same-row ListElement tie order must remain stable (matching `MatchQueryExec`
     // rather than re-sorting by `doc_index`).

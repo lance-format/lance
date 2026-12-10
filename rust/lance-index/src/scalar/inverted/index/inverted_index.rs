@@ -1529,9 +1529,28 @@ impl InvertedIndex {
         mapping: RowAddrTranslatorRef<'_>,
         dest_store: &dyn IndexStore,
     ) -> Result<CreatedIndex> {
+        self.remap_with_columns(mapping, dest_store, &[]).await
+    }
+
+    /// Physically remap a partitioned index and carry the declared document
+    /// columns through the same removed-ordinal selection as its postings.
+    /// The source and destination stores contain all the data this reads.
+    ///
+    /// ```
+    /// # use lance_index::scalar::{IndexStore, RowAddrTranslatorRef, inverted::InvertedIndex};
+    /// # async fn example(index: &InvertedIndex, map: RowAddrTranslatorRef<'_>, dest: &dyn IndexStore) -> lance_core::Result<()> {
+    /// index.remap_with_columns(map, dest, &[3]).await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn remap_with_columns(
+        &self,
+        mapping: RowAddrTranslatorRef<'_>,
+        dest_store: &dyn IndexStore,
+        fields: &[i32],
+    ) -> Result<CreatedIndex> {
         let mut builder = self.to_builder();
         let files = builder
-            .remap_with(mapping, self.store.clone(), dest_store)
+            .remap_with(mapping, self.store.clone(), dest_store, fields)
             .await?;
 
         builder.into_created_index(files, self.index_version())

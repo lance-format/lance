@@ -4621,6 +4621,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures",
+ "hex",
  "lance-arrow",
  "lance-core",
  "lance-file",

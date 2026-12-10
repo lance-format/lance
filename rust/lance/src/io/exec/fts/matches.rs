@@ -22,6 +22,7 @@ use lance_index::scalar::inverted::{
     MemBM25Scorer, PreparedBm25Query, SCORE_COL, prepare_bm25_query_with_operator,
 };
 
+use super::segments::{cutoff_may_be_tied, cutoff_tie_unresolved, widen_limit_for_tie_rerank};
 use super::selection::FtsIndexMetrics;
 
 #[derive(Clone)]
@@ -59,16 +60,73 @@ impl PreparedMatch {
     }
 }
 
-/// Complete cutoff ties in `(score DESC, _rowaddr ASC)` order before applying
-/// the requested limit. Equal hits within one row keep their input order,
-/// including distinct `ListElement` hits.
-pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
+pub(super) async fn search_with_tie_completion<D, SearchFuture>(
+    prepared: Arc<PreparedMatch>,
+    completing_ties: bool,
+    boost: f32,
+    memory: Option<&FtsSearchMemory>,
+    search: impl Fn(Arc<PreparedMatch>) -> SearchFuture,
+    document: impl Fn(&D) -> &ScoredDoc,
+) -> Result<FtsSearchResults<D>>
+where
+    SearchFuture: Future<Output = Result<FtsSearchResults<D>>>,
+{
+    let requested_limit = prepared.params.limit;
+    let searched_limit = widen_limit_for_tie_rerank(requested_limit, completing_ties);
+    let with_limit = |limit| {
+        let mut params = prepared.params.as_ref().clone();
+        params.limit = limit;
+        Arc::new(PreparedMatch {
+            params: Arc::new(params),
+            ..prepared.as_ref().clone()
+        })
+    };
+    let search_params = if requested_limit == searched_limit {
+        prepared.clone()
+    } else {
+        with_limit(searched_limit)
+    };
+    let documents = search(search_params).await?;
+    // An unbounded search has no cutoff, so avoid allocating scores for it.
+    if cutoff_may_be_tied(documents.len(), requested_limit, searched_limit) {
+        let mut scores = FtsSearchResults::collect(
+            documents.iter().map(|hit| document(hit).score.0 * boost),
+            memory,
+        )?;
+        // The search may have skipped its final sort. If a tie still reaches
+        // the widened cutoff, search without a bound before ranking by row address.
+        scores
+            .rows
+            .sort_unstable_by(|left, right| right.total_cmp(left));
+        if cutoff_tie_unresolved(&scores, requested_limit, searched_limit) {
+            drop(documents);
+            drop(scores);
+            return search(with_limit(None)).await;
+        }
+    }
+    Ok(documents)
+}
+
+/// Keep each hit's optional payload location attached while ranking in address order.
+pub(super) fn finalize_scored_documents<D>(
+    documents: &mut Vec<D>,
+    rerank: bool,
+    limit: Option<usize>,
+    document: impl Fn(&D) -> &ScoredDoc,
+) {
     if rerank {
-        documents.sort_by(compare_ranked_documents);
+        documents.sort_by(|left, right| compare_ranked_documents(document(left), document(right)));
         if let Some(limit) = limit {
             documents.truncate(limit);
         }
     }
+}
+
+/// Complete cutoff ties in `(score DESC, _rowaddr ASC)` order before applying
+/// the requested limit. Equal hits within one row keep their input order,
+/// including distinct `ListElement` hits.
+pub fn rerank_scored_documents(documents: &mut Vec<ScoredDoc>, rerank: bool, limit: Option<usize>) {
+    finalize_scored_documents(documents, rerank, limit, |doc| doc);
 }
 
 /// The `(identity, score)` batch an FTS node emits, in
@@ -99,7 +157,7 @@ fn compare_ranked_documents(left: &ScoredDoc, right: &ScoredDoc) -> Ordering {
         .then_with(|| left.row_id.cmp(&right.row_id))
 }
 
-fn build_scored_documents_batch<'a>(
+pub(super) fn build_scored_documents_batch<'a>(
     schema: SchemaRef,
     documents: impl Iterator<Item = &'a ScoredDoc> + Clone,
 ) -> Result<RecordBatch> {
@@ -134,22 +192,32 @@ pub(super) fn native_scored_documents_batch(
     };
     let documents = &documents.rows;
     if rerank {
-        // Sort indices with the input ordinal as the final key to preserve
-        // stable output order and let the task pool account for sort scratch.
-        let mut order = FtsSearchResults::collect(0..documents.len(), Some(memory))?;
-        order.rows.sort_unstable_by(|&left, &right| {
-            compare_ranked_documents(&documents[left], &documents[right]).then(left.cmp(&right))
-        });
-        if let Some(limit) = limit {
-            order.rows.truncate(limit);
-        }
+        let order = reserved_rank_order(documents, limit, memory, |doc| doc)?;
         build_reserved_documents_batch(schema, order.iter().map(|&index| &documents[index]), memory)
     } else {
         build_reserved_documents_batch(schema, documents.iter(), memory)
     }
 }
 
-fn build_reserved_documents_batch<'a>(
+/// Keep the input in place and charge the tie-breaking sort order to the query pool.
+pub(super) fn reserved_rank_order<D>(
+    hits: &[D],
+    limit: Option<usize>,
+    memory: &FtsSearchMemory,
+    document: impl Fn(&D) -> &ScoredDoc,
+) -> Result<FtsSearchResults<usize>> {
+    let mut order = FtsSearchResults::collect(0..hits.len(), Some(memory))?;
+    order.rows.sort_unstable_by(|&left, &right| {
+        compare_ranked_documents(document(&hits[left]), document(&hits[right]))
+            .then(left.cmp(&right))
+    });
+    if let Some(limit) = limit {
+        order.rows.truncate(limit);
+    }
+    Ok(order)
+}
+
+pub(super) fn build_reserved_documents_batch<'a>(
     schema: SchemaRef,
     documents: impl ExactSizeIterator<Item = &'a ScoredDoc> + Clone,
     memory: &FtsSearchMemory,
@@ -214,7 +282,9 @@ impl AsRef<[u8]> for ReservedOutputBuffer {
 
 // Each output allocation was reserved before materializing the values. Arrow
 // slices and clones keep that individual reservation with the same backing.
-fn reserved_scalar_buffer<T: ArrowNativeType>(values: FtsSearchResults<T>) -> ScalarBuffer<T> {
+pub(super) fn reserved_scalar_buffer<T: ArrowNativeType>(
+    values: FtsSearchResults<T>,
+) -> ScalarBuffer<T> {
     let (values, memory) = values.into_parts();
     if values.capacity() == 0 {
         return ScalarBuffer::from(values);

@@ -54,6 +54,30 @@ bitmap batch `output_rows` is not a logical candidate count. Search-specific
 comparisons retain their producer-specific meaning; no per-document FTS counters
 are added.
 
+### FTS covering projection
+
+Each `FtsCoveringExec` in `analyze_plan` reports one projected field across
+all partitions of that node. An indexed row can use a cached document column or
+a point read. An unindexed winner can require a table Take.
+
+| Measurement | Unit | Meaning |
+| --- | --- | --- |
+| `covering_column_fills`, `covering_column_fill_bytes` | columns, encoded bytes | Successful reads of the selected column's encoded buffers by the cache loader. Cache hits and concurrent waiters contribute zero. The count excludes file metadata. |
+| `covering_demand_rows`, `covering_take_rows` | rows | Rows returned by uncached index point reads and table Takes, respectively. The reader coalesces duplicate document ordinals within each partition and input batch. |
+| `covering_session_fill_peak_bytes` | bytes | Largest simultaneous session fill reservation observed when this node acquired a fill. Includes concurrent fills in the same session. A node that acquired none reports zero. |
+| `covering_encoded_borrowed_bytes`, `covering_encoded_borrowed_peak_bytes` | bytes | Current and peak encoded column bytes referenced by active readers. Each reader counts its borrow, including while issued I/O drains after cache eviction. |
+| `covering_output_peak_bytes` | bytes | Peak combined DataFusion reservations for this node's point reads, decoded winners and output reordering. The consumer takes ownership of each emitted batch. |
+
+Session clones share the in-flight fill budget. Independent sessions configured
+with the same index cache backend share resident entries and evictions, but each
+session admits fills up to one eighth of the backend capacity. With two such
+sessions, simultaneous fill reservations can reach one quarter of that capacity
+if their DataFusion pools allow it. A fill uses one reservation against both
+limits. Shrinking the cache evicts entries while readers already using those
+buffers retain their references until their reads finish. Multiple readers can
+borrow the same cached buffers. Report borrowed bytes, resident cache weight,
+DataFusion reservations and process RSS separately.
+
 ## Merge-insert analysis
 
 `MergeInsertJob::analyze_plan_report`, `analyze_plan_report_batches`, and

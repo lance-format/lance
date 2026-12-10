@@ -33,25 +33,8 @@ use crate::scalar::{IndexReader, IndexStore, OldIndexDataFilter, RowIdRemapper};
 
 use super::index::{
     DocSet, NUM_TOKEN_COL, count_row_id_runs, dequantize_doc_length, doc_index_storage_column,
-    document_coordinate_rank, quantize_doc_length,
+    quantize_doc_length,
 };
-
-/// [`docs_identity_column`] for an opened docs file, whose schema is a Lance
-/// schema rather than an Arrow one.
-pub fn docs_identity_column_of(
-    reader: &dyn lance_index_core::scalar::IndexReader,
-) -> Result<&'static str> {
-    if reader.schema().field(ROW_ADDR).is_some() {
-        Ok(ROW_ADDR)
-    } else if reader.schema().field(ROW_ID).is_some() {
-        Ok(ROW_ID)
-    } else {
-        Err(Error::invalid_input(format!(
-            "docs file has neither a {ROW_ADDR} nor a {ROW_ID} column; it cannot identify its \
-             documents"
-        )))
-    }
-}
 
 /// The column holding each document's identity in a `docs.lance` file.
 ///
@@ -65,10 +48,10 @@ pub fn docs_identity_column_of(
 /// `u64` either way, so a file whose column disagrees with its declared
 /// version fails here on a missing column instead of silently reinterpreting
 /// addresses as ids.
-pub fn docs_identity_column(schema: &arrow_schema::Schema) -> Result<&'static str> {
-    if schema.column_with_name(ROW_ADDR).is_some() {
+pub(super) fn docs_identity_column_of(reader: &dyn IndexReader) -> Result<&'static str> {
+    if reader.schema().field(ROW_ADDR).is_some() {
         Ok(ROW_ADDR)
-    } else if schema.column_with_name(ROW_ID).is_some() {
+    } else if reader.schema().field(ROW_ID).is_some() {
         Ok(ROW_ID)
     } else {
         Err(Error::invalid_input(format!(
@@ -1860,8 +1843,7 @@ impl PartitionDocuments {
                 })
             })
             .transpose()?;
-        let coordinate_rank =
-            document_coordinate_rank(&arrow_schema::Schema::from(reader.schema()));
+        let coordinate_rank = super::stored_document_coordinates(reader.schema()).len();
         let identity_column = docs_identity_column_of(reader)?;
         Ok(Self {
             store,
@@ -4128,6 +4110,119 @@ mod tests {
         assert_eq!(lengths.total_tokens(), 10);
         assert_eq!(lengths.scoring_norms().unwrap().len(), 3);
         assert_eq!(lengths.deep_size_of() - before_norms, 3);
+    }
+
+    #[rstest::rstest]
+    #[case::row_id(ROW_ID)]
+    #[case::row_address(ROW_ADDR)]
+    #[tokio::test]
+    async fn covering_document_roles_keep_payload_out_of_scoring_and_list_coordinates(
+        #[case] identity: &'static str,
+    ) {
+        let (_directory, store, cache) = test_store();
+        let numbers = Arc::new(UInt32Array::from(vec![3, 5])) as ArrayRef;
+        let strings =
+            Arc::new(arrow_array::StringArray::from(vec![Some("three"), None])) as ArrayRef;
+        for (path, name, values, nullable, declaration, rank, covers) in [
+            (
+                "payload.lance",
+                "id",
+                numbers.clone(),
+                true,
+                Some("7"),
+                0,
+                true,
+            ),
+            (
+                "reserved.lance",
+                "_doc_index_0",
+                numbers.clone(),
+                false,
+                Some("7"),
+                0,
+                false,
+            ),
+            (
+                "bad-id.lance",
+                "_doc_index_0",
+                strings.clone(),
+                true,
+                Some("invalid"),
+                0,
+                false,
+            ),
+            (
+                "missing.lance",
+                "_doc_index_0",
+                strings,
+                true,
+                None,
+                0,
+                false,
+            ),
+            (
+                "nullable.lance",
+                "_doc_index_0",
+                numbers.clone(),
+                true,
+                None,
+                0,
+                false,
+            ),
+            (
+                "gap.lance",
+                "_doc_index_1",
+                numbers.clone(),
+                false,
+                None,
+                0,
+                false,
+            ),
+            ("list.lance", "_doc_index_0", numbers, false, None, 1, false),
+        ] {
+            let metadata = declaration
+                .map(|ids| ("covering_field_ids".to_string(), ids.to_string()))
+                .into_iter()
+                .collect();
+            let schema = Arc::new(Schema::new_with_metadata(
+                vec![
+                    Field::new(identity, DataType::UInt64, false),
+                    Field::new(NUM_TOKEN_COL, DataType::UInt32, false),
+                    Field::new(name, values.data_type().clone(), nullable),
+                ],
+                metadata,
+            ));
+            let batch = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(UInt64Array::from(vec![11, 12])),
+                    Arc::new(UInt32Array::from(vec![1, 2])),
+                    values,
+                ],
+            )
+            .unwrap();
+            let mut writer = store.new_index_file(path, schema).await.unwrap();
+            writer.write_record_batch(batch).await.unwrap();
+            writer.finish().await.unwrap();
+            let reader = store.open_index_file(path).await.unwrap();
+            assert_eq!(
+                super::super::covering_document_fields(reader.schema(), &[7, 8]).is_some(),
+                covers,
+                "{path}"
+            );
+            let docs = DocSet::load(reader, false, None).await.unwrap();
+            assert_eq!((docs.row_id(1), docs.total_tokens_num()), (12, 3));
+            assert_eq!(docs.identity_column(), identity);
+            assert_eq!(docs.coordinate_rank(), rank, "{path}");
+            if rank != 0 {
+                assert_eq!(docs.doc_index(1), vec![5]);
+            }
+            let lazy = open_documents(store.clone(), path, cache.as_ref(), None)
+                .await
+                .unwrap();
+            assert_eq!(lazy.identity_column(), identity);
+            assert_eq!(lazy.coordinate_rank, rank, "{path}");
+        }
     }
 
     #[tokio::test]
