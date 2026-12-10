@@ -197,8 +197,8 @@ enum Forbid {
     IndexWrite(IndexWrite),
     /// No edit of this index segment.
     SegmentEdit(Uuid),
-    /// This field, bound in a fragment the transaction mints, was not replaced
-    /// by a new field, as a cast does: the values would be read back as null.
+    /// No cast replaced this field, which the transaction binds in a fragment
+    /// it mints: the new field would read those values back as null.
     /// A plain drop is adapted to after the check instead.
     FieldReplaced(i32),
     /// No new base values were written for this field in this fragment: they
@@ -880,9 +880,8 @@ impl From<&CompositeOperation> for Footprint {
         // A cast is spelled as a drop plus an add of the same name, rewriting
         // the data from the values read, so values written since would be
         // lost. Names are not matched, so an unrelated drop and add in one set
-        // conflicts spuriously. Committed, the dropped field counts as
-        // replaced (see `Did::adds_field`), so a writer that bound it in a
-        // fragment of its own is not adapted as for a drop.
+        // conflicts spuriously. Committed, the drop counts as a replacement;
+        // see `Did::adds_field`.
         let adds_field = composite_operation
             .iter_actions()
             .any(|action| matches!(action, Action::AddField(_)));

@@ -69,8 +69,10 @@ impl DropField {
         true
     }
 
-    /// The field's definition. Whatever names the field needs it to still be
-    /// there, so it collides with a drop landing first.
+    /// The field's definition, and its removal. A write that names the field
+    /// in a committed fragment needs it to still be there, so it collides with
+    /// a drop landing first; one into a fragment the pending set mints is
+    /// adapted instead.
     ///
     /// Landing second, the drop tombstones the field everywhere, so data
     /// written for it concurrently is unread rather than wrong; a child added
