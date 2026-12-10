@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use super::*;
+use lance_select::RowAddrSelection;
 
 #[test]
 fn test_conflicts() {
@@ -804,6 +805,88 @@ fn test_rewrite_conflicts_with_data_overlay() {
                 "rewrite of fragment 1 should not conflict with {other:?}, got {result:?}"
             );
         }
+    }
+}
+
+#[rstest::rstest]
+#[case::overlap(Some(RowAddrSelection::Partial([0].into_iter().collect())), 1, false, true)]
+#[case::disjoint_rows(Some(RowAddrSelection::Partial([6].into_iter().collect())), 1, false, false)]
+#[case::whole_fragment(Some(RowAddrSelection::Full), 1, true, true)]
+#[case::removed_fragment(Some(RowAddrSelection::Partial([0].into_iter().collect())), 1, true, true)]
+#[case::unknown_rows(None, 1, false, true)]
+#[case::removed_fragment_without_rows(None, 1, true, true)]
+#[case::other_fragment(None, 0, false, false)]
+fn test_delete_conflicts_with_data_overlay(
+    #[case] deleted_rows: Option<RowAddrSelection>,
+    #[case] overlay_fragment: u64,
+    #[case] is_fragment_removed: bool,
+    #[case] has_conflict: bool,
+    #[values(false, true)] is_sparse: bool,
+) {
+    let delete = Operation::Delete {
+        updated_fragments: if is_fragment_removed {
+            vec![]
+        } else {
+            vec![Fragment::new(1)]
+        },
+        deleted_fragment_ids: if is_fragment_removed { vec![1] } else { vec![] },
+        predicate: "x > 2".into(),
+    };
+    let affected_rows = deleted_rows.map(|selection| {
+        let mut rows = RowAddrTreeMap::new();
+        match selection {
+            RowAddrSelection::Full => rows.insert_fragment(1),
+            RowAddrSelection::Partial(offsets) => rows.insert_bitmap(1, offsets),
+        }
+        rows
+    });
+    let coverage = if is_sparse {
+        OverlayCoverage::sparse(vec![[5].into_iter().collect(), [0].into_iter().collect()])
+    } else {
+        OverlayCoverage::dense([0].into_iter().collect())
+    };
+    let overlay = Transaction::new(
+        0,
+        Operation::DataOverlay {
+            groups: vec![DataOverlayGroup {
+                fragment_id: overlay_fragment,
+                overlays: vec![lance_table::format::overlay::DataOverlayFile {
+                    data_file: DataFile::new_legacy_from_fields(
+                        "overlay.lance",
+                        if is_sparse { vec![0, 1] } else { vec![0] },
+                        None,
+                    ),
+                    coverage,
+                    committed_version: 0,
+                }],
+            }],
+        },
+        None,
+    );
+    let mut rebase = TransactionRebase {
+        row_history: None,
+        modified_fragment_ids: modified_fragment_ids(&delete).collect(),
+        transaction: Transaction::new(0, delete, None),
+        initial_fragments: HashMap::new(),
+        affected_rows: affected_rows.as_ref(),
+        frag_reuse_base: None,
+        conflicting_mem_wal_compacted_sstables: Vec::new(),
+        current_lineage: None,
+        untagged_reuse: None,
+        current_live: None,
+        current_schema: None,
+        read_fragments: None,
+        read_schema: None,
+        reuse: Default::default(),
+        staged_replay: false,
+    };
+    let result = rebase.check_txn(&overlay, 1);
+    if has_conflict {
+        let error = result.unwrap_err();
+        assert!(matches!(error, Error::RetryableCommitConflict { .. }));
+        assert!(error.to_string().contains("DataOverlay"), "{error}");
+    } else {
+        result.unwrap();
     }
 }
 

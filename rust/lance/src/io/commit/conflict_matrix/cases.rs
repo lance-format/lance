@@ -14,6 +14,7 @@ use super::invariants;
 use super::oracle;
 use super::scenarios::{OVERLAY_VALUE, Placement, Scenario, Staged, fixture};
 use super::{Isolation, Outcome};
+use crate::dataset::{CommitBuilder, DeleteBuilder};
 use crate::{Dataset, Error};
 
 /// What each ordered pair does today, observed rather than derived, stated
@@ -45,7 +46,7 @@ const MATRIX: &str = "\
                           | ap dl df ur uc ov dr pj pa mg ma ci rw ow rs cf va vc v+
 append                    | L  L  L  L  L  L  L  L  R  R  R  L  L  X  X  L  R* R* R*
 delete                    | L  R  R  L  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
-delete_whole_fragment     | L  R  R  R  R  L  R  L  L  R  R  L  R  X  X  L  R* R* R*
+delete_whole_fragment     | L  R  R  R  R  R  R  L  L  R  R  L  R  X  X  L  R* R* R*
 update_rewrite_rows       | L  L  R  R  R  R  R  L  R  R  R  L  R  X  X  L  R* R* R*
 update_rewrite_columns    | L  R  R  R  R  R  R  R  R  R  R  L  R  X  X  L  R* R* R*
 data_overlay              | L  L  R  R  L  L  L  R  R  R  R  L  R  X  X  L  R* R* R*
@@ -528,6 +529,47 @@ async fn delete_must_not_drop_a_concurrent_overlay() {
          with the overlaid value {OVERLAY_VALUE} gone",
         int_column(&after, "c"),
     );
+}
+
+/// A stale predicate must not delete rows whose values an overlay changed.
+#[rstest]
+#[case::partial_fragment("c = 102")]
+#[case::whole_fragment("c >= 100 AND c < 103")]
+#[case::whole_dataset("c >= 100")]
+#[case::without_affected_rows("true")]
+#[tokio::test]
+async fn delete_conflicts_with_an_overlay_of_selected_rows(#[case] predicate: &str) {
+    let base = fixture().await;
+    let staged = DeleteBuilder::new(base.clone(), predicate)
+        .execute_uncommitted()
+        .await
+        .unwrap();
+    let after_overlay = Scenario::DataOverlay
+        .stage(&base)
+        .await
+        .unwrap()
+        .commit(&base)
+        .await
+        .unwrap();
+
+    let mut builder = CommitBuilder::new(base).with_max_retries(1);
+    if let Some(rows) = staged.affected_rows {
+        builder = builder.with_affected_rows(rows);
+    }
+    let error = builder.execute(staged.transaction).await.unwrap_err();
+    assert!(matches!(error, Error::RetryableCommitConflict { .. }));
+    assert!(error.to_string().contains("DataOverlay"), "{error}");
+
+    // Retrying from the overlaid snapshot must re-evaluate the predicate.
+    if predicate != "true" {
+        let result = DeleteBuilder::new(Arc::new(after_overlay), predicate)
+            .execute()
+            .await
+            .unwrap();
+        let batch = result.new_dataset.scan().try_into_batch().await.unwrap();
+        assert!(int_column(&batch, "c").contains(&OVERLAY_VALUE));
+        assert!(int_column(&batch, "a").contains(&2));
+    }
 }
 
 /// A `Delete` must not reinstate a data file a concurrent `Project` pruned.

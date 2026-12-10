@@ -5,6 +5,7 @@ mod create_index;
 mod rewrite;
 
 use super::*;
+use lance_select::RowAddrSelection;
 use lance_table::transaction::action::{Footprint, Verdict, Window};
 
 impl<'a> TransactionRebase<'a> {
@@ -174,11 +175,36 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Project { .. }
                 | Operation::Append { .. }
                 | Operation::UpdateConfig { .. }
-                // A concurrent overlay is inert against the rows we delete
-                // (deletions take precedence over overlays) and otherwise
-                // preserves physical offsets, so it never conflicts.
-                | Operation::DataOverlay { .. }
                 | Operation::UpdateBases { .. } => Ok(()),
+                Operation::DataOverlay { groups } => {
+                    // The overlay may have changed the values that selected a
+                    // deleted row. Retry from a fresh snapshot on any overlap,
+                    // or conservatively by fragment without affected rows.
+                    for group in groups {
+                        if !self.modified_fragment_ids.contains(&group.fragment_id) {
+                            continue;
+                        }
+                        let Some(affected_rows) = self.affected_rows else {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        };
+                        let coverage = overlay_group_coverage(group);
+                        let has_overlap = match affected_rows.get(&(group.fragment_id as u32)) {
+                            Some(RowAddrSelection::Full) => !coverage.is_empty(),
+                            Some(RowAddrSelection::Partial(deleted)) => {
+                                !deleted.is_disjoint(&coverage)
+                            }
+                            None => false,
+                        };
+                        if has_overlap {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                    }
+                    Ok(())
+                }
                 Operation::Rewrite { groups, .. } => {
                     if groups
                         .iter()
@@ -210,9 +236,12 @@ impl<'a> TransactionRebase<'a> {
                     updated_fragments,
                     deleted_fragment_ids: removed_fragment_ids,
                     ..
-                } => {
-                    self.check_named_row_changes(updated_fragments, removed_fragment_ids, other_transaction, other_version)
-                }
+                } => self.check_named_row_changes(
+                    updated_fragments,
+                    removed_fragment_ids,
+                    other_transaction,
+                    other_version,
+                ),
                 Operation::Merge { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
@@ -222,7 +251,9 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
+                Operation::Unknown { .. } => {
+                    Err(self.incompatible_conflict_err(other_transaction, other_version))
+                }
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
