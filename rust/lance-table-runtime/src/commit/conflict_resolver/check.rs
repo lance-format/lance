@@ -152,7 +152,10 @@ impl<'a> TransactionRebase<'a> {
     /// committed fragments, and for a named `CreateIndex` only once an action
     /// set committed underneath it (see [`Self::repair_index_coverage`]).
     pub fn needs_committed_history(&self, committed: &[(u64, &Transaction)]) -> bool {
-        if new_coverage(&self.transaction, &HashSet::new()).is_empty() {
+        if new_coverage(&self.transaction, &HashSet::new())
+            .iter()
+            .all(|coverage| coverage.fragments.is_empty())
+        {
             return false;
         }
         matches!(self.transaction.operation, Operation::CompositeOperation(_))
