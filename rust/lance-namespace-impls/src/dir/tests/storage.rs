@@ -1404,12 +1404,13 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
                 .unwrap();
             assert_eq!(described.schema.unwrap().fields[0].name, field);
             let error = reader.describe_table(request.clone()).await.unwrap_err();
+            let message = error.to_string();
             assert_eq!(
-                namespace_code(&error),
-                Some(ErrorCode::InvalidInput),
-                "{error}"
+                mutation_error_code(error),
+                ErrorCode::InvalidInput,
+                "{message}"
             );
-            assert!(error.to_string().contains("base_store_params"), "{error}");
+            assert!(message.contains("base_store_params"), "{message}");
             main.delete_branch("feature/dev.lance").await.unwrap();
         } else {
             let described = reader.describe_table(request.clone()).await.unwrap();
