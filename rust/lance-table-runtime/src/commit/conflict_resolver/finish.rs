@@ -334,60 +334,17 @@ impl<'a> TransactionRebase<'a> {
     /// file of this set's that holds anything other than the rows it read as
     /// deleted plus the rows it says it deletes, conflicts.
     async fn settle_rows(&mut self, dataset: &Table, rows: RowsToSettle) -> Result<()> {
-        let RowsToSettle {
-            fragment_id,
-            physical_rows,
-            current_deletions,
-            initial_deletions,
-            overlaid,
-            written,
-        } = rows;
-        let conflict = |reason: String| self.preempted_on(dataset, fragment_id, reason);
-        let deleted_since = &current_deletions - &initial_deletions;
-
-        if let Some(overlaid) = overlaid {
-            let lost = &deleted_since & &overlaid;
-            if !lost.is_empty() {
-                let sample: Vec<u32> = lost.iter().take(5).collect();
-                return Err(conflict(format!(
-                    "a concurrent transaction deleted or moved overlaid rows at offsets {sample:?}"
-                )));
-            }
-        }
-
-        let Some(written) = written else {
-            return Ok(());
-        };
+        let fragment_id = rows.fragment_id;
         let affected = self
             .affected_rows
             .zip(u32::try_from(fragment_id).ok())
             .and_then(|(rows, id)| rows.get_fragment_bitmap(id));
-        let Some(affected) = affected else {
-            return Err(conflict(
-                "the rows this transaction deletes there are not known".into(),
-            ));
+        let merged = match rows.merge(affected) {
+            Ok(Some(merged)) => DeletionVector::from(merged),
+            Ok(None) => return Ok(()),
+            Err(reason) => return Err(self.preempted_on(dataset, fragment_id, reason)),
         };
-        if !initial_deletions.is_subset(&current_deletions) {
-            return Err(conflict(
-                "a concurrent transaction removed deletions this one read".into(),
-            ));
-        }
-        if written != &initial_deletions | affected {
-            return Err(conflict(
-                "its deletion file does not add exactly the rows it deletes to the ones it read"
-                    .into(),
-            ));
-        }
-        let both = &deleted_since & affected;
-        if !both.is_empty() {
-            let sample: Vec<u32> = both.iter().take(5).collect();
-            return Err(conflict(format!(
-                "a concurrent transaction also deleted the rows at offsets {sample:?}"
-            )));
-        }
-
-        let merged = DeletionVector::from(&current_deletions | affected);
-        let merged_file = if physical_rows.is_some_and(|rows| merged.len() == rows) {
+        let merged_file = if rows.physical_rows.is_some_and(|rows| merged.len() == rows) {
             None
         } else {
             let deletion_file = write_deletion_file(
@@ -1042,6 +999,51 @@ struct RowsToSettle {
     written: Option<RoaringBitmap>,
 }
 
+impl RowsToSettle {
+    /// The fragment's deletions once the action set's merge with every
+    /// deletion since it read, given `affected`, the rows it says it deletes
+    /// there. `None` when the set gives the fragment no deletion file, so
+    /// nothing is to merge; an `Err` gives the reason it conflicts.
+    fn merge(
+        &self,
+        affected: Option<&RoaringBitmap>,
+    ) -> std::result::Result<Option<RoaringBitmap>, String> {
+        let deleted_since = &self.current_deletions - &self.initial_deletions;
+        if let Some(overlaid) = &self.overlaid {
+            let lost = &deleted_since & overlaid;
+            if !lost.is_empty() {
+                let sample: Vec<u32> = lost.iter().take(5).collect();
+                return Err(format!(
+                    "a concurrent transaction deleted or moved overlaid rows at offsets {sample:?}"
+                ));
+            }
+        }
+        let Some(written) = &self.written else {
+            return Ok(None);
+        };
+        let Some(affected) = affected else {
+            return Err("the rows this transaction deletes there are not known".into());
+        };
+        if !self.initial_deletions.is_subset(&self.current_deletions) {
+            return Err("a concurrent transaction removed deletions this one read".into());
+        }
+        if *written != &self.initial_deletions | affected {
+            return Err(
+                "its deletion file does not add exactly the rows it deletes to the ones it read"
+                    .into(),
+            );
+        }
+        let both = &deleted_since & affected;
+        if !both.is_empty() {
+            let sample: Vec<u32> = both.iter().take(5).collect();
+            return Err(format!(
+                "a concurrent transaction also deleted the rows at offsets {sample:?}"
+            ));
+        }
+        Ok(Some(&self.current_deletions | affected))
+    }
+}
+
 /// Read a fragment's deletion vector as a bitmap of physical offsets, or an
 /// empty bitmap when the fragment has no deletion file.
 async fn read_fragment_deletion_bitmap(
@@ -1111,4 +1113,56 @@ fn keep_unmoved_rewrites(
         });
         !fields.is_empty()
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows(current: &[u32], initial: &[u32], written: Option<&[u32]>) -> RowsToSettle {
+        RowsToSettle {
+            fragment_id: 0,
+            physical_rows: Some(5),
+            current_deletions: RoaringBitmap::from_iter(current.iter().copied()),
+            initial_deletions: RoaringBitmap::from_iter(initial.iter().copied()),
+            overlaid: None,
+            written: written.map(|rows| RoaringBitmap::from_iter(rows.iter().copied())),
+        }
+    }
+
+    #[rstest::rstest]
+    #[case::adds_concurrent_deletions(rows(&[0, 2], &[0], Some(&[0, 1])), Some(vec![1]), Ok(Some(vec![0, 1, 2])))]
+    #[case::sets_no_deletion_file(rows(&[0, 2], &[0], None), None, Ok(None))]
+    #[case::rows_unknown(rows(&[2], &[], Some(&[1])), None, Err("not known"))]
+    #[case::deletion_dropped(rows(&[2], &[0], Some(&[0, 1])), Some(vec![1]), Err("removed deletions"))]
+    #[case::file_not_exact(rows(&[2], &[], Some(&[0, 1])), Some(vec![1]), Err("does not add exactly"))]
+    #[case::both_deleted(rows(&[1], &[], Some(&[1])), Some(vec![1]), Err("also deleted the rows at offsets [1]"))]
+    fn test_merge(
+        #[case] rows: RowsToSettle,
+        #[case] affected: Option<Vec<u32>>,
+        #[case] expected: std::result::Result<Option<Vec<u32>>, &str>,
+    ) {
+        let affected = affected.map(RoaringBitmap::from_iter);
+        let merged = rows.merge(affected.as_ref());
+        match expected {
+            Ok(expected) => assert_eq!(merged, Ok(expected.map(RoaringBitmap::from_iter))),
+            Err(reason) => assert!(
+                merged.as_ref().is_err_and(|error| error.contains(reason)),
+                "expected a conflict naming {reason:?}, got {merged:?}"
+            ),
+        }
+    }
+
+    #[test]
+    fn test_merge_conflicts_when_overlaid_rows_were_deleted() {
+        let mut rows = rows(&[3], &[], None);
+        rows.overlaid = Some(RoaringBitmap::from_iter([3u32]));
+        let merged = rows.merge(None);
+        assert!(
+            merged
+                .as_ref()
+                .is_err_and(|error| error.contains("overlaid rows at offsets [3]")),
+            "got {merged:?}"
+        );
+    }
 }
