@@ -1330,7 +1330,7 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
             || self.total_bytes_per_value != self.bytes_per_value
         {
             return Err(Error::not_supported(
-                "Repeated byte planning is unavailable: expected a row-preserving FSL value plane",
+                "Repeated byte planning is unavailable: expected a row-preserving fixed-width value plane",
             ));
         }
         let overflow = || Error::not_supported("Repeated zipped byte count overflowed u64");
@@ -1350,7 +1350,7 @@ impl StructuralPageDecoder for FixedFullZipDecoder {
                 "Zipped byte planning for {num_rows} rows ({bytes} bytes) exceeds {available} scheduled bytes"
             )));
         }
-        // Sparse structure already mapped parent rows to these stored FSL slots.
+        // Sparse structure already mapped parent rows to these stored value slots.
         // Its estimate adds schema-based expansion and builder allocation slack.
         Ok(RepeatedSizeEstimate {
             bytes,
@@ -2741,7 +2741,11 @@ pub(super) mod tests {
         for bits in [None, Some(32)] {
             let error = decoder.decoded_repeated_bytes(1, bits).unwrap_err();
             assert!(matches!(error, Error::NotSupported { .. }));
-            assert!(error.to_string().contains("row-preserving FSL value plane"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("row-preserving fixed-width value plane")
+            );
         }
         Arc::get_mut(&mut decoder.details).unwrap().def_meaning =
             Arc::from([DefinitionInterpretation::NullableItem]);
