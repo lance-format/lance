@@ -6,15 +6,18 @@
 use super::*;
 use crate::compression::try_planar_fixed_size_list_miniblock;
 use crate::compression_config::CompressionFieldParams;
+use crate::encodings::physical::block::{CompressionConfig, PARALLEL_MIN_BYTES};
+use crate::encodings::physical::byte_stream_split::ByteStreamSplitEncoder;
 use crate::encodings::physical::cost::{BlockCost, wire_bytes};
-use crate::encodings::physical::fixed_size_list::FixedSizeListValues;
 #[cfg(feature = "bitpacking")]
 use crate::encodings::physical::fixed_size_list::bitpacking::InlineListPlan;
+use crate::encodings::physical::fixed_size_list::{FixedSizeListValues, miniblock::ListLeafCodec};
 use crate::format::{
     pb23,
     planar::{from_dense_execution, sparse_values_from_execution},
 };
 
+#[derive(Clone, Copy)]
 pub enum FixedSizeListLayouts {
     Auto { flat_is_chunked: bool },
     Chunked,
@@ -67,6 +70,233 @@ struct CompressedLeafCandidate {
     cost: u64,
 }
 
+pub(in crate::encodings::logical::primitive) struct FixedSizeListRequest {
+    pub(super) column_idx: u32,
+    pub(super) field: Field,
+    pub(super) encoding_metadata: Arc<HashMap<String, String>>,
+    pub(super) compression_strategy: Arc<dyn CompressionStrategy>,
+    pub(super) data_block: DataBlock,
+    pub(super) repdef: SerializedRepDefs,
+    pub(super) leaf_validity: Option<BooleanBuffer>,
+    pub(super) row_number: u64,
+    pub(super) num_rows: u64,
+    pub(super) buffer_alignment: u64,
+    pub(super) layouts: FixedSizeListLayouts,
+    pub(super) miniblock_chunk_size: MiniblockChunkSize,
+    pub(super) bss_config: CompressionConfig,
+    pub(in crate::encodings::logical::primitive) finalizer: PageFinalizer,
+}
+
+enum FslLeafEval {
+    Selected(Box<CompressedLeafCandidate>),
+    Retry { first_chunk_values: u64 },
+    Stop,
+}
+
+enum FslAsyncOutcome {
+    Encoded(EncodedPage),
+    MiniBlock(Box<MiniBlockRequest>),
+    FullZip(Box<FullZipRequest>),
+}
+
+impl FixedSizeListRequest {
+    fn as_page(&self) -> FixedSizeListPage<'_> {
+        FixedSizeListPage {
+            column_idx: self.column_idx,
+            field: &self.field,
+            strategy: self.compression_strategy.as_ref(),
+            repdef: &self.repdef,
+            row_number: self.row_number,
+            num_rows: self.num_rows,
+            buffer_alignment: self.buffer_alignment,
+            layouts: self.layouts,
+            is_sparse: false,
+        }
+    }
+
+    pub(super) async fn encode_async(mut self) -> Result<EncodedPage> {
+        let target = self.compression_strategy.minichunk_size(&self.field)?;
+        let context = MiniBlockCompressionContext::new(
+            u64::from(self.repdef.repetition_levels.is_some())
+                + u64::from(self.repdef.definition_levels.is_some()),
+            true,
+            true,
+        );
+        let context = if let Some(target) = target {
+            context.with_fixed_width_chunk_target(target)
+        } else {
+            context
+        };
+        let mut leaf_context = context;
+        let num_items = self.data_block.num_values();
+        let mut leaf: Option<CompressedLeafCandidate> = None;
+
+        loop {
+            let plan = {
+                let Some(values) = FixedSizeListValues::try_new(&self.data_block)? else {
+                    break;
+                };
+                values
+                    .plan_miniblock_leaf_rows(
+                        ListLeafCodec::ByteStreamSplit(self.bss_config),
+                        leaf_context,
+                    )?
+                    .map(|(rows, dimension)| (values.leaf_block(), rows, dimension))
+            };
+            let Some((leaf_block, rows, dimension)) = plan else {
+                break;
+            };
+            let encoded = ByteStreamSplitEncoder::new(leaf_block.bits_per_value as usize)
+                .compress_rows_with_general_async(leaf_block, rows, dimension, self.bss_config)
+                .await?;
+            let Some((compressed, leaf_encoding)) = encoded else {
+                break;
+            };
+            let current_context = leaf_context;
+            let (request_back, eval) = spawn_cpu(move || -> Result<_> {
+                let Some(values) = FixedSizeListValues::try_new(&self.data_block)? else {
+                    return Ok((self, FslLeafEval::Stop));
+                };
+                let (data, encoding) = values.finish_miniblock_leaf(compressed, leaf_encoding)?;
+                let list_page = self.as_page();
+                let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
+                    list_page.repdef,
+                    num_items,
+                    list_page.strategy,
+                    &data.chunks,
+                )?;
+                if let Some(cost) = list_page.chunked_cost(
+                    num_items,
+                    &data.chunks,
+                    &levels,
+                    &encoding,
+                    current_context,
+                    true,
+                )? {
+                    return Ok((
+                        self,
+                        FslLeafEval::Selected(Box::new(CompressedLeafCandidate {
+                            data,
+                            encoding,
+                            levels,
+                            cost,
+                        })),
+                    ));
+                }
+                let first_chunk_values = data.chunks[0].num_values(0, num_items);
+                Ok((self, FslLeafEval::Retry { first_chunk_values }))
+            })
+            .await?;
+            self = request_back;
+            match eval {
+                FslLeafEval::Selected(candidate) => {
+                    leaf = Some(*candidate);
+                    break;
+                }
+                FslLeafEval::Retry { first_chunk_values } => {
+                    if !leaf_context.reduce_fixed_width_chunk_limit(first_chunk_values) {
+                        break;
+                    }
+                }
+                FslLeafEval::Stop => break,
+            }
+        }
+
+        let outcome = spawn_cpu(move || {
+            let list_page = self.as_page();
+            let bitpack = cfg!(feature = "bitpacking")
+                && list_page
+                    .strategy
+                    .default_integer_fsl_bitpacking(list_page.field);
+            if let Some(values) = FixedSizeListValues::try_new(&self.data_block)?
+                && let Some(encoded) = list_page.finish_try_encode(
+                    &self.data_block,
+                    values,
+                    None,
+                    self.leaf_validity.as_ref(),
+                    target,
+                    context,
+                    bitpack,
+                    true,
+                    leaf,
+                )?
+            {
+                return Ok(FslAsyncOutcome::Encoded(self.finalizer.finalize(encoded)?));
+            }
+            let Self {
+                column_idx,
+                field,
+                encoding_metadata,
+                compression_strategy,
+                data_block,
+                repdef,
+                row_number,
+                num_rows,
+                miniblock_chunk_size,
+                finalizer,
+                ..
+            } = self;
+            if PrimitiveStructuralEncoder::prefers_miniblock(&data_block, encoding_metadata.as_ref())
+            {
+                match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
+                    column_idx,
+                    field,
+                    compression_strategy,
+                    data_block,
+                    repdef,
+                    row_number,
+                    None,
+                    num_rows,
+                    miniblock_chunk_size,
+                    None,
+                )? {
+                    DensePageEncoding::Encoded(page) => {
+                        Ok(FslAsyncOutcome::Encoded(finalizer.finalize(page)?))
+                    }
+                    DensePageEncoding::MiniBlock(mut req) => {
+                        req.finalizer = finalizer;
+                        Ok(FslAsyncOutcome::MiniBlock(req))
+                    }
+                    _ => Err(Error::internal(
+                        "prepare_or_encode_miniblock returned unexpected dense page variant",
+                    )),
+                }
+            } else if PrimitiveStructuralEncoder::prefers_fullzip(encoding_metadata.as_ref()) {
+                let mut req = PrimitiveStructuralEncoder::prepare_full_zip(
+                    column_idx,
+                    &field,
+                    compression_strategy.as_ref(),
+                    data_block,
+                    repdef,
+                    row_number,
+                    num_rows,
+                )?;
+                req.finalizer = finalizer;
+                Ok(FslAsyncOutcome::FullZip(Box::new(req)))
+            } else {
+                Err(Error::invalid_input_source(
+                    format!(
+                        "Cannot determine structural encoding for field {}.  This typically indicates an invalid value of the field metadata key {}",
+                        field.name, STRUCTURAL_ENCODING_META_KEY
+                    )
+                    .into(),
+                ))
+            }
+        })
+        .await?;
+
+        match outcome {
+            FslAsyncOutcome::Encoded(page) => Ok(page),
+            FslAsyncOutcome::MiniBlock(req) => {
+                PrimitiveStructuralEncoder::encode_miniblock_async(*req).await
+            }
+            FslAsyncOutcome::FullZip(req) => {
+                PrimitiveStructuralEncoder::encode_full_zip_async(*req).await
+            }
+        }
+    }
+}
+
 impl FixedSizeListPage<'_> {
     pub(crate) fn allows_chunked_candidates(&self, has_compact: bool) -> bool {
         match self.layouts {
@@ -78,6 +308,36 @@ impl FixedSizeListPage<'_> {
         }
     }
 
+    /// Returns the general compression config when this page should defer
+    /// ByteStreamSplit + General chunk compression to the async fan-out path.
+    pub(crate) fn deferred_bss_config(
+        &self,
+        data: &DataBlock,
+    ) -> Result<Option<CompressionConfig>> {
+        if data.data_size() < PARALLEL_MIN_BYTES as u64 || !self.allows_chunked_candidates(false) {
+            return Ok(None);
+        }
+        let Some(params) = self.strategy.fixed_size_list_miniblock_params(self.field) else {
+            return Ok(None);
+        };
+        if params.compression.is_none() {
+            return Ok(None);
+        }
+        let Some(values) = FixedSizeListValues::try_new(data)? else {
+            return Ok(None);
+        };
+        if values.leaf_data_len() < PARALLEL_MIN_BYTES {
+            return Ok(None);
+        }
+        let data_type = self.field.data_type();
+        let mut codecs =
+            values.miniblock_leaf_codecs(&data_type, &params, self.layouts.flat_is_chunked());
+        match (codecs.next(), codecs.next()) {
+            (Some(ListLeafCodec::ByteStreamSplit(config)), None) => Ok(Some(config)),
+            _ => Ok(None),
+        }
+    }
+
     /// Sparse chunks cover all slots. Wide sparse Auto pages can omit the
     /// all-slot block and evaluate only Zipped with the materialized rows.
     pub(crate) fn try_encode(
@@ -86,8 +346,6 @@ impl FixedSizeListPage<'_> {
         compact: Option<&DataBlock>,
         row_validity: Option<&BooleanBuffer>,
     ) -> Result<Option<EncodedPage>> {
-        #[cfg(not(feature = "bitpacking"))]
-        let _ = row_validity;
         let bitpack = cfg!(feature = "bitpacking")
             && self.strategy.default_integer_fsl_bitpacking(self.field);
         let allows_chunked = self.allows_chunked_candidates(compact.is_some());
@@ -126,6 +384,35 @@ impl FixedSizeListPage<'_> {
             Some(params) => self.leaf_candidate(&values, &params, num_items, context)?,
             None => None,
         };
+        self.finish_try_encode(
+            data,
+            values,
+            compact,
+            row_validity,
+            target,
+            context,
+            bitpack,
+            allows_chunked,
+            leaf,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_try_encode(
+        &self,
+        data: &DataBlock,
+        values: FixedSizeListValues<'_>,
+        compact: Option<&DataBlock>,
+        row_validity: Option<&BooleanBuffer>,
+        target: Option<u64>,
+        context: MiniBlockCompressionContext,
+        bitpack: bool,
+        allows_chunked: bool,
+        leaf: Option<CompressedLeafCandidate>,
+    ) -> Result<Option<EncodedPage>> {
+        #[cfg(not(feature = "bitpacking"))]
+        let _ = (values, row_validity, target, bitpack, allows_chunked);
+        let num_items = data.num_values();
         let zipped_data = compact.unwrap_or(data);
         let zipped_rows = zipped_data.num_values();
         #[cfg(feature = "bitpacking")]
@@ -236,7 +523,6 @@ impl FixedSizeListPage<'_> {
                     zipped_rows,
                     self.row_number,
                     self.num_rows,
-                    false,
                 )
                 .map(Some);
             }

@@ -4,7 +4,10 @@
 //! Sparse structure composed with independently scheduled value storage.
 
 use super::super::field::fixed_width_decoded_bytes;
-use super::super::structural_encoder::{FixedSizeListLayouts, FixedSizeListPage};
+use super::super::structural_encoder::{
+    DensePageEncoding, FixedSizeListLayouts, FixedSizeListPage, PageFinalizer,
+    PrimitiveEncodeAttempt,
+};
 use super::*;
 use crate::compression::{PlanarDecompressionStrategy, VariableWidthOffsets};
 use crate::data::VariableWidthBlock;
@@ -12,6 +15,7 @@ use crate::decoder::{
     DictionarySizeEstimate, RepeatedDictionarySizeEstimate, RepeatedSizeEstimate,
     VariablePageDecodePlan,
 };
+use crate::encodings::physical::block::PARALLEL_MIN_BYTES;
 use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::new_null_array;
 use arrow_buffer::ArrowNativeType;
@@ -360,6 +364,40 @@ fn materialized_positions(plan: &SparseStructuralPlan, rows: u64) -> Result<Spar
     position_segments_to_set(ranges, plan.num_visible_items, "materialized leaf")
 }
 
+pub(in crate::encodings::logical::primitive) fn finalize_sparse_page(
+    encoded: EncodedPage,
+    plan: &SparseStructuralPlan,
+    num_rows: u64,
+) -> Result<EncodedPage> {
+    let PageEncoding::Structural(layout) = encoded.description else {
+        return Err(Error::internal(
+            "Sparse value encoder returned unexpected metadata",
+        ));
+    };
+    let values = sparse_values_from_execution(*layout)?;
+    let mut buffers = encoded.data;
+    let structural = writer::encode_structural_plan(plan)?;
+    buffers.extend(structural.buffers);
+    Ok(EncodedPage {
+        description: PageEncoding::from(pb23::PlanarLayout {
+            structure: Some(pb23::StructuralPlane {
+                codec: Some(pb23::structural_plane::Codec::Sparse(
+                    pb23::SparseStructure {
+                        layers: structural.layers,
+                    },
+                )),
+            }),
+            values: Some(pb23::ValuePlane {
+                codec: Some(values),
+            }),
+        }),
+        data: buffers,
+        row_number: encoded.row_number,
+        num_rows,
+        column_idx: encoded.column_idx,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(in crate::encodings::logical::primitive) fn encode(
     ctx: &PrimitiveEncodeContext,
@@ -369,7 +407,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
     row_number: u64,
     num_rows: u64,
     compression: Arc<dyn CompressionStrategy>,
-) -> Result<EncodedPage> {
+) -> Result<PrimitiveEncodeAttempt> {
     let rows = match plan.layers.first() {
         Some(SparseStructuralLayerPlan::Validity { num_slots, .. })
         | Some(SparseStructuralLayerPlan::List { num_slots, .. })
@@ -526,17 +564,29 @@ pub(in crate::encodings::logical::primitive) fn encode(
             } else {
                 (data, None)
             };
-            PrimitiveStructuralEncoder::encode_miniblock(
+            match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
                 ctx.column_idx,
-                &ctx.field,
-                compression.as_ref(),
+                ctx.field.clone(),
+                compression,
                 data,
                 repdef,
                 row_number,
                 dictionary,
                 plan.num_visible_items,
                 MiniblockChunkSize::U32,
-            )?
+                None,
+            )? {
+                DensePageEncoding::Encoded(encoded) => encoded,
+                DensePageEncoding::MiniBlock(mut request) => {
+                    request.finalizer = PageFinalizer::SparsePlanar { plan, num_rows };
+                    return Ok(PrimitiveEncodeAttempt::MiniBlock(request));
+                }
+                _ => {
+                    return Err(Error::internal(
+                        "Sparse mini-block encoder returned unexpected dense page variant",
+                    ));
+                }
+            }
         } else {
             let compact = match data {
                 Some(DataBlock::VariableWidth(data)) => compact_variable_offsets(data, &positions)?,
@@ -548,6 +598,19 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 let array = gather_materialized_values(&arrays, &positions)?;
                 build_block(&[array], positions.len()).remove_outer_validity()
             };
+            if data.data_size() >= PARALLEL_MIN_BYTES as u64 {
+                let mut request = PrimitiveStructuralEncoder::prepare_full_zip(
+                    ctx.column_idx,
+                    &ctx.field,
+                    compression.as_ref(),
+                    data,
+                    repdef,
+                    row_number,
+                    positions.len(),
+                )?;
+                request.finalizer = PageFinalizer::SparsePlanar { plan, num_rows };
+                return Ok(PrimitiveEncodeAttempt::FullZip(request));
+            }
             PrimitiveStructuralEncoder::encode_full_zip(
                 ctx.column_idx,
                 &ctx.field,
@@ -558,16 +621,13 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 positions.len(),
             )?
         };
-        let PageEncoding::Structural(layout) = encoded.description else {
-            return Err(Error::internal(
-                "Sparse value encoder returned unexpected metadata",
-            ));
-        };
-        (sparse_values_from_execution(*layout)?, encoded.data)
+        return Ok(PrimitiveEncodeAttempt::Encoded(finalize_sparse_page(
+            encoded, &plan, num_rows,
+        )?));
     };
     let structural = writer::encode_structural_plan(&plan)?;
     buffers.extend(structural.buffers);
-    Ok(EncodedPage {
+    Ok(PrimitiveEncodeAttempt::Encoded(EncodedPage {
         description: PageEncoding::from(pb23::PlanarLayout {
             structure: Some(pb23::StructuralPlane {
                 codec: Some(pb23::structural_plane::Codec::Sparse(
@@ -584,7 +644,7 @@ pub(in crate::encodings::logical::primitive) fn encode(
         row_number,
         num_rows,
         column_idx: ctx.column_idx,
-    })
+    }))
 }
 
 #[derive(Debug)]
@@ -2047,7 +2107,7 @@ mod tests {
         };
         // Primitive leaf extraction already moved outer validity into the plan.
         let array = make_array(array.to_data().into_builder().nulls(None).build().unwrap());
-        let encoded = encode(
+        let PrimitiveEncodeAttempt::Encoded(encoded) = encode(
             &ctx,
             vec![array],
             plan,
@@ -2056,7 +2116,9 @@ mod tests {
             rows,
             test_compression_strategy(TestEncoding::StructuralSparse, Default::default()),
         )
-        .unwrap();
+        .unwrap() else {
+            panic!("expected synchronous sparse page in unit test");
+        };
         let mut data = Vec::new();
         let buffers = encoded
             .data
