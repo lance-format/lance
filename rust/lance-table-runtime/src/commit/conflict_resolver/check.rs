@@ -161,8 +161,8 @@ impl<'a> TransactionRebase<'a> {
             return Ok(());
         };
         // Of a committed footprint only what it did is read. `since` stands
-        // in for the manifest it read; the check allows for the fields an
-        // earlier commit removed, which a legacy schema no longer shows.
+        // in for the manifest each one read; `Window::new` corrects the
+        // removals that shows twice.
         let footprints = committed
             .iter()
             .enumerate()

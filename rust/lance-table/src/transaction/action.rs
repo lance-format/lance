@@ -359,9 +359,8 @@ impl CompositeOperation {
         self.steps.iter().flat_map(|step| step.actions.iter())
     }
 
-    /// Stop binding, in the files of the fragments this operation mints, the
-    /// fields `read` holds and `latest` dropped, dropping a file left binding
-    /// nothing.
+    /// Unbind the fields dropped between `read` and `latest` from the files of
+    /// fragments this operation mints, removing any file left binding nothing.
     ///
     /// A drop tombstones the field out of every fragment it finds, so the new
     /// fragments end up as the drop would have left them, and as a legacy

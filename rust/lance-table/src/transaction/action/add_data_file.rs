@@ -254,38 +254,32 @@ impl AddDataFile {
             return true;
         }
         let fields: Vec<FieldRef> = self.field_ids.iter().copied().filter(dropped).collect();
-        fields.into_iter().all(|field| self.forget_field(field))
+        for field in fields {
+            self.forget_field(field);
+        }
+        !self.field_ids.is_empty()
     }
 
     /// Stop binding `field`, leaving its column in the file unread, the way a
     /// drop leaves the column of a fragment it finds already committed.
-    /// Returns whether the file still binds any field.
-    fn forget_field(&mut self, field: FieldRef) -> bool {
+    fn forget_field(&mut self, field: FieldRef) {
         let kept = |position: usize| self.field_ids.get(position) != Some(&field);
-        // Columns past the field list are bound by no field, and stay. An
-        // empty list is a v1 file, which binds columns by field id rather
-        // than position.
+        // Columns past the field list are bound by no field, and stay.
         let column_indices: Vec<i32> = (0..self.file.column_indices.len())
             .filter(|position| kept(*position))
             .map(|position| self.file.column_indices[position])
             .collect();
         self.file.column_indices = column_indices.into();
         self.field_ids.retain(|id| *id != field);
-        !self.field_ids.is_empty()
     }
 
     /// The data of every committed field the file backs, in the fragment it is
     /// attached to. A file backing only minted fields writes nothing.
     ///
-    /// In a fragment this set mints, a committed field's existence is not
-    /// required: apply rejects a file naming a field the schema no longer has,
-    /// so after the check a concurrent drop is adapted to instead, by leaving
-    /// the field out of the file (see
+    /// Where [`Self::adapts_to_drops`], the field need not still exist: a drop
+    /// landing first is adapted to after the check (see
     /// [`CompositeOperation::forget_dropped_fields`](super::CompositeOperation::forget_dropped_fields)).
-    /// Not a legacy V1 file: its reader places each field's columns by the
-    /// field's position in the list, so leaving one out would shift the rest
-    /// onto the wrong columns. Like `DropField`, which keeps a V1 file's list
-    /// whole, it requires every field it backs to still exist instead.
+    /// Otherwise, in a fragment this set mints, it must.
     ///
     /// New values also supersede the field's overlays in a committed fragment;
     /// see [`Footprint::supersede_overlays`].
@@ -307,7 +301,8 @@ impl AddDataFile {
 
     /// Whether a drop landing first can be adapted to by leaving the field
     /// out: only in a fragment this set mints, and not in a legacy V1 file,
-    /// taking a version that does not parse as one.
+    /// whose reader places columns by field position. An unparsable version
+    /// counts as V1.
     fn adapts_to_drops(&self) -> bool {
         self.fragment.committed().is_none()
             && !matches!(
@@ -382,11 +377,14 @@ mod tests {
         one_column_file, unbacked_manifest,
     };
     use crate::transaction::action::{
-        Action, AddField, AddFragment, AddFragmentParts, TombstoneFieldData,
+        Action, AddField, AddFragment, AddFragmentParts, CompositeOperation, DropField,
+        TombstoneFieldData, UserStep,
     };
     use crate::transaction::test_support::{
-        make_stable_row_id_manifest, overlay_with_field, sample_index_metadata,
+        default_build_config, make_stable_row_id_manifest, overlay_with_field,
+        sample_index_metadata,
     };
+    use crate::transaction::{Operation, ReadVersionState, Transaction};
     use arrow_schema::{DataType, Field as ArrowField, Fields, Schema as ArrowSchema};
     use lance_core::ROW_ID_FIELD_ID;
     use lance_file::version::ConcreteFileVersion;
@@ -421,10 +419,6 @@ mod tests {
     /// V1 file is left whole: its reader places columns by field position.
     #[test]
     fn test_adapting_to_a_drop_leaves_the_field_out_of_new_files() {
-        use crate::transaction::action::{CompositeOperation, DropField, UserStep};
-        use crate::transaction::test_support::default_build_config;
-        use crate::transaction::{Operation, ReadVersionState, Transaction};
-
         let read = apply(
             &unbacked_manifest(),
             vec![Action::AddField(AddField::new(0, added_field("dropped")))],
