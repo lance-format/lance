@@ -8,6 +8,7 @@
 use std::sync::Arc;
 
 use arrow_array::FixedSizeListArray;
+use arrow_schema::DataType;
 use arrow_schema::SchemaRef;
 use arrow_schema::SortOptions;
 use datafusion::physical_expr::expressions::Column;
@@ -27,6 +28,7 @@ use crate::dataset::Dataset;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::details::vector_index_distance_scales;
+use crate::index::vector::utils::get_vector_type;
 use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
 
@@ -237,6 +239,10 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
 
 /// Whether the scanner converts this index's approximate cosine scores.
 async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
+    let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
+    if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
+        return Ok(false);
+    }
     let segments = dataset.load_indices_by_name(name).await?;
     let types = dataset
         .vector_index_types_for_segments(column, &segments)
@@ -3785,6 +3791,92 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_mem_wal_cosine_leaves_xtr_scores_on_native_scale() {
+        use arrow_array::{Array, ArrayRef, Float32Array, ListArray};
+        use arrow_buffer::OffsetBuffer;
+        use datafusion::prelude::SessionContext;
+        use futures::TryStreamExt;
+        use lance_arrow::FixedSizeListArrayExt;
+        use lance_index::IndexType;
+        use lance_index::vector::{
+            hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, sq::builder::SQBuildParams,
+        };
+        use lance_linalg::distance::DistanceType;
+
+        use crate::index::vector::VectorIndexParams;
+
+        let vectors = |cosines: &[f32]| {
+            FixedSizeListArray::try_new_from_values(
+                Float32Array::from_iter_values(
+                    cosines
+                        .iter()
+                        .flat_map(|&x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0]),
+                ),
+                4,
+            )
+            .unwrap()
+        };
+        let tokens = Arc::new(vectors(&[1.0, 0.9, 0.6]));
+        let docs = ListArray::new(
+            Arc::new(Field::new("item", tokens.data_type().clone(), true)),
+            OffsetBuffer::new(vec![0, 1, 2, 3].into()),
+            tokens,
+            None,
+        );
+        let rows = RecordBatch::try_from_iter([
+            ("id", Arc::new(Int32Array::from(vec![0, 1, 2])) as ArrayRef),
+            ("vector", Arc::new(docs) as ArrayRef),
+        ])
+        .unwrap();
+        let schema = rows.schema();
+        let mut base = Dataset::write(
+            RecordBatchIterator::new([Ok(rows)], schema.clone()),
+            "memory://",
+            None,
+        )
+        .await
+        .unwrap();
+        let metric = DistanceType::Cosine;
+        let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
+        let params = VectorIndexParams::with_ivf_hnsw_sq_params(
+            metric,
+            ivf,
+            HnswBuildParams::default(),
+            SQBuildParams::default(),
+        );
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        let query = vectors(&[1.0]);
+        let planner = LsmVectorSearchPlanner::new(
+            LsmDataSourceCollector::new(Arc::new(base), vec![]),
+            vec!["id".to_string()],
+            schema,
+            "vector".to_string(),
+            metric,
+        )
+        .with_distance_scale(2.0);
+        let plan = planner
+            .plan_search(&query, 3, 1, None, false, 1.0)
+            .await
+            .unwrap();
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, SessionContext::new().task_ctx())
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let scores = collect_id_dist(&batches);
+        assert_eq!(
+            scores.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        for ((_, distance), expected) in scores.into_iter().zip([0.0_f32, 0.2, 0.8]) {
+            assert!((distance - expected).abs() < 0.02);
         }
     }
 
