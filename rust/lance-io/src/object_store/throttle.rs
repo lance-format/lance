@@ -1827,21 +1827,21 @@ mod tests {
         let express_defaults = ThrottleDefaults::from(
             AimdThrottleConfig::default().with_read_aimd(
                 AimdConfig::default()
-                    .with_initial_rate(10_000.0)
+                    .with_initial_rate(5_000.0)
                     .with_additive_increment(2_000.0)
                     .with_max_rate(20_000.0),
             ),
         )
-        .with_read_burst_capacity(500);
+        .with_read_burst_capacity(250);
 
         let (config, read_burst) = express_defaults
             .clone()
             .resolve_options(None, |_| None)
             .unwrap();
-        assert_eq!(read_burst, 500);
+        assert_eq!(read_burst, 250);
         assert_eq!(config.burst_capacity, 100);
         let state = AimdThrottleState::new_with_read_burst(config, read_burst).unwrap();
-        assert_eq!(state.read.burst_capacity, 500.0);
+        assert_eq!(state.read.burst_capacity, 250.0);
         assert_eq!(state.write.burst_capacity, 100.0);
         assert_eq!(state.delete.burst_capacity, 100.0);
         assert_eq!(state.list.burst_capacity, 100.0);
@@ -1882,12 +1882,12 @@ mod tests {
         let express_defaults = ThrottleDefaults::from(
             AimdThrottleConfig::default().with_read_aimd(
                 AimdConfig::default()
-                    .with_initial_rate(10_000.0)
+                    .with_initial_rate(5_000.0)
                     .with_additive_increment(2_000.0)
                     .with_max_rate(20_000.0),
             ),
         )
-        .with_read_burst_capacity(500);
+        .with_read_burst_capacity(250);
 
         // max_rate = 1000 (< generic default initial 2000) still fails on standard S3,
         // S3 Express, and public AimdThrottleConfig::from_storage_options.
@@ -1908,9 +1908,9 @@ mod tests {
             assert!(err.to_string().contains("initial_rate"));
         }
 
-        // max_rate = 5000 (in [2000, 10000)) keeps standard S3 at initial 2000 and
-        // clamps implicit S3 Express read initial_rate to 5000 so existing configs stay valid.
-        let mid_max = params_with(&[("lance_aimd_read_max_rate", "5000")]);
+        // max_rate = 3500 (in [2000, 5000)) keeps standard S3 at initial 2000 and
+        // clamps implicit S3 Express read initial_rate to 3500 so existing configs stay valid.
+        let mid_max = params_with(&[("lance_aimd_read_max_rate", "3500")]);
         let (std_cfg, std_burst) = standard_defaults
             .clone()
             .resolve_options(mid_max.storage_options(), |_| None)
@@ -1922,8 +1922,8 @@ mod tests {
             .clone()
             .resolve_options(mid_max.storage_options(), |_| None)
             .unwrap();
-        assert_eq!(exp_cfg.read.initial_rate, 5_000.0);
-        assert_eq!(exp_cfg.read.max_rate, 5_000.0);
+        assert_eq!(exp_cfg.read.initial_rate, 3_500.0);
+        assert_eq!(exp_cfg.read.max_rate, 3_500.0);
         assert_eq!(exp_cfg.write.initial_rate, 2_000.0);
         assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
 
@@ -1933,7 +1933,7 @@ mod tests {
             .clone()
             .resolve_options(unlimited.storage_options(), |_| None)
             .unwrap();
-        assert_eq!(exp_cfg.read.initial_rate, 10_000.0);
+        assert_eq!(exp_cfg.read.initial_rate, 5_000.0);
         assert_eq!(exp_cfg.read.max_rate, 0.0);
         assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
 

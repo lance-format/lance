@@ -146,18 +146,18 @@ impl ResolvedS3StorageOptions {
             // GET/HEAD and 100,000 PUT/DELETE requests/s per bucket without
             // prefix sharding. Keep write, delete, and list on the conservative
             // defaults (burst 100, initial 2,000, max 10,000), give reads a
-            // 500-request burst buffer for parallel cold reads, and ramp reads
-            // from 10,000 to 20,000 requests/s (+2,000 per healthy 1 s window).
+            // 250-request burst buffer for parallel cold reads, and ramp reads
+            // from 5,000 to 20,000 requests/s (+2,000 per healthy 1 s window).
             // Read AIMD observes post-SDK-retry outcomes per 1 s window.
             return ThrottleDefaults::from(
                 defaults.with_read_aimd(
                     AimdConfig::default()
-                        .with_initial_rate(10_000.0)
+                        .with_initial_rate(5_000.0)
                         .with_additive_increment(2_000.0)
                         .with_max_rate(20_000.0),
                 ),
             )
-            .with_read_burst_capacity(500);
+            .with_read_burst_capacity(250);
         }
         // A bucket may spread reads across several partitioned prefixes. Keep
         // the initial pressure per process and let healthy windows probe above
@@ -1739,12 +1739,12 @@ mod tests {
 
         // Native AWS S3 Express One Zone raises only read defaults and read burst.
         let express = native.throttle_defaults(true, false);
-        assert_eq!(express.read_burst_capacity, Some(500));
+        assert_eq!(express.read_burst_capacity, Some(250));
         assert_eq!(
             express.config.burst_capacity,
             AimdThrottleConfig::default().burst_capacity
         );
-        assert_eq!(express.config.read.initial_rate, 10_000.0);
+        assert_eq!(express.config.read.initial_rate, 5_000.0);
         assert_eq!(express.config.read.additive_increment, 2_000.0);
         assert_eq!(express.config.read.max_rate, 20_000.0);
         for category in [

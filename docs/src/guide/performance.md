@@ -415,7 +415,7 @@ uppercase environment variable. The categories are `read` (GET and HEAD), `write
 
 | Controller setting | Generic storage option          | Generic environment variable    | Default |
 | ------------------ | ------------------------------- | ------------------------------- | ------- |
-| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000 (10000 for native S3 Express reads) |
+| Initial rate       | `lance_aimd_initial_rate`       | `LANCE_AIMD_INITIAL_RATE`       | 2000 (5000 for native S3 Express reads) |
 | Min rate           | `lance_aimd_min_rate`           | `LANCE_AIMD_MIN_RATE`           | 1       |
 | Max rate           | `lance_aimd_max_rate`           | `LANCE_AIMD_MAX_RATE`           | 10000 (20000 for native S3 and S3 Express reads) |
 | Decrease factor    | `lance_aimd_decrease_factor`    | `LANCE_AIMD_DECREASE_FACTOR`    | 0.5     |
@@ -426,7 +426,7 @@ generic storage option first, then its uppercase environment variable, then its 
 
 | Shared setting       | Storage option              | Environment variable       | Default |
 | -------------------- | --------------------------- | -------------------------- | ------- |
-| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100 (500 for native S3 Express reads) |
+| Burst capacity       | `lance_aimd_burst_capacity` | `LANCE_AIMD_BURST_CAPACITY` | 100 (250 for native S3 Express reads) |
 | Max retries          | `lance_aimd_max_retries`    | `LANCE_AIMD_MAX_RETRIES`    | 3       |
 | Min backoff (ms)     | `lance_aimd_min_backoff_ms` | `LANCE_AIMD_MIN_BACKOFF_MS` | 100     |
 | Max backoff (ms)     | `lance_aimd_max_backoff_ms` | `LANCE_AIMD_MAX_BACKOFF_MS` | 300     |
@@ -461,8 +461,8 @@ the default AWS endpoint, the read rate grows by 600 requests/s per successful
 window, up to 20,000 requests/s.
 
 For GET and HEAD on S3 Express One Zone directory buckets using the built-in S3
-client and the default AWS endpoint, the read burst capacity defaults to 500
-and the read rate starts at 10,000 requests/s, growing by 2,000 requests/s per
+client and the default AWS endpoint, the read burst capacity defaults to 250
+and the read rate starts at 5,000 requests/s, growing by 2,000 requests/s per
 successful one-second window up to 20,000 requests/s. Write, delete, and list
 operations keep the conservative defaults (burst capacity 100, initial rate
 2,000, increment 300, max rate 10,000). Setting `lance_aimd_burst_capacity` (or
