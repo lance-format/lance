@@ -484,6 +484,10 @@ lengths) for both dense and sparse structures:
   5. Repetition buffer (if present), definition buffer (if present), and the `num_buffers` value buffers in order,
      each followed by `0–7` bytes of `0xFE` padding to an 8-byte boundary.
 
+Lance 2.2 `MiniBlockLayout` pages use the same framing: the value buffer count is `MiniBlockLayout.num_buffers`,
+repetition and definition lengths are present when `rep_compression` and `def_compression` are present, and the
+page total is `MiniBlockLayout.num_items`.
+
 #### Dense Chunk Levels and Repetition Index
 
 The repetition index is buffer 2 without a dictionary and buffer 3 with a dictionary. Padding outside
@@ -1017,7 +1021,7 @@ Other containers, such as all-null encodings, define their own Constant semantic
 
 Range is a metadata-only block encoding for unsigned `u32` and `u64` arithmetic sequences of at least two values.
 It stores the first value and a positive step; the containing block supplies the number of values. Readers compute
-value `i` as `start + step * i` and reject invalid widths or arithmetic overflow.
+value `i` as `start + step * i` and reject invalid widths, non-positive steps, or arithmetic overflow.
 
 ```protobuf
 --8<-- "protos/encodings_v2_3.proto:encoding-range"

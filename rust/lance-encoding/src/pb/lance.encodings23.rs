@@ -235,10 +235,10 @@ pub mod zipped_values {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Addressing {
         /// Width in bits of one fixed-width value frame, excluding dense control
-        /// words. Must be byte-aligned and match the compression descriptor,
-        /// including any fixed-size list child validity bytes. Must be positive,
-        /// except zero is permitted when compression is a per-value Constant or an
-        /// all-zero-width VariablePackedStruct.
+        /// words. Must be byte-aligned and match the compression descriptor
+        /// (including any fixed-size list child validity bytes): zero for a
+        /// per-value Constant or an all-zero-width VariablePackedStruct, positive
+        /// otherwise.
         #[prost(uint32, tag = "3")]
         BitsPerValue(u32),
         /// Width in bits of the variable-width length prefixes.
@@ -550,21 +550,19 @@ impl ::prost::Name for Variable {
 /// `ConstantValue` is the constant codec for the page's value plane.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct Constant {
-    /// For unsigned blocks, the repeated value is one little-endian u32
+    /// For generic unsigned blocks, the repeated value is one little-endian u32
     /// (4 bytes) or u64 (8 bytes). The field is absent exactly when the
-    /// decoding unit has zero values.
+    /// decoding unit has zero values (empty sequence).
     ///
-    /// In fixed per-value positions (top-level ZippedValues or a
+    /// In fixed per-value positions (top-level ZippedValues, or a
     /// VariablePackedStruct child with bits_per_value = 0), value must be
-    /// present and holds the scalar bytes (matching the leaf byte width for
-    /// fixed-width scalars, one byte for Boolean where 2.3 writers emit 0x00 or
-    /// 0x01 and readers treat any nonzero byte as true, or raw bytes including an
-    /// empty byte string when appropriate for binary/UTF-8 types); readers reject
-    /// an absent value.
+    /// present. For fixed-width types it holds exactly the type's byte width
+    /// (one byte for Boolean, where 2.3 writers emit 0x00 or 0x01 and readers
+    /// treat any nonzero byte as true). For binary and UTF-8 types it holds the
+    /// raw scalar bytes, which may be empty. Readers must reject an absent value.
     ///
-    /// For all-null leaves in FixedSizeList encodings (and generic block
-    /// all-null positions), writers omit the field and readers use Constant
-    /// with an absent value as the all-null marker.
+    /// In FixedSizeList leaf positions, an absent value marks all-null children
+    /// of the last described layer.
     #[prost(bytes = "bytes", optional, tag = "1")]
     pub value: ::core::option::Option<::prost::bytes::Bytes>,
 }
@@ -581,11 +579,12 @@ impl ::prost::Name for Constant {
 /// A metadata-only arithmetic sequence for Lance 2.3 and later.
 ///
 /// The value at index i is `start + step * i`. The container supplies the
-/// number of values. Writers use this encoding only when step is positive and
-/// the final value fits in the declared bit width. In generic unsigned blocks,
-/// the sequence must contain at least two values; empty and singleton
-/// sequences use Constant. In fixed-width Zipped Variable.offsets, Range with
-/// start = 0 and step = L describes equal-length L-byte values.
+/// number of values. `step` must be positive, and the last value must fit in
+/// `uncompressed_bits_per_value`; readers must reject a Range that violates
+/// either. In generic unsigned blocks, the sequence must contain at least two
+/// values; empty and singleton sequences use Constant. In fixed-width Zipped
+/// Variable.offsets, Range with start = 0 and step = L describes equal-length
+/// L-byte values.
 ///
 /// The input is a u32 or u64 fixed-width data block.
 /// There is no output buffer.
@@ -898,8 +897,9 @@ pub mod variable_packed_struct {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
         pub enum Layout {
             /// Bit width of each compressed value when fixed width. Must be
-            /// byte-aligned; zero is permitted for Constant or an all-zero-width
-            /// nested VariablePackedStruct.
+            /// byte-aligned and match the field compression descriptor: zero for a
+            /// per-value Constant or an all-zero-width nested VariablePackedStruct,
+            /// positive otherwise.
             #[prost(uint64, tag = "2")]
             BitsPerValue(u64),
             /// Bit width of the length prefix (32 or 64) for variable-width compressed values

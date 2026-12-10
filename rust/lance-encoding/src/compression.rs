@@ -1717,7 +1717,6 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// };
     /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
     ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
-    ///     values: None,
     /// })?;
     /// let buffers = [LanceBuffer::from(vec![0_u8; 6])];
     /// // One three-byte value and two four-byte output offsets.
@@ -1751,7 +1750,6 @@ pub trait MiniBlockDecompressor: std::fmt::Debug + Send + Sync {
     /// };
     /// let decoder = BinaryMiniBlockDecompressor::from_variable(&Variable {
     ///     offsets: Some(Box::new(EncodingUtils::range(32, 0, 3))),
-    ///     values: None,
     /// })?;
     /// // Two four-byte output offsets are allocated separately from value bytes.
     /// assert_eq!(decoder.stored_chunk_allocation_overhead(1), Some(8));

@@ -9,14 +9,15 @@ use lance_core::{Error, Result};
 
 macro_rules! message {
     ($old:path, $new:path, direct: [$($direct:ident),*], optional: [$($optional:ident),*], boxed: [$($boxed:ident),*], repeated: [$($repeated:ident),*]) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
-                Self {
+        impl TryFrom<$old> for $new {
+            type Error = Error;
+            fn try_from(value: $old) -> Result<Self> {
+                Ok(Self {
                     $($direct: value.$direct,)*
-                    $($optional: value.$optional.map(Into::into),)*
-                    $($boxed: value.$boxed.map(|v| Box::new((*v).into())),)*
-                    $($repeated: value.$repeated.into_iter().map(Into::into).collect(),)*
-                }
+                    $($optional: value.$optional.map(TryInto::try_into).transpose()?,)*
+                    $($boxed: value.$boxed.map(|v| (*v).try_into().map(Box::new)).transpose()?,)*
+                    $($repeated: value.$repeated.into_iter().map(TryInto::try_into).collect::<Result<_>>()?,)*
+                })
             }
         }
         impl TryFrom<$new> for $old {
@@ -35,10 +36,11 @@ macro_rules! message {
 
 macro_rules! scalar_variants {
     ($old:path, $new:path, [$($variant:ident),*]) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
+        impl TryFrom<$old> for $new {
+            type Error = Error;
+            fn try_from(value: $old) -> Result<Self> {
                 use $old as Old;
-                match value { $(Old::$variant(v) => Self::$variant(v),)* }
+                Ok(match value { $(Old::$variant(v) => Self::$variant(v),)* })
             }
         }
         impl TryFrom<$new> for $old {
@@ -53,12 +55,13 @@ macro_rules! scalar_variants {
 
 macro_rules! variants {
     ($old:path, $new:path, [$($variant:ident),*] $(, unboxed: [$($unboxed:ident),*])? $(, unsupported: [$($unsupported:ident),*])?) => {
-        impl From<$old> for $new {
-            fn from(value: $old) -> Self {
+        impl TryFrom<$old> for $new {
+            type Error = Error;
+            fn try_from(value: $old) -> Result<Self> {
                 use $old as Old;
                 match value {
-                    $(Old::$variant(v) => Self::$variant(v.into()),)*
-                    $($(Old::$unboxed(v) => Self::$unboxed((*v).into()),)*)?
+                    $(Old::$variant(v) => Ok(Self::$variant(v.try_into()?)),)*
+                    $($(Old::$unboxed(v) => Ok(Self::$unboxed((*v).try_into()?)),)*)?
                 }
             }
         }
@@ -79,9 +82,10 @@ macro_rules! variants {
 // Recursive protobuf variants carry boxes; convert their contents explicitly.
 macro_rules! boxed {
     ($old:path, $new:path) => {
-        impl From<Box<$old>> for Box<$new> {
-            fn from(value: Box<$old>) -> Self {
-                Box::new((*value).into())
+        impl TryFrom<Box<$old>> for Box<$new> {
+            type Error = Error;
+            fn try_from(value: Box<$old>) -> Result<Self> {
+                (*value).try_into().map(Box::new)
             }
         }
         impl TryFrom<Box<$new>> for Box<$old> {
@@ -100,11 +104,17 @@ message!(
     boxed: [],
     repeated: []
 );
-impl From<pb21::Flat> for metadata::Flat {
-    fn from(value: pb21::Flat) -> Self {
-        Self {
-            bits_per_value: value.bits_per_value,
+impl TryFrom<pb21::Flat> for metadata::Flat {
+    type Error = Error;
+    fn try_from(value: pb21::Flat) -> Result<Self> {
+        if value.data.is_some() {
+            return Err(Error::invalid_input(
+                "Stable Flat encoding cannot contain leaf buffer compression",
+            ));
         }
+        Ok(Self {
+            bits_per_value: value.bits_per_value,
+        })
     }
 }
 impl TryFrom<metadata::Flat> for pb21::Flat {
@@ -116,11 +126,20 @@ impl TryFrom<metadata::Flat> for pb21::Flat {
         })
     }
 }
-impl From<pb21::Variable> for metadata::Variable {
-    fn from(value: pb21::Variable) -> Self {
-        Self {
-            offsets: value.offsets.map(|v| Box::new((*v).into())),
+impl TryFrom<pb21::Variable> for metadata::Variable {
+    type Error = Error;
+    fn try_from(value: pb21::Variable) -> Result<Self> {
+        if value.values.is_some() {
+            return Err(Error::invalid_input(
+                "Stable Variable encoding cannot contain leaf buffer compression",
+            ));
         }
+        Ok(Self {
+            offsets: value
+                .offsets
+                .map(|v| (*v).try_into().map(Box::new))
+                .transpose()?,
+        })
     }
 }
 impl TryFrom<metadata::Variable> for pb21::Variable {
@@ -163,12 +182,13 @@ fn flat_values(bits_per_value: u64) -> Box<pb21::CompressiveEncoding> {
     })
 }
 
-impl From<pb21::OutOfLineBitpacking> for metadata::OutOfLineBitpacking {
-    fn from(value: pb21::OutOfLineBitpacking) -> Self {
-        Self {
+impl TryFrom<pb21::OutOfLineBitpacking> for metadata::OutOfLineBitpacking {
+    type Error = Error;
+    fn try_from(value: pb21::OutOfLineBitpacking) -> Result<Self> {
+        Ok(Self {
             uncompressed_bits_per_value: value.uncompressed_bits_per_value,
             compressed_bits_per_value: flat_width(value.values.as_deref()),
-        }
+        })
     }
 }
 
@@ -181,11 +201,17 @@ impl TryFrom<metadata::OutOfLineBitpacking> for pb21::OutOfLineBitpacking {
         })
     }
 }
-impl From<pb21::InlineBitpacking> for metadata::InlineBitpacking {
-    fn from(value: pb21::InlineBitpacking) -> Self {
-        Self {
-            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+impl TryFrom<pb21::InlineBitpacking> for metadata::InlineBitpacking {
+    type Error = Error;
+    fn try_from(value: pb21::InlineBitpacking) -> Result<Self> {
+        if value.values.is_some() {
+            return Err(Error::invalid_input(
+                "Stable InlineBitpacking cannot contain leaf buffer compression",
+            ));
         }
+        Ok(Self {
+            uncompressed_bits_per_value: value.uncompressed_bits_per_value,
+        })
     }
 }
 impl TryFrom<metadata::InlineBitpacking> for pb21::InlineBitpacking {
@@ -253,12 +279,13 @@ message!(
     boxed: [values],
     repeated: []
 );
-impl From<pb21::ByteStreamSplit> for metadata::ByteStreamSplit {
-    fn from(value: pb21::ByteStreamSplit) -> Self {
-        Self {
+impl TryFrom<pb21::ByteStreamSplit> for metadata::ByteStreamSplit {
+    type Error = Error;
+    fn try_from(value: pb21::ByteStreamSplit) -> Result<Self> {
+        Ok(Self {
             // Only 32 and 64 are valid split widths. A missing width stays invalid.
             bits_per_value: flat_width(value.values.as_deref()).unwrap_or_default(),
-        }
+        })
     }
 }
 
@@ -278,13 +305,14 @@ message!(
     boxed: [],
     repeated: []
 );
-impl From<pb21::MiniBlockLayout> for metadata::MiniBlockLayout {
-    fn from(value: pb21::MiniBlockLayout) -> Self {
-        Self {
-            rep_compression: value.rep_compression.map(Into::into),
-            def_compression: value.def_compression.map(Into::into),
-            value_compression: value.value_compression.map(Into::into),
-            dictionary: value.dictionary.map(Into::into),
+impl TryFrom<pb21::MiniBlockLayout> for metadata::MiniBlockLayout {
+    type Error = Error;
+    fn try_from(value: pb21::MiniBlockLayout) -> Result<Self> {
+        Ok(Self {
+            rep_compression: value.rep_compression.map(TryInto::try_into).transpose()?,
+            def_compression: value.def_compression.map(TryInto::try_into).transpose()?,
+            value_compression: value.value_compression.map(TryInto::try_into).transpose()?,
+            dictionary: value.dictionary.map(TryInto::try_into).transpose()?,
             num_dictionary_items: value.num_dictionary_items,
             layers: value.layers,
             num_buffers: value.num_buffers,
@@ -292,7 +320,7 @@ impl From<pb21::MiniBlockLayout> for metadata::MiniBlockLayout {
             repetition_index: None,
             num_items: value.num_items,
             has_large_chunk: value.has_large_chunk,
-        }
+        })
     }
 }
 
@@ -410,7 +438,10 @@ mod tests {
         #[case] expected: metadata::CompressiveEncoding,
     ) {
         let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
-        assert_eq!(metadata::CompressiveEncoding::from(stable), expected);
+        assert_eq!(
+            metadata::CompressiveEncoding::try_from(stable).unwrap(),
+            expected
+        );
         assert_eq!(
             pb21::CompressiveEncoding::try_from(expected)
                 .unwrap()
@@ -431,7 +462,7 @@ mod tests {
         use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
 
         let stable = pb21::CompressiveEncoding::decode(wire).unwrap();
-        let encoding = metadata::CompressiveEncoding::from(stable);
+        let encoding = metadata::CompressiveEncoding::try_from(stable).unwrap();
         let strategy = DefaultDecompressionStrategy::default();
         let error = match encoding.compression {
             Some(metadata::compressive_encoding::Compression::ByteStreamSplit(_)) => strategy
@@ -453,7 +484,10 @@ mod tests {
         use crate::compression::{DecompressionStrategy, DefaultDecompressionStrategy};
 
         let wire = &[0x22, 8, 8, 32, 0x1a, 4, 0x0a, 2, 8, 33][..];
-        let encoding = pb21::CompressiveEncoding::decode(wire).unwrap().into();
+        let encoding = pb21::CompressiveEncoding::decode(wire)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let decoder = DefaultDecompressionStrategy::default()
             .create_block_decompressor(&encoding)
             .unwrap();
@@ -461,5 +495,41 @@ mod tests {
             .decompress(Some(LanceBuffer::empty()), 0)
             .unwrap_err();
         assert!(error.to_string().contains("width 33"), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::flat(pb21::compressive_encoding::Compression::Flat(pb21::Flat {
+        bits_per_value: 32,
+        data: Some(pb21::BufferCompression::default()),
+    }))]
+    #[case::variable(pb21::compressive_encoding::Compression::Variable(Box::new(
+        pb21::Variable {
+            offsets: Some(Box::new(pb21::CompressiveEncoding {
+                compression: Some(pb21::compressive_encoding::Compression::Flat(pb21::Flat {
+                    bits_per_value: 32,
+                    data: None,
+                })),
+            })),
+            values: Some(pb21::BufferCompression::default()),
+        }
+    )))]
+    #[case::inline_bitpacking(pb21::compressive_encoding::Compression::InlineBitpacking(
+        pb21::InlineBitpacking {
+            uncompressed_bits_per_value: 32,
+            values: Some(pb21::BufferCompression::default()),
+        }
+    ))]
+    fn stable_conversion_rejects_leaf_buffer_compression(
+        #[case] compression: pb21::compressive_encoding::Compression,
+    ) {
+        let encoding = pb21::CompressiveEncoding {
+            compression: Some(compression),
+        };
+        let error = metadata::CompressiveEncoding::try_from(encoding).unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(
+            error.to_string().contains("leaf buffer compression"),
+            "{error}"
+        );
     }
 }
