@@ -1004,6 +1004,18 @@ pub(super) async fn open_row_id_remapping_with_plan(
     // listing (whose tagged post-processing recomputes coverage) is only
     // consulted inside the once-per-snapshot plan build.
     let stored = super::loading::load_all_indices(dataset).await?;
+    open_row_id_remapping_from_metadata(dataset, index, &stored, staged, purpose, metrics).await
+}
+
+/// Resolve the remapper using the unfiltered index listing for this snapshot.
+pub(super) async fn open_row_id_remapping_from_metadata(
+    dataset: &Dataset,
+    index: &IndexMetadata,
+    stored: &[IndexMetadata],
+    staged: Option<&SegmentRemappingPlan>,
+    purpose: OpenPurpose,
+    metrics: &dyn MetricsCollector,
+) -> lance_core::Result<Option<(Uuid, ResolvedRemapping)>> {
     let Some(fri) = stored
         .iter()
         .find(|entry| entry.name == FRAG_REUSE_INDEX_NAME)
@@ -1012,7 +1024,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     };
     super::frag_reuse_with_stable_row_ids::ensure_frag_reuse_applies(
         &dataset.manifest,
-        &stored,
+        stored,
         index,
     )?;
     if fri.index_version == 0 {
@@ -1048,7 +1060,7 @@ pub(super) async fn open_row_id_remapping_with_plan(
     let plan = match staged {
         Some(plan) => plan,
         None => {
-            snapshot_plan = fri_query_plan(dataset, fri, &stored, &mapping).await?;
+            snapshot_plan = fri_query_plan(dataset, fri, stored, &mapping).await?;
             match snapshot_plan.segments.get(&index.uuid) {
                 Some(plan) => plan,
                 // A registered segment the reader left out of the plan: it

@@ -998,10 +998,19 @@ pub(crate) async fn open_scalar_index_for_pruning(
     dataset: &Dataset,
     column: &str,
     index: &IndexMetadata,
+    stored: &[IndexMetadata],
     shared: Option<&IndexReadSchedulers>,
 ) -> Result<Arc<dyn ScalarIndex>> {
     let metrics = &NoOpMetricsCollector;
-    let resolved = super::frag_reuse::open_row_id_remapping(dataset, index, metrics).await?;
+    let resolved = super::frag_reuse::open_row_id_remapping_from_metadata(
+        dataset,
+        index,
+        stored,
+        None,
+        super::frag_reuse::OpenPurpose::Query,
+        metrics,
+    )
+    .await?;
     let store = open_index_store(dataset, index, shared).await?;
     load_scalar_index(dataset, column, index, resolved, metrics, store).await
 }

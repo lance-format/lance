@@ -203,9 +203,12 @@ impl Dataset {
         let all_fragments = self.fragment_bitmap().as_ref();
         let overlaid = overlaid_fragments(self.fragments());
         let mut unknown = RoaringBitmap::new();
+        // Segment remapping must reuse this listing because a manifest without
+        // an ETag can require a storage read on every metadata lookup.
         let stored = load_all_indices(self).await?;
+        let stored = stored.as_slice();
         let coverages =
-            resolve_query_segment_coverages_from_metadata(self, &segments, &stored).await?;
+            resolve_query_segment_coverages_from_metadata(self, &segments, stored).await?;
         let mut fresh_segments = Vec::with_capacity(segments.len());
         for (segment_idx, (segment, coverage)) in segments.iter().zip(coverages).enumerate() {
             let mut fresh_coverage = coverage & all_fragments;
@@ -250,9 +253,14 @@ impl Dataset {
         .then_some(&schedulers);
         let segments = segments.as_slice();
         let probe = |(segment_idx, coverage)| async move {
-            let index =
-                open_scalar_index_for_pruning(self, &search.column, segments[segment_idx], shared)
-                    .await?;
+            let index = open_scalar_index_for_pruning(
+                self,
+                &search.column,
+                segments[segment_idx],
+                stored,
+                shared,
+            )
+            .await?;
             index
                 .candidate_fragment_ids(search.query.as_ref(), &NoOpMetricsCollector)
                 .await
@@ -303,6 +311,7 @@ mod tests {
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
     use lance_io::object_store::{ObjectStoreParams, WrappingObjectStore};
     use lance_table::format::pb::fragment_reuse_index_details::InlineContent;
+    use lance_table::io::commit::ManifestNamingScheme;
     use lance_table::system_index::frag_reuse::FRAG_REUSE_DETAILS_FILE_NAME;
     use object_store::path::Path;
     use object_store::{
@@ -324,6 +333,8 @@ mod tests {
     struct IndexReadProbe {
         in_flight: AtomicUsize,
         peak: AtomicUsize,
+        manifest_reads: AtomicUsize,
+        index_reads: AtomicUsize,
         ledger_reads: AtomicUsize,
         out_of_order_reads: Option<OutOfOrderIndexReads>,
     }
@@ -370,15 +381,12 @@ mod tests {
     #[async_trait::async_trait]
     impl ObjectStore for ObservedIndexStore {
         async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
-            let is_ledger = path.filename() == Some(FRAG_REUSE_DETAILS_FILE_NAME);
-            if !is_ledger
-                && !matches!(
-                    path.filename(),
-                    Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME)
-                )
-            {
-                return self.store.get_opts(path, options).await;
-            }
+            let reads = match path.filename() {
+                Some(FRAG_REUSE_DETAILS_FILE_NAME) => &self.probe.ledger_reads,
+                Some(ZONEMAP_INDEX_FILENAME | BLOOMFILTER_FILENAME) => &self.probe.index_reads,
+                Some(name) if name.ends_with(".manifest") => &self.probe.manifest_reads,
+                _ => return self.store.get_opts(path, options).await,
+            };
             if let Some(reads) = &self.probe.out_of_order_reads {
                 if path == &reads.second {
                     // Complete the later read and its retries without yielding to
@@ -402,8 +410,8 @@ mod tests {
 
             let in_flight = self.probe.in_flight.fetch_add(1, Ordering::Relaxed) + 1;
             self.probe.peak.fetch_max(in_flight, Ordering::Relaxed);
-            if is_ledger && !options.head {
-                self.probe.ledger_reads.fetch_add(1, Ordering::Relaxed);
+            if !options.head {
+                reads.fetch_add(1, Ordering::Relaxed);
             }
             // Keep each request pending long enough for the other cold opens to run.
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -627,14 +635,32 @@ mod tests {
         assert!(error.to_string().contains("does not return a boolean"));
     }
 
-    async fn write_budget_fixture(uri: &str, kind: BuiltinIndexType) -> Dataset {
+    async fn write_budget_fixture(
+        uri: &str,
+        kind: BuiltinIndexType,
+        params: WriteParams,
+    ) -> Dataset {
         let batch = record_batch!(("price", Int32, [10, 20, 30, 40, 50, 60])).unwrap();
+        let batch = if params.enable_v2_manifest_paths {
+            batch
+        } else {
+            // Keep the index section outside the manifest tail used for checkout.
+            let schema = batch
+                .schema()
+                .as_ref()
+                .clone()
+                .with_metadata(HashMap::from([(
+                    "padding".to_owned(),
+                    "x".repeat(8 * 1024),
+                )]));
+            batch.with_schema(Arc::new(schema)).unwrap()
+        };
         let mut dataset = Dataset::write(
             RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             uri,
             Some(WriteParams {
                 max_rows_per_file: 1,
-                ..Default::default()
+                ..params
             }),
         )
         .await
@@ -661,7 +687,7 @@ mod tests {
         #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
     ) {
         let uri = TempStrDir::default();
-        let dataset = write_budget_fixture(uri.as_str(), kind).await;
+        let dataset = write_budget_fixture(uri.as_str(), kind, WriteParams::default()).await;
         let probe = Arc::new(IndexReadProbe::default());
         let read_uri = if use_uring {
             format!("file+uring://{}", uri.as_str())
@@ -692,12 +718,74 @@ mod tests {
                 probe: probe.clone(),
             });
         }
+        probe.peak.store(0, Ordering::Relaxed);
         let candidates = reopened
             .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
             .await
             .unwrap();
         assert_eq!(candidates, RoaringBitmap::from_iter([2]));
         assert_eq!(probe.peak.load(Ordering::Relaxed), expected_peak);
+    }
+
+    #[rstest]
+    #[case::limited(1, 1)]
+    #[case::overlapping(8, 4)]
+    #[tokio::test]
+    async fn test_fragment_pruning_shares_io_budget_without_manifest_etag(
+        #[case] io_parallelism: usize,
+        #[case] expected_peak: usize,
+        #[values(BuiltinIndexType::ZoneMap, BuiltinIndexType::BloomFilter)] kind: BuiltinIndexType,
+    ) {
+        const BLOCK_SIZE: usize = 4 * 1024;
+        let uri = TempStrDir::default();
+        let dataset = write_budget_fixture(
+            uri.as_str(),
+            kind,
+            WriteParams {
+                enable_v2_manifest_paths: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        let probe = Arc::new(IndexReadProbe::default());
+        let reopened = DatasetBuilder::from_uri(uri.as_str())
+            .with_session(Arc::new(Session::default()))
+            .with_version(dataset.version_id())
+            .with_store_params(ObjectStoreParams {
+                block_size: Some(BLOCK_SIZE),
+                io_parallelism: Some(io_parallelism),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        let location = reopened.manifest_location();
+        assert_eq!(location.naming_scheme, ManifestNamingScheme::V1);
+        assert!(location.e_tag.is_none());
+        let manifest_size = dataset
+            .table_state
+            .object_store
+            .size(&location.path)
+            .await
+            .unwrap();
+        let index_section = reopened.manifest.index_section.unwrap() as u64;
+        assert!(index_section < manifest_size.saturating_sub(BLOCK_SIZE as u64));
+
+        probe.peak.store(0, Ordering::Relaxed);
+        probe.manifest_reads.store(0, Ordering::Relaxed);
+        let candidates = reopened
+            .candidate_fragment_ids(ExprFilter::Sql("price = 30".into()))
+            .await
+            .unwrap();
+        assert_eq!(candidates, RoaringBitmap::from_iter([2]));
+        assert!(probe.manifest_reads.load(Ordering::Relaxed) > 0);
+        assert!(probe.index_reads.load(Ordering::Relaxed) >= 6);
+        assert_eq!(
+            probe.peak.load(Ordering::Relaxed),
+            expected_peak,
+            "combined peak for manifest and index requests"
+        );
     }
 
     #[cfg(target_os = "linux")]
@@ -729,7 +817,12 @@ mod tests {
     ) {
         let source_dir = TempStrDir::default();
         let clone_dir = TempStrDir::default();
-        let dataset = write_budget_fixture(source_dir.as_str(), BuiltinIndexType::ZoneMap).await;
+        let dataset = write_budget_fixture(
+            source_dir.as_str(),
+            BuiltinIndexType::ZoneMap,
+            WriteParams::default(),
+        )
+        .await;
         let probe = Arc::new(IndexReadProbe::default());
         let session = Arc::new(Session::default());
         let scheme = if use_uring { "file+uring" } else { "file" };
