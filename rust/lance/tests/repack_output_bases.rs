@@ -516,6 +516,7 @@ async fn repack_columns_splits_hot_cold_bases_with_zero_cold_reads_on_hot_projec
         ..Default::default()
     };
     let reopened = DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(hot_uri, Default::default())
         .with_base_store_params(cold_uri, cold_params)
         .load()
         .await
@@ -707,7 +708,7 @@ async fn repack_columns_preserves_concurrent_deletion() {
         RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
         &root_uri,
         Some(WriteParams {
-            initial_bases: Some(vec![BasePath::new(1, cold_uri, None, false)]),
+            initial_bases: Some(vec![BasePath::new(1, cold_uri.clone(), None, false)]),
             ..Default::default()
         }),
     )
@@ -729,7 +730,11 @@ async fn repack_columns_preserves_concurrent_deletion() {
     )
     .unwrap();
 
-    let mut writer = Dataset::open(&root_uri).await.unwrap();
+    let mut writer = DatasetBuilder::from_uri(&root_uri)
+        .with_base_store_params(cold_uri, Default::default())
+        .load()
+        .await
+        .unwrap();
     writer.delete("id = 1").await.unwrap();
     let deleted = writer.fragments()[0].deletion_file.clone().unwrap();
     let expected = writer.take(&[0, 1], writer.schema().clone()).await.unwrap();
@@ -771,7 +776,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
             &root_uri,
             Some(WriteParams {
                 initial_bases: Some(vec![
-                    BasePath::new(1, hot_uri, Some("hot".into()), true),
+                    BasePath::new(1, hot_uri.clone(), Some("hot".into()), true),
                     BasePath::new(2, cold_uri.clone(), Some("cold".into()), true),
                 ]),
                 ..Default::default()
@@ -787,6 +792,7 @@ async fn repack_columns_cleanup_on_mid_write_failure_not_published_and_unknown_o
         .unwrap();
 
         let mut failing_ds = DatasetBuilder::from_uri(&root_uri)
+            .with_base_store_params(hot_uri, Default::default())
             .with_base_store_params(
                 cold_uri,
                 ObjectStoreParams {
