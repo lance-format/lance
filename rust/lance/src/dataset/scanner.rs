@@ -24,6 +24,7 @@ pub mod pagination;
 mod pagination_exec;
 mod pagination_fts;
 mod plan;
+mod sort_view;
 mod source;
 #[cfg(test)]
 pub mod test_dataset;

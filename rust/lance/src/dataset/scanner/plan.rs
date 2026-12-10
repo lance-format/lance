@@ -68,6 +68,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::sort_view::sort_with_byte_views;
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -699,6 +700,14 @@ impl Scanner {
             .collect::<Result<Vec<_>>>()?;
         let ordering = LexOrdering::new(col_exprs)
             .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        if !needs_both_representations
+            && self.nearest.is_none()
+            && self.full_text_query.is_none()
+            && self.minhash_query.is_none()
+        {
+            return sort_with_byte_views(plan, ordering, &self.projection_plan.physical_projection)
+                .map_err(Into::into);
+        }
         Ok(Arc::new(SortExec::new(ordering, plan)))
     }
 
