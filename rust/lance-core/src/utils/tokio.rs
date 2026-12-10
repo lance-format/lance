@@ -165,6 +165,24 @@ pub fn limit_compute_concurrency(parallelism: usize) -> usize {
         .unwrap_or(parallelism)
 }
 
+/// The current operation's compute limit, if a caller set one with
+/// [`with_compute_concurrency`].
+///
+/// ```
+/// # use std::num::NonZeroUsize;
+/// # use lance_core::utils::tokio::{compute_concurrency_limit, with_compute_concurrency};
+/// # async fn example() {
+/// assert_eq!(compute_concurrency_limit(), None);
+/// let two = NonZeroUsize::new(2).unwrap();
+/// with_compute_concurrency(two, async {
+///     assert_eq!(compute_concurrency_limit(), Some(two));
+/// }).await;
+/// # }
+/// ```
+pub fn compute_concurrency_limit() -> Option<NonZeroUsize> {
+    COMPUTE_CONCURRENCY.try_with(|limit| *limit).ok().flatten()
+}
+
 /// Limit compute-stage parallelism while polling a future.
 ///
 /// The limit is inherited by [`spawn`] and [`spawn_cpu`]. Nested scopes can
