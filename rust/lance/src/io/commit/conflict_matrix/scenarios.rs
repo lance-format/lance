@@ -618,7 +618,7 @@ fn refresh_row_versions(dataset: &Dataset, actions: &mut Vec<Action>) {
     let mut fragment_ids: Vec<u32> = actions
         .iter()
         .filter_map(|action| match action {
-            Action::AddDataFile(file) if file.is_data_change() => file
+            action @ Action::AddDataFile(file) if action.is_data_change() => file
                 .fragment()
                 .committed()
                 .map(|id| u32::try_from(id).expect("fixture fragment ids fit in u32")),
