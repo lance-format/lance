@@ -68,6 +68,7 @@ use crate::io::exec::{
 use crate::{Dataset, Error, Result};
 
 use super::aggregate::AggregateExpr;
+use super::sort_view::sort_with_byte_views;
 use super::source::TakeOperation;
 use super::{
     ColumnOrdering, DatasetRecordBatchStream, FilterPlan, MaterializationStyle,
@@ -699,6 +700,15 @@ impl Scanner {
             .collect::<Result<Vec<_>>>()?;
         let ordering = LexOrdering::new(col_exprs)
             .ok_or(exec_datafusion_err!("Unexpected empty sort expressions"))?;
+        if self.use_sort_key_views
+            && !needs_both_representations
+            && self.nearest.is_none()
+            && self.full_text_query.is_none()
+            && self.minhash_query.is_none()
+        {
+            return sort_with_byte_views(plan, ordering, &self.projection_plan.physical_projection)
+                .map_err(Into::into);
+        }
         Ok(Arc::new(SortExec::new(ordering, plan)))
     }
 
@@ -1723,6 +1733,46 @@ mod tests {
     use crate::io::exec::PreFilterSource;
     use crate::io::exec::filtered_read::FilteredReadPlan;
     use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
+
+    #[tokio::test]
+    async fn test_index_training_sort_uses_original_key_layout() -> Result<()> {
+        let batch = arrow_array::record_batch!((
+            "value",
+            Utf8,
+            [Some("z"), None, Some("a long sort key"), Some("b")]
+        ))?;
+        let dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 2,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        assert_eq!(dataset.get_fragments().len(), 2);
+
+        let key = ColumnOrdering::asc_nulls_first("value".into());
+        let mut training = dataset.scan();
+        training.with_row_address().target_parallelism(8);
+        training.order_by_for_index_training(key.clone())?;
+        training.project_with_transform(&[("value", "value")])?;
+        let plan = training.explain_plan(false).await?;
+        assert!(plan.contains("SortExec:"), "{plan}");
+        assert!(!plan.contains("Utf8View"), "{plan}");
+        assert!(!plan.contains("RepartitionExec"), "{plan}");
+
+        let mut scan = dataset.scan();
+        scan.with_row_address().target_parallelism(8);
+        scan.order_by(Some(vec![key]))?;
+        let plan = scan.explain_plan(false).await?;
+        assert!(plan.contains("AS Utf8View"), "{plan}");
+        assert_eq!(
+            scan.try_into_batch().await?,
+            training.try_into_batch().await?
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_output_limit_with_offset() -> Result<()> {

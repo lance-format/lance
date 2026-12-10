@@ -225,9 +225,7 @@ pub(crate) async fn scan_training_data(
     // Note: we don't need to sort for TrainingOrdering::Addresses because
     // Lance will return data in the order of the row_address by default.
     if TrainingOrdering::Values == criteria.ordering {
-        scan.order_by(Some(vec![ColumnOrdering::asc_nulls_first(
-            column.to_string(),
-        )]))?;
+        scan.order_by_for_index_training(ColumnOrdering::asc_nulls_first(column.to_string()))?;
     }
 
     if criteria.needs_row_ids {
