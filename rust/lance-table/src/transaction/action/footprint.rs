@@ -164,10 +164,8 @@ struct Did {
     /// ([`check_schema_change`](crate::system_index::mem_wal::check_schema_change)).
     redefines_fields: bool,
     /// Committed fragments a compaction moved the rows of into fragments of
-    /// its own. Whether a fragment reuse index records where they went is not
-    /// in the transaction, so the resolver, which can read it, decides what
-    /// index coverage added over them since gives up (see
-    /// [`Footprint::compacted_fragments`]).
+    /// its own. Whether the latest fragment reuse index still records the move
+    /// is for the resolver to read (see [`Footprint::compacted_fragments`]).
     compacted_fragments: HashSet<u64>,
     /// Rewrote the table wholesale, preempting everything that read before
     /// it. Read only on the committed side: a pending reset touches no part
