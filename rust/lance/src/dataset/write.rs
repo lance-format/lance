@@ -510,14 +510,16 @@ mod tests {
 
     #[cfg(feature = "aws")]
     #[rstest]
-    #[case::default_mode(false, 200, Some("*"))]
-    #[case::existing_object(false, 412, Some("*"))]
-    #[case::disabled(true, 200, None)]
+    #[case::default_mode(false, 200, Some("*"), 1024)]
+    #[case::existing_object(false, 412, Some("*"), 1024)]
+    #[case::existing_object_at_row_limit(false, 412, Some("*"), 3)]
+    #[case::disabled(true, 200, None, 1024)]
     #[tokio::test]
     async fn test_s3_single_put_for_new_data_file(
         #[case] disable_conditional_put: bool,
         #[case] status: u16,
         #[case] expected_header: Option<&str>,
+        #[case] max_rows_per_file: usize,
     ) {
         let server = MockServer::start().await;
         let response = match status {
@@ -569,7 +571,10 @@ mod tests {
             &base_dir,
             schema,
             stream,
-            WriteParams::default(),
+            WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            },
             None,
         )
         .await;

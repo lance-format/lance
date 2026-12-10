@@ -389,11 +389,12 @@ where
         // Drop the writer so its in-progress file is cleaned up (LocalWriter
         // removes its temp file; ObjectWriter aborts the multipart upload).
         drop(writer.take());
-        cleanup_data_fragments(
+        cleanup_data_fragments_impl(
             &object_store,
             base_dir,
             cleanup_bases.as_deref(),
             std::slice::from_ref(&cleanup_fragment),
+            Some(&e),
         )
         .await;
         return Err(e);
@@ -403,11 +404,12 @@ where
     if let Some(mut writer) = writer.take() {
         if let Err(e) = seeds.flush(writer.as_mut()).await {
             drop(writer);
-            cleanup_data_fragments(
+            cleanup_data_fragments_impl(
                 &object_store,
                 base_dir,
                 cleanup_bases.as_deref(),
                 std::slice::from_ref(&cleanup_fragment),
+                Some(&e),
             )
             .await;
             return Err(e);
@@ -423,11 +425,12 @@ where
                 last_fragment.files.push(data_file);
                 // Progress observers only see complete data-file metadata.
                 if let Err(e) = params.progress.complete(last_fragment).await {
-                    cleanup_data_fragments(
+                    cleanup_data_fragments_impl(
                         &object_store,
                         base_dir,
                         cleanup_bases.as_deref(),
                         std::slice::from_ref(&cleanup_fragment),
+                        Some(&e),
                     )
                     .await;
                     return Err(e);
@@ -442,11 +445,12 @@ where
             }
             Err(e) => {
                 drop(writer);
-                cleanup_data_fragments(
+                cleanup_data_fragments_impl(
                     &object_store,
                     base_dir,
                     cleanup_bases.as_deref(),
                     std::slice::from_ref(&cleanup_fragment),
+                    Some(&e),
                 )
                 .await;
                 return Err(e);
@@ -474,6 +478,30 @@ pub async fn cleanup_data_fragments(
     target_bases: Option<&[TargetBaseInfo]>,
     fragments: &[Fragment],
 ) {
+    cleanup_data_fragments_impl(object_store, base_dir, target_bases, fragments, None).await;
+}
+
+async fn cleanup_data_fragments_impl(
+    object_store: &ObjectStore,
+    base_dir: &Path,
+    target_bases: Option<&[TargetBaseInfo]>,
+    fragments: &[Fragment],
+    write_error: Option<&Error>,
+) {
+    // A rejected conditional create proves the path belongs to another write,
+    // even when this attempt generated the filename rather than reserving it.
+    let conflicting_path = write_error.and_then(|error| {
+        let source: &(dyn std::error::Error + 'static) = error;
+        std::iter::successors(Some(source), |error| error.source()).find_map(|error| {
+            match error.downcast_ref::<object_store::Error>() {
+                Some(
+                    object_store::Error::AlreadyExists { path, .. }
+                    | object_store::Error::Precondition { path, .. },
+                ) => Some(Path::from(path.as_str())),
+                _ => None,
+            }
+        })
+    });
     let data_dir = base_dir.clone().join(DATA_DIR);
     let mut skipped_external = 0usize;
     for fragment in fragments {
@@ -503,6 +531,13 @@ pub async fn cleanup_data_fragments(
             };
 
             let path = file_dir.clone().join(file.path.as_str());
+            if conflicting_path.as_ref() == Some(&path) {
+                log::warn!(
+                    "Preserving existing data file '{}' and its blob sidecars after a conditional write conflict",
+                    path
+                );
+                continue;
+            }
             match store.delete(&path).await {
                 Ok(()) => {
                     info!(target: TRACE_FILE_AUDIT, mode=AUDIT_MODE_DELETE, r#type=AUDIT_TYPE_DATA, path = file.path.as_str());
@@ -863,6 +898,102 @@ mod tests {
         stream::RecordBatchStreamAdapter,
         utils::CachedFileSize,
     };
+    use object_store::ObjectStoreExt;
+
+    #[rstest::rstest]
+    #[case::default_base(None)]
+    #[case::routed_dataset_root(Some(true))]
+    #[case::routed_data_directory(Some(false))]
+    #[tokio::test]
+    async fn failed_write_cleanup_preserves_conflicting_file(
+        #[case] target_is_dataset_root: Option<bool>,
+        #[values(false, true)] is_precondition: bool,
+    ) {
+        let store = Arc::new(ObjectStore::memory());
+        let base = Path::from("table");
+        let target_store = Arc::new(ObjectStore::memory());
+        let target_base = Path::from("target");
+        let target_bases = target_is_dataset_root.map(|is_dataset_root| {
+            vec![TargetBaseInfo {
+                base_id: 1,
+                object_store: target_store.clone(),
+                base_dir: target_base.clone(),
+                is_dataset_root,
+            }]
+        });
+        let (cleanup_store, data_dir, base_id) = match target_is_dataset_root {
+            Some(is_dataset_root) => (
+                target_store,
+                if is_dataset_root {
+                    target_base.join(DATA_DIR)
+                } else {
+                    target_base
+                },
+                Some(1),
+            ),
+            None => (store.clone(), base.clone().join(DATA_DIR), None),
+        };
+        for name in [
+            "owned.lance",
+            "owned/payload.blob",
+            "existing.lance",
+            "existing/payload.blob",
+        ] {
+            cleanup_store
+                .inner
+                .put(
+                    &Path::parse(format!("{data_dir}/{name}")).unwrap(),
+                    bytes::Bytes::from_static(name.as_bytes()).into(),
+                )
+                .await
+                .unwrap();
+        }
+        let mut fragment = Fragment::new(0);
+        for name in ["owned.lance", "existing.lance"] {
+            let mut file = DataFile::new_unstarted(name, ConcreteFileVersion::V2_3);
+            file.base_id = base_id;
+            fragment.files.push(file);
+        }
+        let path = data_dir.clone().join("existing.lance").to_string();
+        let conflict = if is_precondition {
+            object_store::Error::Precondition {
+                path,
+                source: "existing object".into(),
+            }
+        } else {
+            object_store::Error::AlreadyExists {
+                path,
+                source: "existing object".into(),
+            }
+        };
+        let error = Error::io_source(Box::new(Error::from(conflict)));
+        cleanup_data_fragments_impl(
+            &store,
+            &base,
+            target_bases.as_deref(),
+            &[fragment],
+            Some(&error),
+        )
+        .await;
+
+        let remaining = cleanup_store
+            .inner
+            .list(Some(&data_dir))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 2);
+        for name in ["existing.lance", "existing/payload.blob"] {
+            assert_eq!(
+                cleanup_store
+                    .read_one_all(&Path::parse(format!("{data_dir}/{name}")).unwrap())
+                    .await
+                    .unwrap()
+                    .as_ref(),
+                name.as_bytes(),
+            );
+        }
+    }
 
     #[rstest::rstest]
     #[case::active_writer(1, None, false)]
