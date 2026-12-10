@@ -400,6 +400,7 @@ impl From<AimdThrottleConfig> for ThrottleDefaults {
 
 #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
 impl ThrottleDefaults {
+    #[cfg(any(test, feature = "aws"))]
     pub(crate) fn with_read_burst_capacity(self, read_burst_capacity: u32) -> Self {
         Self {
             read_burst_capacity: Some(read_burst_capacity),

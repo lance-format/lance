@@ -3572,6 +3572,7 @@ mod tests {
     use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_index::IndexType;
     use lance_index::scalar::ScalarIndexParams;
+    #[cfg(any(feature = "aws", feature = "azure"))]
     use lance_io::object_store::storage_options::StorageOptionsAccessor;
     use lance_io::object_store::{
         ObjectStore, ObjectStoreParams, ObjectStoreRegistry, WrappingObjectStore,
