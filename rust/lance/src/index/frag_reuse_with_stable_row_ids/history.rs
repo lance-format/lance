@@ -1757,12 +1757,15 @@ pub mod tests {
 
     async fn clone_table(source: &mut Dataset, uri: &str, is_shallow: bool) -> Dataset {
         let version = source.manifest.version;
-        if is_shallow {
-            source.shallow_clone(uri, version, None).await.unwrap();
+        let clone = if is_shallow {
+            source.shallow_clone(uri, version, None).await.unwrap()
         } else {
-            source.deep_clone(uri, version, None).await.unwrap();
-        }
-        Dataset::open(uri).await.unwrap()
+            source.deep_clone(uri, version, None).await.unwrap()
+        };
+        crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap()
     }
 
     /// A clone starts its history from the source's: stable row ids and every
@@ -1783,7 +1786,7 @@ pub mod tests {
         assert!(clone.manifest.uses_stable_row_ids());
         assert!(has_frag_reuse_flag(&clone));
         assert_same_history(&history(&clone).await, &history(&source).await);
-        assert_translations_hold(&before, &clone_uri).await;
+        assert_translations_hold_through(&before, &clone).await;
     }
 
     /// A clone of a recording table whose rows were all deleted keeps stable
@@ -1838,10 +1841,17 @@ pub mod tests {
         .await
         .unwrap();
         assert_eq!(history(&clone).await.len(), recorded.len() + 1);
-        assert_translations_hold(&before, &clone_uri).await;
+        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
+        assert_translations_hold_through(&before, &reopened).await;
 
         cleanup_frag_reuse_index(&mut clone).await.unwrap();
-        let latest = Dataset::open(&clone_uri).await.unwrap();
+        let latest = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
         assert!(history(&latest).await.is_empty());
         assert!(has_frag_reuse_flag(&latest));
 
@@ -1871,7 +1881,11 @@ pub mod tests {
         .await
         .unwrap();
         assert_eq!(history(&clone).await.len(), 1);
-        assert_translations_hold(&before, &clone_uri).await;
+        let reopened = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
+        assert_translations_hold_through(&before, &reopened).await;
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -2692,6 +2706,13 @@ pub mod tests {
     ) {
         let dir = TempStrDir::default();
         let (clone, _, base_id, elsewhere) = Box::pin(relocatable_history(&dir, relocation)).await;
+        let clone = clone
+            .reconfigure(crate::dataset::DatasetRuntimeConfig {
+                base_store_params: HashMap::from([(elsewhere.clone(), Default::default())]),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         // Read through the replaced manifest first, so a stale resolution
         // would find the history cached at its old location.
         let recorded = history(&clone).await;
@@ -2747,7 +2768,6 @@ pub mod tests {
         let dir = TempStrDir::default();
         let (clone, before, base_id, elsewhere) =
             Box::pin(relocatable_history(&dir, relocation)).await;
-        let clone_uri = clone.uri().to_string();
         let recorded = history(&clone).await;
         let operation = Operation::UpdateBases {
             new_bases: vec![BasePath::new(
@@ -2760,7 +2780,10 @@ pub mod tests {
 
         let result = commit(&clone, clone.manifest.version, operation, false).await;
         if let Ok(published) = &result {
-            let reopened = Dataset::open(&clone_uri).await.unwrap();
+            let reopened = crate::utils::test::reopen_with_base_bindings(published)
+                .load()
+                .await
+                .unwrap();
             let resolved = reopened
                 .frag_reuse_index()
                 .await
@@ -2784,10 +2807,13 @@ pub mod tests {
             );
         }
         assert_refused(result, "Cannot replace base ID");
-        let latest = Dataset::open(&clone_uri).await.unwrap();
+        let latest = crate::utils::test::reopen_with_base_bindings(&clone)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(latest.manifest.version, clone.manifest.version);
         assert_same_history(&history(&latest).await, &recorded);
-        assert_translations_hold(&before, &clone_uri).await;
+        assert_translations_hold_through(&before, &latest).await;
     }
 
     /// The same saved zone map published by a raw `CreateIndex` that also

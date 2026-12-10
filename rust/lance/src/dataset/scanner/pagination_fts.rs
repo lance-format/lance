@@ -2331,7 +2331,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let ds = Arc::new(ds);
+        let ds = Arc::new(crate::dataset::blob::test_util::with_legacy_blob_reads(&ds).await);
 
         // Delete row 1's external blob backing file so any premature read of row 1 fails!
         std::fs::remove_file(&row1_ext).unwrap();
@@ -2683,7 +2683,13 @@ mod tests {
         )
         .await
         .unwrap();
-        let ds = Arc::new(DatasetBuilder::from_uri(&ds_uri).load().await.unwrap());
+        let ds = Arc::new(
+            DatasetBuilder::from_uri(&ds_uri)
+                .with_allow_external_blob_outside_bases(true)
+                .load()
+                .await
+                .unwrap(),
+        );
 
         // Delete row 1's external backing file before Page 1.
         std::fs::remove_file(&row1_ext).unwrap();

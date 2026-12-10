@@ -489,6 +489,8 @@ impl ObjectStoreProvider for GooseFsStoreProvider {
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

@@ -86,7 +86,7 @@ use lance_io::object_store::{
     LanceNamespaceStorageOptionsProvider, ObjectStoreParams, StorageOptionsAccessor,
 };
 use lance_linalg::distance::MetricType;
-use lance_table::format::{Fragment, IndexMetadata, Manifest, pb};
+use lance_table::format::{Fragment, IndexMetadata};
 use lance_table::io::commit::CommitHandler;
 use lance_table::io::commit::external_manifest::ExternalManifestCommitHandler;
 use lance_table::transaction::resolve_arrow_field_ids;
@@ -107,7 +107,7 @@ use crate::scanner::{
 };
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::session::Session;
-use crate::storage_options::PyStorageOptionsAccessor;
+use crate::storage_options::{PyStorageOptionsAccessor, base_store_params_from_options};
 use crate::utils::PyLance;
 use crate::{LanceReader, Scanner};
 use lance::io::commit::namespace_manifest::LanceNamespaceExternalManifestStore;
@@ -143,18 +143,6 @@ const INDEX_PROGRESS_QUEUE_SIZE: usize = 1024;
 type PyBlobBytes = Option<Py<PyBytes>>;
 type PyReadBlob = (u64, PyBlobBytes);
 type PyReadBlobRange = (usize, u64, PyBlobBytes);
-
-/// The table root of a dataset opened at `uri`. A branch dataset is reopened at
-/// its branch uri, so the branch recorded in the serialized manifest is stripped.
-fn table_root_uri(uri: &str, manifest: Option<&[u8]>) -> PyResult<String> {
-    let Some(bytes) = manifest else {
-        return Ok(uri.to_string());
-    };
-    let manifest = <pb::Manifest as prost::Message>::decode(bytes)
-        .map_err(|e| PyValueError::new_err(e.to_string()))
-        .and_then(|m| Manifest::try_from(m).infer_error())?;
-    BranchLocation::root_uri(uri, manifest.branch.as_deref()).infer_error()
-}
 
 fn read_blobs_to_python(py: Python<'_>, blobs: Vec<lance::dataset::ReadBlob>) -> Vec<PyReadBlob> {
     blobs
@@ -590,6 +578,18 @@ fn tag_update_result(result: lance::Result<()>) -> PyResult<()> {
     }
 }
 
+fn allow_external_blob_outside_bases(
+    read_params: Option<&Bound<PyDict>>,
+) -> PyResult<Option<bool>> {
+    match read_params {
+        Some(params) => params
+            .get_item("allow_external_blob_outside_bases")?
+            .map(|value| value.extract::<bool>())
+            .transpose(),
+        None => Ok(None),
+    }
+}
+
 fn file_reader_options_from_read_params(
     read_params: Option<&Bound<PyDict>>,
 ) -> Option<FileReaderOptions> {
@@ -692,7 +692,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[new]
-    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None))]
+    #[pyo3(signature=(uri, version=None, block_size=None, index_cache_size=None, metadata_cache_size=None, commit_handler=None, storage_options=None, manifest=None, metadata_cache_size_bytes=None, index_cache_size_bytes=None, read_params=None, session=None, namespace_client=None, table_id=None, namespace_client_managed_versioning=false, base_store_params=None, serialized_branch_root=None))]
     fn new(
         py: Python,
         uri: String,
@@ -711,6 +711,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         base_store_params: Option<HashMap<String, HashMap<String, String>>>,
+        serialized_branch_root: Option<(String, String)>,
     ) -> PyResult<Self> {
         let mut params = ReadParams::default();
         if let Some(metadata_cache_size_bytes) = metadata_cache_size_bytes {
@@ -738,14 +739,30 @@ impl Dataset {
             params.set_commit_lock(Arc::new(py_commit_lock));
         }
 
-        // Handle read_params dict
         params.file_reader_options = file_reader_options_from_read_params(read_params);
+        params.allow_external_blob_outside_bases =
+            allow_external_blob_outside_bases(read_params)?.unwrap_or_default();
 
-        let mut builder = DatasetBuilder::from_uri(&uri).with_read_params(params);
+        let mut root_uri = uri.as_str();
+        let mut branch = None;
+        if let Some((root, name)) = serialized_branch_root.as_ref() {
+            if BranchLocation::root_uri(&uri, Some(name)).infer_error()? != *root {
+                return Err(PyValueError::new_err(
+                    "Serialized branch URI does not match its table root",
+                ));
+            }
+            root_uri = root;
+            branch = Some(name.as_str());
+        }
+        let mut builder = DatasetBuilder::from_uri(root_uri).with_read_params(params);
 
         if let Some(ver) = version {
             if ver.cast::<PyInt>().is_ok() {
-                builder = builder.with_version(extract_version_number(&ver)?);
+                let version = extract_version_number(&ver)?;
+                builder = match branch {
+                    Some(branch) => builder.with_branch(branch, Some(version)),
+                    None => builder.with_version(version),
+                };
             } else if let Ok(v) = ver.cast::<PyString>() {
                 let t: &str = &v.to_string_lossy();
                 builder = builder.with_tag(t);
@@ -798,15 +815,12 @@ impl Dataset {
 
             // Set up commit handler only if namespace manages versioning
             if namespace_client_managed_versioning {
-                // The store derives the branch a request targets from the base
-                // path it is handed, resolved against the table root.
-                // A pickled branch dataset reopens at its branch uri; the store
-                // must be rooted at the table root to target the right branch.
-                let table_uri = table_root_uri(&uri, manifest)?;
+                // Namespace calls derive the branch from the object path relative
+                // to the caller's table root, including on pickle reopen.
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),
-                    &table_uri,
+                    root_uri,
                 )
                 .infer_error()?;
                 let commit_handler: Arc<dyn CommitHandler> =
@@ -818,13 +832,8 @@ impl Dataset {
         }
 
         if let Some(base_store_params) = base_store_params {
-            for (base_path, opts) in base_store_params {
-                let accessor = Arc::new(StorageOptionsAccessor::with_static_options(opts));
-                let store_params = ObjectStoreParams {
-                    storage_options_accessor: Some(accessor),
-                    ..Default::default()
-                };
-                builder = builder.with_base_store_params(base_path, store_params);
+            for (prefix, params) in base_store_params_from_options(base_store_params) {
+                builder = builder.with_base_store_params(prefix, params);
             }
         }
 
@@ -848,14 +857,40 @@ impl Dataset {
     /// Used by Python wrapper methods that derive a handle from an existing
     /// native dataset without reopening it.
     #[pyo3(signature = (read_params=None))]
-    fn _with_read_params(&self, read_params: Option<&Bound<PyDict>>) -> Self {
-        Self {
-            ds: Arc::new(
-                self.ds
-                    .with_file_reader_options(file_reader_options_from_read_params(read_params)),
-            ),
-            uri: self.uri.clone(),
+    fn _with_read_params(
+        &self,
+        py: Python<'_>,
+        read_params: Option<&Bound<PyDict>>,
+    ) -> PyResult<Self> {
+        let mut dataset = self
+            .ds
+            .with_file_reader_options(file_reader_options_from_read_params(read_params));
+        if let Some(allow) = allow_external_blob_outside_bases(read_params)? {
+            dataset = rt()
+                .block_on(
+                    Some(py),
+                    dataset.reconfigure(DatasetRuntimeConfig {
+                        allow_external_blob_outside_bases: Some(allow),
+                        ..Default::default()
+                    }),
+                )?
+                .infer_error()?;
         }
+        Ok(Self {
+            ds: Arc::new(dataset),
+            uri: self.uri.clone(),
+        })
+    }
+
+    fn _base_storage_options(&self) -> HashMap<String, HashMap<String, String>> {
+        self.ds.base_storage_options()
+    }
+
+    fn _serialized_branch_root(&self) -> Option<(String, String)> {
+        self.ds
+            .refs
+            .table_root_and_branch()
+            .map(|(root, branch)| (root.to_owned(), branch.to_owned()))
     }
 
     /// Internal: apply constructor-only configuration to this native handle.
@@ -908,10 +943,11 @@ impl Dataset {
             }
 
             if namespace_client_managed_versioning {
+                let root = self.ds.refs.storage_root();
                 let external_store = LanceNamespaceExternalManifestStore::for_table_uri(
                     ns_client,
                     tid.clone(),
-                    &self.uri,
+                    &root.uri,
                 )
                 .infer_error()?;
                 config.commit_handler = Some(Arc::new(ExternalManifestCommitHandler {
@@ -921,17 +957,7 @@ impl Dataset {
         }
 
         if let Some(base_store_params) = base_store_params {
-            for (base_path, opts) in base_store_params {
-                config.base_store_params.insert(
-                    base_path,
-                    ObjectStoreParams {
-                        storage_options_accessor: Some(Arc::new(
-                            StorageOptionsAccessor::with_static_options(opts),
-                        )),
-                        ..Default::default()
-                    },
-                );
-            }
+            config.base_store_params = base_store_params_from_options(base_store_params);
         }
 
         let ds = rt()
@@ -3489,7 +3515,7 @@ impl Dataset {
 
     #[allow(clippy::too_many_arguments)]
     #[staticmethod]
-    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, operation, read_version = None, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_message = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
     fn commit(
         dest: PyWriteDest,
         operation: &Bound<'_, PyAny>,
@@ -3505,6 +3531,7 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
         let transaction = operation
             .py()
@@ -3532,13 +3559,14 @@ impl Dataset {
             table_id,
             namespace_client_managed_versioning,
             commit_timeout,
+            base_store_params,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None))]
+    #[pyo3(signature = (dest, transaction, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, enable_stable_row_ids = None, namespace_client = None, table_id = None, namespace_client_managed_versioning = false, commit_timeout = None, base_store_params = None))]
     fn commit_transaction(
         dest: PyWriteDest,
         transaction: &Bound<'_, PyAny>,
@@ -3552,7 +3580,9 @@ impl Dataset {
         table_id: Option<Vec<String>>,
         namespace_client_managed_versioning: bool,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<Self> {
+        let base_store_params = base_store_params.map(base_store_params_from_options);
         let mut rust_transaction = transaction.extract::<PyLance<Transaction>>()?.0;
         let operation = transaction.getattr("operation")?;
         let input_schema = match &rust_transaction.operation {
@@ -3611,17 +3641,33 @@ impl Dataset {
         let read_dataset = if is_arrow {
             rt().block_on(Some(transaction.py()), async {
                 let dataset = match &dest {
-                    PyWriteDest::Dataset(dataset) => Some(dataset.ds.clone()),
+                    PyWriteDest::Dataset(dataset) => {
+                        let dataset = if let Some(params) = &base_store_params {
+                            Arc::new(
+                                dataset
+                                    .ds
+                                    .reconfigure(DatasetRuntimeConfig {
+                                        base_store_params: params.clone(),
+                                        ..Default::default()
+                                    })
+                                    .await?,
+                            )
+                        } else {
+                            dataset.ds.clone()
+                        };
+                        Some(dataset)
+                    }
                     PyWriteDest::Uri(uri) => {
-                        match DatasetBuilder::from_uri(&**uri)
-                            .with_read_params(ReadParams {
+                        let mut builder =
+                            DatasetBuilder::from_uri(&**uri).with_read_params(ReadParams {
                                 store_options: object_store_params.clone(),
                                 commit_handler: commit_handler.clone(),
                                 ..Default::default()
-                            })
-                            .load()
-                            .await
-                        {
+                            });
+                        for (prefix, params) in base_store_params.iter().flatten() {
+                            builder = builder.with_base_store_params(prefix, params.clone());
+                        }
+                        match builder.load().await {
                             Ok(dataset) => Some(Arc::new(dataset)),
                             Err(Error::DatasetNotFound { .. } | Error::NotFound { .. }) => None,
                             Err(error) => return Err(error),
@@ -3655,6 +3701,7 @@ impl Dataset {
             .map(WriteDestination::Dataset)
             .unwrap_or_else(|| dest.as_dest());
         let mut builder = CommitBuilder::new(destination)
+            .with_base_store_params(base_store_params)
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))
@@ -3704,7 +3751,7 @@ impl Dataset {
     #[allow(clippy::too_many_arguments)]
     #[allow(deprecated)]
     #[staticmethod]
-    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None))]
+    #[pyo3(signature = (dest, transactions, commit_lock = None, storage_options = None, enable_v2_manifest_paths = None, detached = None, max_retries = None, commit_timeout = None, base_store_params = None))]
     fn commit_batch(
         dest: PyWriteDest,
         transactions: Vec<PyLance<Transaction>>,
@@ -3714,6 +3761,7 @@ impl Dataset {
         detached: Option<bool>,
         max_retries: Option<u32>,
         commit_timeout: Option<std::time::Duration>,
+        base_store_params: Option<HashMap<String, HashMap<String, String>>>,
     ) -> PyResult<(Self, PyLance<Transaction>)> {
         let accessor =
             crate::storage_options::create_accessor_from_storage_options(storage_options.clone())?;
@@ -3736,6 +3784,7 @@ impl Dataset {
             .transpose()?;
 
         let mut builder = CommitBuilder::new(dest.as_dest())
+            .with_base_store_params(base_store_params.map(base_store_params_from_options))
             .enable_v2_manifest_paths(enable_v2_manifest_paths.unwrap_or(true))
             .with_detached(detached.unwrap_or(false))
             .with_max_retries(max_retries.unwrap_or(20))

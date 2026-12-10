@@ -532,10 +532,9 @@ async fn test_nested_btree_rejects_unverifiable_finalized_generation() {
     for (name, mutate) in layout_cases {
         let mut manifest = dataset.manifest().clone();
         mutate(&mut manifest, field_id);
+        let view = dataset.with_manifest_view(Arc::new(manifest)).unwrap();
         assert!(
-            nested
-                .generation_build_version(&dataset.with_manifest_view(Arc::new(manifest)), true)
-                .is_none(),
+            nested.generation_build_version(&view, true).is_none(),
             "{name}"
         );
     }

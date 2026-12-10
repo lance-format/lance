@@ -96,6 +96,8 @@ pub struct Refs {
     object_store: Arc<ObjectStore>,
     commit_handler: Arc<dyn CommitHandler>,
     base_location: BranchLocation,
+    // Physical branch opens use the base location for reads and lack this binding.
+    table_root: Option<BranchLocation>,
 }
 
 impl Refs {
@@ -104,11 +106,30 @@ impl Refs {
         commit_handler: Arc<dyn CommitHandler>,
         base_location: BranchLocation,
     ) -> Self {
+        // A physical branch open already has its own store scope. Its branch
+        // name describes the snapshot without granting access to ancestor refs.
+        let table_root = base_location.find_main().ok().filter(|root| {
+            object_store
+                .table_root()
+                .is_none_or(|scope| root.path.prefix_matches(scope))
+        });
         Self {
             object_store,
             commit_handler,
             base_location,
+            table_root,
         }
+    }
+
+    /// Replace the store and handler without changing the bound locations.
+    #[doc(hidden)]
+    pub fn rebind(
+        &mut self,
+        object_store: Arc<ObjectStore>,
+        commit_handler: Arc<dyn CommitHandler>,
+    ) {
+        self.object_store = object_store;
+        self.commit_handler = commit_handler;
     }
 
     pub fn tags(&self) -> Tags<'_> {
@@ -123,8 +144,58 @@ impl Refs {
         &self.base_location.path
     }
 
+    /// Return the bound root for branch and tag operations.
     pub fn root(&self) -> Result<BranchLocation> {
-        self.base_location.find_main()
+        self.table_root.clone().ok_or_else(|| {
+            Error::invalid_input(
+                "Open a branch using the main table URI and a branch or tag reference",
+            )
+        })
+    }
+
+    /// The location that bounds primary reads, including for a physical branch open.
+    #[doc(hidden)]
+    pub fn storage_root(&self) -> &BranchLocation {
+        self.table_root.as_ref().unwrap_or(&self.base_location)
+    }
+
+    /// The bound table root URI and selector for a named branch opened through it.
+    #[doc(hidden)]
+    pub fn table_root_and_branch(&self) -> Option<(&str, &str)> {
+        let root = self.table_root.as_ref()?;
+        let branch = self.base_location.branch.as_deref()?;
+        if self.object_store.table_root() == Some(&root.path) {
+            Some((&root.uri, branch))
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn location(&self) -> &BranchLocation {
+        &self.base_location
+    }
+
+    pub(crate) fn is_branch_local(&self) -> bool {
+        self.table_root.is_none()
+    }
+
+    pub(crate) fn location_for_branch(&self, branch: Option<&str>) -> Result<BranchLocation> {
+        if branch == self.base_location.branch.as_deref() {
+            return Ok(self.base_location.clone());
+        }
+        self.root()?.find_branch(branch)
+    }
+
+    pub(crate) async fn identifier_for_read(
+        &self,
+        branch: Option<&str>,
+    ) -> Result<BranchIdentifier> {
+        if self.is_branch_local() {
+            // Branch-local reads have no accessible registration. Ref and
+            // commit operations still require the registered branch identity.
+            return Ok(BranchIdentifier::main());
+        }
+        self.branches().get_identifier(branch).await
     }
 }
 
@@ -1030,6 +1101,29 @@ impl Branches<'_> {
                     // A shared directory must remain, but the deleted branch's own
                     // files (especially its manifests) must not remain accessible.
                     let entries = self.object_store().list_with_delimiter(Some(&path)).await?;
+                    let canonical_path = if has_local_paths {
+                        self.object_store().canonicalize_local_path(&path).await?
+                    } else {
+                        None
+                    };
+                    if is_pending_root && let Some(canonical_path) = &canonical_path {
+                        // The read listing omits symlinks. An owned directory
+                        // routed elsewhere still makes pending cleanup unsafe.
+                        for name in DATASET_DIRS {
+                            let child = path.clone().join(*name);
+                            if !entries.common_prefixes.contains(&child)
+                                && let Some(resolved) =
+                                    self.object_store().canonicalize_local_path(&child).await?
+                                && resolved != canonical_path.join(name)
+                            {
+                                return Err(Error::RefConflict {
+                                    message: format!(
+                                        "Cannot safely clean up branch {branch}: local subtree {child} is aliased while another branch is reserved"
+                                    ),
+                                });
+                            }
+                        }
+                    }
                     if mode == CleanupMode::Remove {
                         futures::stream::iter(entries.objects.into_iter().map(Ok))
                             .try_for_each_concurrent(
@@ -1039,11 +1133,6 @@ impl Branches<'_> {
                             .await?;
                     }
                     // Hierarchical stores may include the listed directory's marker.
-                    let canonical_path = if has_local_paths {
-                        self.object_store().canonicalize_local_path(&path).await?
-                    } else {
-                        None
-                    };
                     for child in entries
                         .common_prefixes
                         .into_iter()
@@ -1140,7 +1229,16 @@ impl Branches<'_> {
                 .chain(std::iter::once(REFS_DIR))
                 .map(|name| path.clone().join(name)),
         );
-        for name in self.object_store().read_dir(path.clone()).await? {
+        let names = match self.object_store().read_dir(path.clone()).await {
+            Ok(names) => names,
+            Err(error) => {
+                log::warn!(
+                    "Keeping branch directories after deleting {deleted_branch}: cannot list retained storage under {path}: {error}"
+                );
+                return Ok(None);
+            }
+        };
+        for name in names {
             if is_mem_wal_dir_name(&name) {
                 owned_paths.push(path.clone().join(name));
             }

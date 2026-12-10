@@ -248,7 +248,10 @@ async fn test_add_bases() {
         );
     }
 
-    let reopened = Dataset::open(test_uri).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&updated)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.version().version, updated.version().version);
     assert_eq!(
         reopened.manifest().base_paths,
@@ -304,7 +307,10 @@ async fn test_add_bases_refuses_a_base_id_in_use() {
         "{error}"
     );
 
-    let reopened = Dataset::open(&uri).await.unwrap();
+    let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.version().version, dataset.version().version);
     assert_eq!(reopened.manifest.base_paths, dataset.manifest.base_paths);
     assert_eq!(reopened.scan().try_into_batch().await.unwrap(), data);
@@ -546,7 +552,10 @@ async fn test_concurrent_add_bases_assigned_id_conflict() {
         error.to_string().contains("Cannot replace base ID 1"),
         "{error}"
     );
-    let latest = Dataset::open(&uri).await.unwrap();
+    let latest = crate::utils::test::reopen_with_base_bindings(&assigned)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(latest.version().version, assigned.version().version);
     assert_eq!(latest.manifest.base_paths, assigned.manifest.base_paths);
 }

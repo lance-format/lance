@@ -6,6 +6,7 @@
 use super::super::*;
 use crate::Dataset;
 use crate::blob::blob_v2_layout;
+use crate::dataset::builder::DatasetBuilder;
 use crate::dataset::mem_wal::test_util::failing_memory_store;
 use crate::dataset::mem_wal::wal::WalTailer;
 use crate::dataset::mem_wal::write::test_support::*;
@@ -663,7 +664,12 @@ async fn test_blob_v2_target_is_reused_across_replay_and_flush(
         shard_id,
         target.generation_dir
     );
-    let dataset = Dataset::open(&generation_uri).await.unwrap();
+    // MemWAL stores this fixture's external payload as an absolute URI.
+    let dataset = DatasetBuilder::from_uri(&generation_uri)
+        .with_allow_external_blob_outside_bases(true)
+        .load()
+        .await
+        .unwrap();
     assert_eq!(dataset.count_rows(None).await.unwrap(), 9);
     let fragment = dataset.get_fragments().pop().unwrap();
     assert_eq!(fragment.metadata().files.len(), 1);
