@@ -1043,12 +1043,12 @@ impl<'a> ApplyState<'a> {
                 id,
                 self.read_marks.field.to_string(),
             )),
-            FieldRef::Committed(id) => Ok(FieldId(id)),
+            FieldRef::Committed(id) => Ok(FieldId::from(id)),
             FieldRef::Local(token) => self
                 .field_tokens
                 .get(&token)
                 .copied()
-                .map(FieldId)
+                .map(FieldId::from)
                 .ok_or_else(|| unbound_token_err("field", token)),
         }
     }
