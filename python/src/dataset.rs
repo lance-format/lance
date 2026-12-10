@@ -1424,7 +1424,8 @@ impl Dataset {
                     .get_item("query")?
                     .ok_or_else(|| PyKeyError::new_err("query must be specified"))?;
                 if let Ok(query) = query_value.cast::<PyFullTextQuery>() {
-                    FullTextSearchQuery::new_query(query.borrow().inner.clone())
+                    let query = query.borrow();
+                    FullTextSearchQuery::new_query(query.inner.clone())
                 } else {
                     let mut query = query_value.extract::<String>()?;
                     let columns = if let Some(columns) = full_text_query.get_item("columns")? {

@@ -337,7 +337,7 @@ pub struct PyFullTextQuery {
 #[pymethods]
 impl PyFullTextQuery {
     #[staticmethod]
-    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None))]
+    #[pyo3(signature = (query, column, boost=1.0, fuzziness=Some(0), max_expansions=50, operator="OR", prefix_length=0, document_granularity=None, json_path=None))]
     #[allow(clippy::too_many_arguments)]
     fn match_query(
         query: String,
@@ -348,6 +348,7 @@ impl PyFullTextQuery {
         operator: &str,
         prefix_length: u32,
         document_granularity: Option<&str>,
+        json_path: Option<&str>,
     ) -> PyResult<Self> {
         let mut query = MatchQuery::new(query)
             .with_column(Some(column))
@@ -364,6 +365,9 @@ impl PyFullTextQuery {
                 DocumentGranularity::try_from(document_granularity)
                     .map_err(|err| PyValueError::new_err(err.to_string()))?,
             );
+        }
+        if let Some(json_path) = json_path {
+            query = query.with_json_path(json_path).infer_error()?;
         }
         Ok(Self {
             inner: query.into(),

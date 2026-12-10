@@ -5,25 +5,142 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
+use arrow_array::cast::AsArray;
 use arrow_array::{
-    Array, ArrayRef, Int32Array, LargeStringArray, RecordBatch, RecordBatchIterator, StringArray,
+    Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, LargeStringArray, RecordBatch,
+    RecordBatchIterator, StringArray, record_batch,
 };
 use arrow_schema::{DataType, Field, Schema};
 use datafusion::common::tree_node::{TreeNode, TreeNodeRecursion};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::empty::EmptyExec;
-use lance::Dataset;
+use lance::dataset::WriteParams;
+use lance::dataset::scanner::QueryFilter;
 use lance::index::DatasetIndexExt;
 use lance::io::exec::PreFilterSource;
 use lance::io::exec::fts::{FlatCombinedFieldsExec, FlatStatsScope};
-use lance_arrow::ARROW_EXT_NAME_KEY;
+use lance::{Dataset, Error};
 use lance_arrow::json::{ARROW_JSON_EXT_NAME, JSON_EXT_NAME, JsonArray, JsonEncoding, json_field};
+use lance_arrow::{ARROW_EXT_NAME_KEY, FixedSizeListArrayExt, RecordBatchExt};
 use lance_index::IndexType;
 use lance_index::scalar::FullTextSearchQuery;
-use lance_index::scalar::inverted::query::{CombinedFieldsQuery, FtsQuery, FtsSearchParams};
+use lance_index::scalar::inverted::query::{
+    BooleanQuery, BoostQuery, CombinedFieldsQuery, FtsQuery, FtsSearchParams, MatchQuery,
+    MultiMatchQuery, Occur, Operator,
+};
 use lance_index::scalar::inverted::{Language, tokenizer::InvertedIndexParams};
 use roaring::RoaringBitmap;
 use rstest::rstest;
+
+#[rstest]
+#[case::direct("direct")]
+#[case::boolean("boolean")]
+#[case::negative("negative")]
+#[case::boost("boost")]
+#[case::multi_match("multi_match")]
+#[case::filter("filter")]
+#[case::postfilter("postfilter")]
+#[case::named_index("named_index")]
+#[tokio::test]
+async fn test_json_path_rejects_text_column(#[case] wrapper: &str) {
+    let vectors =
+        FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; 8]), 2).unwrap();
+    let batch = record_batch!((
+        "text",
+        Utf8,
+        vec![
+            Some("the json query prefix is not a real match target"),
+            None,
+            Some("another json row"),
+            Some(",json,ordinary text"),
+        ]
+    ))
+    .unwrap()
+    .try_with_column(
+        Field::new("vector", vectors.data_type().clone(), false),
+        Arc::new(vectors),
+    )
+    .unwrap();
+    let schema = batch.schema();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(batch)], schema),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    dataset
+        .create_index(
+            &["text"],
+            IndexType::Inverted,
+            Some("text_fts".to_owned()),
+            &InvertedIndexParams::default().lower_case(false).stem(false),
+            true,
+        )
+        .await
+        .unwrap();
+
+    if wrapper == "direct" {
+        let literal = MatchQuery::new(",json,ordinary".to_owned())
+            .with_column(Some("text".to_owned()))
+            .with_operator(Operator::And);
+        let result = dataset
+            .scan()
+            .full_text_search(FullTextSearchQuery::new_query(literal.into()))
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(result.num_rows(), 1);
+        assert_eq!(
+            result["text"].as_string::<i32>().value(0),
+            ",json,ordinary text"
+        );
+    }
+
+    let invalid = MatchQuery::new("json".to_owned())
+        .with_column(Some("text".to_owned()))
+        .with_json_path("code")
+        .unwrap();
+    let ordinary = MatchQuery::new("json".to_owned()).with_column(Some("text".to_owned()));
+    let query = match wrapper {
+        "boolean" => BooleanQuery::new(vec![(Occur::Must, invalid.into())]).into(),
+        "negative" => BooleanQuery::new(vec![
+            (Occur::Must, ordinary.into()),
+            (Occur::MustNot, invalid.into()),
+        ])
+        .into(),
+        "boost" => BoostQuery::new(ordinary.into(), invalid.into(), None).into(),
+        "multi_match" => MultiMatchQuery {
+            match_queries: vec![invalid],
+        }
+        .into(),
+        _ => invalid.into(),
+    };
+    let query = FullTextSearchQuery::new_query(query);
+    let mut scanner = dataset.scan();
+    if matches!(wrapper, "filter" | "postfilter") {
+        scanner
+            .nearest("vector", &Float32Array::from(vec![0.0, 0.0]), 4)
+            .unwrap()
+            .prefilter(wrapper == "filter")
+            .filter_query(QueryFilter::Fts(query))
+            .unwrap();
+    } else {
+        scanner.full_text_search(query).unwrap();
+    }
+    if wrapper == "named_index" {
+        scanner.with_fts_index_name("text_fts".to_owned()).unwrap();
+    }
+    let error = scanner.try_into_batch().await.unwrap_err();
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("json_path"), "{error}");
+    assert!(error.to_string().contains("text"), "{error}");
+}
 
 #[rstest]
 #[case::jsonb(DataType::LargeBinary)]

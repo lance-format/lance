@@ -151,7 +151,7 @@ pub(super) fn tokenizer_for_match_query_from_base(
     let analyzer = TextAnalyzer::from(SimpleTokenizer::default());
     match base.doc_type() {
         DocType::Text => Box::new(TextTokenizer::new(analyzer)),
-        DocType::Json => Box::new(JsonTokenizer::new(analyzer)),
+        DocType::Json => Box::new(JsonTokenizer::new(analyzer).with_legacy_query_syntax()),
     }
 }
 

@@ -7858,7 +7858,20 @@ def test_nested_field_bitmap_index(tmp_path):
     assert results.num_rows == 51  # 34 + 17 from new data
 
 
-def test_json_inverted_match_query(tmp_path):
+@pytest.mark.parametrize("base_tokenizer", ["simple", "code"])
+@pytest.mark.parametrize(
+    ("query", "expected_ids"),
+    [
+        ("Title,str,harrypotter", []),
+        ("Content,str,onc", [0]),
+        ("Language,str,english", [0, 1, 2]),
+        ("Author,str,tolkien", [2]),
+        ("Author,str,rowling;Language,str,french", [0]),
+        ("Price,number,89", [2]),
+    ],
+    ids=["long_token", "stem", "array", "author", "multiple", "number"],
+)
+def test_json_inverted_match_query(tmp_path, base_tokenizer, query, expected_ids):
     # Prepare dataset with JSON data
     json_data = [
         {
@@ -7882,47 +7895,180 @@ def test_json_inverted_match_query(tmp_path):
             "Price": 89,
             "Language": ["english"],
         },
+        None,
     ]
 
     # Convert to JSON strings
-    json_strings = pa.array([json.dumps(doc) for doc in json_data], type=pa.json_())
+    json_strings = pa.array(
+        [json.dumps(doc) if doc is not None else None for doc in json_data],
+        type=pa.json_(),
+    )
     table = pa.table({"json_col": json_strings, "id": range(len(json_data))})
-    dataset = lance.write_dataset(table, tmp_path)
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
 
     # Create inverted index with JSON tokenizer
     dataset.create_scalar_index(
         "json_col",
         index_type="INVERTED",
-        base_tokenizer="simple",
+        base_tokenizer=base_tokenizer,
         max_token_length=10,
         stem=True,
         lower_case=True,
         remove_stop_words=True,
     )
 
-    # Test match query with token exceeding max_token_length
     results = dataset.to_table(
-        full_text_query=MatchQuery("Title,str,harrypotter", "json_col")
+        columns=["id"],
+        full_text_query=MatchQuery(query, "json_col", operator=FullTextOperator.AND),
     )
-    assert results.num_rows == 0
+    assert sorted(results["id"].to_pylist()) == expected_ids
 
-    # Test stemming
-    results = dataset.to_table(
-        full_text_query=MatchQuery("Content,str,onc", "json_col")
-    )
-    assert results.num_rows == 1
 
-    # Test language match
-    results = dataset.to_table(
-        full_text_query=MatchQuery("Language,str,english", "json_col")
+@pytest.mark.parametrize(
+    "query",
+    [
+        "",
+        ";",
+        ";code,str,fox",
+        "code,str,fox;",
+        "code,str,fox;;",
+        "code,str,fox;;code,str,rabbit",
+        "code,str,fox;code,str",
+        "code,str,x;y",
+        "a,b,str,getUserName",
+        "a;b,str,x",
+    ],
+    ids=[
+        "empty",
+        "separator",
+        "leading",
+        "trailing",
+        "repeated",
+        "interior",
+        "incomplete",
+        "embedded_semicolon",
+        "comma_key",
+        "semicolon_key",
+    ],
+)
+def test_json_inverted_rejects_invalid_query_clauses(tmp_path, query):
+    table = pa.table(
+        {
+            "json_col": pa.array(
+                ['{"code":"fox"}', None, '{"code":"rabbit"}'], pa.json_()
+            )
+        }
     )
-    assert results.num_rows == 3
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+    dataset.create_scalar_index("json_col", index_type="INVERTED")
+    with pytest.raises(pa.ArrowInvalid, match="Invalid triple (format|type)"):
+        dataset.to_table(full_text_query=MatchQuery(query, "json_col"))
 
-    # Test author match
-    results = dataset.to_table(
-        full_text_query=MatchQuery("Author,str,tolkien", "json_col")
+
+@pytest.mark.parametrize("base_tokenizer", ["simple", "code", "raw"])
+@pytest.mark.parametrize(
+    ("json_path", "query"),
+    [
+        ("code", "return x;"),
+        ("code", "x;y"),
+        ("a,b", "getUserName"),
+        ("a;b", "x,y;z"),
+        ('quoted,"key"', 'naïve; "parser", 日本語'),
+        ("code", ',json,{"query":"foo;bar"}'),
+        ("", "root; value,"),
+        ("code", "fox brown"),
+    ],
+    ids=[
+        "trailing",
+        "embedded",
+        "comma_key",
+        "both",
+        "unicode",
+        "prefix",
+        "root",
+        "plain",
+    ],
+)
+def test_json_inverted_match_query_reserved_characters(
+    tmp_path, base_tokenizer, json_path, query
+):
+    document = {json_path: query} if json_path else query
+    other = {json_path: "unrelated"} if json_path else "unrelated"
+    documents = [document, other, None, document]
+    table = pa.table(
+        {
+            "id": range(len(documents)),
+            "json_col": pa.array(
+                [json.dumps(doc) if doc is not None else None for doc in documents],
+                pa.json_(),
+            ),
+        }
     )
-    assert results.num_rows == 1
+    dataset = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+    options = {
+        "base_tokenizer": base_tokenizer,
+        "stem": False,
+        "remove_stop_words": False,
+        "max_token_length": None,
+        "lower_case": base_tokenizer != "raw",
+        "ascii_folding": base_tokenizer != "raw",
+    }
+    if base_tokenizer == "code":
+        options["split_identifiers"] = True
+    dataset.create_scalar_index("json_col", index_type="INVERTED", **options)
+
+    result = dataset.to_table(
+        columns=["id"],
+        full_text_query=MatchQuery(
+            query, "json_col", json_path=json_path, operator=FullTextOperator.AND
+        ),
+    )
+    assert sorted(result["id"].to_pylist()) == [0, 3]
+
+    if ";" not in query and not any(char in json_path for char in ",;"):
+        legacy = dataset.to_table(
+            columns=["id"],
+            full_text_query=MatchQuery(
+                f"{json_path},str,{query}",
+                "json_col",
+                operator=FullTextOperator.AND,
+            ),
+        )
+        assert sorted(legacy["id"].to_pylist()) == [0, 3]
+
+
+@pytest.mark.parametrize(
+    "options", [{"fuzziness": 1}, {"fuzziness": None}, {"prefix_length": 1}]
+)
+def test_json_match_path_requires_exact_query(options):
+    with pytest.raises(ValueError, match="json_path.*fuzziness=0.*prefix_length=0"):
+        MatchQuery("x;y", "json_col", json_path="a,b", **options)
+
+
+@pytest.mark.parametrize("column", ["text", "missing"])
+@pytest.mark.parametrize("wrapper", ["match", "boolean", "boost", "filter", "mapping"])
+def test_json_match_path_requires_json_column(tmp_path, column, wrapper):
+    dataset = lance.write_dataset(
+        pa.table({"text": ["x;y", None]}), tmp_path, max_rows_per_file=1
+    )
+    assert len(dataset.get_fragments()) == 2
+    query = MatchQuery("x;y", column, json_path="a,b")
+    if wrapper == "boolean":
+        query = query & MatchQuery("x", "text")
+    elif wrapper == "boost":
+        query = BoostQuery(MatchQuery("x", "text"), query)
+
+    with pytest.raises(ValueError, match="json_path") as error:
+        if wrapper == "filter":
+            dataset.to_table(filter=query)
+        elif wrapper == "mapping":
+            dataset.to_table(full_text_query={"query": query})
+        else:
+            dataset.to_table(full_text_query=query)
+    assert column in str(error.value)
 
 
 @pytest.mark.parametrize(
