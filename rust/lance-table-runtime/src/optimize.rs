@@ -36,7 +36,7 @@ pub mod remapping;
 #[doc(hidden)]
 pub mod repack;
 
-pub use column_layout::FragmentColumnLayoutStats;
+pub use column_layout::{FragmentColumnLayoutStats, column_layout_stats};
 pub use commit::{
     CompactionCommitError, CompactionPhaseOutcome, commit_compaction, commit_compaction_with_hooks,
     commit_compaction_with_outcome,
