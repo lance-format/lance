@@ -174,11 +174,41 @@ impl<'a> TransactionRebase<'a> {
                 | Operation::Project { .. }
                 | Operation::Append { .. }
                 | Operation::UpdateConfig { .. }
-                // A concurrent overlay is inert against the rows we delete
-                // (deletions take precedence over overlays) and otherwise
-                // preserves physical offsets, so it never conflicts.
-                | Operation::DataOverlay { .. }
                 | Operation::UpdateBases { .. } => Ok(()),
+                Operation::DataOverlay { groups } => {
+                    // An overlay preserves physical offsets and is inert on a
+                    // deleted row, so the two commute structurally. But we
+                    // chose our rows by reading values at our read version,
+                    // and an overlay covering one of those rows may have
+                    // changed the value our predicate matched on. Retry so
+                    // the predicate is re-evaluated against the overlaid
+                    // values; an overlay that only covers rows we keep is
+                    // compatible.
+                    //
+                    // `affected_rows` holds the physical offsets (per
+                    // fragment) we delete, the same space as the overlay's
+                    // coverage. Without offsets for the fragment (a
+                    // whole-fragment removal, or a commit that did not supply
+                    // them) we cannot be precise, so we fall back to a
+                    // fragment-granular conflict.
+                    for group in groups {
+                        if !self.modified_fragment_ids.contains(&group.fragment_id) {
+                            continue;
+                        }
+                        let deleted = self
+                            .affected_rows
+                            .and_then(|rows| rows.get_fragment_bitmap(group.fragment_id as u32));
+                        let misses_overlay = deleted.is_some_and(|deleted| {
+                            deleted.is_disjoint(&overlay_group_coverage(group))
+                        });
+                        if !misses_overlay {
+                            return Err(
+                                self.retryable_conflict_err(other_transaction, other_version)
+                            );
+                        }
+                    }
+                    Ok(())
+                }
                 Operation::Rewrite { groups, .. } => {
                     if groups
                         .iter()
@@ -210,9 +240,12 @@ impl<'a> TransactionRebase<'a> {
                     updated_fragments,
                     deleted_fragment_ids: removed_fragment_ids,
                     ..
-                } => {
-                    self.check_named_row_changes(updated_fragments, removed_fragment_ids, other_transaction, other_version)
-                }
+                } => self.check_named_row_changes(
+                    updated_fragments,
+                    removed_fragment_ids,
+                    other_transaction,
+                    other_version,
+                ),
                 Operation::Merge { .. } => {
                     Err(self.retryable_conflict_err(other_transaction, other_version))
                 }
@@ -222,7 +255,9 @@ impl<'a> TransactionRebase<'a> {
                     Err(self.incompatible_conflict_err(other_transaction, other_version))
                 }
                 // An unrecognized operation may touch anything: assume it conflicts.
-                Operation::Unknown { .. } => Err(self.incompatible_conflict_err(other_transaction, other_version)),
+                Operation::Unknown { .. } => {
+                    Err(self.incompatible_conflict_err(other_transaction, other_version))
+                }
             }
         } else {
             Err(wrong_operation_err(&self.transaction.operation))
