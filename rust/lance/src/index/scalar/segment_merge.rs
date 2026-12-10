@@ -19,7 +19,7 @@ use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::scalar::json::JsonIndex;
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::VALUE_COLUMN_NAME;
-use lance_index::scalar::{CreatedIndex, OldIndexDataFilter, ScalarIndex, index_files_to_table};
+use lance_index::scalar::{OldIndexDataFilter, ScalarIndex};
 use lance_table::format::IndexMetadata;
 use roaring::RoaringBitmap;
 use uuid::Uuid;
@@ -164,7 +164,7 @@ impl<'a> SegmentMerge<'a> {
         uuid: Uuid,
         dataset_version: u64,
         fragment_bitmap: RoaringBitmap,
-        created_index: CreatedIndex,
+        created_index: super::BuiltScalarIndex,
     ) -> IndexMetadata {
         let template = self.segments[0];
         IndexMetadata {
@@ -178,7 +178,7 @@ impl<'a> SegmentMerge<'a> {
             index_version: created_index.index_version as i32,
             created_at: Some(chrono::Utc::now()),
             base_id: None,
-            files: Some(index_files_to_table(created_index.files)),
+            files: Some(created_index.files),
             clustering_id: None,
             metadata: Default::default(),
         }

@@ -17,7 +17,6 @@ use datafusion_physical_plan::stream::RecordBatchStreamAdapter;
 use lance_core::ROW_ADDR;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::row_addr_remap::RowAddrRemap;
-use lance_index::scalar::index_files_to_table;
 use lance_index::scalar::inverted::{INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndexPlugin};
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{TrainingCriteria, TrainingOrdering};
@@ -324,7 +323,7 @@ pub(crate) async fn remap_index(
             (
                 created.index_details,
                 created.index_version,
-                index_files_to_table(created.files),
+                new_store.enrich_table_index_files(created.files),
             )
         }
         it if it.is_vector() => {
