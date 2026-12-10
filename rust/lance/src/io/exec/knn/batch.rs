@@ -162,6 +162,7 @@ impl ANNIvfBatchExec {
             DataFusionError::Internal("Quantized execution requires refinement options".into())
         })?;
         let target_partitions = explicit_target_partitions(context.session_config());
+        let address_domain = vector_segments_are_address_domain(self.indices.iter())?;
         let pre_filter = build_prefilter(
             context.clone(),
             partition,
@@ -173,6 +174,10 @@ impl ANNIvfBatchExec {
                 external_mask: None,
             },
             &self.metrics,
+            // A vector search consults the prefilter against the identifiers
+            // its partitions actually store, before anything translates them
+            // to row ids, so the mask must be in that same domain.
+            address_domain,
         )?;
         let metrics = Arc::new(
             AnnIndexMetrics::new(&self.metrics, partition)

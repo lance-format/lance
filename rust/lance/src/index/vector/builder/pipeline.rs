@@ -1222,9 +1222,8 @@ pub(super) async fn dataset_shuffle_input<S: IvfSubIndex + 'static, Q: Quantizat
         }
     };
 
-    // A scan of the row-address domain produces `_rowaddr`, and a precomputed
-    // shuffle buffer produces `row_id` -- it cannot use the reserved `_rowid`
-    // name. Both are renamed to the one name the build pipeline carries.
+    // A precomputed shuffle buffer names its identity `row_id`: it cannot use
+    // the reserved `_rowid`. The scan branch above returns already renamed.
     Ok(rename_identity_column_to_row_id(stream).boxed())
 }
 
@@ -1234,6 +1233,10 @@ pub(super) async fn dataset_shuffle_input<S: IvfSubIndex + 'static, Q: Quantizat
 /// build is always in the row-address domain, while one extending a segment
 /// built before the migration keeps taking row ids. Without stable row ids the
 /// two columns hold the same numbers either way.
+///
+/// Either way the stream it returns names that identity `_rowid`, the one name
+/// the build pipeline carries, so no caller has to know which column the scan
+/// asked for.
 pub(super) async fn scan_dataset_vectors(
     dataset: &Dataset,
     column: &str,
@@ -1296,9 +1299,7 @@ pub(super) async fn scan_dataset_vectors(
         }
         let max_vectors = (budget / vector_bytes).max(1);
         let column = column.to_owned();
-        let slices = builder
-            .try_into_stream()
-            .await?
+        let slices = rename_identity_column_to_row_id(builder.try_into_stream().await?)
             .map(move |batch| {
                 split_multivector_rows(&batch?, &column, max_vectors)
                     .map(|slices| stream::iter(slices.into_iter().map(Ok)))
@@ -1306,7 +1307,7 @@ pub(super) async fn scan_dataset_vectors(
             .try_flatten();
         return Ok(slices.boxed());
     }
-    Ok(builder.try_into_stream().await?.boxed())
+    Ok(rename_identity_column_to_row_id(builder.try_into_stream().await?).boxed())
 }
 
 /// Quantize selected raw vectors under the final model and shuffle them once.
@@ -1718,7 +1719,7 @@ pub(super) fn merge_layout<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::index::vector) mod tests {
     use super::*;
     use arrow_array::{Float32Array, ListArray, RecordBatchIterator};
     use arrow_buffer::OffsetBuffer;
@@ -1770,6 +1771,21 @@ mod tests {
             params,
             None,
         )
+    }
+
+    /// The dataset's rows with the identity a build of it carries: a fresh
+    /// build is in the row-address domain, and the pipeline names that one
+    /// identity `_rowid` whichever domain its values are in.
+    pub(in crate::index::vector) async fn scan_build_identities(
+        dataset: &Dataset,
+    ) -> Result<RecordBatch> {
+        let mut scan = dataset.scan();
+        if dataset.manifest.uses_stable_row_ids() {
+            scan.with_row_address();
+        } else {
+            scan.with_row_id();
+        }
+        lance_index::vector::storage::batch_with_row_id_identity(scan.try_into_batch().await?)
     }
 
     async fn open<S: IvfSubIndex + 'static>(
@@ -2376,7 +2392,10 @@ mod tests {
             }),
         )
         .await?;
-        let rows = dataset.scan().with_row_id().try_into_batch().await?;
+        // The base segment below is built from a dataset scan, so it stores
+        // whatever domain such a build is in. The supplied replacement rows
+        // have to name the same identities or the merge would mix the two.
+        let rows = scan_build_identities(&dataset).await?;
         let ids = rows[ROW_ID].as_primitive::<UInt64Type>();
         let reference = IvfModel::new(
             vectors(vec![0., 10., 100.]).as_fixed_size_list().clone(),

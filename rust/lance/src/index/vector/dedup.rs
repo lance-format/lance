@@ -334,7 +334,20 @@ async fn plan(
                 )));
             }
         }
-        let mask = if dataset.manifest().uses_stable_row_ids() {
+        let mask = if meta.results_are_row_addrs() {
+            // The mask is matched against the identifiers the segment itself
+            // stores, so it is built in that same domain. A rewrite retires
+            // the addresses such a segment holds rather than carrying them
+            // forward, so the stale-identifier problem below cannot arise.
+            let filter = DatasetPreFilter::new_with_filter_future(
+                dataset.clone(),
+                std::slice::from_ref(meta),
+                None,
+                /*force_address_domain=*/ true,
+            );
+            filter.wait_for_ready().await?;
+            filter.mask()
+        } else if dataset.manifest().uses_stable_row_ids() {
             // Compaction can materialize deletions without rewriting a stable
             // row-ID index. Its old IDs then survive in storage even though no
             // fragment has a deletion file: require current row-ID membership.

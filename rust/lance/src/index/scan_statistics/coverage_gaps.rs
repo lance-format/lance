@@ -87,19 +87,25 @@ pub(super) async fn count_missing_live_rows<'a>(
         let Some(mut batches) = handle.ivf_row_ids().await.map_err(context)? else {
             return Ok(None);
         };
+        // What the segment stores is named by the version it was written at:
+        // a row address from `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward, which
+        // already names the slot, and a row id before it, which has to be
+        // resolved through the row id index first.
+        let stores_addresses = metadata.results_are_row_addrs();
         while let Some(ids) = batches.try_next().await.map_err(context)? {
             for id in ids
                 .iter()
                 .flatten()
                 .filter(|id| *id != RowAddress::TOMBSTONE_ROW)
             {
-                let address = if let Some(index) = &stable_ids {
-                    let Some(address) = index.get(id).map_err(context)? else {
-                        continue;
-                    };
-                    address
-                } else {
-                    RowAddress::from(id)
+                let address = match &stable_ids {
+                    Some(index) if !stores_addresses => {
+                        let Some(address) = index.get(id).map_err(context)? else {
+                            continue;
+                        };
+                        address
+                    }
+                    _ => RowAddress::from(id),
                 };
                 let fragment = address.fragment_id();
                 if fragments.contains(fragment)

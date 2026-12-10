@@ -5170,20 +5170,38 @@ async fn check_hnsw_sq_candidates(
     expect_realignment: bool,
 ) {
     let metadata = dataset.load_index_by_name("idx").await.unwrap().unwrap();
-    let prefilter = Arc::new(DatasetPreFilter::new(
+    // The index checks this mask against its own stored identifiers, so it is
+    // built in the domain the segment stores -- what `build_prefilter` does
+    // for the exec nodes.
+    let prefilter = Arc::new(DatasetPreFilter::new_with_filter_future(
         Arc::new(dataset.clone()),
         std::slice::from_ref(&metadata),
         None,
+        metadata.results_are_row_addrs(),
     ));
     let index = dataset
         .open_vector_index("vec", &metadata.uuid, &NoOpMetricsCollector)
         .await
         .unwrap();
     let hnsw = index.as_any().downcast_ref::<IvfHnswSqIndex>().unwrap();
+    // This drives the index directly, below the exec that translates its hits,
+    // so what it reports is whatever its own segment stores: row addresses
+    // from `VECTOR_ROW_ADDR_DOMAIN_VERSION` onward, row ids before it.
     let mut live_scan = dataset.scan();
-    live_scan.with_row_id().project(&[ROW_ID]).unwrap();
-    let live: BTreeSet<_> = batch_row_ids(&live_scan.try_into_batch().await.unwrap())
-        .into_iter()
+    let identity = if metadata.results_are_row_addrs() {
+        live_scan.with_row_address();
+        lance_core::ROW_ADDR
+    } else {
+        live_scan.with_row_id();
+        ROW_ID
+    };
+    live_scan.project(&[identity]).unwrap();
+    let live_batch = live_scan.try_into_batch().await.unwrap();
+    let live: BTreeSet<_> = live_batch[identity]
+        .as_primitive::<UInt64Type>()
+        .values()
+        .iter()
+        .copied()
         .collect();
 
     const CANDIDATE_LIMIT: usize = 12;

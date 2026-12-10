@@ -1613,9 +1613,47 @@ pub fn file_identity_column(schema: &lance_core::datatypes::Schema) -> &'static 
     }
 }
 
+/// `batch` with its identity column renamed to [`ROW_ID`]; `batch` itself when
+/// it already uses that name.
+///
+/// The companion of [`schema_with_row_id_identity`] for a reader that decodes
+/// the auxiliary file itself: the decoded batches are named by the file, and
+/// every quantizer storage reads the identity under one name.
+pub fn batch_with_row_id_identity(batch: RecordBatch) -> Result<RecordBatch> {
+    if batch.column_by_name(ROW_ADDR).is_none() {
+        return Ok(batch);
+    }
+    let fields = batch
+        .schema()
+        .fields
+        .iter()
+        .map(|field| {
+            if field.name() == ROW_ADDR {
+                Arc::new(arrow_schema::Field::new(
+                    ROW_ID,
+                    field.data_type().clone(),
+                    field.is_nullable(),
+                ))
+            } else {
+                field.clone()
+            }
+        })
+        .collect::<arrow_schema::Fields>();
+    let schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+        fields,
+        batch.schema().metadata.clone(),
+    ));
+    Ok(RecordBatch::try_new(schema, batch.columns().to_vec())?)
+}
+
 /// `schema` with its identity column renamed to [`ROW_ID`]; `schema` itself
 /// when it already uses that name.
-fn schema_with_row_id_identity(
+///
+/// Public because a few readers decode the auxiliary file without going
+/// through [`IvfQuantizationStorage`] -- prewarm reads partition windows
+/// straight off the reader -- and the batches they produce have to be named
+/// the way every quantizer storage expects whichever name the file uses.
+pub fn schema_with_row_id_identity(
     schema: &Arc<lance_core::datatypes::Schema>,
 ) -> Arc<lance_core::datatypes::Schema> {
     if file_identity_column(schema) == ROW_ID {
