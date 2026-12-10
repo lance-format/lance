@@ -26,6 +26,7 @@ use tracing::instrument;
 use crate::dataset::Dataset;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
+use crate::index::vector::details::vector_index_distance_scales;
 use crate::io::exec::TakeExec;
 use crate::io::exec::knn::scale_distance;
 
@@ -234,13 +235,18 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
     Ok(dataset.unindexed_fragments(name).await?.is_empty())
 }
 
-/// An IVF_RQ cosine index reports in cosine units through the scanner.
-async fn is_ivf_rq_index(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
+/// Whether the scanner converts this index's approximate cosine scores.
+async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
     let segments = dataset.load_indices_by_name(name).await?;
-    Ok(dataset
+    let types = dataset
         .vector_index_types_for_segments(column, &segments)
-        .await?
-        .contains(&lance_index::IndexType::IvfRq))
+        .await?;
+    let (_, output_scale) = vector_index_distance_scales(
+        lance_linalg::distance::DistanceType::Cosine,
+        types,
+        &segments,
+    );
+    Ok(output_scale != 1.0)
 }
 
 impl LsmVectorSearchPlanner {
@@ -327,8 +333,7 @@ impl LsmVectorSearchPlanner {
     }
 
     /// Report unrefined distances, and take the distance range, as `scale`
-    /// times the exact distance. Cosine SQ/PQ indexes report `2 * (1 - cos)`,
-    /// so `2.0` matches such a base. Ignored when refining; defaults to `1.0`.
+    /// times the exact distance. Ignored when refining; defaults to `1.0`.
     pub fn with_distance_scale(mut self, scale: f32) -> Self {
         self.distance_scale = scale;
         self
@@ -700,7 +705,7 @@ impl LsmVectorSearchPlanner {
                 // The base may have no vector index on the column, one whose
                 // metric differs from the query's, or one that misses part of the
                 // base: `fast_search` returns nothing for the rows it cannot see,
-                // so search the base flat instead. Translate IVF_RQ cosine
+                // so search the base flat instead. Translate normalized cosine
                 // and flat scans from their metric's units to the plan scale.
                 let index_name =
                     usable_vector_index(dataset, &self.vector_column, self.distance_type).await?;
@@ -708,16 +713,16 @@ impl LsmVectorSearchPlanner {
                     Some(name) => index_covers_all_fragments(dataset, name).await?,
                     None => false,
                 };
-                let rq_cosine = if indexed
+                let normalized_cosine = if indexed
                     && refine_factor.is_none()
                     && self.distance_type == lance_linalg::distance::DistanceType::Cosine
                     && let Some(name) = index_name.as_deref()
                 {
-                    is_ivf_rq_index(dataset, &self.vector_column, name).await?
+                    scanner_normalizes_cosine(dataset, &self.vector_column, name).await?
                 } else {
                     false
                 };
-                let scale = if !indexed || rq_cosine {
+                let scale = if !indexed || normalized_cosine {
                     self.arm_scale(refine_factor, 1.0)
                 } else {
                     1.0
@@ -831,7 +836,8 @@ impl LsmVectorSearchPlanner {
                         if refine_factor.is_none()
                             && self.distance_type
                                 == lance_linalg::distance::DistanceType::Cosine
-                            && is_ivf_rq_index(&dataset, &vector_column, name).await? =>
+                            && scanner_normalizes_cosine(&dataset, &vector_column, name)
+                                .await? =>
                     {
                         1.0
                     }
@@ -3646,8 +3652,11 @@ mod tests {
         assert!((actual[0].1 - expected[0].1).abs() < 1e-6);
     }
 
+    #[rstest::rstest]
+    #[case::rq(false)]
+    #[case::sq(true)]
     #[tokio::test]
-    async fn test_cosine_scanner_mem_wal_rq_base_matches_active_arm() {
+    async fn test_cosine_scanner_mem_wal_indexed_base_matches_active_arm(#[case] use_sq: bool) {
         use crate::dataset::mem_wal::index::IndexStore;
         use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
         use crate::dataset::mem_wal::scanner::collector::{InMemoryMemTableRef, InMemoryMemTables};
@@ -3661,6 +3670,7 @@ mod tests {
             vector::{
                 bq::{RQBuildParams, RQRotationType},
                 ivf::IvfBuildParams,
+                sq::builder::SQBuildParams,
             },
         };
         use lance_linalg::distance::DistanceType;
@@ -3685,7 +3695,7 @@ mod tests {
             ])
             .unwrap()
         };
-        let base_rows = batch([1, 3], &[0.90, 0.59]);
+        let base_rows = batch([1, 3], &[1.0, 0.59]);
         let schema = base_rows.schema();
         let mut base = Dataset::write(
             RecordBatchIterator::new([Ok(base_rows)], schema.clone()),
@@ -3695,19 +3705,22 @@ mod tests {
         .await
         .unwrap();
         let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
-        base.create_index(
-            &["vector"],
-            IndexType::Vector,
-            None,
-            &VectorIndexParams::with_ivf_rq_params(
+        let params = if use_sq {
+            VectorIndexParams::with_ivf_sq_params(
+                DistanceType::Cosine,
+                ivf,
+                SQBuildParams::default(),
+            )
+        } else {
+            VectorIndexParams::with_ivf_rq_params(
                 DistanceType::Cosine,
                 ivf,
                 RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
-            ),
-            true,
-        )
-        .await
-        .unwrap();
+            )
+        };
+        base.create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
         let batch_store = Arc::new(BatchStore::with_capacity(2));
         let active_rows = batch([2, 4], &[0.65, 0.35]);
         batch_store.append(active_rows.clone()).unwrap();
@@ -3754,7 +3767,7 @@ mod tests {
                     .await
                     .unwrap();
                 let rows = collect_id_dist(&batches);
-                let all = [(1, 0.10), (2, 0.35), (3, 0.41), (4, 0.65)];
+                let all = [(1, 0.0), (2, 0.35), (3, 0.41), (4, 0.65)];
                 let expected = if range.0.is_some() {
                     &all[1..3]
                 } else {
@@ -3902,8 +3915,7 @@ mod tests {
         );
     }
 
-    /// SSTable `IVF_HNSW_SQ` reports cosine as `2 * (1 - cos)` and the memtable
-    /// reports it exactly; both must land on the requested scale.
+    /// The SSTable and active memtable must share the requested cosine scale.
     #[tokio::test]
     async fn test_vector_search_cosine_arms_share_one_scale() {
         use crate::dataset::mem_wal::index::IndexStore;
@@ -4019,7 +4031,7 @@ mod tests {
         assert_on_scale(
             &search(2.0, None, (None, None)).await,
             2.0,
-            "SQ/PQ base scale",
+            "caller-declared scale",
         );
         // Refining reports exact distances whatever the scale.
         assert_on_scale(&search(2.0, Some(1), (None, None)).await, 1.0, "refined");

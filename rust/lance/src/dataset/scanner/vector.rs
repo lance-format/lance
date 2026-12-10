@@ -1000,7 +1000,7 @@ impl Scanner {
             self.quantized_refine_factor.is_some() && q.refine_factor.is_none();
 
         // Retained ANN scores and flat scores must use one scale before merging.
-        // The IVF_RQ cosine plan already reports on the exact metric's scale.
+        // Normalized cosine plans already report on the exact metric's scale.
         let flat_distance_scale = if keep_quantized_distances {
             ann_distance_scale
         } else {
