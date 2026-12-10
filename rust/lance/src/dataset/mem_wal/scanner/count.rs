@@ -521,4 +521,112 @@ mod tests {
                 .contains("stream closed")
         );
     }
+
+    #[tokio::test]
+    async fn bounded_sstable_count_decodes_a_large_compressed_dictionary() {
+        use arrow_array::Int64Array;
+        use lance_encoding::decoder::PageEncoding;
+        use lance_encoding::encodings::logical::primitive::MiniBlockBuffers;
+        use lance_encoding::format::metadata::{
+            compressive_encoding::Compression, page_layout::Layout,
+        };
+        use object_store::path::Path;
+
+        let directory = tempfile::tempdir().unwrap();
+        let uri = directory.path().to_str().unwrap();
+        let shard = Uuid::new_v4();
+        let path = sstable_uri(uri, "count-test", &shard, "dictionary");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("value", DataType::Utf8, false),
+        ]));
+        // Repeat a low-cardinality set with enough distinct bytes for the
+        // dictionary decode to use its blocking CPU path.
+        let values: Vec<String> = (1..=256u64)
+            .map(|mut state| {
+                (0..384)
+                    .map(|_| {
+                        state ^= state << 13;
+                        state ^= state >> 7;
+                        state ^= state << 17;
+                        char::from(b'a' + (state % 26) as u8)
+                    })
+                    .collect()
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from_iter_values(0..8192)),
+                Arc::new(StringArray::from_iter_values(
+                    values.iter().cycle().take(8192).map(String::as_str),
+                )),
+            ],
+        )
+        .unwrap();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema.clone()),
+            &path,
+            Some(WriteParams {
+                data_storage_version: Some(LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let (_caller, cancelled) = watch::channel(());
+        let config = datafusion::prelude::SessionConfig::new().with_extension(Arc::new(cancelled));
+        let session = Arc::new(
+            Session::default()
+                .with_read_memory_limit(32 << 20)
+                .with_datafusion_session(SessionContext::new_with_config(config)),
+        );
+        let budget = CountBudget::from_session(&session).unwrap();
+        let generation = generation::Generation::open(&path, &session, None, &budget)
+            .await
+            .unwrap();
+        let file = &generation.manifest.fragments[0].files[0];
+        let file_path = Path::parse(format!("{}/data/{}", generation.base, file.path)).unwrap();
+        let metadata = metadata::read_current(generation.store.clone(), &file_path, &budget)
+            .await
+            .unwrap();
+        assert!(metadata.data.column_infos[1].page_infos.iter().any(|page| {
+            let PageEncoding::Structural(layout) = &page.encoding else {
+                return false;
+            };
+            let Some(Layout::MiniBlockLayout(layout)) = &layout.layout else {
+                return false;
+            };
+            let compressed = layout
+                .dictionary
+                .as_ref()
+                .is_some_and(|dict| matches!(dict.compression, Some(Compression::General(_))));
+            let buffers =
+                MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout).unwrap();
+            compressed
+                && buffers
+                    .dictionary
+                    .is_some_and(|(_, size)| size >= 16 * 1024)
+        }));
+        drop((metadata, generation));
+
+        let snapshot = ShardSnapshot::new(shard)
+            .with_current_generation(2)
+            .with_sstable(1, "dictionary".into());
+        let scanner =
+            LsmScanner::without_base_table(schema, uri, vec![snapshot], vec!["id".into()])
+                .with_mem_wal_dir_id("count-test")
+                .with_fresh_tier_watermark(
+                    shard,
+                    FreshTierWatermark {
+                        active_generation: 2,
+                        active_batch_count: 0,
+                    },
+                )
+                .with_session(session)
+                .filter(&format!("value = '{}'", values[0]))
+                .unwrap();
+        assert_eq!(scanner.count_rows().await.unwrap(), 32);
+    }
 }
