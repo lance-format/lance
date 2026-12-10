@@ -85,7 +85,7 @@ from .dependencies import (
 )
 from .dependencies import numpy as np
 from .dependencies import pandas as pd
-from .fragment import LanceFragment
+from .fragment import FragmentSlice, LanceFragment
 from .indices import IndexConfig, IndexSegment, SupportedDistributedIndices
 from .lance import (
     CleanupExplanation,
@@ -103,7 +103,7 @@ from .lance import (
 from .lance import __version__ as __version__
 from .lance import _Session as Session
 from .query import DocumentGranularity, FullTextQuery, MinHashQuery
-from .types import _coerce_reader, _coerce_source, _WriteSource
+from .types import _coerce_merge_reader, _coerce_reader, _coerce_source, _WriteSource
 from .udf import BatchUDF, normalize_transform
 from .udf import BatchUDFCheckpoint as BatchUDFCheckpoint
 from .udf import batch_udf as batch_udf
@@ -183,7 +183,12 @@ def _snapshot_scan_scope_defaults(
     if options is None:
         return None
     # Schema access and subsequent scans must not exhaust a scope iterator.
-    for key in ("fragments", "index_segments", "ignored_scalar_indices"):
+    for key in (
+        "fragments",
+        "fragment_slices",
+        "index_segments",
+        "ignored_scalar_indices",
+    ):
         scope = options.get(key)
         if key == "ignored_scalar_indices":
             if isinstance(scope, dict) and scope.keys() == {"index_names"}:
@@ -787,6 +792,7 @@ class LanceDataset(pa.dataset.Dataset):
         ordered_results: Optional[bool] = None,
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
     ) -> LanceScanner:
         """Return a Scanner that can support various pushdowns.
 
@@ -918,6 +924,15 @@ class LanceDataset(pa.dataset.Dataset):
             even with ``prefilter=False``. Index segments cannot return rows outside
             it. Ordinary scans preserve the given order when ``scan_in_order=True``;
             vector search ranks results by distance.
+        fragment_slices: iterable of FragmentSlice, default None
+            Restrict the scan to physical row ranges of this dataset version; an
+            empty iterable returns no rows. Overlapping slices select a row once.
+            A deleted row keeps its offset and is omitted unless
+            ``include_deleted_rows=True``. A zero-length slice
+            selects nothing, but its offset must be in bounds. ``fragments`` is
+            intersected with the slices, and rows follow scan order, not slice
+            order. Not supported with ``nearest`` (including MinHash),
+            ``full_text_query`` or legacy storage.
         index_segments: iterable of str or uuid.UUID, default None
             Restrict vector index search to these segment UUIDs. When omitted, Lance
             selects a suitable logical index and its relevant segments automatically.
@@ -1146,6 +1161,7 @@ class LanceDataset(pa.dataset.Dataset):
         setopt(builder.fragment_readahead, fragment_readahead)
         setopt(builder.scan_in_order, scan_in_order)
         setopt(builder.with_fragments, fragments)
+        setopt(builder.with_fragment_slices, fragment_slices)
         setopt(builder.with_index_segments, index_segments)
         setopt(builder.late_materialization, late_materialization)
         setopt(builder.blob_handling, blob_handling)
@@ -1308,6 +1324,7 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
     ) -> pa.Table:
         """Read the data into memory as a :py:class:`pyarrow.Table`
 
@@ -1430,6 +1447,9 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
+        fragment_slices: iterable of FragmentSlice, default None
+            Restrict the scan to physical row ranges. See :meth:`scanner` for
+            details.
 
         Notes
         -----
@@ -1465,6 +1485,7 @@ class LanceDataset(pa.dataset.Dataset):
             order_by=order_by,
             disable_scoring_autoprojection=disable_scoring_autoprojection,
             ordered_results=ordered_results,
+            fragment_slices=fragment_slices,
         ).to_table()
 
     def to_pandas(
@@ -2000,6 +2021,7 @@ class LanceDataset(pa.dataset.Dataset):
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
         row_addr_allowlist: Optional[bytes] = None,
         row_addr_blocklist: Optional[bytes] = None,
+        fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         **kwargs,
     ) -> Iterator[pa.RecordBatch]:
         """Read the dataset as materialized record batches.
@@ -2046,6 +2068,7 @@ class LanceDataset(pa.dataset.Dataset):
             scan_stats_callback=scan_stats_callback,
             row_addr_allowlist=row_addr_allowlist,
             row_addr_blocklist=row_addr_blocklist,
+            fragment_slices=fragment_slices,
         ).to_batches()
 
     def sample(
@@ -2678,7 +2701,7 @@ class LanceDataset(pa.dataset.Dataset):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
 
         self._ds.merge(reader, left_on, right_on)
 

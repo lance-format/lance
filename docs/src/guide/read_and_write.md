@@ -546,6 +546,57 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+### Read fragment slices
+
+To split a large fragment across workers, give each scan a range of physical
+row offsets. Offsets are physical: a deleted row keeps its offset and is
+omitted from the output unless `include_deleted_rows=True`. Use the slices
+with the dataset version they were planned against.
+
+=== "Python"
+
+    ```python
+    from lance import FragmentSlice
+
+    fragment_id = ds.get_fragments()[0].fragment_id
+    table = ds.to_table(
+        filter="label = 2",
+        fragment_slices=[FragmentSlice(fragment_id, row_offset=0, row_count=1000)],
+    )
+    ```
+
+=== "Rust"
+
+    ```rust
+    use lance::dataset::scanner::FragmentSlice;
+
+    let mut scan = ds.scan();
+    scan.filter("label = 2")?;
+    scan.with_fragment_slices(&[FragmentSlice {
+        fragment_id: 0,
+        row_offset: 0,
+        row_count: 1000,
+    }])
+    .await?;
+    let batch = scan.try_into_batch().await?;
+    ```
+
+=== "Java"
+
+    ```java
+    import org.lance.ipc.FragmentSlice;
+
+    ScanOptions options =
+        new ScanOptions.Builder()
+            .filter("label = 2")
+            .fragmentSlices(Collections.singletonList(new FragmentSlice(0, 0, 1000)))
+            .build();
+    ```
+
+Overlapping slices return each row once, and rows follow scan order rather
+than slice order. A fragment scope is intersected with the slices. Vector,
+full-text and MinHash searches are not supported, nor is legacy storage.
+
 ### Count matches while reading a page in Rust
 
 Use `Scanner::try_into_stream_with_metadata` when a caller needs both a page

@@ -38,7 +38,7 @@ from .dataset import (
     batch_udf,
     write_dataset,
 )
-from .fragment import FragmentMetadata, LanceFragment
+from .fragment import FragmentMetadata, FragmentSlice, LanceFragment
 from .lance import (
     CleanupCandidateFile,
     CleanupExplanation,
@@ -107,6 +107,7 @@ __all__ = [
     "FieldStatistics",
     "FragmentAddColumnsCleanup",
     "FragmentMetadata",
+    "FragmentSlice",
     "FtsToken",
     "Index",
     "IndexFile",

@@ -586,6 +586,7 @@ class _Dataset:
         minhash_query: Optional[Dict[str, str]] = None,
         ordered_results: Optional[bool] = None,
         ordered_index: Optional[str] = None,
+        fragment_slices: Optional[List[Tuple[int, int, int]]] = None,
     ) -> _Scanner: ...
     def count_rows(self, filter: Optional[str] = None) -> int: ...
     def take(

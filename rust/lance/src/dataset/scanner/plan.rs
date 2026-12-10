@@ -810,9 +810,12 @@ impl Scanner {
         }
 
         if self.physical_row_addr_prefilter.is_some() {
-            if self.nearest.is_some() || self.full_text_query.is_some() {
+            if self.nearest.is_some()
+                || self.full_text_query.is_some()
+                || self.minhash_query.is_some()
+            {
                 return Err(Error::not_supported(
-                    "with_physical_row_addr_prefilter is not supported for vector or full-text search",
+                    "with_physical_row_addr_prefilter is not supported for vector, full-text or MinHash search",
                 ));
             }
             if self
