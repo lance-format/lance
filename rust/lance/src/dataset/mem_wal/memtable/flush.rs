@@ -2621,11 +2621,11 @@ mod tests {
             .filter(|id| nearest.contains(id))
             .count();
         assert!(found >= 9, "recall@10 was {found}/10");
-        // Lance's SQ index reports cosine as L2 over normalized vectors.
+        // The scanner converts SQ scores to public cosine distance units.
         for (id, distance) in ids.values().iter().zip(distances.values()) {
-            let expected = 2.0 * cosine_distance(*id as usize);
+            let expected = cosine_distance(*id as usize);
             assert!(
-                (distance - expected).abs() < 0.05,
+                (distance - expected).abs() < 0.025,
                 "id={id} reported {distance}, expected {expected}"
             );
         }

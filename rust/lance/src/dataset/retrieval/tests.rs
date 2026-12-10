@@ -236,7 +236,7 @@ fn deterministic_top_k_bounds_and_score_domain() {
     ),
     DistanceType::Cosine,
     2.0,
-    1.0
+    0.5
 )]
 #[case::ivf_rq_cosine(
     VectorIndexParams::with_ivf_rq_params(
