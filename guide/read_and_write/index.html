@@ -751,6 +751,10 @@ the overall I/O load during a scan is significantly reduced.</p>
 <div class="language-sql highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="p">((</span><span class="n">label</span><span class="w"> </span><span class="k">IN</span><span class="w"> </span><span class="p">[</span><span class="mi">10</span><span class="p">,</span><span class="w"> </span><span class="mi">20</span><span class="p">])</span><span class="w"> </span><span class="k">AND</span><span class="w"> </span><span class="p">(</span><span class="n">note</span><span class="p">[</span><span class="s1">'email'</span><span class="p">]</span><span class="w"> </span><span class="k">IS</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="k">NULL</span><span class="p">))</span>
 </span><span id="__span-34-2"><a id="__codelineno-34-2" name="__codelineno-34-2" href="#__codelineno-34-2"></a><span class="w">    </span><span class="k">OR</span><span class="w"> </span><span class="k">NOT</span><span class="w"> </span><span class="n">note</span><span class="p">[</span><span class="s1">'created'</span><span class="p">]</span>
 </span></code></pre></div>
+<p>A filter is one expression, optionally followed by <code>;</code>. Anything after it, such
+as <code>LIMIT 1</code>, <code>ORDER BY a</code> or a second expression, is rejected with an error. To
+bound the result, use the scan's <code>limit</code> and <code>offset</code> options, as shown in
+<a href="#reading-lance-dataset">Reading Lance Dataset</a>.</p>
 <p>Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using
 indices.</p>
