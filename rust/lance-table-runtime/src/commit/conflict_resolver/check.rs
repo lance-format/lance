@@ -177,7 +177,7 @@ impl<'a> TransactionRebase<'a> {
     /// so a change is never blamed on one commit while others could have made
     /// it.
     fn check_window(
-        &mut self,
+        &self,
         pending: &Footprint,
         since: &Manifest,
         latest: &Manifest,
@@ -202,11 +202,11 @@ impl<'a> TransactionRebase<'a> {
             })
             .collect::<Vec<_>>();
         let verdict = match self.unrecorded_move_under_new_coverage(&footprints) {
-            Some((index, fragment)) => Verdict::Conflict(Conflict {
+            Some((position, fragment)) => Verdict::Conflict(Conflict {
                 steps: Vec::new(),
                 other_steps: 0,
                 cause: ConflictCause::Collision(Collision::RowsMoved(fragment)),
-                committed: Some(index),
+                committed: Some(position),
             }),
             None => pending.check(&Window::new(since, latest, footprints)),
         };
@@ -243,12 +243,11 @@ impl<'a> TransactionRebase<'a> {
         Err(self.retryable_conflict_err(other_transaction, other_version))
     }
 
-    /// A committed fragment this transaction adds index coverage of that a
-    /// commit in `committed` compacted without the fragment reuse history
-    /// recording where the rows went, with that commit's index. Coverage of a
-    /// recorded move is followed by the repair; of an unrecorded one it names
-    /// rows that are gone, which legacy `CreateIndex` retries over an eager
-    /// compaction too.
+    /// A committed fragment this transaction newly covers that a commit in
+    /// `committed` compacted with no reuse record, and that commit's position
+    /// in `committed`. The repair follows a recorded move; coverage across an
+    /// unrecorded one names rows that are gone, so it retries, as legacy
+    /// `CreateIndex` does over an eager compaction.
     fn unrecorded_move_under_new_coverage(&self, committed: &[Footprint]) -> Option<(usize, u64)> {
         if committed
             .iter()

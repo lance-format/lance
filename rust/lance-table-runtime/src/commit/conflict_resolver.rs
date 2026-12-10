@@ -121,8 +121,8 @@ pub struct TransactionRebase<'a> {
     coverage_repair: CoverageRepair,
 }
 
-/// What [`TransactionRebase::repair_index_coverage`] needs, gathered while the
-/// commits since the read are checked.
+/// What [`TransactionRebase::repair_index_coverage`] needs, gathered before
+/// the check.
 #[derive(Debug, Default)]
 struct CoverageRepair {
     /// The segments the action set widens that are NGram segments in the
