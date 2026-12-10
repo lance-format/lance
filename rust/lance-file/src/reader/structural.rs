@@ -150,7 +150,7 @@ pub fn validate_stable_fsl(mut list: &pb21::FixedSizeList) -> Result<()> {
             Some(Compression::Constant(_)) => return Ok(()),
             _ => {
                 return Err(Error::invalid_input(
-                    "Stable fixed-size list values require a plain Flat or Constant leaf",
+                    "Stable fixed-size list values require a Flat or Constant leaf",
                 ));
             }
         }
