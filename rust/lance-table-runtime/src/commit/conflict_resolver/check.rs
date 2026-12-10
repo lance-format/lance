@@ -249,18 +249,21 @@ impl<'a> TransactionRebase<'a> {
         let Some(&(last_version, last)) = committed.last() else {
             return Ok(());
         };
+        if overlaps.is_empty() {
+            return Ok(());
+        }
         for overlap in overlaps {
             self.flag_rows_to_check(overlap, since);
         }
-        // Flagged above, so `finish` settles them row by row: an action set
-        // in `finish_action_set`, a named operation on the marks its own
-        // checks set.
-        match &self.transaction.operation {
-            _ if overlaps.is_empty() => Ok(()),
-            Operation::CompositeOperation(_)
-            | Operation::Delete { .. }
-            | Operation::Update { .. } => Ok(()),
-            _ => Err(self.retryable_conflict_err(last, last_version)),
+        // `finish` settles flagged fragments row by row: `finish_action_set`
+        // for an action set, `finish_delete_update` for a Delete or Update.
+        if matches!(
+            self.transaction.operation,
+            Operation::CompositeOperation(_) | Operation::Delete { .. } | Operation::Update { .. }
+        ) {
+            Ok(())
+        } else {
+            Err(self.retryable_conflict_err(last, last_version))
         }
     }
 
@@ -284,10 +287,8 @@ impl<'a> TransactionRebase<'a> {
             *flagged = true;
             return;
         }
-        // This transaction's deletion file was built on the deletions at
-        // `since`: on a first attempt those it read, and on a retry either
-        // those the previous attempt merged in or, had it nothing to merge,
-        // the same ones it read. The window names only fragments in `since`.
+        // `since` holds the deletions this transaction's file was built on:
+        // those it read, or on a retry those the previous attempt merged in.
         if let Some(initial) = since.fragment_by_id(fragment) {
             self.initial_fragments
                 .insert(fragment, (initial.clone(), true));

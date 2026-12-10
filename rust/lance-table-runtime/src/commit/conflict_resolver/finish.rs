@@ -321,7 +321,7 @@ impl<'a> TransactionRebase<'a> {
             physical_rows: current.physical_rows,
             current_deletions,
             initial_deletions,
-            overlaid: overlay_coverage(composite_operation, fragment_id),
+            overlaid: overlaid_rows(composite_operation, fragment_id),
             written,
         })
     }
@@ -1000,10 +1000,10 @@ struct RowsToSettle {
 }
 
 impl RowsToSettle {
-    /// The fragment's deletions once the action set's merge with every
-    /// deletion since it read, given `affected`, the rows it says it deletes
-    /// there. `None` when the set gives the fragment no deletion file, so
-    /// nothing is to merge; an `Err` gives the reason it conflicts.
+    /// The fragment's deletions once `affected`, the rows the set says it
+    /// deletes there, merge with every deletion made since it read. `None`
+    /// when the set gives the fragment no deletion file; an `Err` says why it
+    /// conflicts.
     fn merge(
         &self,
         affected: Option<&RoaringBitmap>,

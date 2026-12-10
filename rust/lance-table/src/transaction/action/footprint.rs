@@ -499,17 +499,19 @@ impl Footprint {
     /// transaction that does not say which rows it deletes: without them a
     /// concurrent deletion cannot be merged, so it conflicts.
     pub fn without_merged_deletions(mut self) -> Self {
-        let merged: Vec<Part> = self
+        let fragments: Vec<u64> = self
             .parts
             .keys()
-            .filter(|part| matches!(part, Part::MergedDeletions(_)))
-            .cloned()
+            .filter_map(|part| match part {
+                Part::MergedDeletions(fragment) => Some(*fragment),
+                _ => None,
+            })
             .collect();
-        for part in merged {
-            let Part::MergedDeletions(fragment) = part else {
-                unreachable!()
-            };
-            let steps = self.parts.remove(&part).unwrap_or_default();
+        for fragment in fragments {
+            let steps = self
+                .parts
+                .remove(&Part::MergedDeletions(fragment))
+                .unwrap_or_default();
             self.parts
                 .entry(Part::Deletions(fragment))
                 .or_default()

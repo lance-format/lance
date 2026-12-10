@@ -410,7 +410,6 @@ fn map_of<'m>(manifest: &'m Manifest, map: &ConfigMap) -> Option<&'m HashMap<Str
 
 /// Whether `latest`'s deletions can only have added to `since`'s, as far as
 /// the manifests tell: there is a deletion file, and it counts no fewer rows.
-/// The rebase that merges them reads both files to make sure.
 fn adds_deletions(since: &Fragment, latest: &Fragment) -> bool {
     let deleted = |fragment: &Fragment| {
         fragment

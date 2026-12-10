@@ -164,10 +164,8 @@ impl SetDeletionFile {
     /// The fragment's deletions, which are a distinct part from the data of
     /// any field in it: deleting rows and re-encoding a column commute.
     ///
-    /// A deletion file cannot be cleared, so a new one only adds deletions,
-    /// which merge with another set's row by row (see
-    /// [`Overlap::Deletions`](super::Overlap::Deletions)); the rebase reads
-    /// both files and refuses one that dropped a deletion.
+    /// A deletion file cannot be cleared, so a new one only adds deletions;
+    /// see [`Overlap::Deletions`](super::Overlap::Deletions).
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
         if let Some(fragment) = self.fragment.committed() {
             footprint.add_deletions(fragment);

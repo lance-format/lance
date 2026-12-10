@@ -502,7 +502,7 @@ fn keeps_every_field_identity(
 
 /// The physical offsets of `fragment` that the overlays `operation` adds to it
 /// cover, or `None` when it adds none there.
-fn overlay_coverage(operation: &CompositeOperation, fragment: u64) -> Option<RoaringBitmap> {
+fn overlaid_rows(operation: &CompositeOperation, fragment: u64) -> Option<RoaringBitmap> {
     operation
         .iter_actions()
         .filter_map(|action| match action {
