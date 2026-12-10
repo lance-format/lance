@@ -202,6 +202,31 @@ fn merge_rewriting_c() -> Operation {
     }
 }
 
+/// A legacy merge that leaves `c` in the schema but unbinds its file in
+/// fragment 0, so it reads as null there.
+fn merge_unbinding_c() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    fragments[0]
+        .files
+        .retain(|file| file.fields.as_ref() != [C]);
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
+/// A legacy merge that overlays `c` in fragment 0.
+fn merge_overlaying_c() -> Operation {
+    let mut fragments = table().fragments.as_ref().clone();
+    fragments[0].overlays = vec![overlay_with_field(C, 0)];
+    Operation::Merge {
+        fragments,
+        schema: table().schema,
+        preserves_nullability: true,
+    }
+}
+
 fn deletion_file(deleted: u64) -> DeletionFile {
     DeletionFile {
         read_version: 2,
@@ -613,6 +638,14 @@ fn outcome(ours: &Operation, theirs: &Operation) -> Outcome {
 #[case::a_tightening_and_a_merge_rewriting_it(
     alter_c(|alter| alter.with_nullable(false)),
     merge_rewriting_c(),
+    Conflicts,
+    Conflicts
+)]
+// A merge that unbinds a field's file, or overlays it, changes its values too.
+#[case::a_cast_and_a_merge_unbinding_it(action_cast_c(), merge_unbinding_c(), Conflicts, Conflicts)]
+#[case::a_cast_and_a_merge_overlaying_it(
+    action_cast_c(),
+    merge_overlaying_c(),
     Conflicts,
     Conflicts
 )]
@@ -1548,6 +1581,24 @@ fn test_a_compaction_over_a_drop_of_an_overlaid_field() {
         false,
     ))]);
     assert_eq!(outcome_at(&read, &move_out, &drop_c()), Lands);
+}
+
+/// A merge that drops an overlay of `c` changes its values, as one adding it
+/// does.
+#[test]
+fn test_a_cast_over_a_merge_removing_an_overlay() {
+    let mut read = table();
+    let mut fragments = read.fragments.as_ref().clone();
+    fragments[0].overlays = vec![overlay_with_field(C, 0)];
+    read.fragments = Arc::new(fragments.clone());
+
+    fragments[0].overlays.clear();
+    let merge = Operation::Merge {
+        fragments,
+        schema: read.schema.clone(),
+        preserves_nullability: true,
+    };
+    assert_eq!(outcome_at(&read, &action_cast_c(), &merge), Conflicts);
 }
 
 fn schema_metadata(key: &str) -> Operation {
