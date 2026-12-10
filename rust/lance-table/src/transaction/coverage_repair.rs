@@ -167,32 +167,39 @@ impl<'a> History<'a> {
     }
 
     /// Which data file entry backs each field in `fragment` that is, contains,
-    /// or is nested in one of `fields`: its position in the fragment's file
-    /// list, path, and base. Per field rather than per file, so a sibling
-    /// tombstoned out of a shared file and rewritten elsewhere leaves the
-    /// others' entries as they were. The position catches a field rebound to
-    /// a new entry over the same path, which is a rewrite as far as the
-    /// manifest can tell.
+    /// or is nested in one of `fields`: its base, path, and column in that
+    /// file. Per field rather than per file, so a sibling tombstoned out of a
+    /// shared file and rewritten elsewhere leaves the others' entries as they
+    /// were. Not the entry's position in the file list, which shifts when an
+    /// earlier entry is dropped; paths are never reused, so the same path and
+    /// column hold the same values.
     fn backing(
         &self,
         fragment: &Fragment,
         fields: &[i32],
-    ) -> Vec<(i32, usize, String, Option<u32>)> {
-        let mut backing: Vec<(i32, usize, String, Option<u32>)> = fragment
+    ) -> Vec<(i32, Option<u32>, String, Option<i32>)> {
+        let mut backing: Vec<(i32, Option<u32>, String, Option<i32>)> = fragment
             .files
             .iter()
-            .enumerate()
-            .flat_map(|(position, file)| {
+            .flat_map(|file| {
                 file.fields
                     .iter()
-                    .filter(|field| {
+                    .enumerate()
+                    .filter(|(_, field)| {
                         **field >= 0
                             && self
                                 .schemas
                                 .iter()
                                 .any(|schema| field_affects_index(**field, fields, schema))
                     })
-                    .map(move |field| (*field, position, file.path.clone(), file.base_id))
+                    .map(move |(position, field)| {
+                        (
+                            *field,
+                            file.base_id,
+                            file.path.clone(),
+                            file.column_indices.get(position).copied(),
+                        )
+                    })
             })
             .collect();
         backing.sort();
@@ -523,16 +530,16 @@ mod tests {
         assert_eq!(case.stale(), vec![2]);
     }
 
-    /// A field rebound to a new file entry over the same path is rewritten as
-    /// far as the manifest can tell.
+    /// A field rebound to another column of the same file reads other values.
     #[test]
-    fn test_a_field_rebound_to_a_new_entry_over_the_same_path_loses_coverage() {
+    fn test_a_field_rebound_to_another_column_of_the_same_file_loses_coverage() {
         let read = read();
         let mut fragments = read.fragments.as_ref().clone();
         let path = fragments[1].files[0].path.clone();
         fragments[1].files[0].fields = vec![-2].into();
         let mut rebound = file("unused", &[id("a")]);
         rebound.path = path;
+        rebound.column_indices = vec![1].into();
         fragments[1].files.push(rebound);
         let committed = manifest(2, fragments);
         assert_eq!(Case::new(vec![committed], &["a"]).stale(), vec![1]);
