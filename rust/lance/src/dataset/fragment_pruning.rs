@@ -310,11 +310,14 @@ mod tests {
         second_read_finished: Notify,
     }
 
-    impl WrappingObjectStore for Arc<IndexReadProbe> {
+    #[derive(Debug)]
+    struct IndexReadStoreWrapper(Arc<IndexReadProbe>);
+
+    impl WrappingObjectStore for IndexReadStoreWrapper {
         fn wrap(&self, _: &str, store: Arc<dyn ObjectStore>) -> Arc<dyn ObjectStore> {
             Arc::new(ObservedIndexStore {
                 store,
-                probe: self.clone(),
+                probe: self.0.clone(),
             })
         }
 
@@ -619,7 +622,7 @@ mod tests {
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(io_parallelism),
-                object_store_wrapper: Some(Arc::new(probe.clone())),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe.clone()))),
                 ..Default::default()
             })
             .load()
@@ -679,7 +682,7 @@ mod tests {
             .with_version(dataset.version_id())
             .with_store_params(ObjectStoreParams {
                 io_parallelism: Some(2),
-                object_store_wrapper: Some(Arc::new(probe)),
+                object_store_wrapper: Some(Arc::new(IndexReadStoreWrapper(probe))),
                 ..Default::default()
             })
             .load()
