@@ -211,13 +211,7 @@ impl<'a> TransactionRebase<'a> {
             None => pending.check(&Window::new(since, latest, footprints)),
         };
         match verdict {
-            Verdict::Compatible => {
-                // What the index coverage this transaction adds gives up is
-                // settled against the latest manifest once every committed
-                // transaction is checked; see `repair_index_coverage`.
-                self.coverage_repair.pending = true;
-                Ok(())
-            }
+            Verdict::Compatible => Ok(()),
             Verdict::Conflict(conflict) => {
                 let read_schema = self.read_schema.as_ref().unwrap_or(&since.schema);
                 let version = conflict
@@ -1513,13 +1507,10 @@ impl<'a> TransactionRebase<'a> {
     /// Withdraw, from the index coverage this transaction adds or widens,
     /// whatever the commits since it read invalidated: a column rewritten
     /// under it, rows moved somewhere rewritten since, an overlay a
-    /// compaction folded in. A no-op unless an action set was checked against
-    /// it (`CoverageRepair::pending`). See
+    /// compaction folded in. A no-op unless history was recorded (see
+    /// [`Self::needs_committed_history`]). See
     /// [`lance_table::transaction::coverage_repair`].
     pub(super) fn repair_index_coverage(&mut self) {
-        if !self.coverage_repair.pending {
-            return;
-        }
         let Some((read, committed)) = self.coverage_repair.history.split_first() else {
             return;
         };

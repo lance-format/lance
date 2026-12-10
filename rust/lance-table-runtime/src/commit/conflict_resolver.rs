@@ -125,12 +125,6 @@ pub struct TransactionRebase<'a> {
 /// commits since the read are checked.
 #[derive(Debug, Default)]
 struct CoverageRepair {
-    /// Set once the window check passed, so the index coverage this
-    /// transaction adds is repaired against the latest manifest before it
-    /// lands. Always the case for an action set that commits over anything;
-    /// for a legacy `CreateIndex`, only once an action set committed
-    /// underneath it, since its own checks settle what a named operation did.
-    pending: bool,
     /// The segments the action set widens that are NGram segments in the
     /// latest manifest, which cannot follow moved rows. An
     /// `AdjustIndexCoverage` carries no index details of its own, so they are
@@ -138,7 +132,10 @@ struct CoverageRepair {
     ngram_segments: HashSet<uuid::Uuid>,
     /// The manifest the window starts from, then every one committed since in
     /// version order. Recorded only for a transaction that adds index
-    /// coverage over committed fragments; empty otherwise.
+    /// coverage over committed fragments, and for a legacy `CreateIndex` only
+    /// once an action set committed underneath it, since its own checks
+    /// settle what a named operation did. Empty otherwise, and then nothing is
+    /// repaired.
     history: Vec<Arc<Manifest>>,
 }
 
