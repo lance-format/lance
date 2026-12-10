@@ -102,6 +102,7 @@ use std::time::Instant;
 use tracing::{info, instrument};
 use uuid::Uuid;
 
+use super::search_memory::{partition_memory, search_memory, with_partition_memory};
 use super::{IvfIndexPartitionStatistics, IvfIndexStatistics, maybe_centroids_for_stats};
 
 mod partition_bytes;
@@ -1891,6 +1892,7 @@ pub struct IVFIndex<S: IvfSubIndex + 'static, Q: Quantization + 'static> {
     read_projection: Option<ReaderProjection>,
     sub_index_metadata: Arc<[String]>,
     storage: IvfQuantizationStorage<Q>,
+    partition_payload_bytes: OnceLock<Option<Vec<u64>>>,
 
     distance_type: DistanceType,
 
@@ -1928,6 +1930,10 @@ impl<S: IvfSubIndex, Q: Quantization> DeepSizeOf for IVFIndex<S, Q> {
             + self.ivf.deep_size_of_children(context)
             + self.sub_index_metadata.deep_size_of_children(context)
             + self.storage.deep_size_of_children(context)
+            + self
+                .partition_payload_bytes
+                .get()
+                .map_or(0, |bytes| bytes.deep_size_of_children(context))
             + self.scratch_pool.deep_size_of_children(context)
             + self
                 .rq_search_cache
@@ -1958,9 +1964,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
     ) -> Result<Arc<RowAddrTreeMap>> {
         if !partition.cache_whole_partition {
             let partition = partition.clone();
+            let reservation = partition_memory();
             return index_cache
                 .get_or_insert_with_key(IVFPartitionRowsKey(partition_id), || async move {
-                    spawn_cpu(move || Ok(partition.storage.row_ids().collect())).await
+                    spawn_cpu(move || {
+                        let _reservation = reservation;
+                        let partition = partition;
+                        Ok(partition.storage.row_ids().collect())
+                    })
+                    .await
                 })
                 .await;
         }
@@ -2596,6 +2608,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             read_projection,
             storage,
             sub_index_metadata: sub_index_metadata.into(),
+            partition_payload_bytes: OnceLock::new(),
             distance_type,
             index_cache: WeakLanceCache::from(&index_cache),
             raw_cache,
@@ -2645,6 +2658,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             read_projection,
             storage,
             sub_index_metadata,
+            partition_payload_bytes: OnceLock::new(),
             distance_type,
             index_cache: WeakLanceCache::from(&index_cache),
             raw_cache,
@@ -3668,7 +3682,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
         let queued = Instant::now();
+        let reservation = partition_memory();
         let (batch, local_metrics) = spawn_cpu(move || {
+            let _reservation = reservation;
+            let part_entry = part_entry;
             let local_metrics = LocalMetricsCollector::default();
             local_metrics.record_timing(IndexTiming::CpuQueueWait, queued.elapsed());
             let search_timer = IndexTimer::new(&local_metrics, IndexTiming::Search);
@@ -3985,7 +4002,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         let has_test_observation = partition_search::test_observation::current().is_some();
         #[cfg(not(test))]
         let has_test_observation = false;
+        let is_governed = search_memory().is_some();
         if !has_test_observation
+            && !is_governed
             && control.is_none()
             && self.rabit_scan.is_none()
             && !self.preloads_partitions()
@@ -4016,10 +4035,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
             index: self.clone(),
             strategy,
         });
-        // A search without early stopping scores every partition in its range,
-        // so their loads can share one planned read.
-        let (source, preloaded_probes): (Arc<dyn PartitionSearchSource>, usize) = if control
-            .is_none()
+        // A search without early stopping can plan one read for the range.
+        // Governed searches prepare only the partitions they have reserved.
+        let (source, preloaded_probes): (Arc<dyn PartitionSearchSource>, usize) = if !is_governed
+            && control.is_none()
             && partitions.len() == q_c_dists.len()
             && start_idx <= end_idx
             && end_idx <= partitions.len()
@@ -4257,6 +4276,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn ivf_partition_payload_bytes(&self) -> Result<Option<Vec<u64>>> {
+        if let Some(bytes) = self.partition_payload_bytes.get() {
+            return Ok(bytes.clone());
+        }
         let partitions = self.ivf.num_partitions();
         let index =
             partition_bytes::file_partition_bytes(self.reader.metadata(), &self.ivf, partitions)
@@ -4268,7 +4290,7 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
         )
         .map_err(|error| Error::index(format!("{INDEX_AUXILIARY_FILE_NAME}: {error}")))?;
         let (Some(mut index), Some(storage)) = (index, storage) else {
-            return Ok(None);
+            return Ok(self.partition_payload_bytes.get_or_init(|| None).clone());
         };
         for (partition_id, (index, storage)) in index.iter_mut().zip(storage).enumerate() {
             *index = index.checked_add(storage).ok_or_else(|| {
@@ -4277,7 +4299,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
                 ))
             })?;
         }
-        Ok(Some(index))
+        Ok(self
+            .partition_payload_bytes
+            .get_or_init(|| Some(index))
+            .clone())
     }
 
     async fn ivf_row_ids(&self) -> Result<Option<stream::BoxStream<'static, Result<UInt64Array>>>> {
@@ -4347,7 +4372,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
         let scratch_pool = self.scratch_pool.clone();
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
+        let reservation = partition_memory();
         let (result, local_metrics) = spawn_cpu(move || {
+            let _reservation = reservation;
+            let part_entry = part_entry;
             let local_metrics = LocalMetricsCollector::default();
             let rotated_partition_centroid =
                 rotated_partition_centroid_slice(rq_search_cache.as_deref(), partition_id);
@@ -4407,7 +4435,10 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
         let scratch_pool = self.scratch_pool.clone();
         let use_query_residual = self.use_query_residual;
         let use_residual_scratch = self.use_residual_scratch;
+        let reservation = partition_memory();
         let (batch, local_metrics) = spawn_cpu(move || {
+            let _reservation = reservation;
+            let part_entry = part_entry;
             let local_metrics = LocalMetricsCollector::default();
             let partition_len = part_entry.storage.len();
             for &offset in &offsets_in_partition {
@@ -4691,8 +4722,10 @@ impl RabitIndex {
         let query_k = query.k;
         let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
         let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
+        let reservation = partition_memory();
 
         let (batch, local_metrics) = spawn_cpu(move || {
+            let _reservation = reservation;
             let local_metrics = LocalMetricsCollector::default();
             let batch = scratch_pool.with_scratch(|scratch| {
                 Self::score_loaded_quantized_partition(
@@ -4775,6 +4808,7 @@ impl RabitIndex {
         let lower_bound = query.lower_bound.unwrap_or(f32::MIN);
         let upper_bound = query.upper_bound.unwrap_or(f32::MAX);
 
+        let memory = search_memory();
         let mut idx = 0;
         while idx < count {
             let mut chunk = Vec::new();
@@ -4785,18 +4819,30 @@ impl RabitIndex {
                         && chunk.len() < GLOBAL_TOPK_CHUNK_MAX_PARTITIONS))
             {
                 let part_id = partitions.value(idx) as usize;
+                let reservation = match &memory {
+                    None => None,
+                    Some(memory) if chunk.is_empty() => Some(memory.reserve(part_id).await),
+                    Some(memory) => {
+                        let Some(reservation) = memory.try_reserve(part_id) else {
+                            break;
+                        };
+                        Some(reservation)
+                    }
+                };
                 let mut part_query = query.clone();
                 part_query.dist_q_c = q_c_dists.value(idx);
-                let loaded = self
-                    .load_quantized_partition(
+                let loaded = with_partition_memory(
+                    reservation.clone(),
+                    self.load_quantized_partition(
                         part_id,
                         &part_query,
                         candidate_pre_filter.clone(),
                         metrics,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 chunk_bytes = chunk_bytes.saturating_add(loaded.part_entry.size_bytes());
-                chunk.push(loaded);
+                chunk.push((loaded, reservation));
                 idx += 1;
             }
 
@@ -4811,7 +4857,7 @@ impl RabitIndex {
                 let local_metrics = LocalMetricsCollector::default();
                 let mut out = Vec::with_capacity(chunk.len());
                 scratch_pool.with_scratch(|scratch| -> Result<()> {
-                    for loaded in chunk {
+                    for (loaded, _reservation) in chunk {
                         let batch = Self::score_loaded_quantized_partition(
                             loaded,
                             query_k,

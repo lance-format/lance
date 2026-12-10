@@ -148,6 +148,7 @@ mod compatibility;
 mod coreset_algo;
 pub mod io;
 mod partition_serde;
+pub(crate) mod search_memory;
 mod shape;
 mod streaming_hamming;
 pub mod v2;

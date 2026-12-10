@@ -330,6 +330,8 @@ impl Session {
     /// It applies to IVF indexes with a flat sub-index other than IVF_RQ
     /// (e.g. IVF_PQ, IVF_SQ and IVF_FLAT), opened after it is set.
     /// `LANCE_IVF_REQUEST_PLANNER` set to `off` or `warp` overrides it.
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit loads
+    /// each partition after reservation, which can issue more I/O requests.
     ///
     /// Scoring waits until the planned read finishes, and that read holds all
     /// of a search's uncached partitions in memory at once. Concurrent
@@ -359,6 +361,11 @@ impl Session {
     /// Install a runtime scan strategy for native RaBitQ indices
     /// with current plane storage, including reconstruction from cached metadata.
     /// Without a factory, queries use Lance's built-in full scan.
+    ///
+    /// `ANNIvfSubIndexExec` with a finite or unknown task memory limit uses the
+    /// built-in scorer so preparations can be reserved per partition. Index
+    /// opening still creates the strategy and resolves its cache layout. Its
+    /// search methods are skipped, which can lose sparse reads and promotion.
     ///
     /// ```
     /// use std::sync::Arc;
