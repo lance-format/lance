@@ -1073,14 +1073,20 @@ async fn create_named_dir_table(namespace: &DirectoryNamespace, name: &str) {
 async fn test_describe_table_snapshot_selectors_recreated_branch() {
     use lance::dataset::ColumnAlteration;
 
-    let (writer, temp) = create_test_namespace().await;
+    let temp = TempStdDir::default();
+    let root_uri = file_object_store_uri(temp.to_str().unwrap());
+    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
     let registry =
         build_failing_list_session(Arc::new(Mutex::new(Some(ListBehavior::WithoutEtags))))
             .store_registry();
     let session = Arc::new(Session::new(0, 1024 * 1024, registry));
-    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
+    let reader = DirectoryNamespaceBuilder::new(root_uri)
         .session(session)
         .manifest_enabled(false)
         .build()
@@ -1136,13 +1142,19 @@ async fn test_describe_republished_branch_version(#[case] behavior: Option<ListB
     use lance::dataset::ColumnAlteration;
     use lance_namespace::models::{BatchDeleteTableVersionsRequest, VersionRange};
 
-    let (writer, temp) = create_test_namespace().await;
+    let temp = TempStdDir::default();
+    let root_uri = file_object_store_uri(temp.to_str().unwrap());
+    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
     let mut dev = main.create_branch("dev", 1, None).await.unwrap();
     dev.migrate_manifest_paths_v2().await.unwrap();
     let registry = build_failing_list_session(Arc::new(Mutex::new(behavior))).store_registry();
-    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
+    let reader = DirectoryNamespaceBuilder::new(root_uri)
         .session(Arc::new(Session::new(0, 1024 * 1024, registry)))
         .manifest_enabled(false)
         .build()
@@ -1194,8 +1206,8 @@ async fn test_describe_table_snapshot_selectors_racing_tag(
     #[case] event: ListBehavior,
     #[case] expected: ErrorCode,
 ) {
-    let (reader, temp, toggle) = failing_list_namespace().await;
-    let writer = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+    let (reader, _temp, toggle) = failing_list_namespace().await;
+    let writer = DirectoryNamespaceBuilder::new(reader.root.clone())
         .manifest_enabled(false)
         .build()
         .await
@@ -1222,8 +1234,8 @@ async fn test_describe_table_snapshot_selectors_racing_tag(
 
 #[tokio::test]
 async fn test_branch_tag_deleted_during_snapshot_open() {
-    let (reader, temp, toggle) = failing_list_namespace().await;
-    let writer = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+    let (reader, _temp, toggle) = failing_list_namespace().await;
+    let writer = DirectoryNamespaceBuilder::new(reader.root.clone())
         .manifest_enabled(false)
         .build()
         .await
@@ -1341,13 +1353,19 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
     use lance::dataset::ColumnAlteration;
     use lance_namespace::models::DropTableRequest;
 
-    let (writer, temp) = create_test_namespace().await;
+    let temp = TempStdDir::default();
+    let root_uri = file_object_store_uri(temp.to_str().unwrap());
+    let writer = DirectoryNamespaceBuilder::new(root_uri.clone())
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
     create_scalar_table(&writer, "users").await;
     let mut main = open_dataset(&writer, "users").await;
-    let root = temp.as_ref().join("users.lance/tree/feature");
-    std::fs::create_dir_all(&root).unwrap();
-    let root = root.to_str().unwrap();
-    let alias_writer = DirectoryNamespaceBuilder::new(root)
+    let alias_root = temp.as_ref().join("users.lance/tree/feature");
+    std::fs::create_dir_all(&alias_root).unwrap();
+    let alias_uri = file_object_store_uri(alias_root.to_str().unwrap());
+    let alias_writer = DirectoryNamespaceBuilder::new(alias_uri.clone())
         .manifest_enabled(false)
         .build()
         .await
@@ -1356,19 +1374,18 @@ async fn test_describe_directory_branch_alias_replacing_an_ordinary_table() {
         build_failing_list_session(Arc::new(Mutex::new(Some(ListBehavior::WithoutEtags))))
             .store_registry();
     let session = Arc::new(Session::new(0, 1024 * 1024, registry));
-    let reader = DirectoryNamespaceBuilder::new(file_object_store_uri(root))
+    let reader = DirectoryNamespaceBuilder::new(alias_uri)
         .session(session.clone())
         .manifest_enabled(false)
         .build()
         .await
         .unwrap();
-    let table_reader =
-        DirectoryNamespaceBuilder::new(file_object_store_uri(temp.to_str().unwrap()))
-            .session(session)
-            .manifest_enabled(false)
-            .build()
-            .await
-            .unwrap();
+    let table_reader = DirectoryNamespaceBuilder::new(root_uri)
+        .session(session)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
     let request = DescribeTableRequest {
         id: Some(vec!["dev".into()]),
         version: Some(2),

@@ -2429,8 +2429,9 @@ async fn test_delete_branch_retry_after_alias_conflict() {
         .to_file_path()
         .unwrap()
         .join("tree");
-    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
+    // Introduce the alias after the reservation, while the child path is still absent.
     let reservation = main.reserve_branch("route/child", 1).await.unwrap();
+    std::os::unix::fs::symlink("dev", tree.join("route")).unwrap();
     let id = Some(vec!["users".into()]);
     let request = DeleteTableBranchRequest {
         id: id.clone(),
