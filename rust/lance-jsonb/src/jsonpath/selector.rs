@@ -744,6 +744,19 @@ impl<'a> Selector<'a> {
         Ok(items)
     }
 
+    /// Converts a `JsonbItem` into a filter-expression value, or `None` for
+    /// items that cannot participate in an expression.
+    fn convert_item_value(item: JsonbItem<'a>) -> Result<Option<PathValue<'a>>> {
+        Ok(match item {
+            JsonbItem::Null => Some(PathValue::Null),
+            JsonbItem::Boolean(v) => Some(PathValue::Boolean(v)),
+            JsonbItem::Number(num) => Some(PathValue::Number(num.as_number()?)),
+            JsonbItem::String(s) => Some(PathValue::String(s)),
+            JsonbItem::Raw(raw) => Some(PathValue::Raw(raw)),
+            _ => None,
+        })
+    }
+
     fn convert_expr_val(
         &mut self,
         item: JsonbItem<'a>,
@@ -756,59 +769,28 @@ impl<'a> Selector<'a> {
 
                 let mut values = Vec::with_capacity(filter_items.len());
                 while let Some(item) = filter_items.pop_front() {
-                    let value = match item {
-                        JsonbItem::Null => PathValue::Null,
-                        JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                        JsonbItem::Number(num) => {
-                            let n = num.as_number()?;
-                            PathValue::Number(n)
-                        }
-                        JsonbItem::String(s) => PathValue::String(s),
+                    match item {
                         JsonbItem::Raw(raw) => {
-                            // collect values in the array.
-                            let array_iter_opt = ArrayIterator::new(raw)?;
-                            if let Some(mut array_iter) = array_iter_opt {
+                            // An array contributes each of its elements; a raw
+                            // scalar contributes the value itself.
+                            if let Some(mut array_iter) = ArrayIterator::new(raw)? {
                                 for item_result in &mut array_iter {
-                                    let item = item_result?;
-                                    let value = match item {
-                                        JsonbItem::Null => PathValue::Null,
-                                        JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                                        JsonbItem::Number(num) => {
-                                            let n = num.as_number()?;
-                                            PathValue::Number(n)
-                                        }
-                                        JsonbItem::String(s) => PathValue::String(s),
-                                        JsonbItem::Raw(raw) => PathValue::Raw(raw),
-                                        _ => {
-                                            continue;
-                                        }
-                                    };
-                                    values.push(value);
+                                    if let Some(value) = Self::convert_item_value(item_result?)? {
+                                        values.push(value);
+                                    }
                                 }
-                            } else {
-                                let jsonb_item = JsonbItem::from_raw_jsonb(raw)?;
-                                let value = match jsonb_item {
-                                    JsonbItem::Null => PathValue::Null,
-                                    JsonbItem::Boolean(v) => PathValue::Boolean(v),
-                                    JsonbItem::Number(num) => {
-                                        let n = num.as_number()?;
-                                        PathValue::Number(n)
-                                    }
-                                    JsonbItem::String(s) => PathValue::String(s),
-                                    JsonbItem::Raw(raw) => PathValue::Raw(raw),
-                                    _ => {
-                                        continue;
-                                    }
-                                };
+                            } else if let Some(value) =
+                                Self::convert_item_value(JsonbItem::from_raw_jsonb(raw)?)?
+                            {
                                 values.push(value);
                             }
-                            continue;
                         }
-                        _ => {
-                            continue;
+                        other => {
+                            if let Some(value) = Self::convert_item_value(other)? {
+                                values.push(value);
+                            }
                         }
-                    };
-                    values.push(value);
+                    }
                 }
                 Ok(ExprValue::Values(values))
             }
