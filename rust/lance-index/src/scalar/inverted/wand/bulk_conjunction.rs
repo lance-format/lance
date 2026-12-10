@@ -41,6 +41,10 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         if limit == 0 {
             return Ok(vec![]);
         }
+        debug_assert!(
+            self.lead.iter().all(|posting| !posting.has_grouped_terms()),
+            "the bulk AND kernels read each clause's own posting list"
+        );
         let num_lists = self.lead.len();
         let use_pairwise_intersection =
             num_lists >= 4 && self.lead.iter().all(|posting| posting.has_impacts());

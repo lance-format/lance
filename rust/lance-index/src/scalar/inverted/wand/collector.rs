@@ -89,12 +89,12 @@ pub struct SearchAfterConfig<'a> {
     pub boost: f32,
 }
 
-/// Top-k heap entry: (scored doc, tie key reversed, posting doc id, doc length, frequency slot).
+/// Top-k heap entry: (scored doc, tie key reversed, doc length, frequency slot).
 ///
 /// In standard mode (`search_after.is_none()`), `tie_key` is `posting_doc_id`,
 /// matching Lucene's `(score DESC, doc_id ASC)`. In search-after mode, `tie_key`
 /// is the resolved canonical snapshot `_rowaddr`, matching `(score DESC, _rowaddr ASC)`.
-type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u64, u32, u32)>>;
+type TopKHeap = BinaryHeap<Reverse<(ScoredDoc, Reverse<u64>, u32, u32)>>;
 
 /// Reusable (term, freq) storage for live heap candidates. Replacing the k-th
 /// result reuses its slot and retained `Vec` capacity, so memory stays bounded
@@ -281,7 +281,7 @@ impl<'a> TopKCollector<'a> {
             if !beats_worst {
                 return Ok(false);
             }
-            let Some(Reverse((_, _, _, _, frequency_slot))) = self.heap.pop() else {
+            let Some(Reverse((_, _, _, frequency_slot))) = self.heap.pop() else {
                 return Err(Error::internal(
                     "FTS top-k heap entry disappeared during replacement",
                 ));
@@ -295,13 +295,8 @@ impl<'a> TopKCollector<'a> {
                 .push(pairs, self.scratch.as_ref(), self.results)?
         };
 
-        self.heap.push(Reverse((
-            doc,
-            Reverse(tie_key),
-            posting_doc_id,
-            doc_length,
-            frequency_slot,
-        )));
+        self.heap
+            .push(Reverse((doc, Reverse(tie_key), doc_length, frequency_slot)));
         #[cfg(test)]
         if self.search_after.is_some() {
             let len = self.heap.len();
@@ -369,16 +364,15 @@ impl<'a> TopKCollector<'a> {
             results,
             ..
         } = self;
-        let into_candidates = heap.into_iter().map(
-            |Reverse((doc, _, posting_doc_id, doc_length, frequency_slot))| {
-                Ok(DocCandidate {
-                    document: to_candidate(doc.row_id),
-                    posting_doc_id,
-                    freqs: frequency_slots.take(frequency_slot)?,
-                    doc_length,
-                })
-            },
-        );
+        let into_candidates =
+            heap.into_iter()
+                .map(|Reverse((doc, _, doc_length, frequency_slot))| {
+                    Ok(DocCandidate {
+                        document: to_candidate(doc.row_id),
+                        freqs: frequency_slots.take(frequency_slot)?,
+                        doc_length,
+                    })
+                });
         if results.is_none() {
             return into_candidates.collect();
         }

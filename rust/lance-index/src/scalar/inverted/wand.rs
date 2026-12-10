@@ -277,6 +277,11 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     requested_floor_mode: CompetitiveFloorMode,
     operator: Operator,
     num_terms: usize,
+    // Whether a clause of this search can report more than one (term,
+    // frequency) pair per candidate (`PostingIterator::current_term_freqs`).
+    // Fixed when the search is built, so a search without such a clause
+    // collects one pair per clause with no per-clause test.
+    has_grouped_terms: bool,
     // Posting iterators whose current doc id is >= the next target doc.
     // The heap top gives the smallest current doc id.
     head: BinaryHeap<HeadPosting>,
@@ -390,10 +395,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     ) -> Self {
         let mut head = BinaryHeap::new();
         let mut lead = Vec::new();
+        let mut has_grouped_terms = false;
         for posting in postings {
             if posting.current_doc_id().is_none() {
                 continue;
             }
+            has_grouped_terms |= posting.has_grouped_terms();
             let posting = Box::new(posting);
             if operator == Operator::And {
                 lead.push(posting);
@@ -441,6 +448,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             } else {
                 head.len()
             },
+            has_grouped_terms,
             head,
             lead,
             tail: BinaryHeap::new(),
@@ -827,11 +835,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 }
             };
 
-            if candidates.insert(
+            if self.insert_candidate(
+                &mut candidates,
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 posting_doc_id,
-                self.iter_term_freqs(),
             )? && let Some(kth) = candidates.kth_score_if_full()
             {
                 self.update_threshold(kth, params.wand_factor);
@@ -942,11 +950,11 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             }
             let score = early_score.unwrap_or_else(|| self.score_in_query_order(doc_length));
 
-            if candidates.insert(
+            if self.insert_candidate(
+                &mut candidates,
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 doc_id,
-                self.iter_term_freqs(),
             )? && let Some(kth) = candidates.kth_score_if_full()
             {
                 self.update_threshold(kth, params.wand_factor);
@@ -1001,6 +1009,26 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             })
             .collect::<SmallVec<[ScoreContribution; 8]>>();
         score_contributions_in_query_order(contributions)
+    }
+
+    // Only a grouped clause reports more than one pair, so a search without one
+    // keeps the single-pair iterator and its smaller top-k insert.
+    fn insert_candidate(
+        &self,
+        candidates: &mut TopKCollector<'_>,
+        doc: ScoredDoc,
+        doc_length: u32,
+        posting_doc_id: u64,
+    ) -> Result<bool> {
+        if self.has_grouped_terms {
+            let pairs = self
+                .lead
+                .iter()
+                .flat_map(|posting| posting.current_term_freqs());
+            candidates.insert(doc, doc_length, posting_doc_id, pairs)
+        } else {
+            candidates.insert(doc, doc_length, posting_doc_id, self.iter_term_freqs())
+        }
     }
 
     // iterate over all the preceding terms and collect the term index and frequency

@@ -351,7 +351,6 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
                  document,
                  freqs,
                  doc_length,
-                 ..
              }| {
                 position_scores.fill(0.0);
                 let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
@@ -378,38 +377,45 @@ pub(super) fn rescore_partition_candidates_with_memory<C>(
         .rows
         .extend(grouped_expansions.iter().map(|group| group.position));
     debug_assert!(grouped_positions.is_sorted());
+    // A grouped clause reports one frequency per member, in member order.
+    let mut next_member = smallvec::SmallVec::<[usize; 16]>::new();
+    if grouped_expansions.len() > next_member.inline_size() {
+        reserve_bytes(
+            scratch.as_ref(),
+            grouped_expansions.len() * size_of::<usize>(),
+        )?;
+    }
+    next_member.resize(grouped_expansions.len(), 0);
 
     let scored = candidates.into_iter().map(
         |DocCandidate {
              document,
-             posting_doc_id,
              freqs,
              doc_length,
          }| {
             position_scores.fill(0.0);
+            next_member.fill(0);
             let frequency_bytes = freqs.capacity() * size_of::<(u32, u32)>();
             for (term_index, freq) in freqs {
-                if grouped_positions.binary_search(&term_index).is_ok() {
-                    continue;
-                }
                 debug_assert!((term_index as usize) < idf_by_position.len());
+                let query_weight = match grouped_positions.binary_search(&term_index) {
+                    Ok(group) => {
+                        let member = next_member[group];
+                        next_member[group] += 1;
+                        // A member absent from the document adds nothing, as
+                        // in the grouped clause's own score.
+                        if freq == 0 {
+                            continue;
+                        }
+                        grouped_expansions[group].query_weights[member]
+                    }
+                    Err(_) => idf_by_position[term_index as usize],
+                };
                 position_scores[term_index as usize] +=
-                    idf_by_position[term_index as usize] * scorer.doc_weight(freq, doc_length);
+                    query_weight * scorer.doc_weight(freq, doc_length);
             }
             if let Some(reservation) = &candidate_memory {
                 reservation.shrink(frequency_bytes);
-            }
-            for group in &grouped_expansions {
-                debug_assert!((group.position as usize) < position_scores.len());
-                let grouped_score = group
-                    .terms
-                    .iter()
-                    .filter_map(|term| {
-                        term.frequency(posting_doc_id)
-                            .map(|freq| term.query_weight() * scorer.doc_weight(freq, doc_length))
-                    })
-                    .fold(0.0_f32, |sum, score| sum + score);
-                position_scores[group.position as usize] += grouped_score;
             }
             // Fold in term-index order, the same left-to-right order WAND
             // used to admit this document. Scoring a different order here
@@ -467,9 +473,12 @@ impl LoadedPostings {
     }
 }
 
+/// Query weights of the alternatives that share one AND or phrase position.
+/// The grouped clause reports one `(position, frequency)` pair per member, in
+/// this order, for every candidate.
 #[derive(Debug)]
 pub(super) struct GroupedExpansionTerms {
     pub(super) position: u32,
-    pub(super) terms: Arc<[GroupedTermScorer]>,
+    pub(super) query_weights: Arc<[f32]>,
     pub(super) _terms_memory: Option<MemoryReservation>,
 }
