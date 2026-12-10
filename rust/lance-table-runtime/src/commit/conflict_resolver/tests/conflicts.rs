@@ -2503,3 +2503,85 @@ async fn test_an_action_delete_merges_deletions_again_on_a_retry() {
         RoaringBitmap::from_iter([0u32, 1, 2])
     );
 }
+
+/// An action set's deletion file lives under the action's base, not the
+/// dataset root: the rebase reads it from there to merge a concurrent
+/// deletion of the same fragment.
+#[tokio::test]
+async fn test_an_action_delete_under_another_base_merges_concurrent_deletions() {
+    use lance_table::transaction::action::{
+        Action as TxnAction, CompositeOperation, Ref as ActionRef, SetDeletionFile, UserStep,
+    };
+
+    let dataset = test_dataset(5, 1).await;
+    let dataset = CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::UpdateBases {
+                new_bases: vec![lance_table::format::BasePath {
+                    id: 1,
+                    path: "memory:///other".to_string(),
+                    name: None,
+                    is_dataset_root: true,
+                }],
+            },
+        ))
+        .await
+        .unwrap();
+
+    let ours_file = write_deletion_file(
+        &dataset.state.base.clone().join("other"),
+        0,
+        dataset.manifest.version,
+        &DeletionVector::from_iter([0u32]),
+        dataset.state.object_store.as_ref(),
+        0,
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ours = Transaction::new_from_version(
+        dataset.manifest.version,
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete",
+            vec![TxnAction::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(
+                    ActionRef::Committed(0),
+                    ours_file,
+                    Some(ActionRef::Committed(1)),
+                    true,
+                )
+                .unwrap(),
+            )],
+        )])),
+    );
+
+    let mut fragment = dataset.fragments()[0].clone();
+    let theirs = apply_deletion(&[1], &mut fragment, &dataset).await;
+    CommitBuilder::new(Arc::new(dataset.clone()))
+        .execute(Transaction::new_from_version(
+            dataset.manifest.version,
+            Operation::Delete {
+                updated_fragments: vec![theirs],
+                deleted_fragment_ids: vec![],
+                predicate: "a = 1".into(),
+            },
+        ))
+        .await
+        .unwrap();
+
+    let committed = CommitBuilder::new(Arc::new(dataset.clone()))
+        .with_experimental_composite_operations(true)
+        .with_affected_rows(RowAddrTreeMap::from_iter([0u64]))
+        .execute(ours)
+        .await
+        .unwrap();
+    let deletion_file = committed.fragments()[0].deletion_file.clone().unwrap();
+    let merged = crate::io::deletion::read_table_deletion_file(&committed, 0, &deletion_file)
+        .await
+        .unwrap();
+    assert_eq!(
+        RoaringBitmap::from(merged.as_ref()),
+        RoaringBitmap::from_iter([0u32, 1])
+    );
+}
