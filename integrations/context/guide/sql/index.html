@@ -1131,7 +1131,7 @@ references immediately. Existing partition streams retain their own references.<
 <tr>
 <td><code>SQL_SCALES_MAX_RUNNING_TASKS</code></td>
 <td><code>0</code></td>
-<td>Tasks of one staged query running at once; <code>0</code> means one per ready member.</td>
+<td>Tasks of one staged query running at once; <code>0</code> means one per ready member when the query starts, or one per member if none is ready then (as briefly after a membership change).</td>
 </tr>
 <tr>
 <td><code>SQL_SCALES_COALESCE_TARGET_BYTES</code></td>
@@ -1201,7 +1201,10 @@ those intervals (seven seconds by default), using a monotonic clock. Expiry
 also applies when the local probe loop stops progressing. A member that
 does not answer, answers with an incompatible protocol, or refuses this
 node's secret is not ready, and new queries place no tasks on it until it
-answers again. A
+answers again. A staged task that finds no member ready waits for one, at
+most the heartbeat lifetime and with worker registration also a registry
+refresh and its request limit (7 or 14 seconds by default), never past the
+query's deadline, before it fails with <code>resources_exhausted</code>. A
 member that answers it is draining (see <a href="#draining">Draining</a>) gets no new
 reservations or unreserved tasks, and finishes accepted pipelines. <code>GET /api/v1/sql/pool</code> reports this
 node's state (<code>ready</code>, <code>unavailable</code>, <code>draining</code> or <code>stopped</code>), each member's state
@@ -1211,11 +1214,28 @@ calls, unused <code>reserved_tasks</code>, outstanding <code>reservations</code>
 <code>queued_task_slots</code> and cumulative <code>queue_wait_millis</code>, including current
 waiters). Successful member probes also report <code>instance_id</code>, <code>task_slots</code>
 and <code>available_slots</code>. Free slots are a heartbeat snapshot, not a reservation;
-<code>available_slots</code> is omitted after expiry.</p>
+<code>available_slots</code> is omitted after expiry. A member whose process restarted
+between two probes stays <code>ready</code> with its previous <code>instance_id</code> until this
+node probes it again, and the new process refuses work pinned to the previous
+one: to see that every node probed the new process, compare the <code>instance_id</code>
+each node reports for that member with the one the member reports in its own
+<code>this_node</code> entry.</p>
 <p>Before a streaming query registers any task, it reserves real worker slots
 for all stages of its live execution graph. Every worker must grant its
 share; a refusal releases the partial reservation set and fails the query
-explicitly without starting partial work. Each worker uses one bounded FIFO
+explicitly without starting partial work. A worker that reserved nothing
+because it is draining, stopping, restarted or unreachable, which this node's
+last probe may not show yet, is the exception, and so is a reservation that
+failed in this node's connection to the worker, as one sent on the
+connection to a process that has just stopped can: the owner releases the
+partial set, probes that member again, and places the whole graph again on
+the ready members, leaving out each worker that refused or whose
+reservation failed and each worker that did not answer the release of its
+share. A worker that granted slots before its connection failed, or that
+did not answer their release, may hold them until its lease expires. A
+restarted member takes part with its new process once that probe finds it
+ready. The query fails with the first refusal only when the remaining
+members cannot take the graph. Each worker uses one bounded FIFO
 for complete pipeline reservations and individual staged tasks whose inputs
 are already committed. A large head request accumulates free slots; later
 small requests cannot take them first. Waiting occurs before task registration.
@@ -1294,7 +1314,12 @@ Until registration is ready, <code>POST /api/v1/sql</code> returns <code>503 poo
 and SQL readiness returns <code>503</code> with <code>"state": "unavailable"</code>.</p>
 <p>Workers must also answer heartbeats with their registered UUID, compatible
 protocol and the same member-list fingerprint. A worker still learning a
-changed membership reports <code>synchronizing</code> and receives no new placements.
+changed membership reports <code>synchronizing</code> and receives no new placements:
+it would refuse to connect to a member it has not observed. A node that
+applies a changed membership discards every member's readiness, probes the
+members at once and, while one is still <code>synchronizing</code>, again after 200 ms,
+doubling the delay up to the probe interval. Staged tasks placed meanwhile
+wait for a ready member (see <a href="#query-pools">Query pools</a>).
 The fingerprint covers records, so unrelated etcd/catalog revisions do not
 invalidate readiness. Pool diagnostics include <code>registration.ready</code>,
 <code>revision</code>, <code>membership_id</code>, <code>max_members</code> and any error, plus each probed
@@ -2189,6 +2214,10 @@ produced and delivered, and where the query ran:</p>
 <tr>
 <td><code>task_retries</code></td>
 <td>Staged task attempts that failed and ran again; <code>0</code> for other modes.</td>
+</tr>
+<tr>
+<td><code>placement_waits</code></td>
+<td>Staged task placements that found no pool member ready, as briefly after the membership changed, and waited for one; <code>0</code> for other modes.</td>
 </tr>
 <tr>
 <td><code>recomputed_tasks</code></td>
