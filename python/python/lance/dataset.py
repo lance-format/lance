@@ -2142,6 +2142,7 @@ class LanceDataset(pa.dataset.Dataset):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.Table:
         """Select rows by their row IDs, in the requested order.
 
@@ -2173,11 +2174,26 @@ class LanceDataset(pa.dataset.Dataset):
             the result is only complete for live ids: use it only for ids known
             to be live, for example ids read from an index built after the
             last deletion.
+        missing_row_policy: {"ignore", "error"}, default "ignore"
+            How to handle IDs that do not name a live row. With ``"ignore"``,
+            deleted rows are omitted, though ``ignore_deletions=True`` may
+            return them. An unknown ID is omitted when stable row IDs are
+            enabled. Otherwise IDs are physical addresses: an unknown fragment
+            or offset raises ``OSError``, and so does a deleted row when
+            ``columns`` reads the ``_rowoffset`` system column. With
+            ``"error"``, a deleted or unknown ID raises ``ValueError``. With
+            stable row IDs, the message counts the missing IDs and lists the
+            first few. With physical addresses, it repeats the default's error
+            message, or gives the returned and requested row counts.
+            ``"error"`` cannot be combined with ``ignore_deletions=True``.
 
         Returns
         -------
         table : pyarrow.Table
-            Selected rows in input order. By default, deleted rows are omitted.
+            Selected rows in input order. Under ``missing_row_policy="ignore"``,
+            a result shorter than the input shows that rows were omitted.
+            Projecting ``_rowid`` and comparing it with the input identifies
+            them.
 
         Examples
         --------
@@ -2204,6 +2220,7 @@ class LanceDataset(pa.dataset.Dataset):
                     columns,
                     columns_with_transform,
                     ignore_deletions=ignore_deletions,
+                    missing_row_policy=missing_row_policy,
                 )
             ]
         )
@@ -2214,11 +2231,17 @@ class LanceDataset(pa.dataset.Dataset):
         columns: Optional[Union[List[str], Dict[str, str]]] = None,
         *,
         ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
         **kargs,
     ) -> pa.Table:
         """Compatibility alias for :py:meth:`take_row_ids`."""
+        # Omit only the built-in default, so a default call works with an older
+        # `take_row_ids` override and any other value reaches Rust validation.
+        kwargs = {}
+        if type(missing_row_policy) is not str or missing_row_policy != "ignore":
+            kwargs["missing_row_policy"] = missing_row_policy
         return self.take_row_ids(
-            row_ids, columns=columns, ignore_deletions=ignore_deletions
+            row_ids, columns=columns, ignore_deletions=ignore_deletions, **kwargs
         )
 
     def take_blobs(

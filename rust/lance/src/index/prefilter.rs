@@ -281,6 +281,24 @@ impl DatasetPreFilter {
         Self::new_with_filter_future_in_domain(dataset, indices, filter, false)
     }
 
+    /// Create a prefilter carrying only a query predicate (and optional overlay block),
+    /// with no dataset-wide deletion mask. Used when every segment carries its own
+    /// cached ownership+deletion mask that will be intersected per segment.
+    pub(crate) fn new_filter_only(
+        filter: Option<BoxFuture<'static, Result<Arc<RowAddrMask>>>>,
+    ) -> Self {
+        Self {
+            deleted_ids: None,
+            filtered_ids: filter.map(SharedPrerequisite::spawn),
+            deleted_fragments: None,
+            overlay_block: None,
+            final_mask: Mutex::new(OnceCell::new()),
+            lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
+            query_membership: tokio::sync::OnceCell::new(),
+        }
+    }
+
     /// Like [`Self::new_with_filter_future`], but `force_address_domain` lets
     /// the caller request a deletion mask keyed by physical row address even
     /// on a stable-row-id dataset, instead of the stable-row-id allow-list

@@ -600,6 +600,8 @@ class _Dataset:
         row_indices: Union[List[int], pa.Array, pa.ChunkedArray],
         columns: Optional[List[str]] = None,
         columns_with_transform: Optional[List[Tuple[str, str]]] = None,
+        ignore_deletions: bool = False,
+        missing_row_policy: Literal["ignore", "error"] = "ignore",
     ) -> pa.RecordBatch: ...
     def take_blobs(
         self,
