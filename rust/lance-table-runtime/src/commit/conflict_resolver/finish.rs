@@ -263,10 +263,89 @@ impl<'a> TransactionRebase<'a> {
             .filter_map(|(id, (_, flagged))| flagged.then_some(*id))
             .collect();
         flagged.sort_unstable();
-        for fragment_id in flagged {
-            self.settle_rows(dataset, fragment_id).await?;
+        let rows_to_settle: Vec<RowsToSettle> = futures::stream::iter(flagged)
+            .map(|fragment_id| self.read_rows_to_settle(dataset, fragment_id))
+            .buffered(dataset.state.object_store.io_parallelism())
+            .try_collect()
+            .await?;
+        for rows in rows_to_settle {
+            self.settle_rows(dataset, rows).await?;
         }
         Ok(self.transaction)
+    }
+
+    fn preempted_on(&self, dataset: &Table, fragment_id: u64, reason: String) -> Error {
+        Error::retryable_commit_conflict_source(
+            dataset.manifest.version,
+            format!(
+                "This {} transaction was preempted on fragment {fragment_id}: {reason}. \
+                 Please retry.",
+                self.transaction.uuid
+            )
+            .into(),
+        )
+    }
+
+    /// Read the deletions a flagged fragment had when this set read it and
+    /// has in the latest version, and the deletion file this set gives it.
+    async fn read_rows_to_settle(&self, dataset: &Table, fragment_id: u64) -> Result<RowsToSettle> {
+        let conflict = |reason: &str| self.preempted_on(dataset, fragment_id, reason.into());
+        let Some(current) = dataset.manifest.fragment_by_id(fragment_id) else {
+            return Err(conflict("a concurrent transaction removed it"));
+        };
+        let Some((initial, _)) = self.initial_fragments.get(&fragment_id) else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        let Operation::CompositeOperation(composite_operation) = &self.transaction.operation else {
+            return Err(wrong_operation_err(&self.transaction.operation));
+        };
+        let ours = composite_operation
+            .iter_actions()
+            .find_map(|action| match action {
+                Action::SetDeletionFile(set)
+                    if set.fragment() == ActionRef::Committed(fragment_id) =>
+                {
+                    Some(set)
+                }
+                _ => None,
+            });
+        // Apply stamps the file with its base; until then the action's base
+        // says where it lives.
+        let ours =
+            match ours.map(|set| (set, set.base())) {
+                None => None,
+                Some((set, None)) => Some(set.deletion_file().clone()),
+                Some((set, Some(ActionRef::Committed(base_id)))) => Some(DeletionFile {
+                    base_id: Some(u32::try_from(base_id).map_err(|_| {
+                        Error::invalid_input(format!("base id {base_id} exceeds u32"))
+                    })?),
+                    ..set.deletion_file().clone()
+                }),
+                Some((_, Some(ActionRef::Local(_)))) => {
+                    return Err(conflict(
+                        "its deletion file there is under a base path this transaction adds",
+                    ));
+                }
+            };
+        let (current_deletions, initial_deletions, written) = futures::try_join!(
+            read_fragment_deletion_bitmap(dataset, &current),
+            read_fragment_deletion_bitmap(dataset, initial),
+            async {
+                match &ours {
+                    Some(ours) => read_table_deletion_file(dataset, fragment_id, ours)
+                        .await
+                        .map(|written| Some(RoaringBitmap::from(written.as_ref()))),
+                    None => Ok(None),
+                }
+            },
+        )?;
+        Ok(RowsToSettle {
+            fragment_id,
+            physical_rows: current.physical_rows,
+            current_deletions,
+            initial_deletions,
+            written,
+        })
     }
 
     /// Check one flagged fragment's rows against the latest version, and
@@ -276,30 +355,15 @@ impl<'a> TransactionRebase<'a> {
     /// Only additions merge: a concurrent change that dropped a deletion, or a
     /// file of this set's that holds anything other than the rows it read as
     /// deleted plus the rows it says it deletes, conflicts.
-    async fn settle_rows(&mut self, dataset: &Table, fragment_id: u64) -> Result<()> {
-        let conflict = |reason: String| {
-            Error::retryable_commit_conflict_source(
-                dataset.manifest.version,
-                format!(
-                    "This {} transaction was preempted on fragment {fragment_id}: {reason}. \
-                     Please retry.",
-                    self.transaction.uuid
-                )
-                .into(),
-            )
-        };
-        let Some(current) = dataset
-            .fragments()
-            .iter()
-            .find(|fragment| fragment.id == fragment_id)
-        else {
-            return Err(conflict("a concurrent transaction removed it".into()));
-        };
-        let Some((initial, _)) = self.initial_fragments.get(&fragment_id) else {
-            return Err(wrong_operation_err(&self.transaction.operation));
-        };
-        let current_deletions = read_fragment_deletion_bitmap(dataset, current).await?;
-        let initial_deletions = read_fragment_deletion_bitmap(dataset, initial).await?;
+    async fn settle_rows(&mut self, dataset: &Table, rows: RowsToSettle) -> Result<()> {
+        let RowsToSettle {
+            fragment_id,
+            physical_rows,
+            current_deletions,
+            initial_deletions,
+            written,
+        } = rows;
+        let conflict = |reason: String| self.preempted_on(dataset, fragment_id, reason);
         let deleted_since = &current_deletions - &initial_deletions;
 
         if let Some(coverage) = overlay_coverage(&self.transaction.operation, fragment_id) {
@@ -312,40 +376,8 @@ impl<'a> TransactionRebase<'a> {
             }
         }
 
-        let Operation::CompositeOperation(composite_operation) = &mut self.transaction.operation
-        else {
-            return Err(wrong_operation_err(&self.transaction.operation));
-        };
-        let Some(ours) = composite_operation
-            .iter_actions()
-            .find_map(|action| match action {
-                Action::SetDeletionFile(set)
-                    if set.fragment() == ActionRef::Committed(fragment_id) =>
-                {
-                    Some(set)
-                }
-                _ => None,
-            })
-        else {
+        let Some(written) = written else {
             return Ok(());
-        };
-        // Apply stamps the file with its base; until then the action's base
-        // says where it lives.
-        let base_id = match ours.base() {
-            None => None,
-            Some(ActionRef::Committed(base_id)) => Some(
-                u32::try_from(base_id)
-                    .map_err(|_| Error::invalid_input(format!("base id {base_id} exceeds u32")))?,
-            ),
-            Some(ActionRef::Local(_)) => {
-                return Err(conflict(
-                    "its deletion file there is under a base path this transaction adds".into(),
-                ));
-            }
-        };
-        let ours = DeletionFile {
-            base_id,
-            ..ours.deletion_file().clone()
         };
         let affected = self
             .affected_rows
@@ -361,11 +393,6 @@ impl<'a> TransactionRebase<'a> {
                 "a concurrent transaction removed deletions this one read".into(),
             ));
         }
-        let written = RoaringBitmap::from(
-            read_table_deletion_file(dataset, fragment_id, &ours)
-                .await?
-                .as_ref(),
-        );
         if written != &initial_deletions | affected {
             return Err(conflict(
                 "its deletion file does not add exactly the rows it deletes to the ones it read"
@@ -381,10 +408,7 @@ impl<'a> TransactionRebase<'a> {
         }
 
         let merged = DeletionVector::from(&current_deletions | affected);
-        let merged_file = if current
-            .physical_rows
-            .is_some_and(|rows| merged.len() == rows)
-        {
+        let merged_file = if physical_rows.is_some_and(|rows| merged.len() == rows) {
             None
         } else {
             let deletion_file = write_deletion_file(
@@ -408,6 +432,10 @@ impl<'a> TransactionRebase<'a> {
                     .await;
             }
             deletion_file
+        };
+        let Operation::CompositeOperation(composite_operation) = &mut self.transaction.operation
+        else {
+            return Err(wrong_operation_err(&self.transaction.operation));
         };
         composite_operation.set_merged_deletions(fragment_id, merged_file)
     }
@@ -1020,6 +1048,17 @@ impl<'a> TransactionRebase<'a> {
             Err(wrong_operation_err(&self.transaction.operation))
         }
     }
+}
+
+/// A flagged fragment's deletions, read before an action set settles it.
+struct RowsToSettle {
+    fragment_id: u64,
+    physical_rows: Option<usize>,
+    current_deletions: RoaringBitmap,
+    initial_deletions: RoaringBitmap,
+    /// The rows the action set's own deletion file there holds, or `None` if
+    /// the set gives the fragment no deletion file.
+    written: Option<RoaringBitmap>,
 }
 
 /// Read a fragment's deletion vector as a bitmap of physical offsets, or an
