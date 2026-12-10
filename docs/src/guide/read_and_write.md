@@ -546,6 +546,41 @@ for batch in ds.to_batches(columns=["image"], filter="label = 10"):
 Unsurprisingly, `lance.LanceDataset.to_batches` takes the same parameters
 as `lance.LanceDataset.to_table` function.
 
+#### Read a nested field in Python
+
+Pass the dotted path of a struct field in `columns`. The list form uses the
+full path as the output column name. To choose an alias, pass a dictionary
+from output names to SQL expressions. A null struct yields a null field value.
+
+```python
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import lance
+import pyarrow as pa
+
+data = pa.table(
+    {
+        "metadata": [
+            {"quality_score": 90, "source": "web"},
+            None,
+            {"quality_score": 70, "source": "file"},
+        ]
+    }
+)
+
+with TemporaryDirectory() as directory:
+    dataset = lance.write_dataset(data, Path(directory) / "items.lance")
+
+    batches = dataset.to_batches(columns=["metadata.quality_score"])
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'metadata.quality_score': [90, None, 70]}
+
+    batches = dataset.to_batches(columns={"quality_score": "metadata.quality_score"})
+    print(pa.Table.from_batches(batches).to_pydict())
+    # {'quality_score': [90, None, 70]}
+```
+
 ### Read fragment slices
 
 To split a large fragment across workers, give each scan a range of physical
