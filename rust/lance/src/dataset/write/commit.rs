@@ -371,8 +371,9 @@ impl<'a> CommitBuilder<'a> {
     ///
     /// A committed append is matched by its stored property, including appends
     /// written before this option was introduced. Every writer submitting the
-    /// logical append concurrently must use the option. This is for individual,
-    /// non-detached appends to an existing dataset.
+    /// logical append concurrently must use the option. This applies to individual
+    /// and batched non-detached appends to an existing dataset. Every transaction
+    /// in a batch must carry the same nonempty property value identifying the batch.
     ///
     /// ```
     /// # use lance::dataset::CommitBuilder;
@@ -495,6 +496,11 @@ impl<'a> CommitBuilder<'a> {
     ///   Only works for append transactions right now. Other kinds of transactions
     ///   will be supported in the future.
     /// </div>
+    ///
+    /// Set [`Self::with_append_idempotency_property`] and keep the original
+    /// transactions on retry to avoid adding their fragments a second time.
+    /// A replay with the same key reports the existing version through
+    /// [`crate::Error::append_already_committed_version`].
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
         let (inner, hook, session) = self.into_runtime(None, None);
         let result =

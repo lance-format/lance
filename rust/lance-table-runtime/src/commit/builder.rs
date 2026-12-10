@@ -1232,6 +1232,11 @@ pub fn validate_commit_handler_override(
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::record_batch;
+    use rstest::rstest;
+
+    use crate::{InsertBuilder, WriteMode, WriteParams};
+
     use super::*;
 
     #[test]
@@ -1251,72 +1256,83 @@ mod tests {
         );
     }
 
-    /// A batch commit keyed with the append idempotency property must behave
-    /// like a keyed individual append: re-submitting the same logical batch
-    /// after an ambiguous outcome reports the winning version instead of
-    /// appending every fragment a second time.
+    async fn stage_append_batch(keys: [Option<&str>; 2]) -> (Table, Vec<Transaction>) {
+        let table = InsertBuilder::new("memory://")
+            .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
+            .await
+            .unwrap();
+        let mut transactions = Vec::with_capacity(keys.len());
+        for (key, value) in keys.into_iter().zip([1, 2]) {
+            let params = WriteParams {
+                mode: WriteMode::Append,
+                transaction_properties: key
+                    .map(|key| Arc::new(HashMap::from([("job".to_string(), key.to_string())]))),
+                ..Default::default()
+            };
+            let rows = record_batch!(("id", Int32, [value])).unwrap();
+            let transaction = InsertBuilder::new(table.clone())
+                .with_params(&params)
+                .execute_uncommitted(vec![rows])
+                .await
+                .unwrap();
+            transactions.push(transaction);
+        }
+        (table, transactions)
+    }
+
     #[tokio::test]
     async fn test_execute_batch_retry_with_idempotency_key_is_deduplicated() {
-        use lance_table::transaction::TransactionBuilder;
-
-        let table = crate::test_util::test_commit_table(1, 1).await;
-        // Two submissions of the same logical batch: identical fragments and
-        // read version, fresh uuid (a retry cannot reuse the lost attempt's).
-        let staged = |value: &str| {
-            let mut transaction = TransactionBuilder::new(
-                table.manifest.version,
-                Operation::Append {
-                    fragments: vec![
-                        lance_table::format::Fragment::new(1)
-                            .with_file(
-                                "batch-1.lance",
-                                vec![0],
-                                vec![0],
-                                lance_file::version::LanceFileVersion::Stable.resolve(),
-                                std::num::NonZero::new(10),
-                            )
-                            .with_physical_rows(2),
-                    ],
-                },
-            )
-            .build();
-            let properties = transaction
-                .transaction_properties
-                .get_or_insert_with(|| Arc::new(HashMap::new()));
-            Arc::make_mut(properties).insert("job".to_string(), value.to_string());
-            transaction
-        };
-
+        let (table, batch) = stage_append_batch([Some("batch-1"); 2]).await;
         let first = CommitBuilder::new(table.clone())
             .with_append_idempotency_property("job")
-            .execute_batch(vec![staged("batch-1")])
+            .execute_batch(batch.clone())
             .await
             .expect("first submission commits");
         assert_eq!(first.table.manifest.version, 2);
-
-        let retry = CommitBuilder::new(table.clone())
-            .with_append_idempotency_property("job")
-            .execute_batch(vec![staged("batch-1")])
-            .await;
-        let error = match retry {
-            Ok(committed) => panic!(
-                "a re-submitted keyed batch must be recognized as already committed, \
-                 but it committed version {}",
-                committed.table.manifest.version
-            ),
-            Err(error) => error,
-        };
+        assert_eq!(first.table.fragments().len(), 3);
+        assert_eq!(first.table.count_rows().await.unwrap(), 3);
         assert_eq!(
-            error.append_already_committed_version(),
-            Some(2),
-            "retry must report the winning version: {error}"
+            first.merged.transaction_properties.as_ref().unwrap()["job"],
+            "batch-1"
         );
 
-        // The winner's fragments appear exactly once.
+        let Err(error) = CommitBuilder::new(table)
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("replaying a keyed batch must report the existing commit");
+        };
+        assert_eq!(error.append_already_committed_version(), Some(2), "{error}");
+
         let mut latest = first.table;
         latest.checkout_latest().await.unwrap();
         assert_eq!(latest.manifest.version, 2);
-        assert_eq!(latest.fragments().len(), 2);
+        assert_eq!(latest.fragments().len(), 3);
         assert_eq!(latest.count_rows().await.unwrap(), 3);
+    }
+
+    #[rstest]
+    #[case::missing(None, "nonempty transaction property")]
+    #[case::empty(Some(""), "nonempty transaction property")]
+    #[case::conflicting(Some("batch-2"), "conflicting values")]
+    #[tokio::test]
+    async fn test_execute_batch_rejects_invalid_later_idempotency_key(
+        #[case] key: Option<&str>,
+        #[case] message: &str,
+    ) {
+        let (mut table, batch) = stage_append_batch([Some("batch-1"), key]).await;
+        let Err(error) = CommitBuilder::new(table.clone())
+            .with_append_idempotency_property("job")
+            .execute_batch(batch)
+            .await
+        else {
+            panic!("a batch with incompatible keys must fail");
+        };
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+        assert!(error.to_string().contains(message), "{error}");
+
+        table.checkout_latest().await.unwrap();
+        assert_eq!(table.manifest.version, 1);
     }
 }
