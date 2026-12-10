@@ -8,4 +8,6 @@
 //! initialize writers and write IVF / index metadata.
 
 pub mod partition_merger;
+#[doc(hidden)]
+pub mod partition_writer;
 pub use partition_merger::*;

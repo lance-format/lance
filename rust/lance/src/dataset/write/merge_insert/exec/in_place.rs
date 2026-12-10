@@ -501,6 +501,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 new_fragments,
                 fields_modified,
                 matched_offsets,
+                ..
             } = MergeInsertJob::update_fragments(
                 dataset.clone(),
                 patch_stream,
@@ -510,6 +511,7 @@ impl ExecutionPlan for InPlaceMergeInsertExec {
                 (current_version, params.write_version(&dataset)),
                 &params.on,
                 write_params,
+                false,
             )
             .await?;
 

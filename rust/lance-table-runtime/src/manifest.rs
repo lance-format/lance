@@ -11,8 +11,7 @@ use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::{ObjectStore, strong_etag};
 use lance_io::traits::{ByteStream, Reader};
 use lance_io::utils::{
-    read_last_block, read_message, read_message_from_buf, read_metadata_offset, read_struct,
-    read_struct_from_buf,
+    read_message, read_message_from_buf, read_metadata_offset, read_struct, read_struct_from_buf,
 };
 use lance_table::feature_flags::{CoveringContract, ensure_can_read_manifest};
 use lance_table::format::{
@@ -580,7 +579,10 @@ impl Table {
             } else {
                 object_reader
             };
-            let last_block = read_last_block(tail_reader)
+            // Always read the complete 16-byte footer, even with a smaller I/O hint.
+            let tail_start = manifest_size.saturating_sub(tail_reader.block_size().max(16));
+            let last_block = tail_reader
+                .get_range_u64(tail_start as u64..manifest_size as u64)
                 .await
                 .map_err(|err| match err {
                     err @ (object_store::Error::NotSupported { .. }
@@ -1228,7 +1230,7 @@ impl TableView<'_> {
 
         // A fresh handle may have loaded its manifest before binding the branch
         // registration. Verify even the held manifest against the live location.
-        self.ensure_branch_exists().await?;
+        self.ensure_branch_exists_for_read().await?;
         let mut manifest_location = self
             .state
             .commit_handler
@@ -1288,7 +1290,7 @@ impl TableView<'_> {
             .state
             .read_transaction_from_storage(&manifest, &manifest_location)
             .await?;
-        self.ensure_branch_exists().await?;
+        self.ensure_branch_exists_for_read().await?;
 
         Ok((
             VersionTransaction {

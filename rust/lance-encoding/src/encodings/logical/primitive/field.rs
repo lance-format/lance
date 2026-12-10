@@ -17,7 +17,7 @@ use futures::future::BoxFuture;
 use futures::stream::FuturesOrdered;
 use futures::{FutureExt, TryStreamExt};
 use itertools::Itertools;
-use lance_arrow::{DataTypeExt, r#struct::StructArrayExt};
+use lance_arrow::{DataTypeExt, FieldExt, r#struct::StructArrayExt};
 use lance_core::Result;
 use lance_core::cache::{CacheKey, CacheKeySchema, DeepSizeOf, KeyBuilder, LanceCache};
 use lance_core::datatypes::Field;
@@ -44,6 +44,7 @@ use crate::format::metadata::PageLayout;
 use crate::format::{EncodingUtils, metadata};
 use crate::repdef::{CompositeRepDefUnraveler, DefinitionInterpretation, RepDefUnraveler};
 
+use super::fullzip_decode::{MAX_TILE_FILL_BYTES_PER_READ, ZippedCachePolicy};
 use super::structure::StructuralProjection;
 use super::{
     CachedPage, CachedPageData, ComplexAllNullScheduler, FullZipScheduler, LevelCodec,
@@ -52,10 +53,15 @@ use super::{
 };
 use super::{constant, planar, sparse};
 
+mod fullzip_prefetch;
+
+use fullzip_prefetch::FullZipIndexBlock;
+
 #[derive(Debug)]
 struct StructuralPrimitiveFieldSchedulingJob<'a> {
     scheduler: &'a StructuralPrimitiveFieldScheduler,
     mappings: std::vec::IntoIter<PageRangeMapping>,
+    tile_fill_budget: Arc<AtomicU64>,
 }
 
 impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
@@ -67,6 +73,7 @@ impl<'a> StructuralPrimitiveFieldSchedulingJob<'a> {
         Ok(Self {
             scheduler,
             mappings,
+            tile_fill_budget: Arc::new(AtomicU64::new(MAX_TILE_FILL_BYTES_PER_READ)),
         })
     }
 }
@@ -96,9 +103,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 self.scheduler.column_index,
                 cur_page.page_index,
             );
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&first_mapping.ranges_in_page, context.io())?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &first_mapping.ranges_in_page,
+                context.io(),
+                Some(&self.tile_fill_budget),
+            )?;
             let mut scan_lines = Vec::with_capacity(page_decoders.len());
             if page_decoders.len() == 1 {
                 let page_load_task = page_decoders.into_iter().next().unwrap();
@@ -159,9 +168,11 @@ impl StructuralSchedulingJob for StructuralPrimitiveFieldSchedulingJob<'_> {
                 cur_page.page_index,
             );
 
-            let page_decoders = cur_page
-                .scheduler
-                .schedule_ranges(&cur_mapping.ranges_in_page, &batch_io)?;
+            let page_decoders = cur_page.scheduler.schedule_ranges_with_tile_budget(
+                &cur_mapping.ranges_in_page,
+                &batch_io,
+                Some(&self.tile_fill_budget),
+            )?;
 
             scan_lines.extend(page_decoders.into_iter().map(|page_load_task| {
                 let cur_path = cur_path.clone();
@@ -232,6 +243,7 @@ struct PooledPageSchedulerCacheKey {
     column_index: u32,
     page_index: u32,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
     list_read_mode: Option<ListReadMode>,
     target_data_type_hash: u64,
 }
@@ -251,10 +263,11 @@ impl CacheKey for PooledPageSchedulerCacheKey {
 
     fn key(&self) -> std::borrow::Cow<'_, str> {
         format!(
-            "pooled_page_sched/{}/{}/{}/{}/{:016x}",
+            "pooled_page_sched/{}/{}/{}/{}/{}/{:016x}",
             self.column_index,
             self.page_index,
             u8::from(self.cache_repetition_index),
+            u8::from(self.cache_value_tiles),
             self.list_read_mode_tag(),
             self.target_data_type_hash
         )
@@ -266,13 +279,14 @@ impl CacheKey for PooledPageSchedulerCacheKey {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 3)
+        CacheKeySchema::new("lance.encoding.logical.primitive.pooled-page-scheduler", 4)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
         builder.write_u32(self.column_index);
         builder.write_u32(self.page_index);
         builder.write_u8(u8::from(self.cache_repetition_index));
+        builder.write_u8(u8::from(self.cache_value_tiles));
         builder.write_u8(self.list_read_mode_tag());
         builder.write_u64(self.target_data_type_hash);
     }
@@ -284,6 +298,7 @@ struct PageSchedulerPoolKey {
     target_data_type: DataType,
     list_read_mode: Option<ListReadMode>,
     cache_repetition_index: bool,
+    cache_value_tiles: bool,
 }
 
 /// Shared, lazily initialized per-page scheduler storage for one column.
@@ -298,7 +313,9 @@ struct PageSchedulerPoolKey {
 struct SharedColumnPages {
     page_row_ends: Arc<[u64]>,
     pages: Box<[RwLock<Weak<PageInfoAndScheduler>>]>,
-    init_lock: tokio::sync::Mutex<()>,
+    // Records a successful speculative load for this column in this pool,
+    // independently of subsequent cache eviction.
+    init_lock: tokio::sync::Mutex<bool>,
     cache: Arc<LanceCache>,
     page_source: PageSchedulerSource,
     column_index: u32,
@@ -334,7 +351,7 @@ impl SharedColumnPages {
         Ok(Self {
             page_row_ends: page_row_ends.into(),
             pages: pages.into_boxed_slice(),
-            init_lock: tokio::sync::Mutex::new(()),
+            init_lock: tokio::sync::Mutex::new(false),
             cache,
             page_source: PageSchedulerSource {
                 column_info,
@@ -439,7 +456,7 @@ impl SharedColumnPages {
             return Ok(pinned);
         }
 
-        let _guard = self.init_lock.lock().await;
+        let mut did_prefetch = self.init_lock.lock().await;
         pinned.clear();
         let mut missing_indices = Vec::new();
         for &idx in &page_indices {
@@ -480,7 +497,7 @@ impl SharedColumnPages {
 
         let num_built = built_pages.len();
         let mut page_cached_sizes = vec![0usize; num_built];
-        let misses = find_cache_misses_in_slice(
+        let mut misses = find_cache_misses_in_slice(
             &mut built_pages,
             0..num_built,
             self.column_index,
@@ -489,6 +506,42 @@ impl SharedColumnPages {
             Some(&mut page_cached_sizes),
         )
         .await?;
+        if self.page_source.cache_repetition_index
+            && !*did_prefetch
+            && !misses.is_empty()
+            && page_indices.len() < self.pages.len()
+        {
+            let column = &self.page_source.column_info;
+            let io = context.unbatched_io();
+            if let Some(block) = FullZipIndexBlock::find(
+                column,
+                &built_pages,
+                &misses,
+                &self.cache,
+                io,
+                &self.target_data_type_tag,
+            ) && block.has_unrequested_pages(&page_indices)
+                && block
+                    .prefetch(column, &self.target_data_type_tag, &self.cache, io)
+                    .await
+            {
+                *did_prefetch = true;
+                let mut still_missing = Vec::with_capacity(misses.len());
+                for miss in misses {
+                    let page = &mut built_pages[miss.page_idx];
+                    if miss.can_prefetch
+                        && block.pages.contains(&page.page_index)
+                        && let Ok(Some(cached)) =
+                            load_cached_page(&self.cache, &miss.cache_key, page).await
+                    {
+                        page_cached_sizes[miss.page_idx] = cached.data.deep_size_of();
+                    } else {
+                        still_missing.push(miss);
+                    }
+                }
+                misses = still_missing;
+            }
+        }
         if !misses.is_empty() {
             let all_ranges = StructuralPrimitiveFieldScheduler::initialization_ranges(&misses);
             let buffers = read_page_initialization_buffers(context.io(), all_ranges).await?;
@@ -520,6 +573,8 @@ impl SharedColumnPages {
                     column_index: self.column_index,
                     page_index: page_index_u32,
                     cache_repetition_index: self.page_source.cache_repetition_index,
+                    cache_value_tiles: self.page_source.cache_repetition_index
+                        && self.page_source.target_field.is_blob_v2(),
                     list_read_mode: self.page_source.list_read_mode,
                     target_data_type_hash: self.target_data_type_hash,
                 };
@@ -640,6 +695,7 @@ impl PageSchedulerPool {
             target_data_type: target_field.data_type(),
             list_read_mode,
             cache_repetition_index,
+            cache_value_tiles: cache_repetition_index && target_field.is_blob_v2(),
         };
         if let Some(existing) = self
             .columns
@@ -995,7 +1051,13 @@ impl StructuralPrimitiveFieldScheduler {
                     full_zip,
                     decompressors,
                 )?;
-                scheduler.enable_cache = cache_repetition_index;
+                scheduler.cache_policy = if !cache_repetition_index {
+                    ZippedCachePolicy::None
+                } else if target_field.is_blob_v2() {
+                    ZippedCachePolicy::IndexAndValueTiles
+                } else {
+                    ZippedCachePolicy::RepIndexOnly
+                };
                 scheduler.allow_simple_sharding = allow_simple_sharding;
                 scheduler.structural_projection = list_read_mode.map(|mode| StructuralProjection {
                     mode,
@@ -1125,15 +1187,15 @@ impl StructuralPrimitiveFieldScheduler {
                         target_field,
                         decompressors,
                     )?
-                    .with_structural_projection(list_read_mode.map(|mode| {
-                        StructuralProjection {
-                            mode,
-                            data_type: target_field.data_type(),
-                        }
+                    .with_value_tile_cache(cache_repetition_index && target_field.is_blob_v2())
+                    .with_structural_projection(list_read_mode.map(|mode| StructuralProjection {
+                        mode,
+                        data_type: target_field.data_type(),
                     })),
                 ) as Box<dyn StructuralPageScheduler>
             } else {
-                let decompressors = PlanarDecompressionStrategy::new(decompressors);
+                let decompressors =
+                    PlanarDecompressionStrategy::with_field(decompressors, target_field);
                 planar::validate_page(page_info, layout, target_field, &decompressors)?;
                 Self::page_layout_to_scheduler(
                     page_info,
@@ -1278,6 +1340,9 @@ struct PageCacheMiss {
     page_idx: usize,
     cache_key: PageDataCacheKey,
     initialization: PageInitialization,
+    /// A missing cache entry can seed a prefetch. An invalid one needs a
+    /// demand read and validation so it can be replaced with trusted bytes.
+    can_prefetch: bool,
 }
 
 async fn read_page_initialization_buffers(
@@ -1342,6 +1407,22 @@ async fn cache_initialized_page(
     }
 }
 
+async fn load_cached_page(
+    cache: &LanceCache,
+    key: &PageDataCacheKey,
+    page: &mut PageInfoAndScheduler,
+) -> Result<Option<Arc<CachedPage>>> {
+    let Some(cached_page) = cache.get_with_key(key).await else {
+        return Ok(None);
+    };
+    page.scheduler
+        .try_load(&cached_page.data)
+        .inspect_err(|error| {
+            debug!("Replacing invalid cached page data for {key:?}: {error}");
+        })?;
+    Ok(Some(cached_page))
+}
+
 async fn find_cache_misses_in_slice(
     page_schedulers: &mut [PageInfoAndScheduler],
     positions: impl ExactSizeIterator<Item = usize>,
@@ -1369,27 +1450,21 @@ async fn find_cache_misses_in_slice(
             view: page.scheduler.cache_view(),
             target_data_type_tag: target_data_type_tag.clone(),
         };
-        if let Some(cached_page) = cache.get_with_key(&cache_key).await {
-            match page_schedulers[page_idx]
-                .scheduler
-                .try_load(&cached_page.data)
-            {
-                Ok(()) => {
-                    if let Some(sizes) = cached_sizes.as_deref_mut() {
-                        sizes[page_idx] = cached_page.data.deep_size_of();
-                    }
-                    continue;
-                }
-                Err(error) => {
-                    debug!("Replacing invalid cached page data for {cache_key:?}: {error}");
-                }
+        let page = &mut page_schedulers[page_idx];
+        let cached = load_cached_page(cache, &cache_key, page).await;
+        let can_prefetch = matches!(cached, Ok(None));
+        if let Ok(Some(cached)) = cached {
+            if let Some(sizes) = cached_sizes.as_deref_mut() {
+                sizes[page_idx] = cached.data.deep_size_of();
             }
+            continue;
         }
-        let initialization = page_schedulers[page_idx].scheduler.init_layout()?;
+        let initialization = page.scheduler.init_layout()?;
         misses.push(PageCacheMiss {
             page_idx,
             cache_key,
             initialization,
+            can_prefetch,
         });
     }
     Ok(misses)
@@ -1417,6 +1492,7 @@ async fn initialize_cache_misses_in_slice(
             page_idx,
             cache_key,
             initialization,
+            ..
         } = miss;
         let relative_idx = page_idx
             .checked_sub(next_page)
@@ -1910,8 +1986,8 @@ impl StructuralDecodeArrayTask for StructuralCompositeDecodeArrayTask {
     }
 }
 
-/// Returns schema-based data and validity bytes, or `None` for variable layouts.
-fn fixed_width_decoded_bytes(
+/// Returns schema-based data and validity bytes, or `None` for layouts without a bound.
+pub fn fixed_width_decoded_bytes(
     data_type: &DataType,
     rows: u64,
     is_nullable: bool,
@@ -1924,7 +2000,46 @@ fn fixed_width_decoded_bytes(
     let bytes = match data_type {
         DataType::Null => return Ok(Some(0)),
         DataType::Boolean => rows.div_ceil(8),
+        DataType::Struct(fields) => {
+            // Packed fields can contain nested Structs and primitive FSLs.
+            // Variable-width leaves and independently encoded blob fields need
+            // other bounds.
+            if fields.is_empty()
+                || fields.iter().any(|field| {
+                    field.is_blob()
+                        || !matches!(field.data_type(), DataType::Struct(..))
+                            && (field.is_packed_struct()
+                                || !field
+                                    .data_type()
+                                    .byte_width_opt()
+                                    .is_some_and(|width| width > 0))
+                })
+            {
+                return Ok(None);
+            }
+            let mut bytes = 0_u64;
+            for field in fields {
+                // Packed Struct validity is pushed into its children, including
+                // fields whose schema does not declare them nullable.
+                let Some(child_bytes) = fixed_width_decoded_bytes(
+                    field.data_type(),
+                    rows,
+                    is_nullable || field.is_nullable(),
+                )?
+                else {
+                    return Ok(None);
+                };
+                bytes = bytes.checked_add(child_bytes).ok_or_else(overflow)?;
+            }
+            bytes
+        }
         DataType::FixedSizeList(child_field, dimension) => {
+            if child_field.is_blob()
+                || child_field.is_packed_struct()
+                    && !matches!(child_field.data_type(), DataType::Struct(..))
+            {
+                return Ok(None);
+            }
             let dimension = u64::try_from(*dimension)
                 .ok()
                 .filter(|&dimension| dimension > 0)
@@ -1957,18 +2072,42 @@ fn fixed_width_decoded_bytes(
     bytes.checked_add(validity).map(Some).ok_or_else(overflow)
 }
 
-/// Allow for Arrow's 64-byte allocation granularity for each materialized bitmap.
-fn fixed_width_bitmap_padding(data_type: &DataType, is_nullable: bool) -> Result<u64> {
+#[derive(Clone, Copy)]
+enum FixedWidthPadding {
+    Bitmaps,
+    AllBuffers,
+}
+
+/// Allow for Arrow's 64-byte allocation granularity on materialized buffers.
+fn fixed_width_allocation_padding(
+    data_type: &DataType,
+    is_nullable: bool,
+    buffers: FixedWidthPadding,
+) -> Result<u64> {
     if data_type == &DataType::Null {
         return Ok(0);
     }
-    let padding = 64 * (u64::from(is_nullable) + u64::from(data_type == &DataType::Boolean));
-    let DataType::FixedSizeList(child, _) = data_type else {
-        return Ok(padding);
+    let has_value_buffer = data_type == &DataType::Boolean
+        || matches!(buffers, FixedWidthPadding::AllBuffers)
+            && !matches!(
+                data_type,
+                DataType::Struct(..) | DataType::FixedSizeList(..)
+            );
+    let padding = 64 * (u64::from(is_nullable) + u64::from(has_value_buffer));
+    let children = match data_type {
+        DataType::FixedSizeList(child, _) => std::slice::from_ref(child),
+        DataType::Struct(fields) => fields.as_ref(),
+        _ => return Ok(padding),
     };
-    fixed_width_bitmap_padding(child.data_type(), is_nullable || child.is_nullable())?
+    children.iter().try_fold(padding, |padding, child| {
+        fixed_width_allocation_padding(
+            child.data_type(),
+            is_nullable || child.is_nullable(),
+            buffers,
+        )?
         .checked_add(padding)
-        .ok_or_else(|| Error::not_supported("Fixed-width bitmap padding overflowed u64"))
+        .ok_or_else(|| Error::not_supported("Fixed-width allocation padding overflowed u64"))
+    })
 }
 
 fn has_view_type(data_type: &DataType) -> bool {
@@ -2216,13 +2355,14 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         }
         let data_type = self.field.data_type();
         let is_fixed_size_list = matches!(data_type, DataType::FixedSizeList(..));
+        let is_packed_struct = matches!(data_type, DataType::Struct(..));
         let is_nullable = self.field.is_nullable() || self.has_nullable_ancestor;
         let dictionary_value_type = match data_type {
             DataType::Dictionary(_, value_type) => Some(value_type.as_ref()),
             _ => None,
         };
         if has_view_type(data_type)
-            || matches!(data_type, DataType::Struct(..))
+            || is_packed_struct && (!self.field.is_packed_struct() || self.field.is_blob())
             || dictionary_value_type.is_some_and(|value_type| {
                 matches!(value_type, DataType::FixedSizeList(..))
                     || value_type.byte_width_opt().is_none()
@@ -2235,7 +2375,7 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                                 | DataType::LargeBinary
                         )
             })
-            || (is_fixed_size_list
+            || ((is_fixed_size_list || is_packed_struct)
                 && fixed_width_decoded_bytes(data_type, 0, is_nullable)?.is_none())
         {
             return Err(Error::not_supported(format!(
@@ -2245,9 +2385,9 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
         let bits_per_value = match data_type {
             DataType::Boolean => Some(1),
             DataType::Null => Some(0),
-            // The page supplies stored allocations and a bound on FSL slots.
+            // The page supplies stored allocations and a bound on composite slots.
             // Account for all child values and validity below using that bound.
-            DataType::FixedSizeList(..) => Some(0),
+            DataType::FixedSizeList(..) | DataType::Struct(..) => Some(0),
             data_type => data_type
                 .byte_width_opt()
                 .map(|width| {
@@ -2270,24 +2410,25 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                 page.num_rows()
             };
             let take = available.min(remaining);
-            if take != 0 && is_fixed_size_list && page.dictionary_len().is_some() {
-                return Err(Error::not_supported(format!(
-                    "Repeated dictionary byte planning is unavailable for {data_type:?} on page {page_num}"
-                )));
+            if take != 0 && is_packed_struct && page.dictionary_len().is_some() {
+                return Err(Error::not_supported(
+                    "Repeated packed Struct dictionary estimates are unavailable",
+                ));
             }
             let page = if take != 0
                 && let Some(value_type) = dictionary_value_type
             {
-                let dictionary_len = page.dictionary_len().ok_or_else(|| {
-                    Error::not_supported(format!(
-                        "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num} without a retained dictionary",
+                let page = page.decoded_repeated_dictionary_size(take).map_err(|error| match error {
+                    Error::NotSupported { .. } => Error::not_supported(format!(
+                        "Cannot bound retained dictionary buffers for {take} parent rows of field '{}' ({data_type}) on page {page_num}: {error}",
                         self.field.name(),
-                    ))
+                    )),
+                    other => other,
                 })?;
                 dictionary_validity_bytes = dictionary_validity_bytes
                     .checked_add(dictionary_concat_validity_bytes(
                         value_type,
-                        dictionary_len,
+                        page.dictionary_items,
                     )?)
                     .ok_or_else(|| {
                         Error::not_supported(
@@ -2295,7 +2436,7 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                         )
                     })?;
                 dictionary_pages += 1;
-                page.decoded_repeated_dictionary_bytes(take)?
+                page.repeated
             } else {
                 page.decoded_repeated_bytes(take, bits_per_value)?
             };
@@ -2323,22 +2464,55 @@ impl StructuralFieldDecoder for StructuralPrimitiveFieldDecoder {
                     Error::not_supported("Repeated concatenated dictionary bytes overflowed u64")
                 })?;
         }
-        let materialized_bytes = if is_fixed_size_list {
-            // Structural levels count FSL slots, including null placeholders,
+        let materialized_bytes = if is_fixed_size_list || is_packed_struct {
+            // Structural levels count composite slots, including null placeholders,
             // rather than scalar children. Keep max_items in that coordinate
             // system for enclosing lists and scale only the materialized buffers.
-            let bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
+            let mut bytes = fixed_width_decoded_bytes(data_type, estimate.max_items, is_nullable)?
                 .ok_or_else(|| {
                     Error::not_supported(format!(
                         "Repeated materialized buffers are unavailable for {data_type:?}"
                     ))
                 })?;
-            // Each child bitmap can retain a separate 64-byte allocation even
+            if is_packed_struct {
+                // Packed builders divide their reservation evenly among children.
+                // Unequal widths can grow beyond their shares. Adaptive codecs
+                // for nested fields can reserve the exact decoded size instead
+                // of twice the stored bytes, so cover that initial reservation too.
+                let growth_factor = match data_type {
+                    DataType::Struct(fields)
+                        if fields.iter().any(|field| {
+                            matches!(
+                                field.data_type(),
+                                DataType::Struct(..) | DataType::FixedSizeList(..)
+                            )
+                        }) =>
+                    {
+                        3
+                    }
+                    _ => 2,
+                };
+                estimate.bytes = estimate.bytes.checked_mul(2).ok_or_else(|| {
+                    Error::not_supported("Repeated packed Struct reservation overflowed u64")
+                })?;
+                bytes = bytes.checked_mul(growth_factor).ok_or_else(|| {
+                    Error::not_supported("Repeated packed Struct buffers overflowed u64")
+                })?;
+            }
+            // Each child buffer can retain a separate 64-byte allocation even
             // for a tiny selection. The page's 8-byte stored-buffer alignment
             // does not cover this repeated allocation slack.
             bytes
-                .checked_add(fixed_width_bitmap_padding(data_type, is_nullable)?)
-                .ok_or_else(|| Error::not_supported("Repeated FSL buffers overflowed u64"))?
+                .checked_add(fixed_width_allocation_padding(
+                    data_type,
+                    is_nullable,
+                    if is_packed_struct {
+                        FixedWidthPadding::AllBuffers
+                    } else {
+                        FixedWidthPadding::Bitmaps
+                    },
+                )?)
+                .ok_or_else(|| Error::not_supported("Repeated composite buffers overflowed u64"))?
         } else if let Some(value_type) = dictionary_value_type {
             // Concatenation can create key and value validity, and Boolean
             // dictionary values use another bitmap. Each can retain a separate
@@ -2399,11 +2573,13 @@ mod tests {
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use bytes::Bytes;
+    use lance_arrow::BLOB_META_KEY;
     use lance_core::{Error, Result};
 
     use crate::EncodingsIo;
     use crate::buffer::LanceBuffer;
     use crate::compression::VariableWidthOffsets;
+    use crate::constants::PACKED_STRUCT_META_KEY;
     use crate::data::{BlockInfo, DataBlock, DictionaryDataBlock, FixedWidthDataBlock};
     use crate::decoder::{
         DecodePageTask, DecodedPage, FilterExpression, RepeatedSizeEstimate, RequestBatch,
@@ -3161,6 +3337,69 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::parent(true, false)]
+    #[case::ancestor(false, true)]
+    #[case::child(false, false)]
+    fn test_decoded_bytes_packed_struct_validity(
+        #[case] nullable: bool,
+        #[case] ancestor: bool,
+        #[values(0, 1, 7, 8, 9)] rows: u64,
+    ) {
+        let data_type = DataType::Struct(
+            vec![
+                ArrowField::new("small", DataType::Int8, false),
+                ArrowField::new("large", DataType::Int64, true),
+            ]
+            .into(),
+        );
+        let field = Arc::new(
+            ArrowField::new("packed", data_type.clone(), nullable).with_metadata(
+                std::collections::HashMap::from([(
+                    PACKED_STRUCT_META_KEY.to_owned(),
+                    "true".to_owned(),
+                )]),
+            ),
+        );
+        let decoder =
+            StructuralPrimitiveFieldDecoder::new(&field, true).with_nullable_ancestor(ancestor);
+        let expected = rows * 9 + rows.div_ceil(8) * if nullable || ancestor { 3 } else { 1 };
+        assert_eq!(decoder.decoded_bytes(rows).unwrap(), expected);
+        assert_eq!(decoder.plan_decoded_bytes(rows).unwrap()[7], expected);
+        if nullable || ancestor {
+            let array = arrow_array::new_null_array(&data_type, rows as usize);
+            assert_eq!(
+                expected,
+                array.to_data().get_slice_memory_size().unwrap() as u64
+            );
+        }
+    }
+
+    #[rstest::rstest]
+    fn test_decoded_bytes_nested_packed_struct_null_buffers(
+        #[values(0, 1, 7, 9)] rows: usize,
+        #[values(1, 2)] depth: usize,
+    ) {
+        let mut data_type =
+            DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3);
+        for _ in 0..depth {
+            data_type = DataType::Struct(
+                vec![
+                    ArrowField::new("inner", data_type, false),
+                    ArrowField::new("tag", DataType::Int8, false),
+                ]
+                .into(),
+            );
+        }
+        let field = Arc::new(ArrowField::new("packed", data_type.clone(), true));
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let array = arrow_array::new_null_array(&data_type, rows);
+        assert_eq!(
+            decoder.decoded_bytes(rows as u64).unwrap(),
+            array.to_data().get_slice_memory_size().unwrap() as u64
+        );
+    }
+
+    #[rstest::rstest]
     fn test_decoded_bytes_fsl_dictionary_unsupported(#[values(1, 2)] depth: usize) {
         let mut data_type =
             DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
@@ -3281,6 +3520,154 @@ mod tests {
     }
 
     #[rstest::rstest]
+    #[case::reservation(u64::MAX / 2 + 1, 0, false)]
+    #[case::child_sum(0, u64::MAX / 8, false)]
+    #[case::buffer_growth(0, u64::MAX / 24, false)]
+    #[case::padding(u64::MAX / 2, 0, false)]
+    #[case::adaptive_reservation(0, u64::MAX / 40, true)]
+    fn test_repeated_packed_struct_overflow(
+        #[case] bytes: u64,
+        #[case] max_items: u64,
+        #[case] nested: bool,
+    ) {
+        let mut data_type = DataType::Struct(
+            vec![
+                ArrowField::new("a", DataType::Int64, false),
+                ArrowField::new("b", DataType::Int64, false),
+            ]
+            .into(),
+        );
+        if nested {
+            data_type = DataType::Struct(vec![ArrowField::new("inner", data_type, false)].into());
+        }
+        let field = Arc::new(ArrowField::new("packed", data_type, true).with_metadata(
+            std::collections::HashMap::from([(
+                PACKED_STRUCT_META_KEY.to_owned(),
+                "true".to_owned(),
+            )]),
+        ));
+        let mut decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        decoder
+            .page_decoders
+            .push_back(Box::new(RepeatedEstimatePage {
+                estimate: RepeatedSizeEstimate { bytes, max_items },
+                dictionary_len: None,
+            }));
+        assert_eq!(
+            decoder.decoded_repeated_bytes(0).unwrap(),
+            RepeatedSizeEstimate::default()
+        );
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(error.to_string().contains("overflowed u64"), "{error}");
+    }
+
+    #[rstest::rstest]
+    #[case::variable(DataType::Utf8)]
+    #[case::boolean(DataType::Boolean)]
+    #[case::null(DataType::Null)]
+    #[case::zero_width(DataType::FixedSizeBinary(0))]
+    #[case::fsl_struct(DataType::FixedSizeList(
+        Arc::new(ArrowField::new("item", DataType::Struct(vec![ArrowField::new("value", DataType::Int32, true)].into()), true)),
+        3
+    ))]
+    #[case::nested_variable_struct(DataType::Struct(vec![ArrowField::new("item", DataType::Utf8, true)].into()))]
+    #[case::dictionary(DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32)))]
+    fn test_repeated_packed_struct_unsupported(#[case] child_type: DataType) {
+        let field = Arc::new(
+            ArrowField::new(
+                "packed",
+                DataType::Struct(vec![ArrowField::new("child", child_type, true)].into()),
+                true,
+            )
+            .with_metadata(std::collections::HashMap::from([(
+                PACKED_STRUCT_META_KEY.to_owned(),
+                "true".to_owned(),
+            )])),
+        );
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::blob(BLOB_META_KEY)]
+    #[case::packed(PACKED_STRUCT_META_KEY)]
+    fn test_repeated_packed_struct_child_metadata(
+        #[case] metadata_key: &str,
+        #[values(false, true)] inside_fsl: bool,
+    ) {
+        let mut child = ArrowField::new("child", DataType::Int32, false).with_metadata(
+            std::collections::HashMap::from([(metadata_key.to_owned(), "true".to_owned())]),
+        );
+        if inside_fsl {
+            child = ArrowField::new("vector", DataType::FixedSizeList(Arc::new(child), 3), false);
+        }
+        let field = Arc::new(
+            ArrowField::new("packed", DataType::Struct(vec![child].into()), false).with_metadata(
+                std::collections::HashMap::from([(
+                    PACKED_STRUCT_META_KEY.to_owned(),
+                    "true".to_owned(),
+                )]),
+            ),
+        );
+        let decoder = StructuralPrimitiveFieldDecoder::new(&field, true);
+        let error = decoder.decoded_repeated_bytes(1).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }));
+        assert!(
+            error
+                .to_string()
+                .contains("Repeated byte planning is unavailable")
+        );
+    }
+
+    #[test]
+    fn test_repeated_packed_struct_selected_pages() {
+        let data_type =
+            DataType::Struct(vec![ArrowField::new("child", DataType::Int32, false)].into());
+        let field = Arc::new(
+            ArrowField::new("packed", data_type.clone(), false).with_metadata(
+                std::collections::HashMap::from([(
+                    PACKED_STRUCT_META_KEY.to_owned(),
+                    "true".to_owned(),
+                )]),
+            ),
+        );
+        let mut decoder =
+            StructuralPrimitiveFieldDecoder::new(&field, true).with_nullable_ancestor(true);
+        for dictionary_len in [None, None, Some(1)] {
+            decoder
+                .page_decoders
+                .push_back(Box::new(RepeatedEstimatePage {
+                    estimate: RepeatedSizeEstimate {
+                        bytes: 8,
+                        max_items: 7,
+                    },
+                    dictionary_len,
+                }));
+        }
+        let first = decoder.decoded_repeated_bytes(2).unwrap();
+        let both = decoder.decoded_repeated_bytes(4).unwrap();
+        assert_eq!(first.max_items, 7);
+        assert_eq!(both.max_items, 14);
+        let array = arrow_array::new_null_array(&data_type, 14);
+        assert!(both.bytes >= array.get_buffer_memory_size() as u64);
+        assert!(
+            decoder
+                .decoded_repeated_bytes(5)
+                .unwrap_err()
+                .to_string()
+                .contains("packed Struct dictionary")
+        );
+        assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
+    }
+
+    #[rstest::rstest]
     #[case::fsl(DataType::FixedSizeList(
         Arc::new(ArrowField::new("item", DataType::Int32, true)),
         3
@@ -3363,11 +3750,8 @@ mod tests {
         assert!(both.bytes >= 200 + 8 + 3 + 4);
         let error = decoder.decoded_repeated_bytes(5).unwrap_err();
         assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("on page 2 without a retained dictionary")
-        );
+        assert!(error.to_string().contains("on page 2"));
+        assert!(error.to_string().contains("without a retained dictionary"));
         assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
     }
 
@@ -3433,6 +3817,7 @@ mod tests {
         #[case] bytes: u64,
         #[case] max_items: u64,
         #[case] num_pages: u64,
+        #[values(false, true)] has_dictionary: bool,
     ) {
         let mut data_type = leaf_type;
         for _ in 0..depth {
@@ -3448,7 +3833,7 @@ mod tests {
                 .page_decoders
                 .push_back(Box::new(RepeatedEstimatePage {
                     estimate: RepeatedSizeEstimate { bytes, max_items },
-                    dictionary_len: None,
+                    dictionary_len: has_dictionary.then_some(1),
                 }));
         }
         assert_eq!(
@@ -3482,7 +3867,7 @@ mod tests {
     }
 
     #[test]
-    fn test_decoded_repeated_bytes_fsl_dictionary_page_unsupported() {
+    fn test_decoded_repeated_bytes_fsl_dictionary_pages() {
         let field = Arc::new(ArrowField::new(
             "items",
             DataType::FixedSizeList(Arc::new(ArrowField::new("item", DataType::Int32, false)), 3),
@@ -3500,7 +3885,7 @@ mod tests {
                     dictionary_len,
                 }));
         }
-        // Only selected pages affect whether an estimate is available.
+        // Dictionary cardinality does not change the enclosing list's item count.
         let first = decoder.decoded_repeated_bytes(2).unwrap();
         assert_eq!(
             first,
@@ -3509,13 +3894,13 @@ mod tests {
                 max_items: 4
             }
         );
-        let err = decoder.decoded_repeated_bytes(3).unwrap_err();
-        assert!(matches!(err, Error::NotSupported { .. }));
-        assert!(
-            err.to_string()
-                .contains("Repeated dictionary byte planning")
+        assert_eq!(
+            decoder.decoded_repeated_bytes(3).unwrap(),
+            RepeatedSizeEstimate {
+                bytes: 112,
+                max_items: 8,
+            }
         );
-        assert!(err.to_string().contains("on page 1"));
         assert_eq!(decoder.decoded_repeated_bytes(2).unwrap(), first);
     }
 

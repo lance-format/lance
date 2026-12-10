@@ -428,7 +428,10 @@ pub(super) fn memtable_matches_table(memtable_schema: &Schema, table_schema: &Sc
 
 /// Run `expr` above `plan`, for a predicate that could not be pushed into the
 /// generation's own scan.
-fn filter_above(plan: Arc<dyn ExecutionPlan>, expr: &Expr) -> Result<Arc<dyn ExecutionPlan>> {
+pub(super) fn filter_above(
+    plan: Arc<dyn ExecutionPlan>,
+    expr: &Expr,
+) -> Result<Arc<dyn ExecutionPlan>> {
     let schema = plan.schema();
     let df_schema = DFSchema::try_from(schema.as_ref().clone())
         .map_err(|e| Error::internal(format!("build a filter schema for `{expr}`: {e}")))?;

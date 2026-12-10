@@ -49,7 +49,7 @@ from .lance import (
 )
 from .lance import _Session as Session
 from .progress import FragmentWriteProgress, NoopFragmentWriteProgress
-from .types import _coerce_reader
+from .types import _coerce_merge_reader, _coerce_reader
 from .udf import BatchUDF, normalize_transform
 from .util import _check_take_indices
 
@@ -245,6 +245,19 @@ class FragmentMetadata:
         )
 
 
+class _DataFilePath(str):
+    # Older callers use data_file.path() instead of the property.
+    def __call__(self):
+        warnings.warn(
+            "DataFile.path() is deprecated, use DataFile.path instead",
+            DeprecationWarning,
+        )
+        return self
+
+    def __reduce__(self):
+        return (str, (str(self),))
+
+
 @dataclass
 class DataFile:
     """
@@ -311,19 +324,7 @@ class DataFile:
 
     @property
     def path(self) -> str:
-        # path used to be a method. This is for backwards compatibility.
-        class CallableStr(str):
-            def __call__(self):
-                warnings.warn(
-                    "DataFile.path() is deprecated, use DataFile.path instead",
-                    DeprecationWarning,
-                )
-                return self
-
-            def __reduce__(self):
-                return (str, (str(self),))
-
-        return CallableStr(self._path)
+        return _DataFilePath(self._path)
 
     def field_ids(self) -> List[int]:
         warnings.warn(
@@ -361,6 +362,27 @@ class DataFile:
         DataFile
         """
         return _Fragment.create_data_file(dataset._ds, path, base_id=base_id)
+
+
+@dataclass(frozen=True)
+class FragmentSlice:
+    """
+    A range of physical row offsets in a fragment, for
+    :meth:`LanceDataset.scanner`'s ``fragment_slices``.
+
+    Attributes
+    ----------
+    fragment_id : int
+        The ID of the fragment in the scanned dataset version.
+    row_offset : int
+        The first physical row offset. Deleted rows keep their offsets.
+    row_count : int
+        The number of physical row offsets. Zero selects no rows.
+    """
+
+    fragment_id: int
+    row_offset: int
+    row_count: int
 
 
 class LanceFragment(pa.dataset.Fragment):
@@ -849,13 +871,21 @@ class LanceFragment(pa.dataset.Fragment):
         order_by: Optional[List[ColumnOrdering]] = None,
         *,
         batch_size_bytes: Optional[int] = None,
+        use_scalar_index: Optional[bool] = None,
+        ignored_scalar_indices: Optional[List[str]] = None,
+        io_buffer_size: Optional[int] = None,
+        late_materialization: Optional[bool | List[str]] = None,
+        include_deleted_rows: Optional[bool] = None,
+        strict_batch_size: Optional[bool] = None,
         **kwargs: Any,
     ) -> Any:
         """Read this fragment into a :py:class:`pandas.DataFrame`.
 
         Parameters are the same as :meth:`to_table`, except pandas export uses
         ``blob_mode`` instead of Arrow-facing ``blob_handling`` and accepts
-        ``batch_size`` for scan batching.
+        ``batch_size`` for scan batching. To include deleted rows, pass
+        ``include_deleted_rows=True`` and ``with_row_id=True``. For blob
+        columns on those rows, use ``blob_mode="bytes"`` or ``"descriptions"``.
 
         Parameters
         ----------
@@ -882,6 +912,12 @@ class LanceFragment(pa.dataset.Fragment):
             with_row_id=with_row_id,
             with_row_address=with_row_address,
             order_by=order_by,
+            use_scalar_index=use_scalar_index,
+            ignored_scalar_indices=ignored_scalar_indices,
+            io_buffer_size=io_buffer_size,
+            late_materialization=late_materialization,
+            include_deleted_rows=include_deleted_rows,
+            strict_batch_size=strict_batch_size,
         ).to_pandas(blob_mode=blob_mode, **kwargs)
 
     def merge(
@@ -954,7 +990,7 @@ class LanceFragment(pa.dataset.Fragment):
         if right_on is None:
             right_on = left_on
 
-        reader = _coerce_reader(data_obj, schema)
+        reader = _coerce_merge_reader(data_obj, schema)
         metadata, schema = self._fragment.merge(reader, left_on, right_on)
         return metadata, schema
 

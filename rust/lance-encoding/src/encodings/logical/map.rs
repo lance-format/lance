@@ -72,6 +72,10 @@ impl FieldEncoder for MapStructuralEncoder {
             .maybe_encode(entries, external_buffers, repdef, row_number, num_rows)
     }
 
+    fn prepare_for_flush(&mut self) {
+        self.child.prepare_for_flush();
+    }
+
     fn flush(&mut self, external_buffers: &mut OutOfLineBuffers) -> Result<Vec<EncodeTask>> {
         self.child.flush(external_buffers)
     }

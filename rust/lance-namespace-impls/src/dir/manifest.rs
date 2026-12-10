@@ -3401,7 +3401,7 @@ impl LanceNamespace for ManifestNamespace {
         let dir_name = if let Some(existing_table) = &existing_table {
             existing_table.location.clone()
         } else if namespace.is_empty() && self.dir_listing_enabled {
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             Self::generate_dir_name(&object_id)
         };
@@ -4018,7 +4018,7 @@ impl LanceNamespace for ManifestNamespace {
         // Otherwise, use hash-based naming: {hash}_{object_id}
         let dir_name = if namespace.is_empty() && self.dir_listing_enabled {
             // Root table with directory listing enabled: use {table_name}.lance
-            format!("{}.lance", table_name)
+            root_table_dir_name(&table_name)?
         } else {
             // Child namespace table or dir listing disabled: use hash-based naming
             Self::generate_dir_name(&object_id)
@@ -4385,6 +4385,22 @@ impl LanceNamespace for ManifestNamespace {
             None => Err(NamespaceError::TableNotFound { message: object_id }.into()),
         }
     }
+}
+
+/// The directory of a root table in a listed namespace, `{table_name}.lance`.
+///
+/// The name must be one literal path segment, or the table would resolve to
+/// another table's directory or to one outside the namespace root.
+pub(crate) fn root_table_dir_name(table_name: &str) -> Result<String> {
+    if table_name.contains(['/', '\\']) || table_name.chars().any(char::is_control) {
+        return Err(NamespaceError::InvalidInput {
+            message: format!(
+                "Table name {table_name:?} must not contain '/', '\\' or control characters"
+            ),
+        }
+        .into());
+    }
+    Ok(format!("{table_name}.lance"))
 }
 
 #[cfg(test)]

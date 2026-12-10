@@ -4372,6 +4372,18 @@ impl EncodingsIo for RequestBatch {
     ) -> Option<Arc<dyn EncodingsIo>> {
         self.shared.inner.with_request_planner(planner)
     }
+
+    fn io_buffer_size(&self) -> Option<u64> {
+        self.shared.inner.io_buffer_size()
+    }
+
+    fn max_single_prefetch_size(&self) -> Option<u64> {
+        self.shared.inner.max_single_prefetch_size()
+    }
+
+    fn coalesce_gap(&self) -> u64 {
+        self.shared.inner.coalesce_gap()
+    }
 }
 
 pub struct SchedulerContext {
@@ -4416,6 +4428,12 @@ impl SchedulerContext {
 
     pub fn io(&self) -> &Arc<dyn EncodingsIo> {
         &self.io
+    }
+
+    /// Use a separate request for speculative I/O so it cannot merge with
+    /// required reads or propagate its failures to other columns.
+    pub(crate) fn unbatched_io(&self) -> &dyn EncodingsIo {
+        self.batch.shared.inner.as_ref()
     }
 
     /// Submits the reads the schedulers queued since the last step as one request.
@@ -4772,6 +4790,19 @@ pub struct DictionarySizeEstimate {
     pub dictionary_items: u64,
 }
 
+/// A decoded-size bound for retained dictionaries inside repeated fields.
+///
+/// For example, selecting an empty list retains no dictionary values, but still
+/// requires list offsets. Keep the dictionary cardinality separate from the
+/// item bound used by enclosing List/Struct fields.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RepeatedDictionarySizeEstimate {
+    /// Decoded buffers and the item bound for enclosing structural layers.
+    pub repeated: RepeatedSizeEstimate,
+    /// Bound on retained values, used for validity when dictionaries are joined.
+    pub dictionary_items: u64,
+}
+
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// Number of stored dictionary values, if this decoder preserves dictionary encoding.
     fn dictionary_len(&self) -> Option<u64> {
@@ -4836,6 +4867,9 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// including one bit for Boolean; variable-width fields pass `None`.
     /// A fixed-size-list field passes zero and bounds its materialized buffers
     /// separately using `max_items`, including child validity and null slots.
+    /// Sparse pages can delegate this zero-width request to a row-preserving
+    /// value plane after mapping parent rows to FSL slots. Its bound accounts
+    /// for stored allocations, while the sparse page retains the parent mapping.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
@@ -4855,6 +4889,28 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
         Err(Error::not_supported(
             "Retained dictionary repeated byte planning is unavailable for this page decoder",
         ))
+    }
+
+    /// Bounds retained dictionary output for the next parent rows, including
+    /// cardinality for cross-page concatenation, without consuming any rows.
+    ///
+    /// Unlike [`Self::dictionary_len`], this metadata does not enable dictionary
+    /// recovery batch limits. The default preserves existing repeated estimates;
+    /// layouts whose parent and key row domains differ can override it.
+    fn decoded_repeated_dictionary_size(
+        &self,
+        num_rows: u64,
+    ) -> Result<RepeatedDictionarySizeEstimate> {
+        if num_rows == 0 {
+            return Ok(RepeatedDictionarySizeEstimate::default());
+        }
+        let dictionary_items = self.dictionary_len().ok_or_else(|| {
+            Error::not_supported("Cannot bound repeated buffers without a retained dictionary")
+        })?;
+        Ok(RepeatedDictionarySizeEstimate {
+            repeated: self.decoded_repeated_dictionary_bytes(num_rows)?,
+            dictionary_items,
+        })
     }
 }
 

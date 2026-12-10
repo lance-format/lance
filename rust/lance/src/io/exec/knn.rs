@@ -18,11 +18,14 @@ use arrow_array::{
     cast::AsArray,
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{ScalarValue, tree_node::TreeNodeRecursion};
+use datafusion::logical_expr::Operator;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::ChildStats;
 use datafusion::physical_plan::PlanProperties;
 use datafusion::physical_plan::StatisticsArgs;
+use datafusion::physical_plan::expressions::{BinaryExpr, Column, Literal};
+use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, SendableRecordBatchStream,
@@ -72,7 +75,7 @@ use lance_table::format::IndexMetadata;
 use tokio::sync::Notify;
 use uuid::Uuid;
 
-use crate::dataset::Dataset;
+use crate::dataset::{Dataset, ProjectionRequest};
 use crate::index::prefilter::lookup::PreparedRowAddrMask;
 use crate::index::prefilter::{DatasetPreFilter, mask_selects_nothing};
 use crate::index::vector::ivf::VectorQueryContract;
@@ -154,7 +157,9 @@ impl AnnIndexMetrics {
 /// wakeup latency (~200-600us on large multi-core hosts).
 const INLINE_FIND_PARTITIONS_ELEMENTS: usize = 262_144;
 
-async fn find_partitions_on_cpu(
+/// Find IVF partitions for `query`, running inline when the centroid work is small
+/// and offloading to the CPU pool otherwise.
+pub async fn find_partitions_on_cpu(
     index: Arc<dyn VectorIndex>,
     query: Query,
 ) -> DataFusionResult<(UInt32Array, Float32Array)> {
@@ -168,10 +173,23 @@ async fn find_partitions_on_cpu(
         .map_err(|e| DataFusionError::Execution(format!("Failed to find partitions: {}", e)))
 }
 
+/// Apply Lance's adaptive probe policy to `query` given ranked centroid distances.
+pub async fn apply_auto_probe_policy(
+    query: &mut Query,
+    index: &dyn VectorIndex,
+    prefilter: &dyn PreFilter,
+    segment_prefilter: &dyn PreFilter,
+    centroid_distances: &[f32],
+) -> DataFusionResult<()> {
+    let policy = AutoProbePolicy::from_env(query, index, prefilter, segment_prefilter).await?;
+    policy.apply(query, centroid_distances, index.metric_type());
+    Ok(())
+}
+
 /// Holds the segments of one search to the contract of the first one opened:
 /// merging distances ranked by different metrics or index types would rank
 /// part of the data by the wrong one, whichever path left them under one name.
-fn check_segment_contract(
+pub fn check_segment_contract(
     first: &mut Option<(Uuid, VectorQueryContract)>,
     uuid: Uuid,
     contract: VectorQueryContract,
@@ -190,7 +208,9 @@ fn check_segment_contract(
     }
 }
 
-fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
+/// Normalize a single query vector for a cosine index, returning `query` unchanged
+/// for other metrics.
+pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
     if index.metric_type() != DistanceType::Cosine {
         return Ok(query);
     }
@@ -203,6 +223,33 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
     Ok(query)
 }
 
+/// Scale candidate distances while forwarding the other columns unchanged.
+pub fn scale_distance(plan: Arc<dyn ExecutionPlan>, factor: f32) -> Result<Arc<dyn ExecutionPlan>> {
+    if factor == 1.0 {
+        return Ok(plan);
+    }
+    let schema = plan.schema();
+    let projections: Vec<(Arc<dyn PhysicalExpr>, String)> = schema
+        .fields()
+        .iter()
+        .enumerate()
+        .map(|(index, field)| {
+            let column = Arc::new(Column::new(field.name(), index)) as Arc<dyn PhysicalExpr>;
+            let expr = if field.name() == DIST_COL {
+                Arc::new(BinaryExpr::new(
+                    column,
+                    Operator::Multiply,
+                    Arc::new(Literal::new(ScalarValue::Float32(Some(factor)))),
+                )) as Arc<dyn PhysicalExpr>
+            } else {
+                column
+            };
+            (expr, field.name().clone())
+        })
+        .collect();
+    Ok(Arc::new(ProjectionExec::try_new(projections, plan)?))
+}
+
 /// Normalize a batch query's concatenated key for a cosine index.
 ///
 /// `query.key` holds `query_count` vectors of length `dim` concatenated, so each
@@ -210,7 +257,7 @@ fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusio
 /// would divide every vector by a single global norm that depends on the other
 /// queries in the batch, corrupting per-query cosine distances. Returns the
 /// query unchanged for non-cosine metrics.
-fn normalize_batch_query_for_index(
+pub fn normalize_batch_query_for_index(
     index: &dyn VectorIndex,
     mut query: Query,
     query_count: usize,
@@ -1875,6 +1922,41 @@ impl LateSearchBudget {
     }
 }
 
+/// The `row_ids` whose vector in `column` is not null, in their original order.
+///
+/// A vector index has no entry for a row without a vector, so probing never
+/// reaches one. The fewer-than-k shortcut returns the prefilter rows that
+/// probing has not reached without scoring them, so it must drop these first:
+/// no vector search matches a row that has no vector.
+async fn retain_rows_with_vectors(
+    dataset: &Dataset,
+    column: &str,
+    row_ids: Vec<u64>,
+) -> Result<Vec<u64>> {
+    if row_ids.is_empty() {
+        return Ok(row_ids);
+    }
+    let projection = ProjectionRequest::try_from_columns([column, ROW_ID], dataset.schema())?;
+    let batch = dataset.take_rows(&row_ids, projection).await?;
+    let vectors = KNNVectorDistanceExec::resolve_vector_column(&batch, column)?;
+    // Join on the returned identity: a take may omit or reorder rows.
+    let returned_ids = batch
+        .column_by_name(ROW_ID)
+        .ok_or_else(|| Error::internal("take of unseen prefilter rows is missing _rowid"))?
+        .as_primitive::<UInt64Type>();
+    let with_vectors = returned_ids
+        .values()
+        .iter()
+        .enumerate()
+        .filter(|(row, _)| vectors.is_valid(*row))
+        .map(|(_, row_id)| *row_id)
+        .collect::<HashSet<_>>();
+    Ok(row_ids
+        .into_iter()
+        .filter(|row_id| with_vectors.contains(row_id))
+        .collect())
+}
+
 /// Whether an index segment can still produce rows. A segment whose fragments all
 /// moved to newer deltas cannot, so late search skips it instead of probing it to
 /// `maximum_nprobes`.
@@ -1893,19 +1975,35 @@ struct LatePartitionSearchControl {
 /// The shared dataset prefilter covers the union of every segment.  When an in-place
 /// update removes a fragment from an older segment's metadata, this additional mask
 /// keeps that segment's stale physical rows out of its local top-k.
-struct SegmentPreFilter {
+pub struct SegmentPreFilter {
     base: Arc<DatasetPreFilter>,
     ownership_mask: Arc<RowAddrMask>,
+    always_intersect: bool,
     final_mask: Mutex<Option<Arc<RowAddrMask>>>,
     lookup_mask: OnceLock<PreparedRowAddrMask>,
     probed_rows: AtomicUsize,
 }
 
 impl SegmentPreFilter {
-    fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+    pub fn new(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
         Self {
             base,
             ownership_mask,
+            always_intersect: false,
+            final_mask: Mutex::new(None),
+            lookup_mask: OnceLock::new(),
+            probed_rows: AtomicUsize::new(0),
+        }
+    }
+
+    /// Always intersect `base` with `ownership_mask`, even when `base.only_deletions()`
+    /// is true (e.g., when `base` restricts to an explicit fragment subset that may be
+    /// narrower than the segment's owned fragments).
+    pub fn with_mask(base: Arc<DatasetPreFilter>, ownership_mask: Arc<RowAddrMask>) -> Self {
+        Self {
+            base,
+            ownership_mask,
+            always_intersect: true,
             final_mask: Mutex::new(None),
             lookup_mask: OnceLock::new(),
             probed_rows: AtomicUsize::new(0),
@@ -1940,7 +2038,7 @@ impl PreFilter for SegmentPreFilter {
             // fragments at the dataset's current version, all of which a deletions-only
             // base also selects, so the intersection is the ownership mask itself.
             // Reusing it avoids copying the dataset-wide mask for every segment.
-            if self.base.only_deletions() {
+            if !self.always_intersect && self.base.only_deletions() {
                 return self.ownership_mask.clone();
             }
             let base_mask = self.base.mask();
@@ -1971,15 +2069,17 @@ impl PreFilter for SegmentPreFilter {
     // `wait_for_ready`), so a partition the ownership mask fully selects can still
     // take the no-filter fast path.
     fn needs_partition_row_ids(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn deletions_only(&self) -> bool {
-        self.base.only_deletions()
+        !self.always_intersect && self.base.only_deletions()
     }
 
     fn is_empty_for(&self, rows: &RowAddrTreeMap) -> bool {
-        self.base.only_deletions() && self.ownership_mask.selects_all(rows)
+        !self.always_intersect
+            && self.base.only_deletions()
+            && self.ownership_mask.selects_all(rows)
     }
 
     fn mask(&self) -> Arc<RowAddrMask> {
@@ -2014,7 +2114,7 @@ impl PreFilter for SegmentPreFilter {
 
 /// The cached [`SegmentOwnershipMaskKey`] entry of `index` at the dataset's
 /// version; `None` when the segment needs no restriction.
-async fn segment_ownership_mask(
+pub async fn segment_ownership_mask(
     dataset: &Arc<Dataset>,
     index: &IndexMetadata,
 ) -> Result<Option<Arc<RowAddrMask>>> {
@@ -2967,9 +3067,13 @@ impl ANNIvfSubIndexExec {
             quantized_refine_factor,
             result_cache,
             None,
+            None,
         )
     }
 
+    /// `vector_column` names the dataset and column the indexed vectors come
+    /// from. The fewer-than-k shortcut reads it to drop rows without a vector;
+    /// `None` skips that check, for indices with no backing dataset.
     #[allow(clippy::too_many_arguments)]
     fn late_search_with_rq_context(
         index: Arc<dyn VectorIndex>,
@@ -2985,6 +3089,7 @@ impl ANNIvfSubIndexExec {
         quantized_refine_factor: Option<u32>,
         result_cache: Option<Arc<QuantizedRefinementCache>>,
         rq_query_context: Option<Arc<PreparedRqQuantizedQuery>>,
+        vector_column: Option<(Arc<Dataset>, String)>,
     ) -> impl Stream<Item = DataFusionResult<RecordBatch>> {
         let stream = futures::stream::once(async move {
             let max_nprobes = query
@@ -3039,7 +3144,12 @@ impl ANNIvfSubIndexExec {
 
                 // This next if check should be true, because the mask only reports a
                 // row count when it lists its rows
-                if let Some(iter_addrs) = prefilter_mask.iter_addrs() {
+                // Collect the addresses up front so no non-`Send` iterator is held
+                // across the vector lookup below.
+                let prefilter_addrs = prefilter_mask
+                    .iter_addrs()
+                    .map(|addrs| addrs.map(u64::from).collect::<Vec<_>>());
+                if let Some(prefilter_addrs) = prefilter_addrs {
                     // Emit the prefilter rows that the partition search did not reach.
                     //
                     // The prefilter mask is shared by all deltas. When a per-segment
@@ -3054,15 +3164,32 @@ impl ANNIvfSubIndexExec {
                             .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
                             .is_ok();
                     if should_emit {
-                        let initial_addrs = state.initial_ids.lock().unwrap();
-                        let found_addrs = HashSet::<_>::from_iter(initial_addrs.iter().copied());
-                        drop(initial_addrs);
-                        let not_found_addrs = UInt64Array::from_iter_values(
-                            iter_addrs.map(u64::from).filter(|addr| {
+                        let found_addrs = {
+                            let initial_addrs = state.initial_ids.lock().unwrap();
+                            HashSet::<_>::from_iter(initial_addrs.iter().copied())
+                        };
+                        let mut not_found_addrs = prefilter_addrs
+                            .into_iter()
+                            .filter(|addr| {
                                 !found_addrs.contains(addr)
                                     && seg_mask.as_ref().is_none_or(|m| m.selected(*addr))
-                            }),
-                        );
+                            })
+                            .collect::<Vec<_>>();
+                        if let Some((dataset, column)) = &vector_column {
+                            not_found_addrs =
+                                match retain_rows_with_vectors(dataset, column, not_found_addrs)
+                                    .await
+                                {
+                                    Ok(addrs) => addrs,
+                                    Err(err) => {
+                                        return stream::once(async move {
+                                            Err(DataFusionError::from(err))
+                                        })
+                                        .boxed();
+                                    }
+                                };
+                        }
+                        let not_found_addrs = UInt64Array::from(not_found_addrs);
                         let not_found_distance =
                             Float32Array::from_value(f32::INFINITY, not_found_addrs.len());
                         let not_found_batch = RecordBatch::try_new(
@@ -3805,6 +3932,7 @@ impl ExecutionPlan for ANNIvfSubIndexExec {
                             quantized_refine_factor,
                             result_cache,
                             rq_query_context,
+                            Some((ds, column)),
                         );
                         DataFusionResult::Ok(early_search.chain(late_search).boxed())
                     }

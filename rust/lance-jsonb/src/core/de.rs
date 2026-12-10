@@ -60,14 +60,6 @@ impl<'de> Deserializer<'de> {
         Ok(header)
     }
 
-    /// How many of `header_len` JEntries to reserve room for, four bytes
-    /// each, counting every entry of an object twice. A malformed header
-    /// claims up to 2^29 entries; reserving room for them up front asks for
-    /// gigabytes before the first read fails.
-    fn jentry_capacity(&self, header_len: usize) -> usize {
-        header_len.min(self.raw.len().saturating_sub(self.index) / 4)
-    }
-
     fn read_jentry(&mut self) -> Result<JEntry> {
         let jentry = self.raw.read_jentry(self.index)?;
         self.index += 4;
@@ -103,7 +95,7 @@ impl<'de> Deserializer<'de> {
         if !self.raw.entry_count_fits(self.index - 4, header_len) {
             return Err(Error::InvalidJsonb);
         }
-        let mut jentries = VecDeque::with_capacity(self.jentry_capacity(header_len));
+        let mut jentries = VecDeque::with_capacity(header_len);
         for _ in 0..header_len {
             let jentry = self.read_jentry()?;
             jentries.push_back(jentry);
@@ -118,14 +110,12 @@ impl<'de> Deserializer<'de> {
         if !self.raw.entry_count_fits(self.index - 4, header_len) {
             return Err(Error::InvalidJsonb);
         }
-        // Two JEntries per entry, so the bound for one is twice too large.
-        let capacity = self.jentry_capacity(header_len) / 2;
-        let mut key_jentries = VecDeque::with_capacity(capacity);
+        let mut key_jentries = VecDeque::with_capacity(header_len);
         for _ in 0..header_len {
             let jentry = self.read_jentry()?;
             key_jentries.push_back(jentry);
         }
-        let mut value_jentries = VecDeque::with_capacity(capacity);
+        let mut value_jentries = VecDeque::with_capacity(header_len);
         for _ in 0..header_len {
             let jentry = self.read_jentry()?;
             value_jentries.push_back(jentry);

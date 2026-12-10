@@ -33,6 +33,7 @@ use super::sstable_cache::{DatasetCache, SsTableWarmer};
 use super::vector_search::ProbeBounds;
 use super::{SearchQuery, SearchState, validate_nearest_query};
 use crate::dataset::Dataset;
+use crate::dataset::mem_wal::nested_btree::NestedBTree;
 use crate::dataset::mem_wal::util::derived_store_params;
 use crate::dataset::scanner::ColumnOrdering;
 use crate::dataset::utils::to_logical_stream;
@@ -849,6 +850,9 @@ impl LsmScanner {
             Arc::clone(&self.identity_schema),
         );
         planner = planner.with_memtable_filter_indexes(self.memtable_filter_indexes);
+        if let (BaseSource::Table(dataset), Some(filter)) = (&self.base, &self.filter) {
+            planner = planner.with_nested_btree(NestedBTree::for_scan(dataset, filter).await?);
+        }
         if let Some(session) = &self.session {
             planner = planner.with_session(session.clone());
         }

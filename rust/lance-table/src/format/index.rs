@@ -22,6 +22,10 @@ use crate::feature_flags::CoveringContract;
 use lance_core::cache::{CacheEntryReader, CacheEntryWriter};
 use lance_core::{Error, Result};
 
+// v15 may extend an inverted index's fragment bitmap after moving stable rows,
+// even if the postings contain physical addresses. It preserves segment metadata.
+const FTS_V4_INDEXED_FRAGMENTS: &str = "lance.fts.v4_indexed_fragments";
+
 /// Metadata about a single file within an index segment.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFile {
@@ -399,6 +403,16 @@ impl IndexMetadata {
         row_id_domain(details, self.index_version) == Some(RowIdDomain::StableIds)
     }
 
+    /// Whether this segment carries a second copy of its physical fragment
+    /// membership in the manifest. Only the v4 covering FTS layout uses it.
+    pub(crate) fn stores_fts_fragment_membership(&self) -> bool {
+        self.index_version == 4
+            && !self.covering_fields.is_empty()
+            && self.index_details.as_ref().is_some_and(|details| {
+                IndexDetailsType::from_url(&details.type_url) == Some(IndexDetailsType::Inverted)
+            })
+    }
+
     /// Whether a stable-row-ID reader must verify this legacy JSON segment's
     /// bitmap against its backing index. Older writers could transfer its
     /// coverage as if the wrapper stored stable IDs.
@@ -674,6 +688,21 @@ impl IndexMetadata {
                 metadata.restore_suffix_layout();
             }
         }
+        if metadata.stores_fts_fragment_membership() {
+            let recorded = metadata.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+            if let Some(claimed) = &mut metadata.fragment_bitmap {
+                // Keep withdrawals made by any writer. Fragments added by a
+                // writer unaware of v4 must go through the residual scan.
+                let indexed = recorded
+                    .and_then(|value| hex::decode(value).ok())
+                    .and_then(|bytes| RoaringBitmap::deserialize_from(bytes.as_slice()).ok());
+                if let Some(indexed) = indexed {
+                    *claimed &= indexed;
+                } else {
+                    claimed.clear();
+                }
+            }
+        }
         Ok(metadata)
     }
 
@@ -687,6 +716,9 @@ impl IndexMetadata {
     /// sub-millisecond precision, which callers that report persisted metadata
     /// must narrow themselves.
     pub fn into_stored_shape(mut self, contract: CoveringContract) -> Self {
+        if self.stores_fts_fragment_membership() {
+            self.metadata.remove(FTS_V4_INDEXED_FRAGMENTS);
+        }
         self.files = self.files.filter(|files| !files.is_empty());
         if contract == CoveringContract::Independent {
             if let Some(key_count) = suffix_layout_key_count(&self.fields, &self.covering_fields) {
@@ -725,6 +757,12 @@ impl IndexMetadata {
             }
         };
         let mut proto = pb::IndexMetadata::from(self);
+        if self.stores_fts_fragment_membership() {
+            proto.metadata.insert(
+                FTS_V4_INDEXED_FRAGMENTS.into(),
+                hex::encode(&proto.fragment_bitmap),
+            );
+        }
         if let Some(key_count) = suffix_key_count {
             proto.fields.truncate(key_count);
         }
@@ -856,6 +894,18 @@ impl IndexMetadata {
             ));
         }
 
+        // Zero means the segment needs nothing beyond its details type and
+        // index version. Refusing a nonzero word here rather than dropping it
+        // keeps this build from rewriting the segment without its declared
+        // requirements, should one reach it past the manifest-level fence.
+        if proto.index_feature_flags != 0 {
+            return Err(Error::not_supported(format!(
+                "index segment declares index feature flags {:#x}, which this build does not \
+                 check yet",
+                proto.index_feature_flags
+            )));
+        }
+
         Ok(Self {
             uuid: proto.uuid.as_ref().map(Uuid::try_from).ok_or_else(|| {
                 Error::invalid_input("uuid field does not exist in Index metadata".to_string())
@@ -930,6 +980,11 @@ impl From<&IndexMetadata> for pb::IndexMetadata {
             base_id: idx.base_id,
             files,
             local_fragment_aliases: Default::default(),
+            // No segment this build produces declares requirements, and
+            // `from_manifest_proto` refuses one that does.
+            index_feature_flags: 0,
+            // Not maintained yet: FLAG_INDEX_MINOR_VERSIONS is unsupported.
+            minor_version: None,
         }
     }
 }
@@ -1038,6 +1093,64 @@ mod tests {
     }
 
     #[test]
+    fn v4_covering_fts_intersects_manifest_coverage_before_republishing() {
+        let contract = CoveringContract::Independent;
+        let mut built = index_metadata_with(vec![0], vec![1]);
+        built.index_details = Some(Arc::new(prost_types::Any {
+            type_url: "type.googleapis.com/lance.table.InvertedIndexDetails".into(),
+            value: vec![],
+        }));
+        built.index_version = 4;
+        built.fragment_bitmap = Some([1, 9].into_iter().collect());
+        let written = built.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(written.clone(), contract).unwrap(),
+            built.clone().into_stored_shape(contract)
+        );
+
+        // v15 withdrew 1 and claimed 5, a hole below the largest indexed ID.
+        let mut rewritten = built.clone();
+        rewritten.fragment_bitmap = Some([5, 9].into_iter().collect());
+        let mut old_writer = written;
+        old_writer.fragment_bitmap = pb::IndexMetadata::from(&rewritten).fragment_bitmap;
+        let narrowed = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+        assert_eq!(narrowed.fragment_bitmap, Some([9].into_iter().collect()));
+        assert!(narrowed.metadata.is_empty());
+        let published = narrowed.to_manifest_proto(contract).unwrap();
+        assert_eq!(
+            published.metadata[FTS_V4_INDEXED_FRAGMENTS],
+            hex::encode(&published.fragment_bitmap)
+        );
+        assert_eq!(
+            IndexMetadata::from_manifest_proto(published, contract).unwrap(),
+            narrowed.into_stored_shape(contract)
+        );
+
+        for invalid in [None, Some("invalid hex"), Some("00")] {
+            old_writer.metadata.clear();
+            if let Some(value) = invalid {
+                old_writer
+                    .metadata
+                    .insert(FTS_V4_INDEXED_FRAGMENTS.into(), value.into());
+            }
+            let read = IndexMetadata::from_manifest_proto(old_writer.clone(), contract).unwrap();
+            assert_eq!(read.fragment_bitmap, Some(RoaringBitmap::new()));
+        }
+
+        // Future layouts and ordinary FTS keep their own coverage semantics.
+        for (version, fields) in [(5, vec![1]), (4, vec![]), (3, vec![1])] {
+            built.index_version = version;
+            built.covering_fields = fields;
+            let written = built.to_manifest_proto(contract).unwrap();
+            assert!(written.metadata.is_empty());
+            assert_eq!(
+                IndexMetadata::from_manifest_proto(written, contract).unwrap(),
+                built
+            );
+        }
+    }
+
+    #[test]
     fn test_fragment_bitmap_serialized_run_optimized() {
         let bitmap = RoaringBitmap::from_sorted_iter(0..1_000_000).unwrap();
         let unoptimized_size = bitmap.serialized_size();
@@ -1110,6 +1223,22 @@ mod tests {
         assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
         assert!(
             err.to_string().contains("local fragment aliases"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn test_index_metadata_rejects_index_feature_flags() {
+        let mut proto = pb::IndexMetadata::from(&index_metadata_with(vec![0], vec![]));
+        assert_eq!(proto.index_feature_flags, 0);
+        proto.index_feature_flags = 1;
+        let decoded = pb::IndexMetadata::decode(proto.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.index_feature_flags, 1);
+
+        let err = IndexMetadata::try_from(decoded).unwrap_err();
+        assert!(matches!(err, Error::NotSupported { .. }), "got: {err:?}");
+        assert!(
+            err.to_string().contains("index feature flags"),
             "got: {err}"
         );
     }

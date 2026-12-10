@@ -30,6 +30,7 @@ use crate::{
     dataset::{Dataset, transaction::Operation},
     index::{
         DatasetIndexExt,
+        append::is_definition_only_segment,
         frag_reuse::{OpenPurpose, SegmentRemappingPlan},
         vector::{
             open_index_file,
@@ -133,7 +134,8 @@ pub async fn validate_committed_vector_segments(
     // Actions can introduce fields and base paths in the same commit, so
     // resolve their final segments through the manifest being published.
     let proposed_dataset = matches!(operation, Operation::CompositeOperation(_))
-        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())));
+        .then(|| dataset.with_manifest_view(Arc::new(proposed_manifest.clone())))
+        .transpose()?;
     let dataset = proposed_dataset.as_ref().unwrap_or(dataset);
     let operation = operation.name();
     for segment in proposed_indices {
@@ -259,6 +261,19 @@ impl CacheKey for VectorFileTypeKey {
 }
 
 impl Dataset {
+    pub(crate) async fn vector_index_types_for_segments(
+        &self,
+        column: &str,
+        segments: &[TableIndexMetadata],
+    ) -> Result<Vec<IndexType>> {
+        let uuids = segments
+            .iter()
+            .filter(|segment| !is_definition_only_segment(segment))
+            .map(|segment| segment.uuid)
+            .collect::<Vec<_>>();
+        self.vector_index_types(column, &uuids).await
+    }
+
     /// Returns the physical index types of the query-visible segments on `column`,
     /// in the order of the supplied UUIDs. A UUID outside this snapshot's query
     /// listing or belonging to another column is an error.

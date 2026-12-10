@@ -19,6 +19,7 @@ use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ManifestLocation, ManifestNamingScheme,
 };
 use lance_table::io::manifest::{read_manifest, read_manifest_indexes};
+use lance_table::transaction::action::ApplyError;
 use lance_table::transaction::{
     FragReuseUpdate, Operation, PreparedIndices, Transaction, canonicalize_non_reusable_field_ids,
     has_writer_placed_lineage, validate_non_reusable_field_id_transition, validate_operation,
@@ -32,8 +33,10 @@ use crate::frag_reuse::history::{ReadSnapshot, validate_frag_reuse_history};
 use crate::rowids::load_spilled_row_lineage;
 
 use super::conflict_resolver::{self, AppendIdempotencyKey, TransactionRebase};
-use super::index::{index_usability, load_attempt_indices, validate_new_segments};
-use super::migration::{check_fragment_ids, fix_schema, migrate_indices, migrate_manifest};
+use super::index::{
+    finalize_index_coverage, index_usability, load_attempt_indices, validate_new_segments,
+};
+use super::migration::{check_fragment_ids, fix_schema, migrate_manifest};
 use super::publish::{
     CommitOutcome, cleanup_transaction_file, verify_commit_outcome,
     write_manifest_file_for_transaction, write_transaction_file,
@@ -82,6 +85,76 @@ pub(super) async fn build_config_for_attempt(
         config = config.with_spilled_row_lineage(lineage);
     }
     Ok(config)
+}
+
+/// Applies `submitted` to `read`, the version it read, for
+/// [`classify_failed_apply`]. The outer error means the replay could not be
+/// prepared or built.
+async fn replay_at_read_version(
+    read: &Table,
+    submitted: &Transaction,
+    build_config: &ManifestBuildConfig,
+    transaction_file: &str,
+    read_version_state: Option<lance_table::transaction::ReadVersionState<'_>>,
+    hooks: CommitHooks<'_>,
+) -> Result<std::result::Result<(), ApplyError>> {
+    let build_config = build_config_for_attempt(read, submitted, build_config, hooks).await?;
+    let prepared = prepare_attempt(
+        read,
+        submitted,
+        &build_config,
+        FragReuseUpdate::None,
+        hooks.index,
+    )
+    .await?;
+    let replayed = submitted.build_manifest_prepared_or_apply_error(
+        Some(read.manifest.as_ref()),
+        prepared,
+        transaction_file,
+        &build_config,
+        read_version_state,
+    )?;
+    Ok(replayed.map(|_| ()))
+}
+
+/// Decides how to report `rejected`, the latest version's
+/// [`ApplyError::Rejected`] in `step`, given `replay`, the result of
+/// [`replay_at_read_version`]. `commits` landed since the read, in version
+/// order.
+///
+/// If the read version accepts the set, what committed since broke it, so it
+/// is a retryable conflict. If the read version rejects it too, the set was
+/// malformed and keeps its error. Any other replay failure is reported as
+/// itself, since the set was never judged at its read version.
+fn classify_failed_apply(
+    rejected: Error,
+    step: Option<usize>,
+    replay: Result<std::result::Result<(), ApplyError>>,
+    submitted: &Transaction,
+    commits: &[(u64, Arc<Transaction>)],
+    latest: u64,
+) -> Error {
+    match replay {
+        Ok(Ok(())) => {
+            let Operation::CompositeOperation(submitted) = &submitted.operation else {
+                return rejected;
+            };
+            let commits: Vec<(u64, &Transaction)> = commits
+                .iter()
+                .map(|(version, transaction)| (*version, transaction.as_ref()))
+                .collect();
+            Error::retryable_commit_conflict_source(
+                latest,
+                conflict_resolver::message::replay_conflict_message(
+                    step, submitted, &commits, &rejected,
+                )
+                .into(),
+            )
+        }
+        Ok(Err(ApplyError::Rejected { .. })) => rejected,
+        Ok(Err(replay_error)) => replay_error.into(),
+        Err(replay_error) => replay_error,
+    }
 }
 
 /// What an action-based transaction's attempt supplies for the fragment reuse
@@ -551,7 +624,7 @@ async fn check_commit_window<'a>(
     append_idempotency_key: Option<AppendIdempotencyKey<'_>>,
     identity_fence: Option<&lance_core::datatypes::Schema>,
 ) -> Result<CommitWindow<'a>> {
-    let checked_since = dataset.manifest.version;
+    let checked_since = dataset.manifest.clone();
     let source = if append_idempotency_key.is_some() {
         TransactionReadSource::Storage
     } else {
@@ -581,7 +654,7 @@ async fn check_commit_window<'a>(
         .iter()
         .map(|(version, _)| *version)
         .collect::<HashSet<_>>();
-    let missing = (checked_since + 1..=dataset.manifest.version)
+    let missing = (checked_since.version + 1..=dataset.manifest.version)
         .filter(|version| !seen.contains(version))
         .collect::<Vec<_>>();
     if let Some(key) = append_idempotency_key {
@@ -608,7 +681,7 @@ async fn check_commit_window<'a>(
     )?;
     // A retry's window starts after its previous attempt, so it would
     // miss the moves recorded there; not tracking only costs coverage.
-    if checked_since == read_version && missing.is_empty() {
+    if checked_since.version == read_version && missing.is_empty() {
         rebase.track_moved_files();
     }
     // A cleaned-up version may have replaced a key field; an identity
@@ -625,16 +698,22 @@ async fn check_commit_window<'a>(
         ));
     }
 
-    for (other_version, other_transaction) in other_transactions.iter() {
-        if let Some(read_schema) = identity_fence {
+    if let Some(read_schema) = identity_fence {
+        for (other_version, other_transaction) in other_transactions.iter() {
             conflict_resolver::refuse_field_identity_change(
                 read_schema,
                 other_transaction,
                 *other_version,
             )?;
         }
-        rebase.check_txn(other_transaction, *other_version)?;
     }
+    let committed: Vec<(u64, &Transaction)> = other_transactions
+        .iter()
+        .map(|(version, transaction)| (*version, transaction.as_ref()))
+        .collect();
+    // check_missing_versions ensured no commit up to `dataset` is missing,
+    // which an action set's window check relies on.
+    rebase.check_txns(&checked_since, &dataset.manifest, &committed)?;
     Ok(CommitWindow {
         dataset,
         rebase,
@@ -850,6 +929,10 @@ async fn commit_transaction_inner(
     // be at a later, activated version.
     let identity_fence = clustering_identity_fence(&read_version_dataset, build_config);
 
+    // What committed since the read version, kept across attempts so an
+    // action set the latest version rejects can say what landed in between.
+    let mut committed_since_read: Vec<(u64, Arc<Transaction>)> = Vec::new();
+
     while backoff.attempt() < num_attempts {
         let mut latest_location = None;
         // We are pessimistic here and assume there may be other transactions
@@ -893,6 +976,17 @@ async fn commit_transaction_inner(
             .await?;
             dataset = loaded_dataset;
             latest_location = location;
+
+            if matches!(
+                submitted_transaction.operation,
+                Operation::CompositeOperation(_)
+            ) {
+                committed_since_read.extend(
+                    other_transactions
+                        .iter()
+                        .map(|(version, transaction)| (*version, transaction.clone())),
+                );
+            }
 
             if row_write && checked_since != read_version && !other_transactions.is_empty() {
                 rebase.recheck_fragment_removals(submitted_transaction);
@@ -1002,40 +1096,53 @@ async fn commit_transaction_inner(
                     hooks.index,
                 )
                 .await?;
-                let (manifest, mut indices) = attempt_transaction.build_manifest_prepared(
+                let built = attempt_transaction.build_manifest_prepared_or_apply_error(
                     Some(dataset.manifest.as_ref()),
                     prepared,
                     transaction_file,
                     &attempt_build_config,
                     read_version_state,
                 )?;
+                // Only a rejection can come from a concurrent commit; Unsupported
+                // and Internal would recur on retry. At the read version the
+                // replay would repeat this apply.
+                //
+                // Boxed with the failed build's error so neither is held in the
+                // commit future across the await.
+                let built = match built {
+                    Err(ApplyError::Rejected { error, step })
+                        if dataset.manifest.version != read_version_dataset.manifest.version =>
+                    {
+                        Err(Box::pin(async {
+                            let replay = replay_at_read_version(
+                                &read_version_dataset,
+                                // Judge the set as written, not as rebased
+                                // for this attempt.
+                                submitted_transaction,
+                                build_config,
+                                transaction_file,
+                                read_version_state,
+                                hooks,
+                            )
+                            .await;
+                            classify_failed_apply(
+                                error,
+                                step,
+                                replay,
+                                submitted_transaction,
+                                &committed_since_read,
+                                dataset.manifest.version,
+                            )
+                        })
+                        .await)
+                    }
+                    built => built.map_err(Error::from),
+                };
+                let (manifest, mut indices) = built?;
                 finish_built_manifest(&dataset, &attempt_transaction, &mut indices).await?;
                 (manifest, indices)
             }
         };
-
-        // Boxed with its cleanup: an error held across the cleanup's await
-        // would be stored in the commit future itself.
-        Box::pin(async {
-            let checked = validate_new_segments(
-                hooks.index,
-                &dataset,
-                &attempt_transaction.operation,
-                &manifest,
-                &indices,
-            )
-            .await;
-            if checked.is_err() {
-                cleanup_transaction_file(
-                    object_store,
-                    &dataset.state.base,
-                    &current_transaction_file,
-                )
-                .await;
-            }
-            checked
-        })
-        .await?;
 
         manifest.version = target_version;
 
@@ -1062,31 +1169,52 @@ async fn commit_transaction_inner(
 
         // Runs after the coverage derivation and can replace a fragment bitmap
         // while keeping its UUID, so anything it narrowed loses its position.
-        let recovered_coverage = migrate_indices(&dataset, &mut indices, hooks.index).await?;
-        Transaction::withdraw_coverage_invalidated_after_build(
-            &mut indices,
-            &recovered_coverage,
-            target_version,
-        )?;
-
-        // Before the write, so a refusal is final rather than a commit outcome
-        // to verify. Every attempt checks against the manifest it replaces.
-        if let Err(error) = validate_frag_reuse_history(
-            &transaction.operation,
-            &dataset,
-            ReadSnapshot::Loaded {
-                dataset: &read_version_dataset,
-                indices: read_version_indices.as_slice(),
-            },
-            &manifest,
-            &indices,
-        )
-        .await
-        {
-            cleanup_transaction_file(object_store, &dataset.state.base, &current_transaction_file)
+        Box::pin(async {
+            let checked = async {
+                let recovered = finalize_index_coverage(
+                    &dataset,
+                    &attempt_transaction.operation,
+                    &mut indices,
+                    hooks.index,
+                )
+                .await?;
+                Transaction::withdraw_coverage_invalidated_after_build(
+                    &mut indices,
+                    &recovered,
+                    target_version,
+                )?;
+                validate_frag_reuse_history(
+                    &transaction.operation,
+                    &dataset,
+                    ReadSnapshot::Loaded {
+                        dataset: &read_version_dataset,
+                        indices: read_version_indices.as_slice(),
+                    },
+                    &manifest,
+                    &indices,
+                )
+                .await?;
+                validate_new_segments(
+                    hooks.index,
+                    &dataset,
+                    &attempt_transaction.operation,
+                    &manifest,
+                    &indices,
+                )
+                .await
+            }
+            .await;
+            if checked.is_err() {
+                cleanup_transaction_file(
+                    object_store,
+                    &dataset.state.base,
+                    &current_transaction_file,
+                )
                 .await;
-            return Err(error);
-        }
+            }
+            checked
+        })
+        .await?;
 
         // Try to commit the manifest
         original_dataset.view().ensure_branch_exists().await?;
@@ -1108,6 +1236,7 @@ async fn commit_transaction_inner(
             inline_transaction.then(|| pb_transaction.into()),
             &attempt_transaction,
             &mut submitted,
+            None,
             may_change_schema,
             hooks,
         )
@@ -1160,7 +1289,7 @@ async fn commit_transaction_inner(
             commit_handler,
             &dataset.state.base,
             target_version,
-            manifest_naming_scheme,
+            Some(manifest_naming_scheme),
             &attempt_transaction,
             append_idempotency_key.map(|key| (key, transaction_file)),
         )
@@ -1308,6 +1437,7 @@ async fn commit_transaction_inner(
 mod tests {
     use super::*;
     use lance_table::transaction::RewrittenIndex;
+    use lance_table::transaction::action::{CompositeOperation, UserStep};
     use roaring::RoaringBitmap;
     fn test_index_metadata(uuid: Uuid, base_id: Option<u32>) -> IndexMetadata {
         IndexMetadata {
@@ -1349,6 +1479,7 @@ mod tests {
                     new_index_details: prost_types::Any::default(),
                     new_index_version: 0,
                     new_index_files: None,
+                    new_minor_version: None,
                 },
                 RewrittenIndex {
                     old_id: old,
@@ -1356,6 +1487,7 @@ mod tests {
                     new_index_details: prost_types::Any::default(),
                     new_index_version: 0,
                     new_index_files: None,
+                    new_minor_version: None,
                 },
             ],
             frag_reuse_index: Some(test_index_metadata(frag_reuse, None)),
@@ -1379,5 +1511,76 @@ mod tests {
         assert_eq!(minted_index_uuids(&operation), vec![created]);
 
         assert!(minted_index_uuids(&Operation::Append { fragments: vec![] }).is_empty());
+    }
+
+    fn submitted() -> Transaction {
+        Transaction::new_from_version(
+            1,
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                "drop column 'b'",
+                vec![],
+            )])),
+        )
+    }
+
+    #[test]
+    fn test_a_failed_apply_its_read_version_accepts_is_a_conflict() {
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            Some(0),
+            Ok(Ok(())),
+            &submitted(),
+            &[],
+            2,
+        );
+
+        assert!(
+            matches!(
+                classified,
+                Error::RetryableCommitConflict { version: 2, .. }
+            ),
+            "{classified:?}"
+        );
+        assert!(
+            classified
+                .to_string()
+                .contains("in step \"drop column 'b'\":"),
+            "{classified}"
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::rejected_at_read_too(
+        Ok(Err(ApplyError::Rejected {
+            error: Error::invalid_input("rejected at the read version"),
+            step: None,
+        })),
+        "rejected at the latest version"
+    )]
+    #[case::unsupported_at_read(
+        Ok(Err(ApplyError::Unsupported(Error::not_supported("stable row ids")))),
+        "stable row ids"
+    )]
+    #[case::internal_at_read(Ok(Err(ApplyError::Internal(Error::internal("drifted")))), "drifted")]
+    // For example, the read version's external fragment reuse history is missing.
+    #[case::not_prepared(Err(Error::not_found("missing.binpb")), "missing.binpb")]
+    fn test_a_failed_apply_otherwise_reports_its_own_error(
+        #[case] replay: Result<std::result::Result<(), ApplyError>>,
+        #[case] reported: &str,
+    ) {
+        let classified = classify_failed_apply(
+            Error::invalid_input("rejected at the latest version"),
+            Some(0),
+            replay,
+            &submitted(),
+            &[],
+            2,
+        );
+
+        assert!(
+            !matches!(classified, Error::RetryableCommitConflict { .. })
+                && classified.to_string().contains(reported),
+            "{classified:?}"
+        );
     }
 }

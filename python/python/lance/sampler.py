@@ -153,7 +153,10 @@ def _filtered_efficient_sample(
             batch_size=shard_size,
             **({"with_row_id": True} if with_row_id else {}),
         )
-        if len(columns) == 1 and filter.lower() == f"{columns[0]} is not null".lower():
+        if len(columns) == 1 and filter.lower() in (
+            f"{columns[0]} is not null".lower(),
+            f"`{columns[0]}` is not null".lower(),
+        ):
             table = pc.drop_null(table)
         elif filter is not None:
             raise NotImplementedError(f"Can't yet run filter <{filter}> in-memory")

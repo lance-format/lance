@@ -694,10 +694,18 @@ impl AzureCredentialVendor {
                 .to_string()
         };
 
-        let path = url
-            .path()
-            .trim_start_matches('/')
-            .trim_end_matches('/')
+        // The URL path is percent-encoded, while the SAS canonicalized resource
+        // names URL-decoded blob paths. Decode it the same way lance-io maps a
+        // URI to an object path.
+        let path = object_store::path::Path::from_url_path(url.path())
+            .map_err(|err| {
+                lance_core::Error::from(NamespaceError::InvalidInput {
+                    message: format!(
+                        "Azure URI '{}' has an invalid path: {}",
+                        table_location, err
+                    ),
+                })
+            })?
             .to_string();
         Ok((container, path))
     }
@@ -1111,6 +1119,24 @@ mod tests {
             AzureCredentialVendor::parse_container_and_path(&url, "unused").unwrap();
         assert_eq!(container, "container");
         assert_eq!(path, "path/to/table");
+    }
+
+    /// The SAS must be signed for the blob names lance reads, which are the
+    /// decoded URL path: `az://container/my data/t.lance` stores blobs under
+    /// `my data/`.
+    #[test]
+    fn test_parse_container_and_path_decodes_the_path() {
+        for (location, expected) in [
+            ("az://container/my data/t.lance", "my data/t.lance"),
+            ("az://container/my%20data/t.lance", "my data/t.lance"),
+            ("az://container/表/t.lance/", "表/t.lance"),
+        ] {
+            let url = uri_to_url(location).unwrap();
+            let (container, path) =
+                AzureCredentialVendor::parse_container_and_path(&url, location).unwrap();
+            assert_eq!(container, "container");
+            assert_eq!(path, expected, "location: {location}");
+        }
     }
 
     mod integration_tests {

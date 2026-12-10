@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 mod budgeted;
+mod filter;
 mod opened_fragment;
 mod read_schemas;
 mod row_stream;
@@ -58,7 +59,7 @@ use lance_core::utils::futures::FinallyStreamExt;
 use lance_core::utils::tokio::{capture_compute_concurrency, get_num_compute_intensive_cpus};
 use lance_core::{
     Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_CREATED_AT_VERSION_FIELD, ROW_ID, ROW_ID_FIELD,
-    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection,
+    ROW_LAST_UPDATED_AT_VERSION_FIELD, Result, datatypes::Projection, is_system_column,
 };
 use lance_datafusion::chunker::StrictBatchSizeStream;
 use lance_datafusion::planner::Planner;
@@ -67,7 +68,7 @@ use lance_datafusion::utils::{
     RANGES_SCANNED_METRIC, READ_BUDGET_WAIT_TIME_METRIC, ROWS_SCANNED_METRIC,
     TASK_WAIT_TIME_METRIC,
 };
-use lance_file::reader::{FileReaderOptions, ReadEstimate};
+use lance_file::reader::{FileReaderOptions, ReadEstimates};
 use lance_index::scalar::expression::FilterPlan;
 use lance_io::object_store::{
     METRIC_SCAN_DECODE_TIME, METRIC_SCAN_TASK_WAIT_TIME, ObjectStore, StoreCounter,
@@ -100,7 +101,8 @@ use read_schemas::FragmentReadSchemas;
 use super::FragmentIdColumn;
 use super::column_width::{self, MeasuredWidths};
 use super::read_budget::{
-    self, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation, UnitSplitter,
+    self, DecodedColumnWidths, GateProbe, ReadUnit, ScanBudget, UnitAdmission, UnitReservation,
+    UnitSplitter,
 };
 use super::scalar_index::ScalarIndexExec;
 use super::utils::{
@@ -110,6 +112,8 @@ use super::utils::{
 type MaterializedReadBatchFut = futures::future::BoxFuture<'static, Result<MaterializedBlobBatch>>;
 type MaterializedReadBatchesFut =
     futures::future::BoxFuture<'static, Result<Vec<MaterializedBlobBatch>>>;
+
+const INLINE_FILTER_MAX_ROWS: usize = 4096;
 fn public_blob_v2_binary_projection_schema(projection: &Projection) -> SchemaRef {
     let schema = projection.to_schema();
     let schema = crate::dataset::blob::public_blob_v2_binary_output_schema(&schema);
@@ -1854,31 +1858,6 @@ impl FilteredReadStream {
         }
     }
 
-    fn wrap_with_filter(
-        batch_fut: MaterializedReadBatchFut,
-        filter: Option<Arc<dyn PhysicalExpr>>,
-        output_schema: SchemaRef,
-    ) -> Result<MaterializedReadBatchFut> {
-        if let Some(filter) = filter {
-            Ok(batch_fut
-                .map(move |batch| {
-                    let batch = batch?;
-                    let filtered =
-                        datafusion_physical_plan::filter::batch_filter(batch.batch(), &filter)
-                            .map_err(|e| {
-                                Error::execution(format!(
-                                    "Error applying filter expression to batch: {e}"
-                                ))
-                            })?;
-                    // Drop any fields loaded purely for the purpose of applying the filter
-                    Ok(batch.with_batch(filtered.project_by_schema(output_schema.as_ref())?))
-                })
-                .boxed())
-        } else {
-            Ok(batch_fut)
-        }
-    }
-
     fn apply_soft_limit<S>(
         stream: S,
         limit: u64,
@@ -2514,6 +2493,7 @@ impl FilteredReadOptions {
 pub struct FilteredReadExec {
     dataset: Arc<Dataset>,
     options: FilteredReadOptions,
+    decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     /// Cached from the output schema and dataset blob metadata at construction.
     bytes_per_row: Option<f64>,
     materialization_context: Arc<BlobMaterializationContext>,
@@ -2628,14 +2608,10 @@ impl FilteredReadInternalPlan {
 }
 
 impl FilteredReadExec {
-    /// Create a new filtered read
-    /// Carries this node's width onto `rebuilt`, when the two report the same
-    /// schema.
-    ///
-    /// `try_new` seeds the width from the schema alone, so every rebuild -- a
-    /// limit pushed down, a child rewritten -- would otherwise discard what an
-    /// earlier scan measured and fall back to no byte size at all.
-    fn carry_measured_width(&self, mut rebuilt: Self) -> Self {
+    // Rebuilt execution nodes keep read hints even when their new projection
+    // differs. Each hint is resolved against the fields actually read.
+    fn carry_read_estimates(&self, mut rebuilt: Self) -> Self {
+        rebuilt.decoded_column_widths = self.decoded_column_widths.clone();
         if rebuilt.schema() == self.schema() {
             rebuilt.bytes_per_row = self.bytes_per_row;
         }
@@ -2650,6 +2626,7 @@ impl FilteredReadExec {
         Self {
             dataset: self.dataset.clone(),
             options: self.options.clone(),
+            decoded_column_widths: self.decoded_column_widths.clone(),
             bytes_per_row: estimated_bytes_per_row(
                 self.schema().as_ref(),
                 self.dataset.schema(),
@@ -2662,6 +2639,30 @@ impl FilteredReadExec {
             plan: self.plan.clone(),
             running_stream: self.running_stream.clone(),
         }
+    }
+
+    /// Supply decoded column widths for this read's initial memory reservations.
+    /// The session read budget prefers measured file widths when available and
+    /// later uses decode feedback. A distributed caller sets the widths on the
+    /// executor before execution.
+    ///
+    /// ```
+    /// # use lance::dataset::scanner::DecodedColumnWidths;
+    /// # use lance::io::exec::filtered_read::FilteredReadExec;
+    /// # fn example(read: FilteredReadExec) -> lance::Result<FilteredReadExec> {
+    /// let mut widths = DecodedColumnWidths::default();
+    /// if let Some(field) = read.dataset().schema().field("payload") {
+    ///     widths.insert(field, 2048.0)?;
+    /// }
+    /// Ok(read.with_decoded_column_widths(widths))
+    /// # }
+    /// ```
+    pub fn with_decoded_column_widths(
+        mut self,
+        widths: impl Into<Arc<DecodedColumnWidths>>,
+    ) -> Self {
+        self.decoded_column_widths = Some(widths.into());
+        self
     }
 
     pub fn try_new(
@@ -2890,6 +2891,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            decoded_column_widths: None,
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
             bytes_per_row,
@@ -2993,6 +2995,7 @@ impl FilteredReadExec {
             ),
             dataset,
             options,
+            decoded_column_widths: None,
             bytes_per_row,
             properties,
             running_stream: Arc::new(AsyncMutex::new(None)),
@@ -3166,6 +3169,7 @@ impl FilteredReadExec {
             .and_then(|o| o.batch_size_bytes);
         let metrics = self.metrics.clone();
         let index_input = self.input.row_set_plan().cloned();
+        let decoded_column_widths = self.decoded_column_widths.clone();
         let plan_cell = self.plan.clone();
         let materialization_context = self.materialization_context.clone();
         let single_partition = matches!(
@@ -3195,6 +3199,7 @@ impl FilteredReadExec {
                             metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                         ),
                     )
+                    .with_decoded_column_widths(decoded_column_widths)
                 });
                 let new_running_stream = FilteredReadStream::try_new(
                     dataset,
@@ -3311,7 +3316,7 @@ impl FilteredReadExec {
 
         let options = options.clone().with_scan_range_after_filter(range)?;
         let read = Self::try_new(self.dataset.clone(), options, self.index_input().cloned())?;
-        Ok(Some(self.carry_measured_width(read)))
+        Ok(Some(self.carry_read_estimates(read)))
     }
 
     pub fn row_stream_input(&self) -> Option<&Arc<dyn ExecutionPlan>> {
@@ -3332,7 +3337,7 @@ impl FilteredReadExec {
         if let Some(plan) = self.plan.get() {
             let _ = read.plan.set(plan.clone());
         }
-        Ok(read)
+        Ok(self.carry_read_estimates(read))
     }
 
     /// Return the pre-computed plan if one exists, without triggering initialization.
@@ -3372,6 +3377,7 @@ impl FilteredReadExec {
         let materialization_context = self.materialization_context.clone();
 
         let options = self.options.clone();
+        let decoded_column_widths = self.decoded_column_widths.clone();
         let lazy_stream = futures::stream::once(async move {
             if let Some(rows) = &options.physical_row_addr_prefilter {
                 validate_physical_rows(&dataset, rows).await?;
@@ -3385,6 +3391,7 @@ impl FilteredReadExec {
                 partition,
                 materialization_context,
                 query,
+                decoded_column_widths,
             ));
             Ok::<_, DataFusionError>(row_stream_read.apply(input_stream, fixed_row_limit))
         })
@@ -3448,6 +3455,7 @@ impl RowStreamRead {
         partition: usize,
         materialization_context: Arc<BlobMaterializationContext>,
         query: QueryId,
+        decoded_column_widths: Option<Arc<DecodedColumnWidths>>,
     ) -> Self {
         let scan_scheduler =
             FilteredReadStream::make_scan_scheduler(&dataset, &source.read_options);
@@ -3473,6 +3481,7 @@ impl RowStreamRead {
                         metrics.new_time(READ_BUDGET_WAIT_TIME_METRIC, partition),
                     ),
                 )
+                .with_decoded_column_widths(decoded_column_widths)
             }),
         }
     }
@@ -3999,13 +4008,18 @@ pub fn attach_read_columns(
 impl DisplayAs for FilteredReadExec {
     fn fmt_as(&self, t: DisplayFormatType, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         if let RowSelector::RowStream(source) = &self.input {
-            let columns = source
-                .new_fields_schema
-                .fields
-                .iter()
-                .map(|f| f.name().as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
+            let mut columns = projected_column_names(&source.read_options.projection);
+            // The internal projection can include the input key for row alignment.
+            // Show the system columns from the schema of newly read fields.
+            columns.extend(
+                source
+                    .new_fields_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| is_system_column(field.name()))
+                    .map(|field| field.name().clone()),
+            );
+            let columns = columns.join(", ");
             let order = if self.options.unordered_row_stream {
                 ", output_order=unspecified"
             } else {
@@ -4335,7 +4349,7 @@ impl ExecutionPlan for FilteredReadExec {
             let child = children.into_iter().next();
             let rebuilt = Self::try_new(self.dataset.clone(), self.options.clone(), child)
                 .map_err(|e| DataFusionError::External(e.into()))?;
-            Ok(Arc::new(self.carry_measured_width(rebuilt)))
+            Ok(Arc::new(self.carry_read_estimates(rebuilt)))
         }
     }
 
@@ -4481,7 +4495,7 @@ impl ExecutionPlan for FilteredReadExec {
             updated_options,
             self.input.row_set_plan().cloned(),
         ) {
-            Ok(exec) => Some(Arc::new(self.carry_measured_width(exec))),
+            Ok(exec) => Some(Arc::new(self.carry_read_estimates(exec))),
             Err(e) => {
                 log::warn!(
                     "Failed to create FilteredReadExec for {} with fetch limit: {}",
@@ -9664,5 +9678,6 @@ mod tests {
     }
 
     mod deletion_scan;
+    mod filter_eval;
     mod open_cache;
 }

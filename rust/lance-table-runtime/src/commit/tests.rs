@@ -14,10 +14,12 @@ use arrow_array::{Int32Array, RecordBatch};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use lance_core::datatypes::LANCE_UNENFORCED_PRIMARY_KEY;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, datatypes::Schema};
 use lance_file::version::ConcreteFileVersion;
 use lance_io::object_store::ObjectStore;
+use lance_table::format::{DeletionFile, DeletionFileType};
 use lance_table::format::{Fragment, IndexFile, IndexMetadata, Manifest, ManifestBuildConfig};
 use lance_table::io::commit::{
     CommitConfig, CommitError, CommitHandler, ConditionalPutCommitHandler, ManifestLocation,
@@ -27,7 +29,11 @@ use lance_table::io::manifest::read_manifest_indexes;
 use lance_table::system_index::frag_reuse::{
     FragDigest, FragReuseGroup, FragReuseIndexDetails, FragReuseVersion,
 };
-use lance_table::transaction::{Operation, Transaction, translate_config_updates};
+use lance_table::transaction::action::{
+    Action, AddField, AlterField, CompositeOperation, ConfigUpdate, DropField, FieldRef, Ref,
+    SetDeletionFile, TombstoneFieldData, UserStep,
+};
+use lance_table::transaction::{Operation, Transaction, UpdateMap, translate_config_updates};
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt,
@@ -1115,4 +1121,479 @@ async fn standalone_refuses_multisegment_vector_validation_without_index_hook() 
     assert_eq!(table.latest_version_id().await.unwrap(), version);
 }
 
+mod initial_history;
 mod publication;
+
+fn action_set(table: &Table, actions: Vec<Action>) -> Transaction {
+    Transaction::new_from_version(
+        table.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "step", actions,
+        )])),
+    )
+}
+
+/// Commit `theirs` on top of `read`, then `ours`, which read `read` too.
+async fn commit_after(
+    read: Table,
+    theirs: Transaction,
+    ours: Transaction,
+) -> lance_core::Result<Table> {
+    let read = Arc::new(read);
+    CommitBuilder::new(read.clone())
+        .with_experimental_composite_operations(true)
+        .execute(theirs)
+        .await
+        .unwrap();
+    CommitBuilder::new(read)
+        .with_experimental_composite_operations(true)
+        .execute(ours)
+        .await
+}
+
+/// A table of `id` and a struct `s` of `children`, with no fragments, so no
+/// column needs data. Field 1 is `s`; its children follow from field 2.
+async fn nested_table(nullable: bool, children: &[&str]) -> Table {
+    let children = children
+        .iter()
+        .map(|name| ArrowField::new(*name, DataType::Int32, nullable))
+        .collect::<Vec<_>>();
+    let arrow_schema = ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("s", DataType::Struct(children.into()), nullable),
+    ]);
+    CommitBuilder::new("memory://")
+        .execute(Transaction::new(
+            0,
+            Operation::Overwrite {
+                schema: Schema::try_from(&arrow_schema).unwrap(),
+                fragments: vec![],
+                config_upsert_values: None,
+                initial_bases: None,
+            },
+            None,
+        ))
+        .await
+        .unwrap()
+}
+
+fn declare_primary_key(field: i32) -> Action {
+    Action::ConfigUpdate(ConfigUpdate::default().with_field_metadata(
+        FieldRef::Committed(field),
+        UpdateMap {
+            update_entries: vec![(LANCE_UNENFORCED_PRIMARY_KEY, Some("true")).into()],
+            replace: false,
+        },
+    ))
+}
+
+#[derive(Debug)]
+enum RejectedBy {
+    EmptiedStruct,
+    NullableKeyParent,
+}
+
+/// Retryable whatever error the latest version raised: the shape check's
+/// `InvalidInput` or the primary key check's `Error::Schema`.
+#[rstest::rstest]
+#[case::emptied_struct(RejectedBy::EmptiedStruct)]
+#[case::nullable_key_parent(RejectedBy::NullableKeyParent)]
+#[tokio::test]
+async fn standalone_action_set_broken_by_a_concurrent_commit_is_retryable(
+    #[case] rejected_by: RejectedBy,
+) {
+    let (read, theirs, ours, apply_error) = match rejected_by {
+        RejectedBy::EmptiedStruct => {
+            // Each drops one child of `s`; together they leave it with none.
+            let read = nested_table(true, &["k1", "k2"]).await;
+            let theirs = action_set(
+                &read,
+                vec![Action::DropField(DropField::new(FieldRef::Committed(2)))],
+            );
+            let ours = action_set(
+                &read,
+                vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+            );
+            (read, theirs, ours, "but its type takes at least one child")
+        }
+        RejectedBy::NullableKeyParent => {
+            // Each is valid alone: `k` keys the table, or `s` may be null.
+            let read = nested_table(false, &["k"]).await;
+            let theirs = action_set(
+                &read,
+                vec![Action::AlterField(
+                    AlterField::new(FieldRef::Committed(1)).with_nullable(true),
+                )],
+            );
+            let ours = action_set(&read, vec![declare_primary_key(2)]);
+            (read, theirs, ours, "must not be nullable")
+        }
+    };
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 2, .. }),
+        "{error:?}"
+    );
+    // Raised by applying the set, not by the conflict check before it.
+    assert!(error.to_string().contains(apply_error), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("with concurrent commits (version 2 step \"step\")"),
+        "{error}"
+    );
+}
+
+/// Ours is valid only at version 1, so replaying at version 2 or at the
+/// handle's version 3 would report a rejection, not a conflict.
+#[tokio::test]
+async fn standalone_action_set_is_replayed_at_its_read_version_past_two_commits() {
+    let read = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let drop_child = |table: &Table, field| {
+        action_set(
+            table,
+            vec![Action::DropField(DropField::new(FieldRef::Committed(
+                field,
+            )))],
+        )
+    };
+    let ours = drop_child(&read, 3);
+    let theirs = drop_child(&read, 2);
+    let mut latest = Arc::new(
+        CommitBuilder::new(read)
+            .with_experimental_composite_operations(true)
+            .execute(theirs)
+            .await
+            .unwrap(),
+    );
+    let unrelated = action_set(
+        &latest,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("concurrent", Some("true")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    latest = Arc::new(
+        CommitBuilder::new(latest)
+            .with_experimental_composite_operations(true)
+            .execute(unrelated)
+            .await
+            .unwrap(),
+    );
+
+    let error = CommitBuilder::new(latest)
+        .with_experimental_composite_operations(true)
+        .execute(ours)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, Error::RetryableCommitConflict { version: 3, .. }),
+        "{error:?}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("with concurrent commits (version 2 step \"step\", version 3 step \"step\")"),
+        "{error}"
+    );
+}
+
+/// What a retryable conflict tells the user, without the error's wrapping.
+fn conflict_message(error: &Error) -> String {
+    match error {
+        Error::RetryableCommitConflict { source, .. } => source.to_string(),
+        other => panic!("expected a retryable conflict, got {other:?}"),
+    }
+}
+
+fn deletion_file(id: u64) -> DeletionFile {
+    DeletionFile {
+        read_version: 1,
+        id,
+        file_type: DeletionFileType::Array,
+        num_deleted_rows: Some(1),
+        base_id: None,
+        inline: None,
+        path: None,
+    }
+}
+
+/// A window conflict names the step that conflicts, the commit it conflicts
+/// with, and what collided, in user terms.
+#[tokio::test]
+async fn standalone_window_conflict_names_the_step_and_the_commit() {
+    let read = test_commit_table(4, 2).await;
+    let mut fragment = read.manifest.fragments[0].clone();
+    fragment.deletion_file = Some(deletion_file(1));
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![fragment],
+            deleted_fragment_ids: vec![],
+            predicate: "a = 0".into(),
+        },
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "delete rows where a = 1",
+            vec![Action::SetDeletionFile(
+                SetDeletionFile::try_new_unchecked(Ref::Committed(0), deletion_file(2), None, true)
+                    .unwrap(),
+            )],
+        )])),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict with a concurrent Delete (version 2) in step \"delete rows where a = \
+         1\": the deletion file of fragment 0 changed. Retry the operation."
+    );
+}
+
+/// An action set the latest version rejects names the step being applied and
+/// the commits since it read.
+#[tokio::test]
+async fn standalone_replay_conflict_names_the_step_and_the_commits() {
+    let read = test_commit_table(4, 2).await;
+    let add_c = || {
+        Action::AddField(AddField::new(
+            0,
+            lance_core::datatypes::Field::try_from(ArrowField::new("c", DataType::Int32, true))
+                .unwrap(),
+        ))
+    };
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "add column 'c'",
+            vec![add_c()],
+        )])),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![
+            UserStep::new(
+                "tag the table",
+                vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+                    UpdateMap {
+                        update_entries: vec![("tag", Some("v1")).into()],
+                        replace: false,
+                    },
+                ))],
+            ),
+            UserStep::new("", vec![add_c()]),
+        ])),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict with concurrent commits (version 2 step \"add column 'c'\") in step 2: \
+         AddField names a field \"c\", but field 2 already has that name at the same level; field \
+         names are unique among siblings. Retry the operation."
+    );
+}
+
+/// A step that became thousands of actions is still one step to the user:
+/// the conflict names it, never the actions.
+#[tokio::test]
+async fn standalone_conflict_on_a_large_step_names_the_step_not_its_actions() {
+    let read = test_commit_table(4, 2).await;
+    let set_keys = |description: &str| {
+        Transaction::new_from_version(
+            read.version_id(),
+            Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+                description,
+                (0..10_000)
+                    .map(|key| {
+                        Action::ConfigUpdate(ConfigUpdate::default().with_config(UpdateMap {
+                            update_entries: vec![(format!("key-{key}").as_str(), Some("v")).into()],
+                            replace: false,
+                        }))
+                    })
+                    .collect(),
+            )])),
+        )
+    };
+    let theirs = set_keys("import settings");
+    let ours = set_keys("restore settings");
+
+    let error = commit_after(read.clone(), theirs, ours).await.unwrap_err();
+
+    let message = conflict_message(&error);
+    assert!(
+        message.starts_with(
+            "Commit conflict with a concurrent step \"import settings\" (version 2) in step \
+             \"restore settings\": config key 'key-"
+        ),
+        "{message}"
+    );
+    assert!(
+        message.ends_with(" changed. Retry the operation."),
+        "{message}"
+    );
+    assert!(!message.contains("ConfigUpdate"), "{message}");
+    assert!(!message.contains("MapEntry"), "{message}");
+    assert!(message.len() < 200, "{message}");
+}
+
+/// The cause is given only with the step it explains; steps that conflict
+/// for other causes are counted.
+#[tokio::test]
+async fn standalone_conflict_counts_the_steps_its_cause_does_not_explain() {
+    let read = test_commit_table(4, 2).await;
+    let keys = ["a", "b", "c", "d", "e"];
+    let set_key = |key: &str| {
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![(key, Some("v")).into()],
+                replace: false,
+            },
+        ))]
+    };
+    let theirs = action_set(&read, keys.iter().flat_map(|key| set_key(key)).collect());
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(
+            keys.iter()
+                .map(|key| UserStep::new(format!("set {key}"), set_key(key)))
+                .collect(),
+        )),
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict with a concurrent step \"step\" (version 2) in step \"set a\": config \
+         key 'a' changed. 4 other steps also conflict. Retry the operation."
+    );
+}
+
+/// A named operation that loses to an action set names the action set's
+/// step, not `CompositeOperation`.
+#[tokio::test]
+async fn standalone_named_operation_conflict_names_the_concurrent_step() {
+    let read = test_commit_table(4, 2).await;
+    let theirs = Transaction::new_from_version(
+        read.version_id(),
+        Operation::CompositeOperation(CompositeOperation::new(vec![UserStep::new(
+            "add column 'c'",
+            vec![Action::AddField(AddField::new(
+                0,
+                lance_core::datatypes::Field::try_from(ArrowField::new("c", DataType::Int32, true))
+                    .unwrap(),
+            ))],
+        )])),
+    );
+    let ours = Transaction::new_from_version(
+        read.version_id(),
+        Operation::Delete {
+            updated_fragments: vec![],
+            deleted_fragment_ids: vec![1],
+            predicate: "a >= 2".into(),
+        },
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert_eq!(
+        conflict_message(&error),
+        "Commit conflict with a concurrent step \"add column 'c'\" (version 2) in this Delete. \
+         Retry the operation."
+    );
+}
+
+/// A set that fails at the version it read too was malformed to begin with: a
+/// concurrent commit does not turn its error into a conflict.
+#[tokio::test]
+async fn standalone_malformed_action_set_keeps_its_error_after_a_concurrent_commit() {
+    let read = test_commit_table(4, 2).await;
+    let theirs = action_set(
+        &read,
+        vec![Action::ConfigUpdate(ConfigUpdate::default().with_config(
+            UpdateMap {
+                update_entries: vec![("concurrent", Some("true")).into()],
+                replace: false,
+            },
+        ))],
+    );
+    // Field 0 is the fixture's required column, which cannot be tombstoned.
+    let ours = action_set(
+        &read,
+        vec![Action::TombstoneFieldData(TombstoneFieldData::new(
+            Ref::Committed(0),
+            vec![FieldRef::Committed(0)],
+        ))],
+    );
+
+    let error = commit_after(read, theirs, ours).await.unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("does not contain non-nullable field"),
+        "{error}"
+    );
+}
+
+/// Read version 0 names no version, so an action set cannot use it.
+#[rstest::rstest]
+#[tokio::test]
+async fn standalone_action_set_without_a_read_version_is_rejected(
+    #[values(false, true)] detached: bool,
+) {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let mut transaction = action_set(
+        &table,
+        vec![Action::DropField(DropField::new(FieldRef::Committed(3)))],
+    );
+    transaction.read_version = 0;
+
+    let error = CommitBuilder::new(table.clone())
+        .with_experimental_composite_operations(true)
+        .with_detached(detached)
+        .execute(transaction)
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error:?}");
+    assert!(
+        error
+            .to_string()
+            .contains("an action set must name the version it read"),
+        "{error}"
+    );
+    assert_eq!(table.latest_version_id().await.unwrap(), 1);
+}
+
+/// Overwrite keeps the legacy convention: read version 0 commits onto the
+/// latest version.
+#[tokio::test]
+async fn standalone_overwrite_without_a_read_version_commits() {
+    let table = Arc::new(nested_table(true, &["k1", "k2"]).await);
+    let overwrite = Transaction::new(
+        0,
+        Operation::Overwrite {
+            schema: table.schema().clone(),
+            fragments: vec![],
+            config_upsert_values: None,
+            initial_bases: None,
+        },
+        None,
+    );
+
+    let committed = CommitBuilder::new(table).execute(overwrite).await.unwrap();
+
+    assert_eq!(committed.version_id(), 2);
+}

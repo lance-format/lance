@@ -195,8 +195,8 @@ async fn test_session_store_registry() {
         .await
         .unwrap();
 
-    // Assert there is one active store.
     assert_eq!(registry.active_stores().len(), 1);
+    assert_eq!(registry.stats().active_stores, 1);
 
     // If we create another dataset also in memory, it should re-use the
     // existing store.
@@ -205,10 +205,21 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 1);
-    assert_eq!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset2.table_state.object_store.as_ref().inner)
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 1);
+    assert!(stores[0].table_root().is_none());
+    let requests = stores[0].io_stats_snapshot().requests;
+    for table in [&dataset, &dataset2] {
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.path.prefix_matches(&table.table_state.base))
+        );
+    }
+    drop(stores);
+    assert_ne!(
+        dataset.table_state.object_store.table_root(),
+        dataset2.table_state.object_store.table_root()
     );
 
     // If we create another with **different parameters**, it should create a new store.
@@ -225,18 +236,45 @@ async fn test_session_store_registry() {
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    assert_eq!(registry.active_stores().len(), 2);
-    assert_ne!(
-        Arc::as_ptr(&dataset.table_state.object_store.as_ref().inner),
-        Arc::as_ptr(&dataset3.table_state.object_store.as_ref().inner)
+    let stores = registry.active_stores();
+    assert_eq!(stores.len(), 2);
+    assert_eq!(registry.stats().active_stores, 2);
+    assert_eq!(dataset3.table_state.object_store.block_size(), 10_000);
+    let separate = stores
+        .iter()
+        .find(|store| store.block_size() == 10_000)
+        .unwrap();
+    let shared = stores
+        .iter()
+        .find(|store| store.block_size() != 10_000)
+        .unwrap();
+    let path = &dataset3.table_state.base;
+    assert!(
+        separate
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
     );
+    assert!(
+        !shared
+            .io_stats_snapshot()
+            .requests
+            .iter()
+            .any(|request| request.path.prefix_matches(path))
+    );
+    let separate = Arc::downgrade(separate);
+    let shared = Arc::downgrade(shared);
+    drop(stores);
 
-    // Remove both datasets
     drop(dataset3);
+    assert!(separate.upgrade().is_none());
     assert_eq!(registry.active_stores().len(), 1);
     drop(dataset2);
     drop(dataset);
-    assert_eq!(registry.active_stores().len(), 0);
+    assert!(shared.upgrade().is_none());
+    assert!(registry.active_stores().is_empty());
+    assert_eq!(registry.stats().active_stores, 0);
 }
 
 /// A transaction as a future Lance might write it: the `operation` oneof holds
@@ -615,8 +653,7 @@ async fn test_inline_transaction() {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use std::sync::Arc;
 
-    async fn create_dataset(rows: i32) -> Arc<Dataset> {
-        let dir = TempDir::default();
+    async fn create_dataset(dir: &TempDir, rows: i32) -> Arc<Dataset> {
         let uri = dir.path_str();
         let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
             "i",
@@ -657,7 +694,8 @@ async fn test_inline_transaction() {
     let session = Arc::new(Session::default());
 
     // Case 1: Default write_flag=true, delete external transaction file, read should use inline transaction
-    let ds = create_dataset(5).await;
+    let inline_dir = TempDir::default();
+    let ds = create_dataset(&inline_dir, 5).await;
     let read_version = ds.manifest().version;
     let tx = make_tx(read_version);
     let ds2 = CommitBuilder::new(ds.clone())
@@ -693,7 +731,8 @@ async fn test_inline_transaction() {
     assert_eq!(inline_tx, tx);
 
     // Case 3: manifest does not contain inline transaction, read should fall back to external transaction file
-    let ds = create_dataset(2).await;
+    let external_dir = TempDir::default();
+    let ds = create_dataset(&external_dir, 2).await;
     let tx = make_tx(ds.manifest().version);
     let tx_file = crate::io::commit::write_transaction_file(
         ds.table_state.object_store.as_ref(),
@@ -1210,7 +1249,7 @@ async fn test_read_version_transaction_on_branch() {
     // Commit on the branch.
     let branch_ds = Dataset::write(
         gen_rows(),
-        branch_ds.uri(),
+        Arc::new(branch_ds),
         Some(WriteParams {
             mode: WriteMode::Append,
             ..Default::default()
@@ -1248,11 +1287,13 @@ async fn test_read_version_transaction_on_branch() {
     ));
 
     let first = branch_ds.checkout_version(1).await.unwrap();
-    let uncached = DatasetBuilder::from_uri(branch_ds.uri()).with_session(Arc::new(Session::new(
-        0,
-        0,
-        main_ds.session.store_registry(),
-    )));
+    let uncached = DatasetBuilder::from_uri(main_ds.uri())
+        .with_branch("dev", None)
+        .with_session(Arc::new(Session::new(
+            0,
+            0,
+            main_ds.session.store_registry(),
+        )));
     let retained = uncached.clone().load().await.unwrap();
     assert_eq!(
         retained.get_transactions(1).await.unwrap(),
@@ -1359,7 +1400,8 @@ async fn test_read_version_transaction_on_branch_during_recreation(#[case] held:
 
     // A transferred manifest can predate the registration and location bound at open.
     let serialized = lance_table::format::pb::Manifest::from(cached.manifest()).encode_to_vec();
-    let transferred = DatasetBuilder::from_uri(fresh.uri())
+    let transferred = DatasetBuilder::from_uri(root.uri())
+        .with_branch("dev", Some(2))
         .with_serialized_manifest(&serialized)
         .unwrap()
         .load()
@@ -3880,9 +3922,8 @@ mod composite {
     /// `SetDeletionFile` carries an absolute post-image -- the whole deletion
     /// file, computed against the read version -- and apply writes it in
     /// blindly. That is only safe because two sets touching the same fragment's
-    /// deletions collide on `Coordinate::FragmentDeletions`: without the
-    /// conflict, the loser's deletions would be silently dropped rather than
-    /// recomputed. This pins that.
+    /// deletions collide on `Part::Deletions`: without the conflict, the
+    /// loser's deletions would be silently dropped rather than recomputed.
     #[tokio::test]
     async fn test_two_action_sets_setting_the_same_deletion_file_conflict() {
         let dataset = Arc::new(test_dataset(false).await);
@@ -4272,7 +4313,7 @@ mod composite {
     }
 
     #[tokio::test]
-    async fn test_two_action_sets_on_disjoint_coordinates_both_commit() {
+    async fn test_two_action_sets_on_disjoint_parts_both_commit() {
         let dataset = Arc::new(test_dataset(false).await);
         let read_version = dataset.version().version;
 
@@ -4355,7 +4396,10 @@ mod composite {
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("preempted"),
+            error.to_string().contains(
+                "Commit conflict with a concurrent step \"step\" (version 2) in step \"step\": \
+                 the data of field 'a' in fragment 0 changed. Retry the operation."
+            ),
             "unexpected error: {error}"
         );
     }
@@ -5375,13 +5419,16 @@ mod composite {
     /// Apply-time pruning only discharges that obligation when the rewrite is
     /// the later commit, as the control above shows. A segment built before the
     /// rewrite but committed after it carries no rebind of its own, so nothing
-    /// prunes it. Its footprint has to catch it instead: the segment requires
-    /// the `FieldData` coordinates the rewrite writes.
+    /// prunes it. Its footprint has to catch it instead: the segment records
+    /// the data it was built from, which the rewrite replaced.
     #[tokio::test]
     async fn test_an_index_segment_staged_before_a_rewrite_conflicts_with_it() {
         let dataset = test_dataset(false).await;
         let stale = Arc::new(dataset.clone());
-        let file = existing_data_file(&dataset, 0);
+        // A real rewrite writes a new file; rebinding the file it read would
+        // look unchanged to the check.
+        let mut file = existing_data_file(&dataset, 0);
+        file.path = format!("rewritten-{}", file.path);
 
         // The rewrite wins the race.
         commit(dataset, rewrite_field_zero(file)).await;
@@ -6096,7 +6143,9 @@ mod composite {
     #[rstest::rstest]
     #[case::overlapping_keys(Some(&[2, 3][..]), true)]
     #[case::disjoint_keys(Some(&[3, 4][..]), false)]
-    #[case::unqualified_append(None, true)]
+    // A key assertion is a precondition only on the set that carries it, so
+    // an append asserting nothing lands over a committed keyed append.
+    #[case::unqualified_append(None, false)]
     #[tokio::test]
     async fn test_a_concurrent_insert_is_checked_against_a_key_assertion(
         #[case] stale_key_hashes: Option<&'static [u64]>,
@@ -6551,6 +6600,26 @@ mod composite {
                 .project(&["a"])
                 .unwrap();
             scan.try_into_batch().await.unwrap().num_rows()
+        }
+
+        /// A concurrent compaction tags the fragment reuse history, where
+        /// overlays are unsupported, so a retry would fail the same way.
+        #[tokio::test]
+        async fn test_an_overlay_unsupported_after_a_concurrent_compaction_is_not_retryable() {
+            let dataset = four_fragments().await;
+            let stale = Arc::new(dataset.clone());
+            let overlay = vec![overlay_action(&dataset, 3)];
+            let compact = compaction(&dataset, &[0, 1], true).await;
+            let dataset = commit(dataset, compact).await;
+            drop(dataset);
+
+            let error = commit_from_stale(stale, overlay).await.unwrap_err();
+
+            assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+            assert!(
+                error.to_string().contains("tagged fragment reuse history"),
+                "{error}"
+            );
         }
 
         /// Removal isn't staleness: an index build and a compaction of the
