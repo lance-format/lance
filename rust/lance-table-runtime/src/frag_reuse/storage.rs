@@ -152,7 +152,7 @@ async fn read_fri_external_range(
 }
 
 /// An FRI entry's raw external details bytes, read from storage.
-async fn read_fri_external_file(
+pub(super) async fn read_fri_external_file(
     dataset: &Table,
     index: &IndexMetadata,
     file: &ExternalFile,

@@ -103,7 +103,7 @@ pub fn inner_commit_append<'local>(
     }
     let op = Operation::Append { fragments };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let storage_options = extract_storage_options(env, &storage_options_obj)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;
     dataset.into_java(env)
@@ -157,7 +157,7 @@ pub fn inner_commit_overwrite<'local>(
         initial_bases: None,
     };
     let path_str = path.extract(env)?;
-    let read_version = env.get_u64_opt(&read_version_obj)?;
+    let read_version = env.get_u64_bits_opt(&read_version_obj)?;
     let jmap = JMap::from_env(env, &storage_options_obj)?;
     let storage_options = to_rust_map(env, &jmap)?;
     let dataset = BlockingDataset::commit(&path_str, op, read_version, storage_options)?;

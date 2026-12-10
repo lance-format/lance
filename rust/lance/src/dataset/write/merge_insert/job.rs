@@ -17,7 +17,6 @@ use super::{
     source_in_table_representation, target_blob_handling, uncommitted_transaction,
 };
 use super::{analysis, row_ids};
-use crate::dataset::rowids::get_row_id_index;
 use crate::dataset::transaction::UpdateMode::{RewriteColumns, RewriteRows};
 use crate::dataset::write::cleanup_data_fragments;
 use crate::dataset::write::retry::{RetryConfig, RetryExecutor, execute_with_retry};
@@ -51,13 +50,19 @@ use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     datasource::{MemTable, provider_as_source, source_as_provider},
-    execution::context::{SessionConfig, SessionContext},
+    execution::{
+        TaskContext,
+        context::{SessionConfig, SessionContext},
+        memory_pool::PeakRecordingPool,
+        runtime_env::RuntimeEnv,
+    },
     logical_expr::{self, Expr, Extension, JoinType, LogicalPlan},
     physical_plan::{
         ExecutionPlan, PhysicalExpr, SendableRecordBatchStream,
         coalesce_partitions::CoalescePartitionsExec, display::DisplayableExecutionPlan,
-        joins::SortMergeJoinExec, projection::ProjectionExec, sorts::sort::SortExec,
-        stream::RecordBatchStreamAdapter, streaming::PartitionStream, union::UnionExec,
+        execute_stream, joins::SortMergeJoinExec, projection::ProjectionExec,
+        sorts::sort::SortExec, stream::RecordBatchStreamAdapter, streaming::PartitionStream,
+        union::UnionExec,
     },
     physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner},
     prelude::DataFrame,
@@ -78,10 +83,10 @@ use lance_core::{
 use lance_datafusion::{
     exec::{
         ExecutionAnalysis, ExecutionOutcome, HardCapBatchSizeExec, LanceExecutionOptions,
-        OneShotExec, analyze_plan, analyze_plan_report_with_context, new_session_context,
-        new_session_context_with_memory_tracking, provider_to_stream,
+        OneShotExec, analyze_plan_report_with_context, analyze_plan_with_context,
+        new_session_context, new_session_context_with_memory_tracking, provider_to_stream,
     },
-    spill::{materialize_stream, spilling_table_provider_with_job_disk_manager},
+    spill::materialize_stream,
     utils::{StreamingWriteSource, from_datafusion_stream},
 };
 use lance_file::version::ConcreteFileVersion;
@@ -165,6 +170,7 @@ impl MergeInsertJob {
             write_params: self.write_params.clone(),
             spill_session_context: self.spill_session_context.clone(),
             spill_execution_options: self.spill_execution_options.clone(),
+            uses_caller_runtime: self.uses_caller_runtime,
         }
     }
 
@@ -297,7 +303,7 @@ impl MergeInsertJob {
             .clone()
             .unwrap_or_else(|| source_provider.schema());
         let add_row_addr = match self.check_compatible_schema(&schema)? {
-            SchemaComparison::FullCompatible => false,
+            SchemaComparison::FullCompatible => self.dataset.manifest.uses_stable_row_ids(),
             SchemaComparison::Subschema => true,
         };
 
@@ -353,7 +359,7 @@ impl MergeInsertJob {
                 source_projection.clone(),
             )
             .await?;
-            let source = provider_to_stream(normalized_source).await?;
+            let source = self.scan_source(normalized_source).await?;
             let replayable_source =
                 analysis::replay(source, budget.batch_bytes, session_ctx).await?;
             (
@@ -381,21 +387,44 @@ impl MergeInsertJob {
             .iter()
             .map(|(col, idx)| IndexLookup::new(col.clone(), idx.name.clone()))
             .collect::<Vec<_>>();
+        let storage_version = self
+            .dataset
+            .manifest()
+            .data_storage_format
+            .lance_file_format();
         let overlay_stale_rows = self.overlay_stale_rows_for_keys(&indexed_keys).await?;
-        let mut index_mapper: Arc<dyn ExecutionPlan> = Arc::new(MapIndexExec::new_multi(
-            self.dataset.clone(),
-            lookups,
-            index_mapper_input,
-        ));
-        if !overlay_stale_rows.is_empty() {
-            // The fallback scan below reads these rows using their current keys. Block
-            // old index hits so a row cannot enter the target side of the join twice.
-            let stale_row_ids = overlay_stale_rows.result_rows().await?.clone();
-            index_mapper = Arc::new(RowAddrMaskFilterExec::new(
-                index_mapper,
-                Arc::new(RowAddrMask::from_block(stale_row_ids)),
+        let index_mapper: Arc<dyn ExecutionPlan> = if matches!(
+            storage_version,
+            lance_file::version::ConcreteFileVersion::V1
+        ) {
+            let mut mapper: Arc<dyn ExecutionPlan> = Arc::new(MapIndexExec::new_multi(
+                self.dataset.clone(),
+                lookups,
+                index_mapper_input,
             ));
-        }
+            if !overlay_stale_rows.is_empty() {
+                // The fallback scan below reads these rows using their current keys. Block
+                // old index hits so a row cannot enter the target side of the join twice.
+                let stale_row_ids = overlay_stale_rows.result_rows().await?.clone();
+                mapper = Arc::new(RowAddrMaskFilterExec::new(
+                    mapper,
+                    Arc::new(RowAddrMask::from_block(stale_row_ids)),
+                ));
+            }
+            mapper
+        } else {
+            // V2+ storage reads through FilteredReadExec, which consumes physical
+            // `_rowaddr` directly without translating to `_rowid` and back.
+            let mut mapper =
+                MapIndexExec::new_multi(self.dataset.clone(), lookups, index_mapper_input)
+                    .with_row_addr_output();
+            if !overlay_stale_rows.is_empty() {
+                mapper = mapper.with_overlay_block(RowAddrMask::from_block(
+                    overlay_stale_rows.physical_selection(),
+                ));
+            }
+            Arc::new(mapper)
+        };
 
         // Finish the compact index probe before sorting wide source/target
         // rows. Otherwise its retained candidate set competes with both sorts
@@ -638,8 +667,16 @@ impl MergeInsertJob {
         source: SendableRecordBatchStream,
         condition_columns: &[String],
     ) -> Result<SendableRecordBatchStream> {
-        let session_config = SessionConfig::default().with_target_partitions(1);
-        let session_ctx = SessionContext::new_with_config(session_config);
+        let session_ctx = if self.uses_caller_runtime {
+            let config = self
+                .spill_session_context
+                .copied_config()
+                .with_target_partitions(1);
+            SessionContext::new_with_config_rt(config, self.spill_session_context.runtime_env())
+        } else {
+            let config = SessionConfig::default().with_target_partitions(1);
+            SessionContext::new_with_config(config)
+        };
         let schema = source.schema();
         let new_data = session_ctx.read_one_shot(source)?;
         let join_cols = self
@@ -658,7 +695,11 @@ impl MergeInsertJob {
 
         match self.check_compatible_schema(&schema)? {
             SchemaComparison::FullCompatible => {
-                let existing = session_ctx.read_lance(self.dataset.clone(), true, false)?;
+                let existing = session_ctx.read_lance(
+                    self.dataset.clone(),
+                    true,
+                    self.dataset.manifest.uses_stable_row_ids(),
+                )?;
                 // We need to rename the columns from the target table so that they don't conflict with the source table
                 let existing = Self::prefix_columns(existing, "target_");
                 let joined =
@@ -736,7 +777,7 @@ impl MergeInsertJob {
             );
         }
 
-        let source = provider_to_stream(source_provider).await?;
+        let source = self.scan_source(source_provider).await?;
         let source = if let Some(projection_schema) = source_projection {
             let output_schema = projection_schema.clone();
             let projected = source.map(move |batch| {
@@ -761,7 +802,8 @@ impl MergeInsertJob {
     /// rows, update existing rows, and delete existing rows.
     ///
     /// A stream can only be read once, so when `conflict_retries > 0` the stream is
-    /// spilled (in memory, then to disk) so it can be replayed on each retry. See
+    /// staged for replay on each retry. By default this uses memory before
+    /// spilling to disk. With a caller runtime, it starts on disk. See
     /// [`super::MergeInsertBuilder::spill_for_retry`] to fail fast instead, and
     /// [`Self::execute_batches`] / [`Self::execute_provider`] for sources that can
     /// be scanned again on each retry.
@@ -951,29 +993,39 @@ impl MergeInsertJob {
         partitions
     }
 
+    async fn scan_source(
+        &self,
+        provider: Arc<dyn TableProvider>,
+    ) -> Result<SendableRecordBatchStream> {
+        if self.uses_caller_runtime {
+            let session = &self.spill_session_context;
+            let plan = provider.scan(&session.state(), None, &[], None).await?;
+            Ok(execute_stream(plan, session.task_ctx())?)
+        } else {
+            provider_to_stream(provider).await
+        }
+    }
+
     /// Wrap a one-shot stream source in a provider, returning whether it can be
     /// replayed across retries.
     ///
     /// With retries enabled and spilling allowed, the stream is drained into a
-    /// replayable spill (memory up to 100MB, then disk). Otherwise the stream is
-    /// wrapped in a non-replayable one-shot provider and any conflict fails fast.
+    /// replayable spill. Otherwise any conflict fails fast.
     async fn stream_source_to_provider(
         &self,
         source: SendableRecordBatchStream,
     ) -> Result<(Arc<dyn TableProvider>, SourceProviderMode)> {
         if self.params.conflict_retries > 0 && self.params.spill_for_retry {
-            // Allow buffering up to 100MB in memory before spilling to disk.
-            let disk_manager = self
-                .spill_session_context
-                .runtime_env()
-                .disk_manager
-                .clone();
-            let provider = spilling_table_provider_with_job_disk_manager(
-                source,
-                100 * 1024 * 1024,
-                disk_manager,
-            )
-            .await?;
+            // Replay buffers live outside the DataFusion pool. When a caller
+            // supplies the budget, spool from the first batch instead of keeping
+            // the default in-memory allowance on top of it.
+            let memory_limit = if self.uses_caller_runtime {
+                0
+            } else {
+                100 * 1024 * 1024
+            };
+            let provider =
+                analysis::replay(source, memory_limit, &self.spill_session_context).await?;
             Ok((provider, SourceProviderMode::RetryReplay))
         } else {
             Ok((one_shot_provider(source)?, SourceProviderMode::OneShot))
@@ -1177,7 +1229,11 @@ impl MergeInsertJob {
         // Goal: we shouldn't have to add new branches in this code to handle
         //       indexed vs non-indexed cases. That should be handled by optimizer rules.
         let write_sink = self.select_write_sink(provider.schema().as_ref())?;
-        let session_ctx = SessionContext::new();
+        let session_ctx = if self.uses_caller_runtime {
+            self.spill_session_context.clone()
+        } else {
+            SessionContext::new()
+        };
         let mut target_provider =
             crate::datafusion::dataframe::LanceTableProvider::new_with_ordering(
                 self.dataset.clone(),
@@ -1381,6 +1437,11 @@ impl MergeInsertJob {
         Option<RowAddrTreeMap>,
         Option<KeyExistenceFilter>,
     )> {
+        let task_context = if self.uses_caller_runtime {
+            self.spill_session_context.task_ctx()
+        } else {
+            Arc::new(TaskContext::default())
+        };
         let plan = self
             .create_plan_with_source(provider, source_mode, prepared_source)
             .await?;
@@ -1397,7 +1458,6 @@ impl MergeInsertJob {
         }
 
         // Execute partition 0 (the only partition)
-        let task_context = Arc::new(datafusion::execution::TaskContext::default());
         let mut stream = plan.execute(0, task_context)?;
 
         // Assert that the execution produces no output (this is a write operation)
@@ -1723,7 +1783,7 @@ impl MergeInsertJob {
             match prepared_source.and_then(PreparedSource::get) {
                 Some(Some(table)) => table.clone(),
                 Some(None) => return Ok(plan),
-                None => match source_stats::probe(provider_to_stream(provider).await?).await? {
+                None => match source_stats::probe(self.scan_source(provider).await?).await? {
                     source_stats::ProbedSource::Complete(table) => {
                         let table = Arc::new(table);
                         if let Some(prepared_source) = prepared_source {
@@ -1876,20 +1936,9 @@ impl MergeInsertJob {
             let drained: Vec<RecordBatch> = stream.try_collect().await?;
             debug_assert!(drained.is_empty(), "delete-only merge must not emit rows");
 
-            let removed_row_ids = Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap();
-            let removed_row_addr_vec =
-                if let Some(row_id_index) = get_row_id_index(&self.dataset).await? {
-                    let mut addresses = Vec::with_capacity(removed_row_ids.len());
-                    for id in &removed_row_ids {
-                        if let Some(address) = row_id_index.get(*id)? {
-                            addresses.push(address.into());
-                        }
-                    }
-                    addresses
-                } else {
-                    removed_row_ids
-                };
-            let removed_row_addrs = RoaringTreemap::from_iter(removed_row_addr_vec);
+            let removed_row_addrs = RoaringTreemap::from_iter(
+                Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap(),
+            );
 
             let (updated_fragments, removed_fragment_ids) =
                 Self::apply_deletions(&self.dataset, &removed_row_addrs).await?;
@@ -1930,6 +1979,8 @@ impl MergeInsertJob {
                 new_fragments,
                 fields_modified,
                 matched_offsets,
+                removed_fragment_ids,
+                moved_rows,
             } = Self::update_fragments(
                 self.dataset.clone(),
                 stream,
@@ -1942,6 +1993,7 @@ impl MergeInsertJob {
                 ),
                 &self.params.on,
                 self.write_params.clone(),
+                self.params.write_mode == MergeInsertWriteMode::Auto,
             )
             .await?;
 
@@ -1950,24 +2002,38 @@ impl MergeInsertJob {
                 .map_err(|_| Error::internal("Merge insert key filter lock poisoned"))?
                 .as_ref()
                 .map(KeyExistenceFilterBuilder::build);
+            let moved = moved_rows.is_some();
             let operation = Operation::Update {
-                removed_fragment_ids: Vec::new(),
+                removed_fragment_ids,
                 updated_fragments,
                 new_fragments,
                 fields_modified,
                 compacted_sstables: self.params.compacted_sstables.clone(),
                 mem_wal_dir_id: self.params.mem_wal_dir_id.clone(),
-                fields_for_preserving_frag_bitmap: vec![], // in-place update do not affect preserving frag bitmap
-                update_mode: Some(RewriteColumns),
+                // In-place column patches do not affect the preserving bitmap;
+                // moved rows do, as they do on the row-rewrite path.
+                fields_for_preserving_frag_bitmap: if moved {
+                    full_schema
+                        .fields_pre_order()
+                        .map(|f| f.id as u32)
+                        .collect()
+                } else {
+                    vec![]
+                },
+                update_mode: Some(if moved { RewriteRows } else { RewriteColumns }),
                 inserted_rows_filter: inserted_rows_filter.clone(),
                 // The version stamped above is a guess; carry the patched offsets
                 // so `build_manifest` can re-stamp them at the real commit
                 // version after a rebase.
-                updated_fragment_offsets: Some(matched_offsets),
+                updated_fragment_offsets: (!moved).then_some(matched_offsets),
             };
-            // We have rewritten the fragments, not just the deletion files, so
-            // we can't use affected rows here.
-            (operation, None, inserted_rows_filter)
+            // Patching rewrote the fragments, not just the deletion files, so
+            // there are no affected rows to report. Moving only added deletions.
+            (
+                operation,
+                moved_rows.map(RowAddrTreeMap::from),
+                inserted_rows_filter,
+            )
         } else {
             let cleanup_bases = target_bases_info.clone();
             // Bound the merge future's size as diagnostic writing adds another writer state.
@@ -2036,23 +2102,12 @@ impl MergeInsertJob {
                     }
                 }
 
-                // Apply deletions
-                let removed_row_ids = Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap();
-
-                let removed_row_addr_vec =
-                    if let Some(row_id_index) = get_row_id_index(&self.dataset).await? {
-                        let mut addresses: Vec<u64> = Vec::with_capacity(removed_row_ids.len());
-                        for id in &removed_row_ids {
-                            if let Some(address) = row_id_index.get(*id)? {
-                                addresses.push(address.into());
-                            }
-                        }
-                        addresses
-                    } else {
-                        removed_row_ids
-                    };
-
-                Ok(RoaringTreemap::from_iter(removed_row_addr_vec))
+                // Apply deletions: `Merger` already records physical `_rowaddr`
+                // directly, avoiding a whole-dataset `RowIdIndex` build.
+                let removed_row_addrs = RoaringTreemap::from_iter(
+                    Arc::into_inner(deleted_rows).unwrap().into_inner().unwrap(),
+                );
+                Ok(removed_row_addrs)
             }
             .await;
             let removed_row_addrs = match post_write_result {
@@ -2128,7 +2183,7 @@ impl MergeInsertJob {
     }
 
     // Delete a batch of rows by id, returns the fragments modified and the fragments removed
-    async fn apply_deletions(
+    pub(super) async fn apply_deletions(
         dataset: &Dataset,
         removed_row_ids: &RoaringTreemap,
     ) -> Result<(Vec<Fragment>, Vec<u64>)> {
@@ -2371,10 +2426,20 @@ impl MergeInsertJob {
         let operation_id = Uuid::new_v4();
         let scope = Arc::new(analysis::AnalysisScope::new(self.dataset.uri()));
         let mut job = self.clone();
-        let session = new_session_context_with_memory_tracking(&job.spill_execution_options)?;
-        let config = session.copied_config().with_extension(scope.clone());
+        let (config, runtime) = if job.uses_caller_runtime {
+            let session = &job.spill_session_context;
+            let mut runtime = RuntimeEnv::clone(&session.runtime_env());
+            runtime.memory_pool = Arc::new(PeakRecordingPool::new(runtime.memory_pool));
+            (session.copied_config(), Arc::new(runtime))
+        } else {
+            let session = new_session_context_with_memory_tracking(&job.spill_execution_options)?;
+            (session.copied_config(), session.runtime_env())
+        };
         job.spill_session_context =
-            SessionContext::new_with_config_rt(config, session.runtime_env());
+            SessionContext::new_with_config_rt(config.with_extension(scope.clone()), runtime);
+        if job.uses_caller_runtime {
+            lance_datafusion::udf::register_functions(&job.spill_session_context);
+        }
         let can_plan = job.can_use_create_plan(provider.schema().as_ref()).await?;
         let indexed = !can_plan;
         if indexed {
@@ -2685,8 +2750,12 @@ impl MergeInsertJob {
             .await?;
 
         // Use the analyze_plan function from lance_datafusion, but strip out the wrapper lines
-        let options = LanceExecutionOptions::default();
-        let analysis_result = analyze_plan(plan.clone(), options).await;
+        let context = self
+            .uses_caller_runtime
+            .then(|| self.spill_session_context.task_ctx());
+        let analysis_result =
+            analyze_plan_with_context(plan.clone(), LanceExecutionOptions::default(), context)
+                .await;
 
         // Executing the plan wrote files for a transaction that is never
         // committed, so nothing will ever reference them. Remove them now
@@ -2898,14 +2967,11 @@ impl RetryExecutor<Dataset> for MergeInsertJobWithProvider {
 
 impl Clone for MergeInsertJob {
     fn clone(&self) -> Self {
-        let spill_execution_options = self.spill_execution_options.clone();
-        Self {
-            dataset: self.dataset.clone(),
-            params: self.params.clone(),
-            write_params: self.write_params.clone(),
-            spill_session_context: new_session_context(&spill_execution_options),
-            spill_execution_options,
+        let mut job = self.clone_for_retry();
+        if !job.uses_caller_runtime {
+            job.spill_session_context = new_session_context(&job.spill_execution_options);
         }
+        job
     }
 }
 

@@ -9,7 +9,7 @@ use lance_file::version::{ConcreteFileVersion, LanceFileVersion};
 use lance_io::object_store::{ObjectStore, ObjectStoreParams};
 use lance_select::RowAddrTreeMap;
 use lance_table::format::ClusteringDefinition;
-use lance_table::io::commit::CommitHandler;
+use lance_table::io::commit::{CommitHandler, InitialHistoryLock};
 use lance_table::transaction::Transaction;
 use lance_table_runtime::CommitBuilder as RuntimeCommitBuilder;
 
@@ -124,6 +124,11 @@ impl<'a> CommitBuilder<'a> {
         self
     }
 
+    pub(crate) fn with_clone_source(mut self, source: &Dataset) -> Self {
+        self.inner = self.inner.with_clone_source(source.table_view().to_table());
+        self
+    }
+
     /// Pass the object store of the dataset being cloned from.
     ///
     /// The source dataset's commit handler is not used.
@@ -183,6 +188,16 @@ impl<'a> CommitBuilder<'a> {
     /// If an object store is passed, these parameters will be ignored.
     pub fn with_store_params(mut self, store_params: ObjectStoreParams) -> Self {
         self.inner = self.inner.with_store_params(store_params);
+        self
+    }
+
+    /// Authorize registered storage bases used by the commit and returned dataset.
+    #[doc(hidden)]
+    pub fn with_base_store_params(
+        mut self,
+        params: Option<HashMap<String, ObjectStoreParams>>,
+    ) -> Self {
+        self.inner = self.inner.with_base_store_params(params);
         self
     }
 
@@ -437,21 +452,36 @@ impl<'a> CommitBuilder<'a> {
     }
 
     pub async fn execute(self, transaction: Transaction) -> Result<Dataset> {
-        let (inner, hook, session) = self.into_runtime();
+        self.execute_with_initial_history_lock(transaction, None)
+            .await
+    }
+
+    pub(crate) async fn execute_with_initial_history_lock(
+        self,
+        transaction: Transaction,
+        lock: Option<InitialHistoryLock>,
+    ) -> Result<Dataset> {
+        let (inner, hook, session) = self.into_runtime(Some(transaction.read_version), lock);
         let table =
             Box::pin(inner.execute_with_lifecycle(transaction, Some(hook.as_ref()))).await?;
         Ok(Dataset::from_committed_table(table, session))
     }
 
-    fn into_runtime(self) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
-        let destination_session = self.dataset.map(|dataset| dataset.session.clone());
+    fn into_runtime(
+        self,
+        read_version: Option<u64>,
+        lock: Option<InitialHistoryLock>,
+    ) -> (RuntimeCommitBuilder<'a>, Arc<LanceCommitHook>, Arc<Session>) {
+        let destination_session = self.dataset.as_ref().map(|dataset| dataset.session.clone());
         let session = self
             .session
             .or_else(|| destination_session.clone())
             .unwrap_or_default();
-        let hook = Arc::new(LanceCommitHook::new(
-            destination_session.unwrap_or_else(|| session.clone()),
-        ));
+        let hook = Arc::new(
+            LanceCommitHook::new(destination_session.unwrap_or_else(|| session.clone()))
+                .with_read_dataset(self.dataset, read_version)
+                .with_initial_history_lock(lock),
+        );
         let inner = self
             .inner
             .with_session(session.table_session.clone())
@@ -466,7 +496,7 @@ impl<'a> CommitBuilder<'a> {
     ///   will be supported in the future.
     /// </div>
     pub async fn execute_batch(self, transactions: Vec<Transaction>) -> Result<BatchCommitResult> {
-        let (inner, hook, session) = self.into_runtime();
+        let (inner, hook, session) = self.into_runtime(None, None);
         let result =
             Box::pin(inner.execute_batch_with_lifecycle(transactions, Some(hook.as_ref()))).await?;
         let dataset = Dataset::from_committed_table(result.table, session);
@@ -873,25 +903,16 @@ mod tests {
             .as_ref()
             .io_stats_incremental();
 
-        // If there is a conflict with two transaction, the retry should require io requests:
-        // * 1 list version
-        // * num_other_txns read manifests (cache-able)
-        // * num_other_txns read txn files (cache-able)
-        // * 1 write txn file
-        // * 1 write manifest
-        // For total of 3 + 2 * num_other_txns io requests. If we have caching enabled, we can skip 2 * num_other_txns
-        // of those. We should be able to read in 5 hops.
+        // List the intervening versions and write the new transaction and
+        // manifest. Cache hits avoid reading the intervening manifests.
         if use_cache {
             assert_io_eq!(io_stats, read_iops, 1); // Just list versions
             assert_io_eq!(io_stats, num_stages, 3);
         } else {
-            // We need to read the other manifests and transactions.
-
+            // These manifests contain inline transactions, so each version
+            // needs one read for both records.
             use lance_io::assert_io_lt;
-            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns * 2);
-            // It's possible to read the txns for some versions before we
-            // finish reading later versions and so the entire "read versions
-            // and txs" may appear as 1 hop instead of 2.
+            assert_io_eq!(io_stats, read_iops, 1 + num_other_txns);
             assert_io_lt!(io_stats, num_stages, 6);
         }
         assert_io_eq!(io_stats, write_iops, 2); // txn + manifest
@@ -971,6 +992,10 @@ mod tests {
         // A shallow clone reads the source files in place, so it stays allowed.
         let shallow_dir = TempStrDir::default();
         let shallow = CommitBuilder::new(shallow_dir.as_str())
+            .with_base_store_params(Some(HashMap::from([(
+                source.uri().to_string(),
+                Default::default(),
+            )])))
             .execute(clone_txn(true))
             .await
             .unwrap();

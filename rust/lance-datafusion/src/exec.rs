@@ -14,12 +14,16 @@ use chrono::{DateTime, Utc};
 
 use arrow_schema::Schema as ArrowSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::memory_pool::PeakRecordingPool;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     dataframe::DataFrame,
-    execution::{TaskContext, context::SessionContext},
+    execution::{
+        TaskContext,
+        context::{SessionConfig, SessionContext},
+        memory_pool::{MemoryLimit, PeakRecordingPool},
+        runtime_env::RuntimeEnv,
+    },
     logical_expr::LogicalPlan,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -41,7 +45,7 @@ pub use lance_datafusion_exec::exec::{
 };
 use lance_datafusion_exec::exec::{new_runtime_env, new_session_config, track_execution_memory};
 
-use crate::udf::register_functions;
+use crate::udf::{filter_function_generation, register_functions};
 
 struct TracedExec {
     input: Arc<dyn ExecutionPlan>,
@@ -125,10 +129,50 @@ impl ExecutionPlan for TracedExec {
 }
 
 pub fn new_session_context(options: &LanceExecutionOptions) -> SessionContext {
-    let ctx =
-        SessionContext::new_with_config_rt(new_session_config(options), new_runtime_env(options));
-    register_functions(&ctx);
-    ctx
+    session_with_lance_functions(new_session_config(options), new_runtime_env(options))
+}
+
+/// Creates an uncached Lance session using the caller's DataFusion runtime.
+///
+/// Lance builds the session configuration and registers its functions. The runtime
+/// supplies the memory pool, spill policy, and other runtime services. With
+/// spilling enabled in the runtime, sort headroom uses the pool's reported limit, or
+/// `options.mem_pool_size()` if the pool has no known finite limit.
+///
+/// ```
+/// use std::sync::Arc;
+/// use datafusion::execution::runtime_env::RuntimeEnv;
+/// use lance_datafusion::exec::{LanceExecutionOptions, new_session_context_with_runtime};
+///
+/// # fn example(runtime: Arc<RuntimeEnv>) {
+/// let options = LanceExecutionOptions::default();
+/// let session = new_session_context_with_runtime(&options, runtime.clone());
+/// assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+/// # }
+/// ```
+pub fn new_session_context_with_runtime(
+    options: &LanceExecutionOptions,
+    runtime: Arc<RuntimeEnv>,
+) -> SessionContext {
+    let mut sizing_options = options.clone();
+    // The runtime owns spilling policy. Size sort headroom below from the same
+    // pool and disk manager the sort will execute with.
+    sizing_options.use_spilling = false;
+    let mut config = new_session_config(&sizing_options);
+    if runtime.disk_manager.tmp_files_enabled() {
+        if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+            sizing_options.mem_pool_size = Some(limit as u64);
+        }
+        config =
+            config.with_sort_spill_reservation_bytes(sizing_options.sort_spill_reservation_bytes());
+    }
+    session_with_lance_functions(config, runtime)
+}
+
+fn session_with_lance_functions(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> SessionContext {
+    let session = SessionContext::new_with_config_rt(config, runtime);
+    register_functions(&session);
+    session
 }
 
 /// Build a fresh operation-owned session that records DataFusion pool reservations.
@@ -141,10 +185,10 @@ pub fn new_session_context_with_memory_tracking(
     let mut runtime = Arc::try_unwrap(new_runtime_env(options))
         .map_err(|_| Error::internal("new operation runtime unexpectedly shared"))?;
     runtime.memory_pool = Arc::new(PeakRecordingPool::new(runtime.memory_pool));
-    let context =
-        SessionContext::new_with_config_rt(new_session_config(options), Arc::new(runtime));
-    register_functions(&context);
-    Ok(context)
+    Ok(session_with_lance_functions(
+        new_session_config(options),
+        Arc::new(runtime),
+    ))
 }
 
 /// Cache key for session contexts based on resolved configuration values.
@@ -153,6 +197,7 @@ struct SessionContextCacheKey {
     mem_pool_size: u64,
     max_temp_directory_size: u64,
     target_partition: Option<usize>,
+    filter_function_generation: u64,
 }
 
 impl SessionContextCacheKey {
@@ -161,6 +206,7 @@ impl SessionContextCacheKey {
             mem_pool_size: options.mem_pool_size(),
             max_temp_directory_size: options.max_temp_directory_size(),
             target_partition: options.target_partition,
+            filter_function_generation: filter_function_generation(),
         }
     }
 }
@@ -420,10 +466,9 @@ pub async fn analyze_plan_with_context(
             .build(),
     );
 
-    let session_ctx = get_session_context(&options);
     let task_context = match task_context {
         Some(task_context) => task_context,
-        None => get_task_context(&session_ctx, &options)?,
+        None => get_task_context(&get_session_context(&options), &options)?,
     };
     assert_eq!(analyze.properties().partitioning.partition_count(), 1);
     let mut stream = analyze
@@ -695,7 +740,10 @@ pub async fn provider_to_stream(
 mod tests {
     use super::*;
     use arrow_array::record_batch;
-    use datafusion::execution::memory_pool::{MemoryConsumer, PeakRecordingPool};
+    use datafusion::execution::{
+        memory_pool::{GreedyMemoryPool, MemoryConsumer, PeakRecordingPool},
+        runtime_env::RuntimeEnvBuilder,
+    };
     use datafusion_common::DataFusionError;
 
     use datafusion::execution::memory_pool::MemoryLimit;
@@ -840,6 +888,225 @@ mod tests {
         }
 
         assert_eq!(reservations.len(), 3);
+    }
+
+    fn test_udf(name: &str) -> Arc<datafusion::logical_expr::ScalarUDF> {
+        Arc::new(datafusion::logical_expr::create_udf(
+            name,
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        ))
+    }
+
+    #[test]
+    fn test_registered_filter_function_survives_cache_eviction() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+        let cache = get_session_cache();
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        crate::udf::register_filter_function(test_udf("test_filter_udf_echo")).unwrap();
+
+        let default_options = LanceExecutionOptions::default();
+        let _session = get_session_context(&default_options);
+        let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+            "s",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let planner = crate::planner::Planner::new(schema.clone());
+        let expr = planner.parse_expr("test_filter_udf_echo(s)").unwrap();
+        let physical = planner.create_physical_expr(&expr).unwrap();
+        let batch = arrow_array::RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(arrow_array::StringArray::from(vec!["a", "b"]))],
+        )
+        .unwrap();
+        let result = physical.evaluate(&batch).unwrap().into_array(2).unwrap();
+        assert_eq!(result.as_ref(), batch.column(0).as_ref());
+
+        for i in 0..4 {
+            let options = LanceExecutionOptions {
+                mem_pool_size: Some((i + 1) as u64 * 3_000_000_001),
+                ..Default::default()
+            };
+            let _ = get_session_context(&options);
+        }
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        assert!(
+            crate::planner::Planner::new(schema)
+                .parse_expr("test_filter_udf_echo(s)")
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_conflicts() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+        let generation = crate::udf::filter_function_generation();
+
+        crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap();
+        assert_eq!(crate::udf::filter_function_generation(), generation + 1);
+
+        let err =
+            crate::udf::register_filter_function(test_udf("test_filter_udf_conflict")).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        let err = crate::udf::register_filter_function(test_udf("json_exists")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_alias_collisions() {
+        use arrow_array::cast::AsArray;
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+
+        let schema = Arc::new(ArrowSchema::new(vec![arrow_schema::Field::new(
+            "s",
+            arrow_schema::DataType::Utf8,
+            false,
+        )]));
+        let batch = arrow_array::RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::StringArray::from(vec!["MiXeD"]))],
+        )
+        .unwrap();
+        let evaluate_lower = || {
+            let planner = crate::planner::Planner::new(batch.schema());
+            let expr = planner.parse_expr("lower(s)").unwrap();
+            planner
+                .create_physical_expr(&expr)
+                .unwrap()
+                .evaluate(&batch)
+                .unwrap()
+                .into_array(1)
+                .unwrap()
+                .as_string::<i32>()
+                .value(0)
+                .to_string()
+        };
+        assert_eq!(evaluate_lower(), "mixed");
+
+        let echo = datafusion::logical_expr::create_udf(
+            "test_filter_udf_alias_echo",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["lower"]);
+        let err = crate::udf::register_filter_function(Arc::new(echo)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+        assert_eq!(evaluate_lower(), "mixed");
+
+        let reserved = datafusion::logical_expr::create_udf(
+            "test_filter_udf_reserved",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["test_filter_udf_reserved_alias"]);
+        crate::udf::register_filter_function(Arc::new(reserved)).unwrap();
+
+        let colliding_alias = datafusion::logical_expr::create_udf(
+            "test_filter_udf_other",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["test_filter_udf_reserved_alias"]);
+        let err = crate::udf::register_filter_function(Arc::new(colliding_alias)).unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+
+        let err = crate::udf::register_filter_function(test_udf("test_filter_udf_reserved_alias"))
+            .unwrap_err();
+        assert!(err.to_string().contains("already registered"), "{err}");
+    }
+
+    #[test]
+    fn test_register_filter_function_rejects_reserved_names() {
+        let _lock = CACHE_TEST_LOCK.lock().unwrap();
+
+        for name in [
+            crate::planner::IS_VALID_FUNCTION,
+            crate::planner::CAST_LIST_F16_FUNCTION,
+        ] {
+            for variant in [name.to_string(), name.to_ascii_uppercase()] {
+                let err = crate::udf::register_filter_function(test_udf(&variant)).unwrap_err();
+                assert!(
+                    err.to_string()
+                        .contains("conflicts with a built-in function"),
+                    "{err}"
+                );
+            }
+        }
+
+        let aliased = datafusion::logical_expr::create_udf(
+            "test_filter_udf_reserved_name_alias",
+            vec![arrow_schema::DataType::Utf8],
+            arrow_schema::DataType::Utf8,
+            datafusion::logical_expr::Volatility::Immutable,
+            Arc::new(|args: &[datafusion::logical_expr::ColumnarValue]| Ok(args[0].clone())),
+        )
+        .with_aliases(["IS_VALID"]);
+        let err = crate::udf::register_filter_function(Arc::new(aliased)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("conflicts with a built-in function"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_reserved_filter_names_match_planner_behavior() {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            arrow_schema::Field::new("s", arrow_schema::DataType::Utf8, false),
+            arrow_schema::Field::new(
+                "vec",
+                arrow_schema::DataType::FixedSizeList(
+                    Arc::new(arrow_schema::Field::new(
+                        "item",
+                        arrow_schema::DataType::Float32,
+                        true,
+                    )),
+                    2,
+                ),
+                false,
+            ),
+        ]));
+        let planner = crate::planner::Planner::new(schema);
+
+        let expr = planner
+            .parse_expr(&format!("{}(s)", crate::planner::IS_VALID_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(expr, datafusion::logical_expr::Expr::IsNotNull(_)),
+            "{expr}"
+        );
+
+        let expr = planner
+            .parse_expr(&format!("{}(vec)", crate::planner::CAST_LIST_F16_FUNCTION))
+            .unwrap();
+        assert!(
+            matches!(
+                expr,
+                datafusion::logical_expr::Expr::ScalarFunction(ref call)
+                    if call.func.name() == crate::planner::CAST_LIST_F16_FUNCTION
+            ),
+            "{expr}"
+        );
     }
 
     #[test]
@@ -1079,9 +1346,36 @@ mod tests {
         }
     }
 
-    // Regression: analyze must run under a caller-provided TaskContext so nodes
-    // that read a session-config extension at execute time see it. Without the
-    // context the node's execution error must be propagated.
+    #[test]
+    fn caller_runtime_is_isolated_from_session_cache() {
+        let options = LanceExecutionOptions {
+            target_partition: Some(2),
+            mem_pool_size: Some(1024 * 1024),
+            ..Default::default()
+        };
+        let cached = get_session_context(&options);
+        let runtime_with_limit = |bytes| {
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
+                .build_arc()
+                .unwrap()
+        };
+        let first = runtime_with_limit(3000);
+        let second = runtime_with_limit(6000);
+        for (runtime, reservation) in [(first, 1000), (second, 2000)] {
+            let session = new_session_context_with_runtime(&options, runtime.clone());
+            assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+            assert!(!Arc::ptr_eq(&cached.runtime_env(), &runtime));
+            let config = session.copied_config();
+            assert_eq!(config.target_partitions(), 2);
+            assert_eq!(
+                config.options().execution.sort_spill_reservation_bytes,
+                reservation
+            );
+        }
+    }
+
+    // Analyze must pass the caller's session-config extensions to the plan.
     #[tokio::test]
     async fn test_analyze_plan_uses_provided_task_context() {
         use std::sync::atomic::{AtomicBool, Ordering};

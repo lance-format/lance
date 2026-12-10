@@ -46,6 +46,98 @@ the key from the same document table in the same file commit. A present value
 that cannot be parsed, or that differs when `_num_tokens` is subsequently
 loaded, is file corruption.
 
+### Optional covering columns
+
+An FTS segment that indexes each dataset row as a single document
+(`InvertedIndexDetails.document_granularity = ROW`) can carry additional columns.
+The segment declares their dataset field IDs in `IndexMetadata.covering_fields`.
+The manifest must use [independent covering declarations](../index.md#activating-independent-declarations).
+
+Eligible fields are top-level Arrow numeric and temporal primitives, Boolean,
+Utf8, LargeUtf8, Binary, LargeBinary and FixedSizeBinary. Writers must exclude
+blob fields and readers must take their values from the table.
+
+In `part_<id>_docs.lance`, the document address and token count remain the
+first two columns. Each trailing column has the same data type as its dataset
+field and one value per document ordinal. A merge may retain an ordinal for a
+document deleted since indexing. Its carried value may be null even when the
+dataset field is non-nullable. Readers must apply the queried version's
+[fragment and deletion metadata](../index.md#handling-deleted-and-invalidated-rows)
+before serving values. For every visible document, a stored null must be the
+field's actual value.
+
+The schema metadata key `covering_field_ids` is present exactly when the file
+holds carried columns. It lists one distinct dataset field ID per trailing
+column, in physical column order, separated by single commas. Each ID is a
+nonnegative signed 32-bit integer in decimal, with no sign, leading zeros
+or whitespace (`0` represents zero). Eligible fields have no child IDs.
+
+Each physical column name must be unique. The reserved names in this file are
+`_rowid`, `_rowaddr`, `_rowoffset`, `_row_created_at_version`,
+`_row_last_updated_at_version`, `_num_tokens`, `_score`, `_doc_index` and
+every name starting with `_doc_index_`.
+
+If a dataset field has a reserved name, the writer gives the physical column
+an alias and records its original field ID. For example, the following document
+file carries field 3 (`id`) and field 7 (a dataset field named `_doc_index_0`).
+
+```python
+pa.schema(
+    [
+        pa.field("_rowid", pa.uint64(), nullable=False),
+        pa.field("_num_tokens", pa.uint32(), nullable=False),
+        pa.field("id", pa.string()),
+        pa.field("__covering_7", pa.uint32()),
+    ],
+    metadata={"covering_field_ids": "3,7"},
+)
+```
+
+Scoring and row-ID retrieval must project only the required system columns.
+A reader uses the hit's document ordinal as the row number in its segment's
+partition file. Before serving a carried value, it must verify the two system
+columns and the file's complete mapping. Every ID must occur in the segment's
+`covering_fields`, and every trailing column must have a distinct, nonreserved
+name. If any check fails, all carried columns in that file are unavailable.
+This includes a missing or malformed list, a wrong ID count, duplicate IDs
+or names, an undeclared ID and a reserved payload name. Ordinary FTS reads
+still follow the document file rules above, including the corruption checks
+for `total_tokens`.
+
+For the requested field, the reader must verify that the ID still identifies
+the same eligible field in the queried version and that its data type matches,
+including type parameters. The physical name and top-level nullability may
+differ from the dataset field's. A rename preserves field identity.
+On a table that permits [field ID reuse](../../table/schema.md#field-ids),
+matching the current ID and type alone cannot establish identity. From the
+snapshot that supplied the values to the queried snapshot, the reader may
+rely on non-reusable IDs in effect throughout that lineage or verify that the
+field survived every intervening schema change. Copying the column to a new
+file does not establish a new source snapshot. If the reader cannot establish
+the binding, it must take the value from the queried snapshot. Values for
+unindexed hits also come from that snapshot. The combined hits must retain
+their rank order.
+
+A writer merging partitions must align each carried value with the output
+ordinal used in its document's postings. For each visible document it must
+either copy an input value whose binding is valid for that row and field in
+the snapshot being indexed, or read the value from that snapshot's table
+using the document's verified row identity.
+If neither source supplies a value for a visible document, the writer must
+omit that column and its ID from the output file. When compaction removes a
+document, it must remove the corresponding value from every retained column.
+A change of row address alone preserves the document's values.
+
+A manifest that removes or replaces a declared field must drop the affected
+FTS segment in the same commit, even if a replacement has the same ID and
+type. A writer may instead reject the schema change. Before publishing,
+rebasing or reusing staged files, a writer must establish that each dependency
+still identifies the field it did at build time. If it cannot, it must rebuild
+the affected data or discard it. A restore must pair the index section with
+the schema of the restored version. For updates, overlays and withdrawal of
+physical columns, the [common serving rules](../index.md#serving-carried-columns)
+apply. A withdrawn field may remain in `covering_fields`.
+
 ### FTS List File Schema
 
 | Column                 | Type                    | Nullable | Description                                                      |

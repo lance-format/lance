@@ -9,9 +9,10 @@ use futures::TryStreamExt;
 use lance_core::{Error, Result};
 use lance_io::object_store::{
     ChainedWrappingObjectStore, ObjectStore, ObjectStoreParams, StorageOptions,
-    StorageOptionsAccessor, WrappingObjectStore, parse_base_scoped_key,
+    StorageOptionsAccessor, WrappingObjectStore, is_local_storage_uri, normalized_storage_location,
+    parse_base_scoped_key, storage_prefix_match,
 };
-use lance_table::format::{BasePath, DeletionFile, IndexMetadata};
+use lance_table::format::{BasePath, DeletionFile, IndexMetadata, Manifest};
 use lance_table::io::{commit::VERSIONS_DIR, deletion::DELETIONS_DIR};
 use object_store::path::Path;
 
@@ -19,7 +20,119 @@ use crate::paths::{DATA_DIR, INDICES_DIR, TRANSACTIONS_DIR};
 use crate::refs::Refs;
 use crate::{Table, TableState, TableView};
 
+enum BaseBinding<'a> {
+    Primary(Path),
+    External(Option<&'a ObjectStoreParams>),
+}
+
+pub(crate) fn matching_base_params<'a>(
+    uri: &str,
+    bindings: Option<&'a HashMap<String, ObjectStoreParams>>,
+) -> Result<Option<&'a ObjectStoreParams>> {
+    let Some(bindings) = bindings else {
+        return Ok(None);
+    };
+    let mut best = None;
+    let mut ambiguous = false;
+    let mut binding_error: Option<(&str, Error)> = None;
+    for (prefix, params) in bindings {
+        let components = match storage_prefix_match(prefix, uri, params.storage_options()) {
+            Ok(Some(components)) => components,
+            Ok(None) => continue,
+            Err(error) => {
+                // A valid grant for this target can coexist with a conflicting
+                // grant for another revision. Keep the error if none applies.
+                if binding_error
+                    .as_ref()
+                    .is_none_or(|(previous, _)| prefix.as_str() < *previous)
+                {
+                    binding_error = Some((prefix, error));
+                }
+                continue;
+            }
+        };
+        let specificity = (components, prefix == uri);
+        match best {
+            Some((best_specificity, _)) if best_specificity > specificity => {}
+            Some((best_specificity, _)) if best_specificity == specificity => ambiguous = true,
+            _ => {
+                best = Some((specificity, params));
+                ambiguous = false;
+            }
+        }
+    }
+    if ambiguous {
+        return Err(Error::invalid_input(format!(
+            "Multiple equally specific base_store_params bindings match {uri}"
+        )));
+    }
+    match (best, binding_error) {
+        (Some((_, params)), _) => Ok(Some(params)),
+        (None, Some((_, error))) => Err(error),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Carry the static options a writer addressed to this explicitly registered
+/// base. Primary credentials and refresh providers stay with the primary store.
+pub(crate) fn read_params_for_registered_write_base(
+    store_params: Option<&ObjectStoreParams>,
+    base_id: u32,
+) -> ObjectStoreParams {
+    let options: HashMap<_, _> = store_params
+        .and_then(ObjectStoreParams::storage_options)
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, value)| {
+            let (id, name) = parse_base_scoped_key(key)?;
+            (id == base_id).then(|| (name.to_owned(), value.clone()))
+        })
+        .collect();
+    ObjectStoreParams {
+        storage_options_accessor: (!options.is_empty())
+            .then(|| Arc::new(StorageOptionsAccessor::with_static_options(options))),
+        ..Default::default()
+    }
+}
+
 impl TableState {
+    fn base_binding(&self, refs: &Refs, uri: &str) -> Result<BaseBinding<'_>> {
+        let root = refs.storage_root();
+        if !is_local_storage_uri(&root.uri) && is_local_storage_uri(uri) {
+            return Err(Error::invalid_input(format!(
+                "Remote dataset {} cannot read local storage at {uri}",
+                root.uri
+            )));
+        }
+        let options = self.initial_storage_options();
+        let (scheme, authority, prefix) = normalized_storage_location(&root.uri, options)?;
+        if let Ok((base_scheme, base_authority, path)) = normalized_storage_location(uri, options)
+            && scheme == base_scheme
+            && authority == base_authority
+            && let Some(suffix) = path.prefix_match(&prefix)
+        {
+            let path = suffix.fold(root.path.clone(), Path::join);
+            return Ok(BaseBinding::Primary(path));
+        }
+        if let Some(params) = matching_base_params(uri, self.base_store_params.as_deref())? {
+            return Ok(BaseBinding::External(Some(params)));
+        }
+        if self.allow_external_blob_outside_bases {
+            return Ok(BaseBinding::External(None));
+        }
+        Err(Error::invalid_input(format!(
+            "Storage base {uri} is outside dataset {}; authorize its prefix with base_store_params",
+            root.uri
+        )))
+    }
+
+    pub(crate) fn validate_base_paths(&self, refs: &Refs, manifest: &Manifest) -> Result<()> {
+        for base in manifest.base_paths.values() {
+            self.base_binding(refs, &base.path)?;
+        }
+        Ok(())
+    }
+
     pub fn store_params_for_base(
         &self,
         base_path: Option<&lance_table::format::BasePath>,
@@ -129,6 +242,14 @@ impl TableState {
         }
     }
 
+    pub(crate) fn merge_base_store_params(&mut self, params: HashMap<String, ObjectStoreParams>) {
+        if !params.is_empty() {
+            Arc::make_mut(self.base_store_params.get_or_insert_with(Default::default))
+                .extend(params);
+            self.clear_base_object_stores();
+        }
+    }
+
     /// Discard resolved additional stores when their scope or bindings change.
     pub fn clear_base_object_stores(&mut self) {
         self.base_object_stores = Default::default();
@@ -139,15 +260,52 @@ impl TableView<'_> {
     #[doc(hidden)]
     pub fn blob_base_path(&self, base_id: Option<u32>) -> Result<Path> {
         match base_id {
-            Some(id) => self
-                .manifest
-                .base_paths
-                .get(&id)
-                .ok_or_else(|| {
+            Some(id) => {
+                let base = self.manifest.base_paths.get(&id).ok_or_else(|| {
                     Error::invalid_input(format!("Blob references unknown base_id {id}"))
-                })?
-                .extract_path(self.state.session.store_registry()),
+                })?;
+                self.bound_base_path(base)
+            }
             None => Ok(self.state.base.clone()),
+        }
+    }
+
+    /// Store parameters for files shared by a caller-requested clone.
+    #[doc(hidden)]
+    pub fn clone_base_store_params(&self, base: &BasePath) -> Result<ObjectStoreParams> {
+        match self.state.base_binding(self.refs, &base.path)? {
+            BaseBinding::Primary(_) => Ok(self
+                .state
+                .store_params
+                .as_deref()
+                .cloned()
+                .unwrap_or_default()),
+            BaseBinding::External(params) => Ok(params.cloned().unwrap_or_default()),
+        }
+    }
+
+    fn bound_base_path(&self, base: &BasePath) -> Result<Path> {
+        match self.state.base_binding(self.refs, &base.path)? {
+            BaseBinding::Primary(path) => Ok(path),
+            BaseBinding::External(_) => base.extract_path(self.state.session.store_registry()),
+        }
+    }
+
+    pub(crate) async fn unregistered_blob_target(
+        &self,
+        uri: &str,
+    ) -> Result<(Arc<ObjectStore>, Path)> {
+        match self.state.base_binding(self.refs, uri)? {
+            BaseBinding::Primary(path) => Ok((self.state.object_store.for_external_blobs(), path)),
+            BaseBinding::External(params) => {
+                let default_params = ObjectStoreParams::default();
+                let params = params.unwrap_or(&default_params);
+                let registry = self.state.session.store_registry();
+                let (store, path) =
+                    ObjectStore::from_uri_and_params_for_authorized_read(registry, uri, params)
+                        .await?;
+                Ok((store.for_external_blobs(), path))
+            }
         }
     }
 
@@ -155,23 +313,14 @@ impl TableView<'_> {
         let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
             Error::invalid_input(format!("Dataset base path with ID {} not found", base_id))
         })?;
-        if base_path.path == self.state.uri
-            && !self
-                .state
-                .base_store_params
-                .as_ref()
-                .is_some_and(|params| params.contains_key(&base_path.path))
-            && self.state.store_params.as_ref().is_none_or(|params| {
-                matches!(params.scoped_to_base(Some(base_id)), Cow::Borrowed(_))
-            })
-        {
-            return Ok(self.state.object_store.clone());
-        }
-        let store_params = self.state.store_params_for_base(Some(base_path));
+        let store_params = match self.state.base_binding(self.refs, &base_path.path)? {
+            BaseBinding::Primary(_) => return Ok(self.state.object_store.clone()),
+            BaseBinding::External(params) => params.cloned().unwrap_or_default(),
+        };
 
         let cell = {
             let mut stores = self.state.base_object_stores.lock().unwrap();
-            stores.entry(base_id).or_default().clone()
+            stores.entry(base_path.path.clone()).or_default().clone()
         };
         let store = cell
             .get_or_try_init(|| async {
@@ -180,14 +329,14 @@ impl TableView<'_> {
                 // also put it in the global registry: provider-local state
                 // such as GCS AIMD token buckets must not cross that scope.
                 let (store, _) = if store_params.object_store_wrapper.is_some() {
-                    ObjectStore::from_uri_and_params_uncached(
+                    ObjectStore::from_uri_and_params_for_table_uncached(
                         self.state.session.store_registry(),
                         &base_path.path,
                         &store_params,
                     )
                     .await?
                 } else {
-                    ObjectStore::from_uri_and_params(
+                    ObjectStore::from_uri_and_params_for_table(
                         self.state.session.store_registry(),
                         &base_path.path,
                         &store_params,
@@ -209,7 +358,7 @@ impl TableView<'_> {
                 let base_path = self.manifest.base_paths.get(&base_id).ok_or_else(|| {
                     Error::invalid_input(format!("base_path id {} not found", base_id))
                 })?;
-                let path = base_path.extract_path(self.state.session.store_registry())?;
+                let path = self.bound_base_path(base_path)?;
                 if base_path.is_dataset_root {
                     Ok(path.join(DATA_DIR))
                 } else {
@@ -237,7 +386,7 @@ impl TableView<'_> {
                         base_id, deletion_file
                     )));
                 }
-                base_path.extract_path(self.state.session.store_registry())
+                self.bound_base_path(base_path)
             }
             None => Ok(self.state.base.clone()),
         }
@@ -254,7 +403,7 @@ impl TableView<'_> {
                         base_id, index.uuid
                     ))
                 })?;
-                let path = base_path.extract_path(self.state.session.store_registry())?;
+                let path = self.bound_base_path(base_path)?;
                 if base_path.is_dataset_root {
                     Ok(path.join(INDICES_DIR))
                 } else {
@@ -274,6 +423,34 @@ impl TableView<'_> {
         match base_id {
             Some(base_id) => self.base_object_store(base_id).await,
             None => Ok(self.state.object_store.clone()),
+        }
+    }
+
+    /// Return the current authorized storage binding if it has already been resolved.
+    /// The primary store is available immediately. This lookup performs no provider I/O.
+    ///
+    /// ```
+    /// # use lance_table_runtime::TableView;
+    /// # fn inspect(view: &TableView<'_>, base_id: u32) -> Option<usize> {
+    /// let store = view.resolved_object_store(Some(base_id))?;
+    /// Some(store.io_parallelism())
+    /// # }
+    /// ```
+    pub fn resolved_object_store(&self, base_id: Option<u32>) -> Option<Arc<ObjectStore>> {
+        let Some(base_id) = base_id else {
+            return Some(self.state.object_store.clone());
+        };
+        let base_path = self.manifest.base_paths.get(&base_id)?;
+        match self.state.base_binding(self.refs, &base_path.path).ok()? {
+            BaseBinding::Primary(_) => Some(self.state.object_store.clone()),
+            BaseBinding::External(_) => self
+                .state
+                .base_object_stores
+                .lock()
+                .ok()?
+                .get(&base_path.path)?
+                .get()
+                .cloned(),
         }
     }
 
@@ -302,10 +479,9 @@ impl TableView<'_> {
             object_store.apply_wrapper(wrapper.as_ref());
         }
         cloned.state.object_store = Arc::new(object_store);
-        cloned.refs = Refs::new(
+        cloned.refs.rebind(
             cloned.state.object_store.clone(),
             cloned.state.commit_handler.clone(),
-            cloned.branch_location(),
         );
 
         let store_params = self

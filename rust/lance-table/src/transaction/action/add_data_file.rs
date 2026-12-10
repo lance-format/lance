@@ -3,7 +3,7 @@
 
 //! Add a data file to a fragment.
 
-use super::apply::ApplyState;
+use super::apply::{ApplyError, ApplyResult, ApplyState};
 use super::proto::required;
 use super::{FieldRef, Footprint, Ref};
 use crate::format::{DataFile, pb, pb_actions};
@@ -134,7 +134,7 @@ impl AddDataFile {
         self.base
     }
 
-    pub(super) fn apply(&self, state: &mut ApplyState) -> Result<()> {
+    pub(super) fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
         let fragment_id = state.resolve_fragment(self.fragment)?;
         if self.data_change {
             state.reject_data_change_to_rearranged(fragment_id, "AddDataFile")?;
@@ -143,7 +143,7 @@ impl AddDataFile {
             .field_ids
             .iter()
             .map(|field| state.resolve_field(*field))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<ApplyResult<Vec<_>>>()?;
         let field_ids: Vec<i32> = resolved.iter().map(|id| id.get()).collect();
         let spilled_lineage = state
             .fragment_mut(fragment_id, "AddDataFile")?
@@ -153,7 +153,7 @@ impl AddDataFile {
                 // A column for a field the schema does not have is data no
                 // reader can see, such as one dropped earlier in the operation.
                 if state.schema().field_by_id(id.get()).is_none() {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AddDataFile for fragment {fragment_id} names field {id}, which does \
                          not exist (field ids {field_ids:?})"
                     )));
@@ -163,14 +163,14 @@ impl AddDataFile {
                 // points at it, and only a fragment added here can still be
                 // given one: a committed fragment's sequences are settled.
                 if !state.is_new_fragment(fragment_id) || !spilled_lineage.contains(&id.get()) {
-                    return Err(Error::invalid_input(format!(
+                    return Err(ApplyError::rejected(format!(
                         "AddDataFile for fragment {fragment_id} binds row lineage field {id}, \
                          but the fragment is not one this operation adds with that sequence \
                          spilled (field ids {field_ids:?})"
                     )));
                 }
             } else {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "AddDataFile for fragment {fragment_id} names reserved field id {id}; a data \
                      file binds schema fields and its fragment's spilled row lineage columns \
                      only (field ids {field_ids:?})"
@@ -204,7 +204,7 @@ impl AddDataFile {
                 .iter()
                 .find(|existing| existing.fields.contains(&field_id))
             {
-                return Err(Error::invalid_input(format!(
+                return Err(ApplyError::rejected(format!(
                     "AddDataFile for fragment {fragment_id} backs field {field_id}, which is \
                      already backed by {}; tombstone the field's data with TombstoneFieldData \
                      first to replace it",
@@ -247,11 +247,21 @@ impl AddDataFile {
 
     /// The data of every committed field the file backs, in the fragment it is
     /// attached to. A file backing only minted fields writes nothing.
+    ///
+    /// TODO: in a minted fragment, adapt to a drop that landed first by
+    /// leaving the field out of the file, except in a legacy V1 file, whose
+    /// reader places columns by field position.
+    ///
+    /// New values also supersede the field's overlays in a committed fragment;
+    /// see [`Footprint::supersede_overlays`].
     pub(super) fn footprint(&self, footprint: &mut Footprint) {
+        footprint.write_field_data(
+            self.fragment,
+            self.field_ids.iter().copied(),
+            self.data_change,
+        );
         if self.data_change {
-            footprint.write_field_data(self.fragment, self.field_ids.iter().copied());
-        } else {
-            footprint.move_field_data(self.fragment, self.field_ids.iter().copied());
+            footprint.supersede_overlays(self.fragment, self.field_ids.iter().copied());
         }
     }
 }

@@ -14,7 +14,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use object_store::{MultipartUpload, ObjectStoreExt};
+use object_store::{MultipartUpload, ObjectStoreExt, PutMode};
 use object_store::{ObjectStore, path::Path};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::task::JoinSet;
@@ -121,6 +121,7 @@ pub struct ObjectWriter {
     cursor: usize,
     upload_parallelism: NonZeroUsize,
     buffer: Vec<u8>,
+    single_put_mode: PutMode,
     // TODO: use constant size to support R2
     use_constant_size_upload_parts: bool,
 }
@@ -258,6 +259,7 @@ impl UploadState {
         &mut self,
         path: Arc<Path>,
         buffer: Vec<u8>,
+        mode: PutMode,
         diagnostics: CopyDiagnostics,
     ) {
         // To get owned self, we temporarily swap with Done.
@@ -269,7 +271,10 @@ impl UploadState {
                 let fut = async move {
                     let size = buffer.len();
                     let res = diagnostics
-                        .run(CopyOperation::SinglePut, store.put(&path, buffer.into()))
+                        .run(
+                            CopyOperation::SinglePut,
+                            store.put_opts(&path, buffer.into(), mode.into()),
+                        )
                         .await
                         .map_err(|source| {
                             UploadFailure::new(
@@ -371,8 +376,14 @@ impl ObjectWriter {
             upload_parallelism,
             path: Arc::new(path.clone()),
             buffer: Vec::with_capacity(initial_upload_size()),
+            single_put_mode: PutMode::Overwrite,
             use_constant_size_upload_parts: object_store.use_constant_size_upload_parts,
         })
+    }
+
+    pub(crate) fn with_single_put_mode(mut self, mode: PutMode) -> Self {
+        self.single_put_mode = mode;
+        self
     }
 
     /// Returns the contents of `buffer` as a `Bytes` object and resets `buffer`.
@@ -693,6 +704,7 @@ impl AsyncWrite for ObjectWriter {
                     mut_self.state.started_to_putting_single(
                         path,
                         part,
+                        std::mem::take(&mut mut_self.single_put_mode),
                         mut_self.diagnostics.clone(),
                     );
                 }
@@ -1105,12 +1117,7 @@ impl Writer for LocalWriter {
     }
 
     async fn shutdown(&mut self) -> Result<WriteResult> {
-        AsyncWriteExt::shutdown(self).await.map_err(|e| {
-            Error::io(format!(
-                "failed to shutdown local writer for {}: {}",
-                self.path, e
-            ))
-        })?;
+        AsyncWriteExt::shutdown(self).await.map_err(Error::from)?;
 
         match &self.state {
             LocalWriteState::Done(result) => Ok(result.clone()),

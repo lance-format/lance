@@ -514,6 +514,55 @@ impl PartitionSearchSource for CutoffSource {
 }
 
 #[rstest]
+#[tokio::test]
+async fn test_global_topk_large_k_with_few_rows(
+    #[values(1, 2)] parallelism: i32,
+    #[values(2, usize::MAX)] k: usize,
+) {
+    with_compute_concurrency(NonZeroUsize::new(2).unwrap(), async {
+        let mut query = lazy_test_query(Arc::new(Float32Array::from(vec![0.0])), k, 2);
+        query.query_parallelism = parallelism;
+        let trace = Arc::new(SearchTrace {
+            chunk_bytes: Some(usize::MAX),
+            task_bytes: Some(1),
+            ..Default::default()
+        });
+        let stream = trace
+            .scope(partition_search::search_partitions(
+                Arc::new(CutoffSource {
+                    schedule_sign_bytes: false,
+                    pin_sign_bytes: false,
+                }),
+                true,
+                None,
+                PartitionSearchRequest {
+                    query,
+                    partitions: Arc::new(UInt32Array::from(vec![1, 2])),
+                    q_c_dists: Arc::new(Float32Array::from(vec![0.0; 2])),
+                    start_idx: 0,
+                    end_idx: 2,
+                    pre_filter: Arc::new(NoFilter),
+                    control: None,
+                    metrics: Arc::new(NoOpMetricsCollector),
+                    preloaded_probes: 0,
+                },
+            ))
+            .await
+            .unwrap();
+        let batches: Vec<_> = stream.try_collect().await.unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            result_bits(&batches[0]),
+            (vec![300, 200], vec![1f32.to_bits(), 0f32.to_bits()])
+        );
+        let chunks = trace.chunks.lock().unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].ranges.len(), parallelism as usize);
+    })
+    .await;
+}
+
+#[rstest]
 #[case::serial(1)]
 #[case::capped_two(2)]
 #[case::automatic(0)]
