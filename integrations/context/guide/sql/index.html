@@ -1369,6 +1369,15 @@ with a pool). The response's <code>execution</code> reports the decision: its re
 the estimate with its range, breakdown and memory, every candidate with its
 estimate and feasibility, warnings and, for distributed modes, the stages and
 their task counts.</p>
+<p>Window aggregates with <code>FILTER</code>, such as
+<code>count(*) FILTER (WHERE v &gt; 5) OVER (PARTITION BY k)</code>, never run in
+distributed tasks: tasks run encoded plans, and DataFusion 54's plan encoding
+drops the <code>FILTER</code> clause of a window aggregate. <code>auto</code> runs a query with such
+a window on its owner alone, and <code>streaming</code> and <code>scales</code> refuse with
+<code>unsupported_mode</code> a query whose window aggregate with <code>FILTER</code> would run in a
+task. A window that runs above every stage, on the owner, keeps its <code>FILTER</code>,
+so such a query runs in either mode: a window over all rows of an aggregated
+subquery, for example.</p>
 <p><strong>Staged execution.</strong> <code>scales</code> plans a query exactly as <code>streaming</code> does (the
 same stages, tasks and scan assignments) but runs the stages one after
 another instead of all at once: every task of a stage writes its output to the
@@ -2105,7 +2114,7 @@ its version 54 returns such an <code>array_agg</code> or <code>string_agg</code>
 </tr>
 <tr>
 <td><code>execution</code></td>
-<td><code>auto</code> (default), <code>single</code>, <code>streaming</code> or <code>scales</code>. <code>single</code> runs on the receiving node; <code>streaming</code> runs across the ready members of the node's <a href="#query-pools">query pool</a>; <code>scales</code> runs across them in stages committed to intermediate storage, retrying failed tasks (<a href="#query-pools">staged execution</a>); <code>auto</code> chooses one of them (<a href="#query-pools">routing</a>). A mode the node cannot run (<code>streaming</code> without a pool, <code>scales</code> without intermediate storage, either for metadata statements) fails with <code>unsupported_mode</code>; it is never replaced by another mode.</td>
+<td><code>auto</code> (default), <code>single</code>, <code>streaming</code> or <code>scales</code>. <code>single</code> runs on the receiving node; <code>streaming</code> runs across the ready members of the node's <a href="#query-pools">query pool</a>; <code>scales</code> runs across them in stages committed to intermediate storage, retrying failed tasks (<a href="#query-pools">staged execution</a>); <code>auto</code> chooses one of them (<a href="#query-pools">routing</a>). A mode the node cannot run (<code>streaming</code> without a pool, <code>scales</code> without intermediate storage, either for metadata statements or for a query whose window aggregate with <code>FILTER</code> would run in a distributed task, see <a href="#routing">Routing</a>) fails with <code>unsupported_mode</code>; it is never replaced by another mode.</td>
 </tr>
 <tr>
 <td><code>timeout_ms</code></td>
