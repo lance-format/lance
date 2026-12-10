@@ -16,6 +16,7 @@ from lance.torch.kmeans import KMeans  # noqa: E402
 from lance.util import validate_vector_index  # noqa: E402
 from lance.vector import (  # noqa: E402
     compute_partitions,
+    one_pass_assign_ivf_pq_on_accelerator,
     train_ivf_centroids_on_accelerator,
 )
 
@@ -111,6 +112,43 @@ def test_sampled_partitions_keep_source_row_ids(tmp_path):
     rows = lance.dataset(partitions).to_table()
     assert rows.num_rows == 4
     assert rows["row_id"].equals(row_ids.take(rows["partition"]))
+
+
+def test_partition_assignment_ignores_distributed_rank(tmp_path, monkeypatch):
+    vectors = pa.FixedSizeListArray.from_arrays(
+        pa.array(np.arange(32, dtype=np.float32)), 2
+    )
+    ds = lance.write_dataset(
+        pa.table({"vector": vectors}), tmp_path / "source", max_rows_per_file=4
+    )
+    row_ids = sorted(ds.to_table(columns=[], with_row_id=True)["_rowid"].to_pylist())
+
+    # As in rank 0 of a two-process torchrun job. Index builds are single-node,
+    # so every row must still be assigned.
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda *_: 2)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda *_: 0)
+
+    ivf = KMeans(2, centroids=torch.tensor([[0.0, 0.0], [30.0, 30.0]]), device="cpu")
+    partitions = compute_partitions(
+        ds, "vector", ivf, batch_size=4, dst_dataset_uri=tmp_path / "partitions"
+    )
+    assigned = lance.dataset(partitions).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
+
+    pq = [KMeans(2, centroids=torch.tensor([[0.0], [1.0]]), device="cpu")] * 2
+    codes_uri, _ = one_pass_assign_ivf_pq_on_accelerator(
+        ds,
+        "vector",
+        "l2",
+        "cpu",
+        ivf,
+        pq,
+        dst_dataset_uri=tmp_path / "codes",
+        batch_size=4,
+    )
+    assigned = lance.dataset(codes_uri).to_table()["row_id"].to_pylist()
+    assert sorted(assigned) == row_ids
 
 
 def test_torch_kmeans_nans(tmp_path: Path):
