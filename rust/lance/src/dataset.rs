@@ -163,6 +163,7 @@ use lance_namespace::models::{DeclareTableRequest, DescribeTableRequest};
 use lance_table::feature_flags::ensure_can_write_manifest;
 use lance_table::io::deletion::{deletion_file_path, relative_deletion_file_path};
 use lance_table::rowids::{RowIdSequence, write_row_ids};
+use lance_table_runtime::commit::ensure_clone_target_absent;
 pub use overlay::writer::{OverlayWriter, WriteOverlayError};
 pub use schema_evolution::{
     BatchInfo, BatchUDF, ColumnAlteration, NewColumnTransform, UDFCheckpointStore,
@@ -3416,31 +3417,6 @@ impl Dataset {
         Ok(())
     }
 
-    /// Shared clone-target preflight for `shallow_clone` and `deep_clone`:
-    /// permit the clone only when the target definitively holds no dataset.
-    /// Only the codebase-wide "dataset absent" pair passes: the built-in
-    /// resolver reports an empty `_versions/` listing as `NotFound`, while
-    /// handlers with an external source of truth use `DatasetNotFound` (the
-    /// same discrimination the write path's destination probe applies). Any
-    /// other resolver failure (storage, auth, corrupt manifest listing)
-    /// propagates instead of letting the clone write into a target it failed
-    /// to inspect.
-    async fn ensure_clone_target_absent(
-        commit_handler: &dyn CommitHandler,
-        target_base: &Path,
-        target_store: &ObjectStore,
-        target_path: &str,
-    ) -> Result<()> {
-        match commit_handler
-            .resolve_latest_location(target_base, target_store)
-            .await
-        {
-            Ok(_) => Err(Error::dataset_already_exists(target_path.to_string())),
-            Err(Error::NotFound { .. } | Error::DatasetNotFound { .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
-
     /// Shallow clone the target version into a new dataset at target_path.
     /// 'target_path': the uri string to clone the dataset into.
     /// 'version': the version cloned from, could be a version number or tag.
@@ -3486,9 +3462,8 @@ impl Dataset {
         // stages its relocated FRI details in the target's `_indices/`
         // ahead of the manifest commit, which must not pollute a live
         // dataset. The check goes through the same store and commit handler
-        // the commit below writes through. Only a definitive "no dataset
-        // here" permits the clone; see `ensure_clone_target_absent`.
-        Self::ensure_clone_target_absent(
+        // the commit below writes through.
+        ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
             &target_base,
             &target_store,
@@ -3589,10 +3564,7 @@ impl Dataset {
         )
         .await?;
 
-        // Prevent cloning into an existing target dataset. Only a definitive
-        // "no dataset here" permits the clone; see
-        // `ensure_clone_target_absent`.
-        Self::ensure_clone_target_absent(
+        ensure_clone_target_absent(
             self.table_state.commit_handler.as_ref(),
             &target_base,
             &target_store,

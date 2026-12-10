@@ -28,6 +28,27 @@ use super::publish::{
     write_manifest_file_for_transaction, write_transaction_file,
 };
 
+/// Check the target history before copying or publishing a clone.
+///
+/// A resolved destination manifest blocks the clone regardless of the source
+/// version. `NotFound` and `DatasetNotFound` allow the clone to proceed.
+/// Publication handles creators that race with this probe.
+pub async fn ensure_clone_target_absent(
+    commit_handler: &dyn CommitHandler,
+    target_base: &Path,
+    target_store: &ObjectStore,
+    target_uri: &str,
+) -> Result<()> {
+    match commit_handler
+        .resolve_latest_location(target_base, target_store)
+        .await
+    {
+        Ok(_) => Err(Error::dataset_already_exists(target_uri.to_string())),
+        Err(Error::NotFound { .. } | Error::DatasetNotFound { .. }) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// Give a new table its field IDs. `inherited` IDs are an existing table's,
 /// such as a MemWAL generation's, and may exceed the new-table limit.
 pub fn assign_new_table_field_ids(schema: &mut Schema, inherited: bool) -> Result<()> {

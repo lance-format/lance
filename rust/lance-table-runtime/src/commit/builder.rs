@@ -31,7 +31,7 @@ use super::detached::commit_detached_transaction;
 use super::retry::default_commit_retry_timeout;
 use super::{
     CommitHooks, CommitIndexHook, CommitLifecycleHook, CommitTransactionOptions,
-    ManifestPublication, commit_transaction,
+    ManifestPublication, commit_transaction, ensure_clone_target_absent,
 };
 
 /// The table snapshot or URI to commit to.
@@ -815,6 +815,14 @@ impl<'a> CommitBuilder<'a> {
                     CommitDestination::Table(Arc::new(dataset))
                 }
             }
+            CommitDestination::Uri(uri)
+                if matches!(transaction.operation, Operation::Clone { .. }) =>
+            {
+                // Check for a concurrent winner without opening its snapshot.
+                ensure_clone_target_absent(commit_handler.as_ref(), &base_path, &object_store, uri)
+                    .await?;
+                CommitDestination::Uri(uri)
+            }
             CommitDestination::Uri(uri) => {
                 // Use the same binding for the destination probe and commit so
                 // the transaction cache recognizes the committed manifest.
@@ -860,8 +868,7 @@ impl<'a> CommitBuilder<'a> {
             }
         }
 
-        // A clone creates a new dataset. The destination may have appeared
-        // after the caller's preflight; never rebase a clone onto its winner.
+        // An existing dataset handle cannot be a clone's destination.
         if dest.table().is_some() && matches!(transaction.operation, Operation::Clone { .. }) {
             return Err(Error::dataset_already_exists(dest.uri()));
         }
