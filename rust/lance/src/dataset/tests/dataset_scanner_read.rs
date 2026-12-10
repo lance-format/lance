@@ -3576,6 +3576,45 @@ async fn test_row_offset_filter_with_deletions() {
     assert_eq!(result["x"].as_primitive::<Int32Type>().values(), &[50, 60]);
 }
 
+#[rstest]
+#[case::disjunction("x > 40 OR _rowoffset < 1", vec![1, 5])]
+#[case::negation("NOT (x > 20 AND _rowoffset > 1)", vec![1, 2])]
+#[case::expression("x + CAST(_rowoffset AS INT) > 42", vec![4, 5])]
+#[tokio::test]
+async fn test_row_offset_filter_reads_unprojected_columns(
+    #[case] predicate: &str,
+    #[case] expected: Vec<i32>,
+) {
+    let batch = arrow_array::record_batch!(
+        ("id", Int32, [1, 2, 3, 4, 5]),
+        ("x", Int32, [10, 20, 30, 40, 50])
+    )
+    .unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        "memory://",
+        Some(WriteParams {
+            max_rows_per_file: 2,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let mut scan = dataset.scan();
+    scan.project(&["id"]).unwrap().filter(predicate).unwrap();
+    let result = scan.try_into_batch().await.unwrap();
+    assert_eq!(
+        result["id"].as_primitive::<Int32Type>().values(),
+        expected.as_slice(),
+        "predicate: {predicate}"
+    );
+
+    let mut count = dataset.scan();
+    count.filter(predicate).unwrap();
+    assert_eq!(count.count_rows().await.unwrap(), expected.len() as u64);
+}
+
 #[tokio::test]
 async fn test_row_offset_filter_precedes_ordered_limit() {
     let batch = arrow_array::record_batch!(("x", Int32, [10, 20, 30, 40, 50])).unwrap();

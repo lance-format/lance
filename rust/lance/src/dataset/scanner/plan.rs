@@ -1379,9 +1379,12 @@ impl Scanner {
                     OnMissing::Ignore,
                 )?;
             }
-            if has_deferred_filter {
-                pre_filter_projection =
-                    pre_filter_projection.union_columns([ROW_ADDR], OnMissing::Ignore)?;
+            if let Some(post_expr) = filter_plan.post_materialization_expr() {
+                // The deferred predicate can reference columns the early read
+                // never loaded, such as `x` in `x > 3 OR _rowoffset < 2`.
+                pre_filter_projection = pre_filter_projection
+                    .union_columns(Planner::column_names_in_expr(post_expr), OnMissing::Ignore)?
+                    .union_columns([ROW_ADDR], OnMissing::Ignore)?;
             }
             plan = self.take(plan, pre_filter_projection)?;
         }
