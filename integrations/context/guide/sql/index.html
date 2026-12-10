@@ -2376,7 +2376,7 @@ produced and delivered, and where the query ran:</p>
 </tr>
 <tr>
 <td><code>stages</code></td>
-<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code> (and <code>planned_tasks</code> when adaptive coalescing ran it as fewer), the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew) and its <code>shuffle_bytes</code>.</td>
+<td>For a completed distributed query (for a staged query that did not complete, the stages it committed), per stage: <code>stage</code>, <code>tasks</code> (and <code>planned_tasks</code> when adaptive staged execution ran it as other tasks: fewer when it coalesced them, more when it split skewed ones), the rows its tasks produced (<code>output_rows</code>, and <code>min_task_rows</code>/<code>max_task_rows</code> over its tasks, which show skew), its <code>shuffle_bytes</code>, and the time its tasks took. <code>task_compute_ms</code> is DataFusion's operator time (<code>elapsed_compute</code>) of its tasks in whole milliseconds, with <code>min_task_compute_ms</code>/<code>max_task_compute_ms</code> for the tasks with the least and the most; operator times can overlap, so this is neither CPU nor wall time, and it is absent when no task reported it. For a staged query, <code>min_task_ms</code>/<code>max_task_ms</code> are the wall times of the shortest and the longest task, from the start of the attempt the stage committed to the owner receiving its output (absent for a stage read from the stage cache).</td>
 </tr>
 <tr>
 <td><code>adaptive</code></td>
