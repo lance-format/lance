@@ -24,7 +24,7 @@ use roaring::RoaringBitmap;
 use super::{ColumnOrdering, FilterPlan, Scanner};
 use crate::Error;
 use crate::index::DatasetIndexExt;
-use crate::index::provenance::ordered_coverage_matches_build;
+use crate::index::provenance::OrderedCoverageVerifier;
 use crate::index::scalar::{IndexDetails, fetch_index_details};
 use crate::index::scalar_logical::load_named_scalar_segments;
 use crate::io::exec::ordered_index_scan::OrderedIndexScanExec;
@@ -516,7 +516,8 @@ impl Scanner {
         }
         let mut best_candidate: Option<CandidatePlan> = None;
 
-        'candidate: for index in indices.iter() {
+        let mut coverage_verifier = None;
+        for index in indices.iter() {
             if index.keyed_field() != Some(field.id)
                 || pinned_same_col_index.is_some_and(|name| name != index.name)
                 || !checked.insert(index.name.as_str())
@@ -604,23 +605,22 @@ impl Scanner {
                     };
                     continue;
                 }
-                for segment in &active_segments {
-                    if let Some(scope) = segment.effective_fragment_bitmap(&usable_bitmap)
-                        && !ordered_coverage_matches_build(&self.dataset, segment, &scope)
-                            .await
-                            .map_err(unreadable)?
-                    {
-                        decline = OrderedIndexDecline::UnsupportedScan {
-                            column: column.clone(),
-                            reason: format!(
-                                "the build inputs for index '{}' cannot be verified on this \
-                                 stable-row-id snapshot",
-                                index.name
-                            )
-                            .into(),
-                        };
-                        continue 'candidate;
-                    }
+                if !coverage_verifier
+                    .get_or_insert_with(|| OrderedCoverageVerifier::new(&self.dataset))
+                    .matches_builds(&active_segments, &usable_bitmap)
+                    .await
+                    .map_err(unreadable)?
+                {
+                    decline = OrderedIndexDecline::UnsupportedScan {
+                        column: column.clone(),
+                        reason: format!(
+                            "the build inputs for index '{}' cannot be verified on this \
+                             stable-row-id snapshot",
+                            index.name
+                        )
+                        .into(),
+                    };
+                    continue;
                 }
             }
 
@@ -909,7 +909,8 @@ fn split_ordered_index_expr(
 mod tests {
     use std::collections::HashMap;
     use std::ops::Range;
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     use arrow_array::{
         Array, ArrayRef, FixedSizeListArray, Float32Array, Int32Array, Int64Array, RecordBatch,
@@ -921,6 +922,7 @@ mod tests {
     use arrow_select::concat::concat_batches;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
+    use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
     use lance_core::{ROW_ADDR, ROW_ADDR_FIELD, utils::address::RowAddress};
     use lance_datafusion::exec::{
         ExecutionMetricValue, ExecutionOutcome, LanceExecutionOptions, analyze_plan_report,
@@ -933,13 +935,16 @@ mod tests {
     use lance_index::scalar::{
         BuiltinIndexType, FullTextSearchQuery, InvertedIndexParams, ScalarIndexParams,
     };
+    use lance_io::object_store::ObjectStoreParams;
     use lance_table::format::IndexMetadata;
     use rstest::rstest;
 
     use super::super::{ColumnOrdering, RowAddrMask, RowAddrTreeMap, Scanner};
     use super::{OrderedIndexDecline, OrderedIndexMode};
     use crate::dataset::transaction::{Operation, Transaction};
-    use crate::dataset::{UpdateBuilder, WriteDestination, WriteParams};
+    use crate::dataset::{
+        ReadParams, UpdateBuilder, WriteDestination, WriteParams, builder::DatasetBuilder,
+    };
     use crate::index::DatasetIndexExt;
     use crate::utils::test::covering::declare_covering;
     use crate::{Dataset, Error};
@@ -1637,6 +1642,123 @@ mod tests {
             .commit_existing_index_segments(INDEX, "ts", segments)
             .await
             .unwrap();
+    }
+
+    async fn write_stable_fragments(num_rows: i32, fragment_rows: usize) -> Dataset {
+        let batch = rows(0..num_rows);
+        let schema = batch.schema();
+        Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: fragment_rows,
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_ordered_stable_rows_declines_excess_historical_deletion_reads() {
+        // Changing 17 external deletion-vector pairs may need 34 reads.
+        let mut dataset = write_stable_fragments(68, 4).await;
+        dataset.delete("id % 4 = 0").await.unwrap();
+        let built = dataset.clone();
+        dataset
+            .create_index(
+                &["ts"],
+                IndexType::BTree,
+                Some(INDEX.into()),
+                &btree(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset.delete("id % 4 = 1").await.unwrap();
+        assert_eq!(dataset.fragments().len(), 17);
+        for (previous, current) in built.fragments().iter().zip(dataset.fragments().iter()) {
+            let previous = previous.deletion_file.as_ref().unwrap();
+            let current = current.deletion_file.as_ref().unwrap();
+            assert!(previous.inline.is_none() && current.inline.is_none());
+            assert_ne!(previous, current);
+        }
+
+        assert_ordered_read(
+            &dataset,
+            |scanner| {
+                order_by_ts(scanner.project(&["id", "ts"]).unwrap());
+            },
+            Expect::Sort {
+                reason_prefix: IndexShape::StableRowIdsClaimingAnUpdatedFragment.reason(),
+            },
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[allow(
+        deprecated,
+        reason = "reopening the fixture must share the same memory store"
+    )]
+    async fn test_ordered_stable_rows_reuses_one_publication_for_many_segments() {
+        let mut dataset = write_stable_fragments(300, 3).await;
+        let ids = (0..100).map(|id| [id]).collect::<Vec<_>>();
+        let scopes = ids.iter().map(|id| id.as_slice()).collect::<Vec<_>>();
+        index_segments(&mut dataset, &btree(), &scopes).await;
+        let publication = dataset.manifest_location().path.clone();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut policy = ProxyObjectStorePolicy::new();
+        policy.set_before_policy("count_publication_reads", {
+            let reads = reads.clone();
+            Arc::new(move |method, path| {
+                if method == "get_opts" && path == &publication {
+                    reads.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            })
+        });
+        let store = ProxyObjectStore::new(
+            dataset.table_state.object_store.inner.clone(),
+            Arc::new(Mutex::new(policy)),
+        );
+        let fresh = DatasetBuilder::from_uri("memory://")
+            .with_read_params(ReadParams {
+                store_options: Some(ObjectStoreParams {
+                    object_store: Some((Arc::new(store), url::Url::parse("memory://").unwrap())),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .load()
+            .await
+            .unwrap();
+        assert_eq!(fresh.load_indices_by_name(INDEX).await.unwrap().len(), 100);
+        reads.store(0, Ordering::Relaxed);
+        fresh
+            .read_transaction_by_version(fresh.version_id())
+            .await
+            .unwrap()
+            .unwrap();
+        let transaction_reads = reads.swap(0, Ordering::Relaxed);
+        assert_ne!(transaction_reads, 0);
+
+        let configure = |scanner: &mut Scanner| {
+            order_by_ts(scanner.project(&["id", "ts"]).unwrap());
+        };
+        let mut scanner = fresh.scan();
+        configure(&mut scanner);
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert!(
+            plan.contains("OrderedIndexScan: index=ts_idx, segments=100"),
+            "{plan}"
+        );
+        assert_eq!(reads.load(Ordering::Relaxed), transaction_reads, "{plan}");
+
+        let actual = scanner.try_into_batch().await.unwrap();
+        let (_, expected) = scan(&fresh, &configure, OrderedIndexMode::Off).await;
+        assert_eq!(actual, expected);
     }
 
     async fn recommit_segment(

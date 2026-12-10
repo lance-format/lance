@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 
+use futures::{StreamExt, TryStreamExt, stream};
 use lance_core::datatypes::{Field, Schema as LanceSchema};
 use lance_core::utils::deletion::DeletionVector;
 use lance_index::frag_reuse::{CompactFragReuseIndex, FragReuseVersion};
@@ -695,7 +696,7 @@ async fn indexed_data_differs<T: TableVersion>(
         return Ok(true);
     };
     let fields = indexed.iter().copied().collect::<Vec<_>>();
-    if !same_field_inputs(
+    if indexed_inputs_differ(
         before.manifest(),
         then,
         after.manifest(),
@@ -705,86 +706,211 @@ async fn indexed_data_differs<T: TableVersion>(
     )? {
         return Ok(true);
     }
+    revives_rows(&before.table, &after.table, then, now).await
+}
+
+fn indexed_inputs_differ(
+    before: &Manifest,
+    then: &Fragment,
+    after: &Manifest,
+    now: &Fragment,
+    fields: &[i32],
+    overlay_watermark: Option<u64>,
+) -> Result<bool> {
+    if !same_field_inputs(before, then, after, now, fields, overlay_watermark)? {
+        return Ok(true);
+    }
     if let Some(deletion) = then.deletion_file.as_ref()
         && deletion.inline.is_none()
         && Some(deletion) == now.deletion_file.as_ref()
     {
-        let base = PhysicalBaseBinding::resolve(before.manifest(), deletion.base_id);
-        if base.is_none()
-            || base != PhysicalBaseBinding::resolve(after.manifest(), deletion.base_id)
-        {
-            return Ok(true);
-        }
+        let base = PhysicalBaseBinding::resolve(before, deletion.base_id);
+        return Ok(base.is_none() || base != PhysicalBaseBinding::resolve(after, deletion.base_id));
     }
-    revives_rows(&before.table, &after.table, then, now).await
+    Ok(false)
 }
 
-/// An older writer could extend an address index's bitmap to fragments it had
-/// rewritten without updating their index entries (#10351). Verify that each
-/// fragment an ordered scan would read still has its indexed build inputs.
-pub(crate) async fn ordered_coverage_matches_build(
-    current: &Dataset,
-    segment: &IndexMetadata,
-    scope: &RoaringBitmap,
-) -> Result<bool> {
-    if segment.base_id.is_some()
-        || current.manifest.branch.is_some()
-        || is_detached_version(current.version_id())
-        || is_detached_version(segment.dataset_version)
-    {
-        // The segment's build version can be relative to a different lineage.
-        return Ok(false);
+/// Cap the storage work done speculatively by the ordered-scan planner.
+const MAX_ORDERED_BUILD_SNAPSHOTS: usize = 8;
+const MAX_ORDERED_DELETION_READS: usize = 32;
+
+struct OrderedBuild {
+    snapshot: Snapshot<Dataset>,
+    published: HashMap<Uuid, IndexMetadata>,
+}
+
+/// Build history shared by the ordered index candidates in one scan plan.
+/// Older writers could extend an address index's bitmap to rewritten fragments
+/// without updating their index entries (#10351).
+pub(crate) struct OrderedCoverageVerifier {
+    current: Snapshot<Dataset>,
+    builds: HashMap<u64, Option<OrderedBuild>>,
+    remaining_deletion_reads: usize,
+}
+
+impl OrderedCoverageVerifier {
+    pub(crate) fn new(dataset: &Dataset) -> Self {
+        Self {
+            current: Snapshot::new(dataset.clone()),
+            builds: HashMap::new(),
+            remaining_deletion_reads: MAX_ORDERED_DELETION_READS,
+        }
     }
-    let Some(publication_version) = segment
-        .dataset_version
-        .checked_add(1)
-        .filter(|version| *version <= current.version_id())
-    else {
-        return Ok(false);
-    };
-    // A merge can inherit the oldest input's build version. Verify that the
-    // next commit actually published these files and covered these fragments.
-    let transaction = match current
-        .read_transaction_by_version(publication_version)
-        .await
-    {
+
+    pub(crate) async fn matches_builds(
+        &mut self,
+        segments: &[IndexMetadata],
+        scope: &RoaringBitmap,
+    ) -> Result<bool> {
+        let current = &self.current.table;
+        if current.manifest.branch.is_some() || is_detached_version(current.version_id()) {
+            return Ok(false);
+        }
+        let mut by_build = BTreeMap::<u64, Vec<_>>::new();
+        for segment in segments {
+            // The next commit must have published the segment for this lineage.
+            if segment.base_id.is_some()
+                || is_detached_version(segment.dataset_version)
+                || segment.dataset_version >= current.version_id()
+            {
+                return Ok(false);
+            }
+            let Some(claimed) = segment.effective_fragment_bitmap(scope) else {
+                return Ok(false);
+            };
+            by_build
+                .entry(segment.dataset_version)
+                .or_default()
+                .push((segment, claimed));
+        }
+
+        let mut loads = Vec::new();
+        for &version in by_build.keys() {
+            if !self.builds.contains_key(&version) {
+                if self.builds.len() + loads.len() == MAX_ORDERED_BUILD_SNAPSHOTS {
+                    return Ok(false);
+                }
+                loads.push(async move {
+                    read_ordered_build(current, version)
+                        .await
+                        .map(|build| (version, build))
+                });
+            }
+        }
+        let io_parallelism = current.table_state.object_store.io_parallelism();
+        let loaded: Vec<_> = stream::iter(loads)
+            .buffer_unordered(io_parallelism)
+            .try_collect()
+            .await?;
+        self.builds.extend(loaded);
+
+        let mut checks = Vec::new();
+        let mut remaining_reads = self.remaining_deletion_reads;
+        for (version, segments) in by_build {
+            let Some(build) = self.builds[&version].as_ref() else {
+                return Ok(false);
+            };
+            for (segment, claimed) in segments {
+                let Some(original) = build.published.get(&segment.uuid) else {
+                    return Ok(false);
+                };
+                if !same_index_storage(original, segment)
+                    || original.keyed_fields() != segment.keyed_fields()
+                    || !original
+                        .fragment_bitmap
+                        .as_ref()
+                        .is_some_and(|coverage| claimed.is_subset(coverage))
+                {
+                    return Ok(false);
+                }
+                let indexed: Vec<_> =
+                    indexed_field_ids(current.schema(), segment.keyed_fields(), &[])?
+                        .into_iter()
+                        .collect();
+                for fragment in &claimed {
+                    let (Some(then), Some(now)) = (
+                        build.snapshot.fragment(fragment),
+                        self.current.fragment(fragment),
+                    ) else {
+                        return Ok(false);
+                    };
+                    if indexed_inputs_differ(
+                        build.snapshot.manifest(),
+                        then,
+                        self.current.manifest(),
+                        now,
+                        &indexed,
+                        None,
+                    )? {
+                        return Ok(false);
+                    }
+                    let Some(previous) = &then.deletion_file else {
+                        continue;
+                    };
+                    let Some(latest) = &now.deletion_file else {
+                        return Ok(false);
+                    };
+                    if previous == latest {
+                        continue;
+                    }
+                    // A changed pair may require two object reads. Fall back
+                    // before issuing any of them if the candidate is too costly.
+                    let reads = usize::from(previous.inline.is_none())
+                        + usize::from(latest.inline.is_none());
+                    let Some(remaining) = remaining_reads.checked_sub(reads) else {
+                        return Ok(false);
+                    };
+                    remaining_reads = remaining;
+                    checks.push(revives_rows(&build.snapshot.table, current, then, now));
+                }
+            }
+        }
+        self.remaining_deletion_reads = remaining_reads;
+
+        // Each changed pair may read the two deletion vectors concurrently.
+        let mut differences = stream::iter(checks).buffer_unordered((io_parallelism / 2).max(1));
+        while let Some(differs) = differences.try_next().await? {
+            if differs {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+async fn read_ordered_build(current: &Dataset, version: u64) -> Result<Option<OrderedBuild>> {
+    let transaction = match current.read_transaction_by_version(version + 1).await {
         Ok(transaction) => transaction,
         Err(
             Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
-        ) => {
-            return Ok(false);
-        }
+        ) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if !transaction.is_some_and(|transaction| {
-        transaction.read_version == segment.dataset_version
-            && matches!(transaction.operation, Operation::CreateIndex { new_indices, .. }
-                if new_indices.iter().any(|original| {
-                    same_index_storage(original, segment)
-                        && original.keyed_fields() == segment.keyed_fields()
-                        && original.fragment_bitmap.as_ref().is_some_and(|coverage| scope.is_subset(coverage))
-                }))
-    }) {
-        return Ok(false);
+    let Some(Transaction {
+        read_version,
+        operation: Operation::CreateIndex { new_indices, .. },
+        ..
+    }) = transaction
+    else {
+        return Ok(None);
+    };
+    if read_version != version {
+        return Ok(None);
     }
-    let built = match current.checkout_version(segment.dataset_version).await {
+    let built = match current.checkout_version(version).await {
         Ok(built) => built,
         Err(
             Error::DatasetNotFound { .. } | Error::NotFound { .. } | Error::VersionNotFound { .. },
-        ) => {
-            return Ok(false);
-        }
+        ) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let indexed = indexed_field_ids(current.schema(), segment.keyed_fields(), &[])?;
-    let built = Snapshot::new(built);
-    let current = Snapshot::new(current.clone());
-    for fragment in scope {
-        if indexed_data_differs(&built, &current, fragment, &indexed, None).await? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Ok(Some(OrderedBuild {
+        snapshot: Snapshot::new(built),
+        published: new_indices
+            .into_iter()
+            .map(|index| (index.uuid, index))
+            .collect(),
+    }))
 }
 
 /// Live coverage of a staged segment that cannot be verified. A listing can
