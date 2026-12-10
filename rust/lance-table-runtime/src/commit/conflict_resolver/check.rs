@@ -252,14 +252,14 @@ impl<'a> TransactionRebase<'a> {
         for overlap in overlaps {
             self.flag_rows_to_check(overlap, since);
         }
-        match &mut self.transaction.operation {
+        // Flagged above, so `finish` settles them row by row: an action set
+        // in `finish_action_set`, a named operation on the marks its own
+        // checks set.
+        match &self.transaction.operation {
             _ if overlaps.is_empty() => Ok(()),
-            Operation::CompositeOperation(composite_operation) => {
-                composite_operation.rebase(overlaps)
-            }
-            // Flagged above on the marks their own checks set, so `finish`
-            // settles them row by row as it does against a named operation.
-            Operation::Delete { .. } | Operation::Update { .. } => Ok(()),
+            Operation::CompositeOperation(_)
+            | Operation::Delete { .. }
+            | Operation::Update { .. } => Ok(()),
             _ => Err(self.retryable_conflict_err(last, last_version)),
         }
     }

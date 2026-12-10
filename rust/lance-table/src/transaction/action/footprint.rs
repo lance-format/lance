@@ -391,8 +391,8 @@ impl IndexWrite {
 pub enum Verdict {
     /// Nothing it depends on changed; it lands as it is.
     Compatible,
-    /// What changed can be rebased past; each [`Overlap`] names one place,
-    /// and [`CompositeOperation::rebase`] rewrites the pending set past it.
+    /// What changed can be rebased past; each [`Overlap`] names one place
+    /// the caller has to merge.
     Rebase(Vec<Overlap>),
     /// It has to be planned again. Says what changed.
     Conflict(Conflict),

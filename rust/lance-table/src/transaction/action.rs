@@ -362,23 +362,6 @@ impl CompositeOperation {
         self.steps.iter().flat_map(|step| step.actions.iter())
     }
 
-    /// Rewrite this operation in place past `overlaps`, the ways it overlaps a
-    /// set that committed after it read, as a [`Verdict::Rebase`] named them.
-    pub fn rebase(&mut self, overlaps: &[Overlap]) -> Result<()> {
-        for overlap in overlaps {
-            match overlap {
-                // The merged deletion file depends on every deletion landed by
-                // the time this operation does, not just the one overlapping
-                // set's, so it is written once the latest version is known and
-                // installed through `set_merged_deletions`.
-                Overlap::Deletions { fragment } => {
-                    self.deletion_file_set_on(*fragment)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Unbind the fields dropped between `read` and `latest` from the files of
     /// fragments this operation mints, removing any file left binding nothing.
     ///
@@ -431,6 +414,14 @@ impl CompositeOperation {
             }
         }
         Ok(())
+    }
+
+    /// The action that sets committed `fragment`'s deletion file, if any.
+    pub fn deletion_file_on(&self, fragment: u64) -> Option<&SetDeletionFile> {
+        self.iter_actions().find_map(|action| match action {
+            Action::SetDeletionFile(set) if set.fragment() == Ref::Committed(fragment) => Some(set),
+            _ => None,
+        })
     }
 
     /// The action that sets `fragment`'s deletion file.
