@@ -1186,6 +1186,27 @@ impl std::fmt::Debug for PlanarSparseDecoder {
     }
 }
 impl PlanarSparseDecoder {
+    fn outer_rows(&self, num_rows: u64) -> Result<u64> {
+        if self.row_scale == 0 || !num_rows.is_multiple_of(self.row_scale) {
+            return Err(Error::invalid_input(format!(
+                "Sparse byte planning requires a positive row scale dividing {num_rows} rows, got {}",
+                self.row_scale,
+            )));
+        }
+        Ok(num_rows / self.row_scale)
+    }
+
+    fn item_bound(plan: &SparseStructuralPlan, rows: u64) -> u64 {
+        plan.layers
+            .iter()
+            .fold(rows.max(plan.num_visible_items), |count, layer| {
+                let (SparseStructuralLayerPlan::Validity { num_slots, .. }
+                | SparseStructuralLayerPlan::List { num_slots, .. }
+                | SparseStructuralLayerPlan::FixedSizeList { num_slots, .. }) = layer;
+                count.max(*num_slots)
+            })
+    }
+
     fn selected_structure(&self, num_rows: u64) -> Result<SparseStructuralSelection> {
         let mut remaining = num_rows;
         let mut ranges = Vec::with_capacity(
@@ -1238,6 +1259,7 @@ impl PlanarSparseDecoder {
         &self,
         num_rows: u64,
         bits_per_value: Option<u64>,
+        bound_allocations: bool,
     ) -> Result<RepeatedSizeEstimate> {
         let is_composite = matches!(
             self.data_type,
@@ -1285,27 +1307,19 @@ impl PlanarSparseDecoder {
         let leaf_slots = selection.plan.num_visible_items;
         // Intermediate empty/null lists can outnumber both parent rows and
         // leaf values. Every enclosing field uses this bound for its buffers.
-        let max_items =
-            selection
-                .plan
-                .layers
-                .iter()
-                .fold(num_rows.max(leaf_slots), |count, layer| {
-                    let (SparseStructuralLayerPlan::Validity { num_slots, .. }
-                    | SparseStructuralLayerPlan::List { num_slots, .. }
-                    | SparseStructuralLayerPlan::FixedSizeList { num_slots, .. }) = layer;
-                    count.max(*num_slots)
-                });
+        let max_items = Self::item_bound(&selection.plan, num_rows);
         let overflow = || Error::not_supported("Sparse decoded byte count overflowed u64");
-        if let Some(bits) = bits_per_value
+        let fixed_bytes = if let Some(bits) = bits_per_value
             && !is_composite
         {
             // Decode restores omitted null slots. Size the output from the
             // selected structure, including Boolean's rounded final byte.
             let bytes = u64::try_from((u128::from(leaf_slots) * u128::from(bits)).div_ceil(8))
                 .map_err(|_| overflow())?;
-            return Ok(RepeatedSizeEstimate { bytes, max_items });
-        }
+            Some(bytes)
+        } else {
+            None
+        };
         let selected = select_position_set(
             &self.state.positions,
             &selection.leaf_ranges,
@@ -1313,6 +1327,14 @@ impl PlanarSparseDecoder {
             "planar byte planning",
         )?;
         let materialized = selected.positions.len();
+        if let Some(bytes) = fixed_bytes
+            && (!bound_allocations
+                || materialized < leaf_slots
+                || self.scalar.is_some()
+                || self.data_type == DataType::Null)
+        {
+            return Ok(RepeatedSizeEstimate { bytes, max_items });
+        }
         // Even an all-null selection needs the leading offset. Nonempty children
         // include their own leading offsets, which conservatively overcounts joins.
         let missing_offsets = if materialized == 0 {
@@ -1320,7 +1342,9 @@ impl PlanarSparseDecoder {
         } else {
             leaf_slots - materialized
         };
-        let mut bytes = if is_composite {
+        let mut bytes = if fixed_bytes.is_some() {
+            0
+        } else if is_composite {
             // Child builders partition capacity between values and validity.
             // Allow another copy of the payload for buffer growth; the field
             // separately counts materialized child buffers and allocation padding.
@@ -1338,16 +1362,24 @@ impl PlanarSparseDecoder {
                 break;
             }
             let take = remaining.min(*available);
-            let child_bytes = if is_composite {
+            let child_bytes = if is_composite || fixed_bytes.is_some() {
                 // A partial or disjoint read can retain twice the stored chunk
-                // bytes. Value-plane rows are composite slots, not parent list rows.
+                // bytes. Zero width requests allocation bounds without requiring
+                // a codec payload estimate; schema sizing covers restored values.
                 decoder
                     .decoded_repeated_bytes(take, Some(0))?
                     .bytes
                     .checked_mul(2)
                     .ok_or_else(overflow)?
             } else {
-                decoder.decoded_expanded_bytes(take)?
+                let child = decoder.decoded_expanded_bytes(take)?;
+                if bound_allocations {
+                    // MiniBlock builders reserve twice the stored chunk bytes.
+                    // Direct field estimates retain their logical-size contract.
+                    child.checked_mul(2).ok_or_else(overflow)?
+                } else {
+                    child
+                }
             };
             bytes = bytes.checked_add(child_bytes).ok_or_else(overflow)?;
             remaining -= take;
@@ -1356,6 +1388,9 @@ impl PlanarSparseDecoder {
             return Err(Error::invalid_input(
                 "Sparse value decoders ended before the planned leaf values",
             ));
+        }
+        if let Some(fixed_bytes) = fixed_bytes {
+            bytes = bytes.max(fixed_bytes);
         }
         Ok(RepeatedSizeEstimate { bytes, max_items })
     }
@@ -1366,51 +1401,42 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         self.num_rows
     }
 
-    fn decoded_dictionary_bytes(&self, num_rows: u64) -> Result<DictionarySizeEstimate> {
+    fn all_null_size(&self, num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        if self.structural_projection.is_some() || self.scalar.is_some() {
+            return Ok(None);
+        }
         if num_rows == 0 {
-            return Ok(DictionarySizeEstimate::default());
+            return Ok(Some(RepeatedSizeEstimate::default()));
         }
-        let value_type = self.retained_dictionary_value_type()?;
-        if self.structural_projection.is_some()
-            || self.scalar.is_some()
-            || self.row_scale != 1
-            || self.state.plan.layers.is_empty()
-            || self
-                .state
-                .plan
-                .layers
-                .iter()
-                .any(|layer| !matches!(layer, SparseStructuralLayerPlan::Validity { .. }))
-            || self.state.positions.len() != self.state.plan.num_visible_items
-            || self.decoders.len() != 1
-        {
-            return Err(Error::not_supported(
-                "Sparse retained dictionary planning requires row-preserving validity and one dictionary covering every slot",
-            ));
-        }
-        // Chunked dictionary values keep null slots and schedule one child even
-        // for disjoint ranges. Its remaining keys are in the same row domain.
-        let (decoder, available) = self.decoders.front().ok_or_else(|| {
-            Error::not_supported("Sparse retained dictionary value decoder is missing")
-        })?;
-        if num_rows > *available {
-            return Err(Error::invalid_input(format!(
-                "Sparse dictionary byte planning requested {num_rows} rows but only {available} are scheduled"
-            )));
-        }
-        let mut estimate = decoder.decoded_dictionary_bytes(num_rows)?;
-        // Restored Struct/key validity, dictionary value validity and Boolean
-        // values can each retain a separate 64-byte Arrow bitmap allocation.
-        // Field decoders account for the logical validity lengths separately.
-        let overflow = || Error::not_supported("Sparse dictionary bitmap padding overflowed u64");
-        let bitmap_padding = self.state.plan.layers.iter().try_fold(
-            64 * (1 + u64::from(value_type == &DataType::Boolean)),
-            |padding, _| padding.checked_add(64).ok_or_else(overflow),
+        let rows = self.outer_rows(num_rows)?;
+        let selection = self.selected_structure(rows)?;
+        let selected = select_position_set(
+            &self.state.positions,
+            &selection.leaf_ranges,
+            self.state.plan.num_visible_items,
+            "planar null byte planning",
         )?;
-        estimate.bytes = estimate.bytes.checked_add(bitmap_padding).ok_or_else(|| {
-            Error::not_supported("Sparse retained dictionary byte count overflowed u64")
-        })?;
-        Ok(estimate)
+        if !selected.positions.is_empty() {
+            return Ok(None);
+        }
+        // This is the same empty value-task selection that decode restores
+        // with new_null_array, even when the page has values outside the range.
+        Ok(Some(RepeatedSizeEstimate {
+            bytes: (selection.plan.layers.len() as u64)
+                .checked_mul(64)
+                .ok_or_else(|| {
+                    Error::not_supported("All-null sparse structural padding overflowed u64")
+                })?,
+            max_items: Self::item_bound(&selection.plan, rows),
+        }))
+    }
+
+    fn decoded_dictionary_bytes(&self, num_rows: u64) -> Result<DictionarySizeEstimate> {
+        let estimate = self.decoded_repeated_dictionary_size(num_rows)?;
+        Ok(DictionarySizeEstimate {
+            bytes: estimate.repeated.bytes,
+            dictionary_items: estimate.dictionary_items,
+        })
     }
 
     fn decoded_repeated_dictionary_bytes(&self, num_rows: u64) -> Result<RepeatedSizeEstimate> {
@@ -1432,38 +1458,17 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         }
         if self.structural_projection.is_some()
             || self.scalar.is_some()
-            || self.row_scale != 1
             || self.state.positions.len() != self.state.plan.num_visible_items
-            || !self
-                .state
-                .plan
-                .layers
-                .iter()
-                .any(|layer| matches!(layer, SparseStructuralLayerPlan::List { .. }))
-            || self
-                .state
-                .plan
-                .layers
-                .iter()
-                .any(|layer| matches!(layer, SparseStructuralLayerPlan::FixedSizeList { .. }))
+            || self.state.plan.layers.is_empty()
         {
             return Err(Error::not_supported(
-                "Repeated sparse dictionary planning requires List/Validity layers and dictionary values covering every slot",
+                "Repeated sparse dictionary planning requires dictionary values covering every slot",
             ));
         }
-        let selection = self.selected_structure(num_rows)?;
+        let rows = self.outer_rows(num_rows)?;
+        let selection = self.selected_structure(rows)?;
         let leaf_slots = selection.plan.num_visible_items;
-        let max_items =
-            selection
-                .plan
-                .layers
-                .iter()
-                .fold(num_rows.max(leaf_slots), |count, layer| {
-                    let (SparseStructuralLayerPlan::Validity { num_slots, .. }
-                    | SparseStructuralLayerPlan::List { num_slots, .. }
-                    | SparseStructuralLayerPlan::FixedSizeList { num_slots, .. }) = layer;
-                    count.max(*num_slots)
-                });
+        let max_items = Self::item_bound(&selection.plan, rows);
         let estimate = if leaf_slots == 0 {
             // Empty selections schedule no value tasks and retain no dictionary
             // values. An empty string/binary child still needs its first offset.
@@ -1493,11 +1498,14 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         };
         // Each restored layer may retain a separately rounded bitmap. Reserve
         // offset allocation slack too, including an empty dictionary value child.
-        let padding = self.state.plan.layers.iter().try_fold(64_u64, |bytes, _| {
-            bytes.checked_add(64).ok_or_else(|| {
-                Error::not_supported("Repeated sparse dictionary padding overflowed u64")
-            })
-        })?;
+        let padding = self.state.plan.layers.iter().try_fold(
+            64 * (1 + u64::from(value_type == &DataType::Boolean)),
+            |bytes, _| {
+                bytes.checked_add(64).ok_or_else(|| {
+                    Error::not_supported("Repeated sparse dictionary padding overflowed u64")
+                })
+            },
+        )?;
         let bytes = estimate.bytes.checked_add(padding).ok_or_else(|| {
             Error::not_supported("Repeated sparse dictionary buffers overflowed u64")
         })?;
@@ -1511,24 +1519,17 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         if num_rows == 0 {
             return Ok(0);
         }
-        // Struct validity preserves the leaf row domain. Lists require a
-        // separate parent-to-child row mapping.
         if self.structural_projection.is_some()
             || self.scalar.is_some()
-            || self.row_scale != 1
             || self.state.plan.layers.is_empty()
-            || self
-                .state
-                .plan
-                .layers
-                .iter()
-                .any(|layer| !matches!(layer, SparseStructuralLayerPlan::Validity { .. }))
         {
             return Err(Error::not_supported(
-                "Sparse byte planning requires row-preserving validity layers",
+                "Sparse byte planning requires loaded structural layers and variable values",
             ));
         }
-        Ok(self.value_bytes(num_rows, None)?.bytes)
+        Ok(self
+            .value_bytes(self.outer_rows(num_rows)?, None, false)?
+            .bytes)
     }
 
     fn decoded_repeated_bytes(
@@ -1539,44 +1540,20 @@ impl StructuralPageDecoder for PlanarSparseDecoder {
         if num_rows == 0 {
             return Ok(RepeatedSizeEstimate::default());
         }
-        let has_fsl_layers = self
-            .state
-            .plan
-            .layers
-            .iter()
-            .any(|layer| matches!(layer, SparseStructuralLayerPlan::FixedSizeList { .. }));
         if self.structural_projection.is_some()
             || bits_per_value.is_none() && self.scalar.is_some()
             || bits_per_value.is_some() && self.decoders.len() > 1
-            || bits_per_value.is_none() && (self.row_scale != 1 || has_fsl_layers)
-            || has_fsl_layers && self.has_dictionary_values
-            || self
-                .state
-                .plan
-                .layers
-                .iter()
-                .take_while(|layer| !matches!(layer, SparseStructuralLayerPlan::List { .. }))
-                .any(|layer| matches!(layer, SparseStructuralLayerPlan::FixedSizeList { .. }))
-            || !self
-                .state
-                .plan
-                .layers
-                .iter()
-                .any(|layer| matches!(layer, SparseStructuralLayerPlan::List { .. }))
+            || self.state.plan.layers.is_empty()
         {
             return Err(Error::not_supported(
                 "Repeated byte planning is unavailable for this sparse layout",
             ));
         }
-        if self.row_scale == 0 || !num_rows.is_multiple_of(self.row_scale) {
-            return Err(Error::invalid_input(format!(
-                "Sparse byte planning requires a positive row scale dividing {num_rows} rows, got {}",
-                self.row_scale,
-            )));
-        }
-        // Structural FSL fields request scaled rows, but loaded sparse ranges
-        // use parent rows. The selected plan already expands FSL child slots.
-        let mut estimate = self.value_bytes(num_rows / self.row_scale, bits_per_value)?;
+        // Scheduling and draining use the product of every structural FSL
+        // dimension, including dimensions below a List. The selected plan
+        // already expands child slots, so do not scale them a second time.
+        let rows = self.outer_rows(num_rows)?;
+        let mut estimate = self.value_bytes(rows, bits_per_value, true)?;
         // Enclosing fields count logical validity bits. Each nullable layer can
         // also retain a separately rounded Arrow bitmap. Fixed-width values
         // and empty/all-null offsets can allocate rounded buffers too.
@@ -2422,29 +2399,18 @@ mod tests {
             }
         }
         let prefix = decoder.decoded_bytes(3).unwrap();
-        let error = decoder.decoded_bytes(4).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("one dictionary covering every slot")
-        );
-        assert!(error.to_string().contains("on page 1"));
+        let mixed = decoder.decoded_bytes(4).unwrap();
+        assert_eq!(decoder.decoded_bytes(4).unwrap(), mixed);
         assert_eq!(decoder.decoded_bytes(3).unwrap(), prefix);
         let decoded = decoder.drain(3).unwrap().decode().unwrap().array;
         assert_eq!(decoded.data_type(), &data_type);
         assert_eq!(decoded.null_count(), 3);
         assert!(prefix >= logical_buffer_bytes(&decoded.to_data()));
         assert_eq!(decoder.plan_decoded_bytes(0).unwrap(), [0; 8]);
-        let error = decoder.decoded_bytes(1).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("one dictionary covering every slot")
-        );
-        // The unsupported estimate must leave the ordinary all-null read intact.
+        let null_bound = decoder.decoded_bytes(3).unwrap();
+        assert_eq!(decoder.decoded_bytes(3).unwrap(), null_bound);
         let decoded = decoder.drain(3).unwrap().decode().unwrap().array;
+        assert!(null_bound >= decoded.get_buffer_memory_size() as u64);
         assert_eq!(decoded.data_type(), &data_type);
         assert_eq!(decoded.null_count(), 3);
     }
@@ -3054,6 +3020,7 @@ mod tests {
     fn retained_dictionary_byte_planning_limits(#[case] bytes: Option<u64>) {
         let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Int32));
         let mut decoder = null_decoder(1, data_type);
+        decoder.has_dictionary_values = true;
         Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(1);
         decoder
             .decoders
@@ -3080,11 +3047,7 @@ mod tests {
         }
         let error = decoder.decoded_dictionary_bytes(2).unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("requested 2 rows but only 1 are scheduled")
-        );
+        assert!(error.to_string().contains("exceeds scheduled rows"));
         assert_eq!(decoder.range_offset, 0);
         assert_eq!(decoder.ranges.front(), Some(&(0..1)));
         assert_eq!(decoder.decoders[0].1, 1);
@@ -3102,7 +3065,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .contains("one dictionary covering every slot")
+                    .contains("one retained dictionary decoder")
             );
         }
     }
@@ -3301,7 +3264,7 @@ mod tests {
     #[rstest::rstest]
     #[case::variable(DataType::Utf8, None, false)]
     #[case::physical_dictionary(DataType::Int32, Some(32), true)]
-    fn repeated_structural_fsl_declines_unsupported_values(
+    fn repeated_structural_fsl_variable_and_dictionary_values(
         #[case] data_type: DataType,
         #[case] bits: Option<u64>,
         #[case] has_dictionary: bool,
@@ -3309,20 +3272,21 @@ mod tests {
     ) {
         let mut decoder = list_fsl_decoder(1, 2, dimension, data_type);
         decoder.has_dictionary_values = has_dictionary;
-        // The sparse wrapper does not expose its physical dictionary through
-        // dictionary_len, so the field's dictionary guard cannot catch it.
+        // Cardinality used for estimates must not introduce recovery row limits.
         assert_eq!(decoder.dictionary_len(), None);
         assert_eq!(
             decoder.decoded_repeated_bytes(0, bits).unwrap(),
             RepeatedSizeEstimate::default()
         );
-        let error = decoder.decoded_repeated_bytes(dimension, bits).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("Repeated byte planning is unavailable")
+        let estimate = decoder.decoded_repeated_bytes(dimension, bits).unwrap();
+        assert_eq!(estimate.max_items, 2 * dimension);
+        assert!(estimate.bytes >= 4 * (2 * dimension + u64::from(bits.is_none())));
+        assert_eq!(
+            decoder.decoded_repeated_bytes(dimension, bits).unwrap(),
+            estimate
         );
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.ranges.front(), Some(&(0..1)));
     }
 
     #[rstest::rstest]
@@ -3429,7 +3393,7 @@ mod tests {
     #[case::empty(UnsupportedLayout::EmptyLayers)]
     #[case::projection(UnsupportedLayout::Projection)]
     #[case::fsl_before_list(UnsupportedLayout::FixedSizeList)]
-    fn repeated_fixed_width_declines_unsupported_layouts(
+    fn repeated_fixed_width_layout_requirements(
         #[case] layout: UnsupportedLayout,
         #[values(false, true)] is_fsl: bool,
     ) {
@@ -3470,15 +3434,20 @@ mod tests {
                 ),
             _ => unreachable!(),
         }
-        let error = decoder
-            .decoded_repeated_bytes(1, Some(if is_fsl { 0 } else { 32 }))
-            .unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(
-            error
-                .to_string()
-                .contains("Repeated byte planning is unavailable")
-        );
+        let result = decoder.decoded_repeated_bytes(1, Some(if is_fsl { 0 } else { 32 }));
+        if matches!(layout, UnsupportedLayout::FixedSizeList) {
+            let estimate = result.unwrap();
+            assert_eq!(estimate.max_items, 1);
+            assert!(estimate.bytes >= 4);
+        } else {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::NotSupported { .. }));
+            assert!(
+                error
+                    .to_string()
+                    .contains("Repeated byte planning is unavailable")
+            );
+        }
     }
 
     #[test]
@@ -3626,7 +3595,7 @@ mod tests {
     #[case::scaled_rows(UnsupportedLayout::ScaledRows)]
     #[case::scalar(UnsupportedLayout::Scalar)]
     #[case::no_list(UnsupportedLayout::EmptyLayers)]
-    fn repeated_dictionary_unsupported_layouts(#[case] layout: UnsupportedLayout) {
+    fn repeated_dictionary_layout_requirements(#[case] layout: UnsupportedLayout) {
         let data_type = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
         let mut decoder = list_decoder(2, 1, data_type);
         decoder.has_dictionary_values = true;
@@ -3667,9 +3636,34 @@ mod tests {
             }
             _ => unreachable!(),
         };
-        let error = decoder.decoded_repeated_dictionary_size(1).unwrap_err();
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains("requires List/Validity layers"));
+        if matches!(
+            layout,
+            UnsupportedLayout::FixedSizeList | UnsupportedLayout::EmptyLayers
+        ) {
+            let estimate = decoder.decoded_repeated_dictionary_size(1).unwrap();
+            assert_eq!(estimate.dictionary_items, 4);
+            assert_eq!(estimate.repeated.max_items, 1);
+            assert!(estimate.repeated.bytes >= 32);
+            assert_eq!(
+                decoder.decoded_dictionary_bytes(1).unwrap().bytes,
+                estimate.repeated.bytes
+            );
+        } else {
+            let error = decoder.decoded_repeated_dictionary_size(1).unwrap_err();
+            if matches!(layout, UnsupportedLayout::ScaledRows) {
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains("positive row scale dividing"));
+            } else {
+                assert!(matches!(error, Error::NotSupported { .. }));
+                assert!(
+                    error
+                        .to_string()
+                        .contains("dictionary values covering every slot")
+                );
+            }
+        }
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.ranges.front(), Some(&(0..2)));
     }
 
     #[rstest::rstest]
@@ -3722,7 +3716,7 @@ mod tests {
     }
 
     #[rstest::rstest]
-    #[case::known(Some(12), Some(16), Some(164))]
+    #[case::known(Some(12), Some(16), Some(192))]
     #[case::overflow(Some(u64::MAX), Some(1), None)]
     #[case::padding_overflow(Some(u64::MAX - 64), Some(0), None)]
     #[case::unknown(Some(12), None, None)]
@@ -3764,7 +3758,7 @@ mod tests {
         }
         // A later unsupported child must not affect the selected prefix.
         if first == Some(12) {
-            assert_eq!(decoder.decoded_repeated_bytes(1, None).unwrap().bytes, 144);
+            assert_eq!(decoder.decoded_repeated_bytes(1, None).unwrap().bytes, 156);
         }
         assert_eq!(decoder.range_offset, 0);
         assert_eq!(decoder.decoders.len(), 2);
@@ -4014,7 +4008,7 @@ mod tests {
     #[case::scaled_rows(UnsupportedLayout::ScaledRows)]
     #[case::unsupported_type(UnsupportedLayout::Type)]
     #[case::scalar(UnsupportedLayout::Scalar)]
-    fn byte_planning_declines_unsupported_layouts(
+    fn byte_planning_layout_requirements(
         #[case] layout: UnsupportedLayout,
         #[values(false, true)] retained: bool,
     ) {
@@ -4025,6 +4019,7 @@ mod tests {
         };
         let mut decoder = null_decoder(2, data_type);
         if retained {
+            decoder.has_dictionary_values = true;
             Arc::get_mut(&mut decoder.state).unwrap().positions = SparsePositionPlan::all(2);
             decoder
                 .decoders
@@ -4033,11 +4028,11 @@ mod tests {
         let expected_message = if retained && matches!(&layout, UnsupportedLayout::Type) {
             "requires Arrow Dictionary output"
         } else if retained {
-            "requires row-preserving validity"
+            "dictionary values covering every slot"
         } else if matches!(&layout, UnsupportedLayout::Type) {
             "requires binary or string values"
         } else {
-            "requires row-preserving validity layers"
+            "requires loaded structural layers and variable values"
         };
         let validity = SparseValiditySet {
             meaning: SparseValidityMeaning::NullPositions,
@@ -4083,53 +4078,59 @@ mod tests {
                 decoder.scalar = Some(Arc::new(StringArray::from(vec!["value"])))
             }
         }
-        let error = if retained {
-            assert_eq!(
-                decoder.decoded_dictionary_bytes(0).unwrap(),
-                DictionarySizeEstimate::default()
-            );
-            decoder.decoded_dictionary_bytes(1).unwrap_err()
+        assert_eq!(decoder.decoded_expanded_bytes(0).unwrap(), 0);
+        assert_eq!(
+            decoder.decoded_dictionary_bytes(0).unwrap(),
+            DictionarySizeEstimate::default()
+        );
+        let result = if retained {
+            decoder
+                .decoded_dictionary_bytes(1)
+                .map(|estimate| estimate.bytes)
         } else {
-            decoder.decoded_expanded_bytes(1).unwrap_err()
+            decoder.decoded_expanded_bytes(1)
         };
-        assert!(matches!(error, Error::NotSupported { .. }));
-        assert!(error.to_string().contains(expected_message));
-        // Exercise each repeated-layout guard with a List present, rather than
-        // letting the missing-List guard hide unsupported child layouts.
-        if !matches!(
+        if matches!(
             layout,
-            UnsupportedLayout::List | UnsupportedLayout::EmptyLayers
+            UnsupportedLayout::List | UnsupportedLayout::FixedSizeList
         ) {
-            Arc::get_mut(&mut decoder.state)
-                .unwrap()
-                .plan
-                .layers
-                .insert(
-                    0,
-                    list_decoder(2, 1, DataType::Utf8).state.plan.layers[0].clone(),
-                );
+            let bytes = result.unwrap();
+            assert!(bytes >= if retained { 32 } else { 8 });
+            let repeated = if retained {
+                decoder.decoded_repeated_dictionary_bytes(1).unwrap()
+            } else {
+                decoder.decoded_repeated_bytes(1, None).unwrap()
+            };
+            assert!(repeated.bytes >= bytes);
+            assert_eq!(repeated.max_items, 1);
+        } else {
+            let error = result.unwrap_err();
+            if matches!(layout, UnsupportedLayout::ScaledRows) {
+                assert!(matches!(error, Error::InvalidInput { .. }));
+                assert!(error.to_string().contains("positive row scale dividing"));
+            } else {
+                assert!(matches!(error, Error::NotSupported { .. }));
+                assert!(error.to_string().contains(expected_message), "{error}");
+            }
         }
-        if matches!(layout, UnsupportedLayout::List) && !retained {
-            assert!(decoder.decoded_repeated_bytes(1, None).is_ok());
-            let error = decoder.decoded_repeated_bytes(1, Some(32)).unwrap_err();
+        // The variable-value API must still reject fixed-width and retained types.
+        if matches!(layout, UnsupportedLayout::Type)
+            || retained
+                && matches!(
+                    layout,
+                    UnsupportedLayout::List | UnsupportedLayout::FixedSizeList
+                )
+        {
+            let error = decoder.decoded_repeated_bytes(1, None).unwrap_err();
             assert!(matches!(error, Error::NotSupported { .. }));
             assert!(
                 error
                     .to_string()
-                    .contains("Repeated byte planning is unavailable")
+                    .contains("requires binary or string values")
             );
-        } else {
-            let error = decoder.decoded_repeated_bytes(1, None).unwrap_err();
-            assert!(matches!(error, Error::NotSupported { .. }));
-            let expected = if matches!(layout, UnsupportedLayout::Type)
-                || retained && matches!(layout, UnsupportedLayout::List)
-            {
-                "requires binary or string values"
-            } else {
-                "Repeated byte planning is unavailable"
-            };
-            assert!(error.to_string().contains(expected));
         }
+        assert_eq!(decoder.range_offset, 0);
+        assert_eq!(decoder.ranges.front(), Some(&(0..2)));
     }
 
     #[tokio::test]

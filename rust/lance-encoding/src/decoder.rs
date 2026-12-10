@@ -4804,6 +4804,20 @@ pub struct RepeatedDictionarySizeEstimate {
 }
 
 pub trait StructuralPageDecoder: std::fmt::Debug + Send {
+    /// Bounds restored leaf and enclosing structural slots when the selected
+    /// rows materialize only null values. Bytes account for structural allocation
+    /// padding; field decoders add schema-based null buffers. `None` means this
+    /// page cannot prove that its selection has no materialized values; it is
+    /// not an empty bound.
+    ///
+    /// For example, an all-null dictionary page still restores its key buffer,
+    /// whereas selecting empty lists needs offsets but no keys. Field decoders
+    /// combine this bound with their output schema to size those buffers.
+    /// Like byte estimates, this does not perform I/O or advance any cursor.
+    fn all_null_size(&self, _num_rows: u64) -> Result<Option<RepeatedSizeEstimate>> {
+        Ok(None)
+    }
+
     /// Number of stored dictionary values, if this decoder preserves dictionary encoding.
     fn dictionary_len(&self) -> Option<u64> {
         None
@@ -4868,8 +4882,9 @@ pub trait StructuralPageDecoder: std::fmt::Debug + Send {
     /// A fixed-size-list field passes zero and bounds its materialized buffers
     /// separately using `max_items`, including child validity and null slots.
     /// Sparse pages can delegate this zero-width request to a row-preserving
-    /// value plane after mapping parent rows to FSL slots. Its bound accounts
-    /// for stored allocations, while the sparse page retains the parent mapping.
+    /// fixed-width value plane after mapping parent rows to stored slots. Its
+    /// bound accounts for stored allocations, while the sparse page retains the
+    /// parent mapping and counts materialized scalar or composite buffers.
     fn decoded_repeated_bytes(
         &self,
         _num_rows: u64,
