@@ -204,6 +204,9 @@ fn cause_clause(cause: &ConflictCause, schema: &Schema) -> String {
             Part::FieldDefinition(id) => {
                 format!("the definition of {} changed", field(schema, *id))
             }
+            Part::FieldTypeIdentity(id) => {
+                format!("the type identity of {} changed", field(schema, *id))
+            }
             Part::NewRowSchema => "a field was added or made required".to_string(),
             Part::Schema => "the schema changed".to_string(),
             Part::Fragments => "the fragments changed".to_string(),

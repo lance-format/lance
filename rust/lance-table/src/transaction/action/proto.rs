@@ -148,9 +148,6 @@ macro_rules! define_action_proto {
                     $(Some(pb_actions::action::Action::$variant(action)) => {
                         Ok(Self::$variant(action.try_into()?))
                     })*
-                    Some(pb_actions::action::Action::AddClustering(_)) => Err(Error::not_supported(
-                        "AddClustering actions are not supported by this version of Lance",
-                    )),
                     Some(pb_actions::action::Action::AddFragmentWithMetadata(_)) => Err(Error::not_supported(
                         "AddFragmentWithMetadata actions are not supported by this version of Lance",
                     )),
@@ -183,12 +180,12 @@ mod tests {
     use crate::system_index::mem_wal::CompactedSsTable;
     use crate::transaction::UpdateMap;
     use crate::transaction::action::{
-        AddBase, AddDataFile, AddField, AddFragment, AddFragmentParts, AddIndexSegment,
-        AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage, AdjustIndexCoverageParts,
-        AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate, DropField, DropIndex,
-        RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment, ReserveFragmentIds,
-        ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile, TombstoneFieldData,
-        UpdateCompactedSsTables,
+        AddBase, AddClustering, AddDataFile, AddField, AddFragment, AddFragmentParts,
+        AddIndexSegment, AddIndexSegmentParts, AddOverlays, AdjustIndexCoverage,
+        AdjustIndexCoverageParts, AlterField, AssertCellsUnchanged, AssertUniqueKeys, ConfigUpdate,
+        DropField, DropIndex, RefreshRowVersionMetadata, RemoveFragment, RemoveIndexSegment,
+        ReserveFragmentIds, ReserveRowIds, ResetTable, RowSelection, SelectedRows, SetDeletionFile,
+        TombstoneFieldData, UpdateCompactedSsTables,
     };
     use arrow_schema::{DataType, Field as ArrowField};
     use chrono::DateTime;
@@ -205,10 +202,19 @@ mod tests {
     }
 
     fn all_actions(
-        clustering_id: Option<u32>,
+        clustering_id: Option<Ref>,
         metadata: Arc<HashMap<String, String>>,
     ) -> Vec<Action> {
         vec![
+            Action::AddClustering(
+                AddClustering::try_new(
+                    0,
+                    vec![FieldRef::Committed(0), FieldRef::Local(0)],
+                    "org.example.cluster".into(),
+                    1,
+                )
+                .unwrap(),
+            ),
             Action::AddFragment(AddFragment::new_unchecked(AddFragmentParts {
                 id: Ref::Local(0),
                 physical_rows: 10,
@@ -394,13 +400,14 @@ mod tests {
 
     #[rstest]
     #[case::plain(None, false)]
-    #[case::clustering(Some(7), false)]
+    #[case::clustering(Some(Ref::Committed(7)), false)]
     #[case::metadata(None, true)]
-    #[case::both(Some(7), true)]
-    #[case::zero(Some(0), true)]
-    #[case::maximum(Some(u32::MAX), true)]
+    #[case::both(Some(Ref::Committed(7)), true)]
+    #[case::zero(Some(Ref::Committed(0)), true)]
+    #[case::local(Some(Ref::Local(0)), true)]
+    #[case::maximum(Some(Ref::Committed(u64::from(u32::MAX))), true)]
     fn test_composite_operation_round_trips(
-        #[case] clustering_id: Option<u32>,
+        #[case] clustering_id: Option<Ref>,
         #[case] has_metadata: bool,
     ) {
         let metadata = if has_metadata {
@@ -445,10 +452,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::clustering(
-        pb_actions::action::Action::AddClustering(pb_actions::AddClustering::default()),
-        "AddClustering"
-    )]
     #[case::fragment(
         pb_actions::action::Action::AddFragmentWithMetadata(pb_actions::AddFragment::default()),
         "AddFragmentWithMetadata"
@@ -472,25 +475,13 @@ mod tests {
     }
 
     #[rstest]
-    #[case::absent(None, false)]
-    #[case::committed(Some(Ref::Committed(7).into()), false)]
-    #[case::metadata(None, true)]
-    #[case::both(Some(Ref::Committed(7).into()), true)]
-    fn test_object_metadata_is_rejected_until_implemented(
-        #[case] clustering_id: Option<pb_actions::Ref>,
-        #[case] has_metadata: bool,
-        #[values(false, true)] is_index_segment: bool,
-    ) {
-        let unsupported = clustering_id.is_some() || has_metadata;
-        let metadata = if has_metadata {
-            std::collections::HashMap::from([("provider.key".into(), String::new())])
-        } else {
-            Default::default()
-        };
+    #[case::fragment(false)]
+    #[case::index_segment(true)]
+    fn test_empty_clustering_ref_is_rejected(#[case] is_index_segment: bool) {
+        let clustering_id = Some(pb_actions::Ref { kind: None });
         let fragment = pb_actions::AddFragment {
             id: Some(Ref::Local(0).into()),
             clustering_id,
-            metadata: metadata.clone(),
             ..Default::default()
         };
         let segment = pb_actions::AddIndexSegment {
@@ -501,7 +492,6 @@ mod tests {
                 fragments: vec![Ref::Committed(0).into()],
             }),
             clustering_id,
-            metadata,
             ..Default::default()
         };
         let (action, name) = if is_index_segment {
@@ -518,19 +508,12 @@ mod tests {
         let message = pb_actions::Action {
             action: Some(action),
         };
-        let result = Action::try_from(message);
-        if unsupported {
-            let error = result.unwrap_err();
-            assert!(
-                matches!(error, Error::NotSupported { .. }),
-                "{name}: {error:?}"
-            );
-            assert!(error.to_string().contains(name), "{error}");
-            assert!(error.to_string().contains("clustering_id"), "{error}");
-            assert!(error.to_string().contains("metadata"), "{error}");
-        } else {
-            result.unwrap();
-        }
+        let error = Action::try_from(message).unwrap_err();
+        assert!(
+            matches!(error, Error::InvalidInput { .. }),
+            "{name}: {error:?}"
+        );
+        assert!(error.to_string().contains("committed or local"), "{error}");
     }
 
     #[test]
