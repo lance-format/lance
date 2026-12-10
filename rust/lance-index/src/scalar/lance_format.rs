@@ -457,6 +457,13 @@ async fn collect_index_batches(
 
 #[async_trait]
 impl IndexReader for CurrentIndexReader {
+    fn with_io_stats(
+        &self,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Option<Arc<dyn IndexReader>> {
+        Some(Arc::new(Self(self.0.with_io_stats(stats))))
+    }
+
     fn metadata_cache(&self) -> Option<WeakLanceCache> {
         Some(self.0.metadata_cache())
     }
@@ -751,6 +758,113 @@ impl IndexReader for CurrentIndexReader {
     }
 }
 
+impl LanceIndexStore {
+    #[cfg(test)]
+    pub(crate) fn scheduler_stats(&self) -> lance_io::scheduler::ScanStats {
+        self.scheduler.stats()
+    }
+
+    async fn open_index_file_inner(
+        &self,
+        name: &str,
+        open_io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
+        bind_returned_reader: bool,
+    ) -> Result<Arc<dyn IndexReader>> {
+        let path = self.index_file_path(name)?;
+        // Use cached file size if available, otherwise unknown (requires HEAD call)
+        let cached_size = self
+            .file_sizes
+            .get(name)
+            .map(|&size| CachedFileSize::new(size))
+            .unwrap_or_else(CachedFileSize::unknown);
+        let base_file_scheduler = self
+            .scheduler
+            .open_file_with_priority(&path, self.io_priority, &cached_size)
+            .await?;
+        let open_file_scheduler = match &open_io_stats {
+            Some(stats) => base_file_scheduler.with_io_stats(stats.clone()),
+            None => base_file_scheduler.clone(),
+        };
+        let options = FileReaderOptions::default();
+        let metadata_key = IndexFileMetadataKey { path: &path };
+
+        // Fast path: the file's metadata was decoded by an earlier open of this
+        // same (immutable) file. Build the reader from it directly so that no
+        // footer/schema/column-metadata bytes are fetched again.
+        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
+            let reader_scheduler = if bind_returned_reader {
+                open_file_scheduler
+            } else {
+                base_file_scheduler
+            };
+            let io = Arc::new(
+                LanceEncodingsIo::new(reader_scheduler)
+                    .with_read_chunk_size(options.read_chunk_size),
+            );
+            let reader = CurrentFileReader::try_open_with_file_metadata(
+                io,
+                path,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                metadata,
+                &self.metadata_cache,
+                options,
+            )
+            .await?;
+            return Ok(Arc::new(CurrentIndexReader(reader)));
+        }
+
+        match versions::open_self_described_reader(
+            open_file_scheduler,
+            Arc::<DecoderPlugins>::default(),
+            &self.metadata_cache,
+            options.clone(),
+        )
+        .await?
+        {
+            OpenedFileReader::V1 { .. } => {
+                // Legacy files are not cached; they are opened through the v1
+                // reader which has its own (manifest-based) metadata handling.
+                let reader = V1FileReader::try_new_self_described(
+                    &self.object_store,
+                    &path,
+                    Some(&self.metadata_cache),
+                )
+                .await?;
+                Ok(Arc::new(V1IndexReader(reader)))
+            }
+            OpenedFileReader::Current(reader) => {
+                let metadata = reader.metadata().clone();
+                self.metadata_cache
+                    .insert_with_key(&metadata_key, metadata.clone())
+                    .await;
+                if open_io_stats.is_some() && !bind_returned_reader {
+                    // Opening I/O was attributed to `open_io_stats`, but the caller
+                    // intends to cache this reader across unrelated future queries:
+                    // rebuild a zero-I/O handle on the unbound base scheduler so no
+                    // per-request recorder is retained.
+                    let io = Arc::new(
+                        LanceEncodingsIo::new(base_file_scheduler)
+                            .with_read_chunk_size(options.read_chunk_size),
+                    );
+                    let unbound = CurrentFileReader::try_open_with_file_metadata(
+                        io,
+                        path,
+                        None,
+                        Arc::<DecoderPlugins>::default(),
+                        metadata,
+                        &self.metadata_cache,
+                        options,
+                    )
+                    .await?;
+                    return Ok(Arc::new(CurrentIndexReader(unbound)));
+                }
+                Ok(Arc::new(CurrentIndexReader(reader)))
+            }
+        }
+    }
+}
+
 #[async_trait]
 impl IndexStore for LanceIndexStore {
     fn as_any(&self) -> &dyn Any {
@@ -834,66 +948,24 @@ impl IndexStore for LanceIndexStore {
     }
 
     async fn open_index_file(&self, name: &str) -> Result<Arc<dyn IndexReader>> {
-        let path = self.index_file_path(name)?;
-        // Use cached file size if available, otherwise unknown (requires HEAD call)
-        let cached_size = self
-            .file_sizes
-            .get(name)
-            .map(|&size| CachedFileSize::new(size))
-            .unwrap_or_else(CachedFileSize::unknown);
-        let file_scheduler = self
-            .scheduler
-            .open_file_with_priority(&path, self.io_priority, &cached_size)
-            .await?;
-        let options = FileReaderOptions::default();
-        let metadata_key = IndexFileMetadataKey { path: &path };
+        self.open_index_file_inner(name, None, false).await
+    }
 
-        // Fast path: the file's metadata was decoded by an earlier open of this
-        // same (immutable) file. Build the reader from it directly so that no
-        // footer/schema/column-metadata bytes are fetched again.
-        if let Some(metadata) = self.metadata_cache.get_with_key(&metadata_key).await {
-            let io = Arc::new(
-                LanceEncodingsIo::new(file_scheduler).with_read_chunk_size(options.read_chunk_size),
-            );
-            let reader = CurrentFileReader::try_open_with_file_metadata(
-                io,
-                path,
-                None,
-                Arc::<DecoderPlugins>::default(),
-                metadata,
-                &self.metadata_cache,
-                options,
-            )
-            .await?;
-            return Ok(Arc::new(CurrentIndexReader(reader)));
-        }
+    async fn open_index_file_with_io_stats(
+        &self,
+        name: &str,
+        stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(stats), true).await
+    }
 
-        match versions::open_self_described_reader(
-            file_scheduler,
-            Arc::<DecoderPlugins>::default(),
-            &self.metadata_cache,
-            options,
-        )
-        .await?
-        {
-            OpenedFileReader::V1 { .. } => {
-                // Legacy files are not cached; they are opened through the v1
-                // reader which has its own (manifest-based) metadata handling.
-                let reader = V1FileReader::try_new_self_described(
-                    &self.object_store,
-                    &path,
-                    Some(&self.metadata_cache),
-                )
-                .await?;
-                Ok(Arc::new(V1IndexReader(reader)))
-            }
-            OpenedFileReader::Current(reader) => {
-                self.metadata_cache
-                    .insert_with_key(&metadata_key, reader.metadata().clone())
-                    .await;
-                Ok(Arc::new(CurrentIndexReader(reader)))
-            }
-        }
+    async fn open_index_file_recording_open(
+        &self,
+        name: &str,
+        open_stats: Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>,
+    ) -> Result<Arc<dyn IndexReader>> {
+        self.open_index_file_inner(name, Some(open_stats), false)
+            .await
     }
 
     async fn copy_index_file(&self, name: &str, dest_store: &dyn IndexStore) -> Result<IndexFile> {
@@ -2833,6 +2905,58 @@ mod tests {
                 .await?;
             assert_eq!(repeated, [expected.slice(2, 1), expected.slice(2, 1)]);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_current_index_reader_with_io_stats_isolates_concurrent_reads() -> Result<()> {
+        use lance_io::scheduler::IoStats;
+
+        let tempdir = TempDir::default();
+        let (object_store, store) = concrete_test_store(&tempdir);
+        let store = LanceIndexStore::with_format_version(
+            object_store,
+            store.index_dir,
+            store.metadata_cache,
+            ConcreteFileVersion::V2_2,
+        );
+        let batch = arrow_array::record_batch!(
+            ("values", Utf8, ["alpha", "beta", "gamma", "delta"]),
+            ("ids", UInt64, [10, 20, 30, 40])
+        )?;
+        let mut writer = store.new_index_file("shared.lance", batch.schema()).await?;
+        writer.write_record_batch(batch).await?;
+        let file = writer.finish().await?;
+
+        let shared = store.open_index_file(&file.path).await?;
+        let stats_a = IoStats::new();
+        let stats_b = IoStats::new();
+        let reader_a = shared.with_io_stats(stats_a.recorder()).unwrap();
+        let reader_b = shared.with_io_stats(stats_b.recorder()).unwrap();
+
+        let (batch_a, batch_b, batch_unbound) = tokio::join!(
+            reader_a.read_range(0..2, Some(&["ids"])),
+            reader_b.read_range(0..4, Some(&["values", "ids"])),
+            shared.read_range(2..4, Some(&["values"])),
+        );
+        assert_eq!(batch_a?.num_rows(), 2);
+        assert_eq!(batch_b?.num_rows(), 4);
+        assert_eq!(batch_unbound?.num_rows(), 2);
+
+        let snap_a = stats_a.snapshot();
+        let snap_b = stats_b.snapshot();
+        assert!(snap_a.bytes_read > 0 && snap_a.iops > 0);
+        assert!(snap_b.bytes_read > 0 && snap_b.iops > 0);
+        // Reading both columns (`values` + `ids`) must exceed reading only `ids`,
+        // and subsequent reads on the unbound shared reader must not leak into either sink.
+        assert!(snap_b.bytes_read > snap_a.bytes_read);
+
+        let extra = shared.read_range(0..4, None).await?;
+        assert_eq!(extra.num_rows(), 4);
+        assert_eq!(stats_a.snapshot().bytes_read, snap_a.bytes_read);
+        assert_eq!(stats_a.snapshot().iops, snap_a.iops);
+        assert_eq!(stats_b.snapshot().bytes_read, snap_b.bytes_read);
+        assert_eq!(stats_b.snapshot().iops, snap_b.iops);
         Ok(())
     }
 }

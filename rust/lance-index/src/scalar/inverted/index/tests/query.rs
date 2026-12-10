@@ -4526,11 +4526,14 @@ async fn test_address_projection_reuses_cold_reservation_after_another_pool_warm
     // The other pool publishes the address column before the first caller
     // enters the load. Each pool needs its own projection reservation.
     let (warming_projection, warming_reservation) = docs
-        .address_projection_with_pool_reservation(Some((&pool_b, reserve_projection(&pool_b))))
+        .address_projection_with_pool_reservation(
+            Some((&pool_b, reserve_projection(&pool_b))),
+            None,
+        )
         .await
         .unwrap();
     let (resumed_projection, resumed_reservation) = docs
-        .address_projection_with_pool_reservation(Some((&pool_a, cold_reservation.clone())))
+        .address_projection_with_pool_reservation(Some((&pool_a, cold_reservation.clone())), None)
         .await
         .expect("the warm column must reuse the first caller's existing reservation");
     let resumed_reservation = resumed_reservation.unwrap();

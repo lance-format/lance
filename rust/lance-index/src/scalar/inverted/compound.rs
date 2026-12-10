@@ -4137,6 +4137,7 @@ async fn load_compound_partition(
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<Option<LoadedPartition>> {
     // Resolve visibility BEFORE issuing posting reads so partitions filtered
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     // out by a selective prefilter skip 100% of posting and length I/O.
     let modern_prep = if partition.docs.legacy().is_none() {
         let documents = partition.docs.modern().cloned().ok_or_else(|| {
@@ -4151,7 +4152,7 @@ async fn load_compound_partition(
             Some(visibility) => visibility,
             None => {
                 documents
-                    .visibility(mask.clone(), materialize_selected)
+                    .visibility_with_io_stats(mask.clone(), materialize_selected, io_stats.clone())
                     .await?
             }
         };
@@ -4206,7 +4207,7 @@ async fn load_compound_partition(
             tokio::try_join!(futures::future::try_join_all(leaf_loads), async {
                 match documents.cached_lengths() {
                     Some(lengths) => Ok(lengths),
-                    None => documents.lengths().await,
+                    None => documents.lengths_with_io_stats(io_stats).await,
                 }
             })?;
         let projection = documents.resident_address_projection();
@@ -4404,11 +4405,15 @@ fn collect_single_partition(
 
 async fn resolve_deferred_compound_rows(
     deferred: DeferredCompoundRows,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<Vec<ScoredRow<u64>>> {
     let mut resolved = Vec::with_capacity(deferred.rows.len());
     for rows in deferred.rows.chunks(SCORE_FLOOR_RESOLUTION_BATCH_SIZE) {
         let doc_ids = rows.iter().map(|row| row.row_id).collect::<Vec<_>>();
-        let addresses = deferred.documents.resolve_addresses(&doc_ids).await?;
+        let addresses = deferred
+            .documents
+            .resolve_addresses_with_io_stats(&doc_ids, io_stats.clone())
+            .await?;
         if addresses.len() != rows.len() {
             return Err(Error::internal(format!(
                 "compound FTS resolved {} addresses for {} DocIds",
@@ -4432,7 +4437,11 @@ async fn reload_compound_partition_with_projection(
     mask: Arc<RowAddrMask>,
     metrics: Arc<dyn MetricsCollector>,
 ) -> Result<LoadedPartition> {
-    let projection = overflow.documents.address_projection().await?;
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
+    let projection = overflow
+        .documents
+        .address_projection_with_io_stats(io_stats)
+        .await?;
     let mut loaded = load_compound_partition(
         overflow.segment_ordinal,
         overflow.partition_ordinal,
@@ -4760,12 +4769,12 @@ async fn compound_search_impl(
                 }
             }
             if !deferred_list.is_empty() {
-                let resolved_batches = futures::future::try_join_all(
-                    deferred_list
-                        .into_iter()
-                        .map(resolve_deferred_compound_rows),
-                )
-                .await?;
+                let io_stats = metrics.io_stats().map(|s| s.recorder());
+                let resolved_batches =
+                    futures::future::try_join_all(deferred_list.into_iter().map(|deferred| {
+                        resolve_deferred_compound_rows(deferred, io_stats.clone())
+                    }))
+                    .await?;
                 for rows in resolved_batches {
                     for row in rows {
                         let status = collector.insert(row);

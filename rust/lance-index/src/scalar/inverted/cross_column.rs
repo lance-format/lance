@@ -693,6 +693,7 @@ async fn load_source_leaves(
 async fn source_visibility(
     documents: &Arc<PartitionDocuments>,
     mask: Arc<RowAddrMask>,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<DocVisibility> {
     let materialize_selected = mask.max_len().is_some_and(|selected| {
         u128::from(selected).saturating_mul(100)
@@ -700,7 +701,11 @@ async fn source_visibility(
     });
     match documents.immediate_visibility(mask.clone(), materialize_selected) {
         Some(visibility) => Ok(visibility),
-        None => documents.visibility(mask, materialize_selected).await,
+        None => {
+            documents
+                .visibility_with_io_stats(mask, materialize_selected, io_stats)
+                .await
+        }
     }
 }
 
@@ -727,10 +732,11 @@ async fn load_masked_cross_column_source_for_leaves(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats.clone()).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -752,13 +758,14 @@ async fn load_masked_cross_column_source_for_leaves(
     // Only sources with at least one matching posting need scoring lengths or
     // row-address projection. These independent document columns load once and
     // in parallel.
+    let lengths_io_stats = io_stats.clone();
     let lengths = async {
         match documents.cached_lengths() {
             Some(lengths) => Ok(lengths),
-            None => documents.lengths().await,
+            None => documents.lengths_with_io_stats(lengths_io_stats).await,
         }
     };
-    let projection = documents.address_projection();
+    let projection = documents.address_projection_with_io_stats(io_stats);
     let (lengths, projection) = futures::try_join!(lengths, projection)?;
 
     Ok(Some(LoadedCrossColumnSource {
@@ -793,10 +800,11 @@ async fn load_masked_generator_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let visibility = source_visibility(&documents, mask).await?;
+    let visibility = source_visibility(&documents, mask, io_stats).await?;
     if visibility.is_empty() {
         return Ok(None);
     }
@@ -872,10 +880,13 @@ async fn load_candidate_cross_column_source(
         return Ok(None);
     }
 
+    let io_stats = metrics.io_stats().map(|s| s.recorder());
     let documents = partition.docs.modern().cloned().ok_or_else(|| {
         Error::internal("cross-column FTS source changed from modern to legacy documents")
     })?;
-    let projection = documents.address_projection().await?;
+    let projection = documents
+        .address_projection_with_io_stats(io_stats.clone())
+        .await?;
     let selected = projection
         .select_sorted_addresses(candidates.as_slice())
         .await?;
@@ -902,7 +913,7 @@ async fn load_candidate_cross_column_source(
         Some(lengths) => LoadedScoringLengths::Dense(lengths),
         None if documents.prefer_sparse_document_read(candidate_doc_ids.len()) => {
             let resolved = documents
-                .resolve_scoring_documents(&candidate_doc_ids)
+                .resolve_scoring_documents_with_io_stats(&candidate_doc_ids, io_stats)
                 .await?
                 .into_iter()
                 .map(
@@ -915,7 +926,7 @@ async fn load_candidate_cross_column_source(
                 .collect();
             LoadedScoringLengths::Sparse(resolved)
         }
-        None => LoadedScoringLengths::Dense(documents.lengths().await?),
+        None => LoadedScoringLengths::Dense(documents.lengths_with_io_stats(io_stats).await?),
     };
 
     Ok(Some(LoadedCrossColumnSource {
@@ -1045,10 +1056,11 @@ fn collect_local_generator_candidates(
 
 async fn resolve_generator_candidates(
     source: LocalGeneratorCandidates,
+    io_stats: Option<Arc<dyn lance_core::utils::io_stats::IoStatsRecorder>>,
 ) -> Result<ResolvedGeneratorCandidates> {
     let documents = source
         .documents
-        .resolve_scoring_documents(&source.candidate_docs)
+        .resolve_scoring_documents_with_io_stats(&source.candidate_docs, io_stats)
         .await?
         .into_iter()
         .map(
@@ -1577,10 +1589,11 @@ pub async fn cross_column_compound_search(
         })
         .await?;
         if let Some(local_candidates) = local_candidates {
+            let io_stats = metrics.io_stats().map(|s| s.recorder());
             let resolved = stream::iter(
                 local_candidates
                     .into_iter()
-                    .map(resolve_generator_candidates),
+                    .map(|source| resolve_generator_candidates(source, io_stats.clone())),
             )
             .buffer_unordered(parallelism)
             .try_collect::<Vec<_>>()
