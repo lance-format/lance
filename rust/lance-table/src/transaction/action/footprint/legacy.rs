@@ -320,19 +320,13 @@ impl Footprint {
         rewritten_indices: &[RewrittenIndex],
         writes_frag_reuse_index: bool,
     ) {
-        self.did.compacted_fragments.extend(
-            groups
-                .iter()
-                .flat_map(|group| &group.old_fragments)
-                .map(|fragment| fragment.id),
-        );
-        self.remap_indices_over(
-            groups
-                .iter()
-                .flat_map(|group| &group.old_fragments)
-                .map(|fragment| fragment.id)
-                .collect(),
-        );
+        let compacted: HashSet<u64> = groups
+            .iter()
+            .flat_map(|group| &group.old_fragments)
+            .map(|fragment| fragment.id)
+            .collect();
+        self.did.compacted_fragments.extend(&compacted);
+        self.remap_indices_over(compacted);
         for index in rewritten_indices {
             self.write_segment(index.old_id);
         }
