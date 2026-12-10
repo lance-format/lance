@@ -93,8 +93,10 @@ import java.util.stream.Collectors;
  *
  * <p>Arrow Java has no 32 or 64-bit decimal vector. Data read from Lance (scans, take, sample,
  * namespace queries) carries Decimal32 and Decimal64 columns as Decimal128 with the same precision
- * and scale, and writing data that declares a Decimal32 or Decimal64 field throws {@link
- * UnsupportedOperationException} (https://github.com/lance-format/lance/issues/11681).
+ * and scale. Appending to an existing dataset, merge insert, and fragment column updates accept
+ * Decimal128 values for top-level Decimal32 and Decimal64 columns of the same scale. A value
+ * outside the target precision throws {@link IllegalArgumentException}. Input data that declares a
+ * Decimal32 or Decimal64 field throws {@link UnsupportedOperationException}.
  */
 public class Dataset implements Closeable {
   static {
@@ -476,23 +478,26 @@ public class Dataset implements Closeable {
     if (effectiveSession == null && options.getSession().isPresent()) {
       effectiveSession = options.getSession().get();
     }
-    long sessionHandle = effectiveSession != null ? effectiveSession.getNativeHandle() : 0;
-
-    Dataset dataset =
-        openNative(
-            path,
-            options.getVersion(),
-            options.getRef(),
-            options.getBlockSize(),
-            options.getIndexCacheSizeBytes(),
-            options.getMetadataCacheSizeBytes(),
-            options.getStorageOptions(),
-            baseStoreParams,
-            options.getSerializedManifest(),
-            sessionHandle,
-            namespaceClient,
-            tableId,
-            namespaceClientManagedVersioning);
+    Dataset dataset;
+    // Pin the session so a concurrent close() cannot free the handle during the native call.
+    try (Session pinnedSession = effectiveSession == null ? null : effectiveSession.pin()) {
+      long sessionHandle = pinnedSession != null ? pinnedSession.getNativeHandle() : 0;
+      dataset =
+          openNative(
+              path,
+              options.getVersion(),
+              options.getRef(),
+              options.getBlockSize(),
+              options.getIndexCacheSizeBytes(),
+              options.getMetadataCacheSizeBytes(),
+              options.getStorageOptions(),
+              baseStoreParams,
+              options.getSerializedManifest(),
+              sessionHandle,
+              namespaceClient,
+              tableId,
+              namespaceClientManagedVersioning);
+    }
     dataset.separateDerivedAllocators = selfManagedAllocator;
     if (selfManagedAllocator) {
       dataset.ownAllocator(allocator == null ? new RootAllocator(Long.MAX_VALUE) : allocator);
@@ -2020,6 +2025,22 @@ public class Dataset implements Closeable {
   }
 
   private native FragmentStatistics nativeGetFragmentStatistics();
+
+  /**
+   * Get per-fragment physical row counts, base data-file sizes, and row slicing eligibility for
+   * scan planning. Like {@link #getFragmentStatistics()}, this reads only the open snapshot's
+   * metadata and returns arrays in manifest order.
+   *
+   * @return planning statistics including the basic fragment statistics from the same snapshot
+   */
+  public FragmentPlanningStatistics getFragmentPlanningStatistics() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return nativeGetFragmentPlanningStatistics();
+    }
+  }
+
+  private native FragmentPlanningStatistics nativeGetFragmentPlanningStatistics();
 
   /**
    * Get per-fragment column-layout statistics for this dataset version: how many data files hold a

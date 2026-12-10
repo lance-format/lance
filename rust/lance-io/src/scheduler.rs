@@ -815,6 +815,7 @@ async fn run_io_loop(tasks: Arc<IoQueue>) {
 
 #[derive(Debug)]
 struct StatsCollector {
+    secondary: Option<Arc<dyn IoStatsRecorder>>,
     iops: AtomicU64,
     requests: AtomicU64,
     bytes_read: AtomicU64,
@@ -823,6 +824,7 @@ struct StatsCollector {
 impl StatsCollector {
     fn new() -> Self {
         Self {
+            secondary: None,
             iops: AtomicU64::new(0),
             requests: AtomicU64::new(0),
             bytes_read: AtomicU64::new(0),
@@ -860,10 +862,63 @@ impl StatsCollector {
 }
 
 impl IoStatsRecorder for StatsCollector {
+    fn record_fragments_selected(&self, count: usize) {
+        if let Some(sink) = &self.secondary {
+            sink.record_fragments_selected(count);
+        }
+    }
+
     fn record_request(&self, request: &[Range<u64>]) {
         // Inherent methods take precedence in resolution, so this delegates to
         // the inherent `record_request` above rather than recursing.
-        Self::record_request(self, request)
+        Self::record_request(self, request);
+        if let Some(sink) = &self.secondary {
+            sink.record_request(request);
+        }
+    }
+
+    fn record_request_transform(&self, logical: &[Range<u64>], physical: &[Range<u64>]) {
+        Self::record_request(self, physical);
+        if let Some(sink) = &self.secondary {
+            sink.record_request_transform(logical, physical);
+        }
+    }
+
+    fn records_cloud_reader_attempts(&self) -> bool {
+        self.secondary
+            .as_ref()
+            .is_some_and(|sink| sink.records_cloud_reader_attempts())
+    }
+
+    fn record_cloud_reader_attempt(&self, body_bytes: u64, failed: bool) {
+        if let Some(sink) = &self.secondary {
+            sink.record_cloud_reader_attempt(body_bytes, failed);
+        }
+    }
+
+    fn records_read_lifecycle(&self) -> bool {
+        self.secondary
+            .as_ref()
+            .is_some_and(|sink| sink.records_read_lifecycle())
+    }
+
+    fn record_read_started(&self, queue_time: std::time::Duration) {
+        if let Some(sink) = &self.secondary {
+            sink.record_read_started(queue_time);
+        }
+    }
+
+    fn record_read_completed(&self, read_time: std::time::Duration) {
+        if let Some(sink) = &self.secondary {
+            sink.record_read_completed(read_time);
+        }
+    }
+
+    fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+        self.add(iops, requests, bytes_read);
+        if let Some(sink) = &self.secondary {
+            sink.record_aggregated_stats(iops, requests, bytes_read);
+        }
     }
 }
 
@@ -980,11 +1035,31 @@ impl IoStats {
         Self(Arc::new(StatsCollector::new()))
     }
 
+    /// Create an [`IoStats`] counter that also forwards every I/O event
+    /// (requests, range transforms, lifecycle callbacks, cloud attempts, and
+    /// fragment selections) to a per-call `recorder`.
+    ///
+    /// ```
+    /// use lance_io::scheduler::IoStats;
+    ///
+    /// let outer = IoStats::new();
+    /// let per_call = IoStats::with_recorder(outer.recorder());
+    /// per_call.record_request(&[0..16]);
+    /// assert_eq!(per_call.snapshot().bytes_read, 16);
+    /// assert_eq!(outer.snapshot().bytes_read, 16);
+    /// ```
+    pub fn with_recorder(recorder: Arc<dyn IoStatsRecorder>) -> Self {
+        Self(Arc::new(StatsCollector {
+            secondary: Some(recorder),
+            ..StatsCollector::new()
+        }))
+    }
+
     /// Record a single completed request.  `request` holds the byte ranges as
     /// actually submitted to storage (post coalescing/splitting), so the counts
     /// reflect physical I/O.
     pub fn record_request(&self, request: &[Range<u64>]) {
-        self.0.record_request(request);
+        IoStatsRecorder::record_request(self.0.as_ref(), request);
     }
 
     /// Take an immutable snapshot of the current cumulative counters.
@@ -1003,7 +1078,12 @@ impl IoStats {
     /// fold in I/O measured on a separate scheduler (e.g. the one-time reads
     /// performed while opening an index).
     pub fn add_scan_stats(&self, stats: &ScanStats) {
-        self.0.add(stats.iops, stats.requests, stats.bytes_read);
+        IoStatsRecorder::record_aggregated_stats(
+            self.0.as_ref(),
+            stats.iops,
+            stats.requests,
+            stats.bytes_read,
+        );
     }
 }
 
@@ -1348,6 +1428,7 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
         })
     }
 
@@ -1360,6 +1441,25 @@ impl ScanScheduler {
         file_size_bytes: &CachedFileSize,
     ) -> Result<FileScheduler> {
         self.open_file_with_priority(path, 0, file_size_bytes).await
+    }
+
+    /// Open a range reader even when the object fits in one store block.
+    /// Requests can merge adjacent ranges without reading the intervening bytes
+    /// of disjoint ranges.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use lance_io::scheduler::ScanScheduler;
+    /// # use object_store::path::Path;
+    /// # async fn example(scheduler: Arc<ScanScheduler>, path: Path) -> lance_core::Result<()> {
+    /// let file = scheduler.open_file_for_ranges(&path).await?;
+    /// let header = file.submit_single(0..8, 0).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn open_file_for_ranges(self: &Arc<Self>, path: &Path) -> Result<FileScheduler> {
+        let reader = self.object_store.open(path).await?;
+        Ok(self.open_reader(reader.into()).with_block_size(0))
     }
 
     /// Open a [`FileScheduler`] over an already-open [`Reader`].
@@ -1383,6 +1483,7 @@ impl ScanScheduler {
             extra_stats: None,
             metadata_read_size: None,
             request_planner: None,
+            disable_prefetch: false,
         }
     }
 
@@ -1691,6 +1792,7 @@ pub struct FileScheduler {
     /// When set, a request's ranges become reads by this planner's plan
     /// instead of by merging ranges at most `block_size` apart.
     request_planner: Option<Arc<RequestPlanner>>,
+    disable_prefetch: bool,
 }
 
 fn is_close_together(range1: &Range<u64>, range2: &Range<u64>, block_size: u64) -> bool {
@@ -2029,17 +2131,33 @@ impl FileScheduler {
         self.root.io_buffer_size
     }
 
+    /// Opt out of speculative range reads when the caller budgets memory for
+    /// only the requested data. Ordinary I/O still uses the scan scheduler.
+    #[doc(hidden)]
+    pub fn without_prefetch(mut self) -> Self {
+        self.disable_prefetch = true;
+        self
+    }
+
+    /// Maximum speculative range size that fits in one physical I/O and
+    /// within the scan scheduler's read-ahead budget, if permitted.
+    #[doc(hidden)]
+    pub fn max_single_prefetch_size(&self) -> Option<u64> {
+        if self.disable_prefetch {
+            return None;
+        }
+        let budget = self.io_buffer_size();
+        Some(if budget == 0 {
+            self.max_iop_size
+        } else {
+            self.max_iop_size.min(budget)
+        })
+    }
+
     pub fn with_priority(&self, priority: u64) -> Self {
         Self {
-            reader: self.reader.clone(),
-            root: self.root.clone(),
-            block_size: self.block_size,
-            max_iop_size: self.max_iop_size,
             base_priority: priority,
-            bypass_backpressure: self.bypass_backpressure,
-            extra_stats: self.extra_stats.clone(),
-            metadata_read_size: self.metadata_read_size,
-            request_planner: self.request_planner.clone(),
+            ..self.clone()
         }
     }
 
@@ -3482,6 +3600,184 @@ mod tests {
         assert_eq!(second.iops.load(Ordering::Relaxed), 2);
         assert_eq!(second.started.load(Ordering::Relaxed), 2);
         assert_eq!(second.completed.load(Ordering::Relaxed), 2);
+    }
+
+    #[derive(Debug, Default)]
+    struct FullForwardingRecorder {
+        fragments_selected: AtomicU64,
+        requests: AtomicU64,
+        iops: AtomicU64,
+        bytes_read: AtomicU64,
+        logical_ranges: Mutex<Vec<Range<u64>>>,
+        physical_ranges: Mutex<Vec<Range<u64>>>,
+        cloud_attempts: AtomicU64,
+        cloud_bytes: AtomicU64,
+        cloud_failures: AtomicU64,
+        started: AtomicU64,
+        completed: AtomicU64,
+    }
+
+    impl IoStatsRecorder for FullForwardingRecorder {
+        fn record_fragments_selected(&self, count: usize) {
+            self.fragments_selected
+                .fetch_add(count as u64, Ordering::Relaxed);
+        }
+
+        fn record_request(&self, ranges: &[Range<u64>]) {
+            self.requests.fetch_add(1, Ordering::Relaxed);
+            self.iops.fetch_add(ranges.len() as u64, Ordering::Relaxed);
+            self.bytes_read.fetch_add(
+                ranges.iter().map(|r| r.end - r.start).sum(),
+                Ordering::Relaxed,
+            );
+        }
+
+        fn record_request_transform(
+            &self,
+            logical_ranges: &[Range<u64>],
+            physical_ranges: &[Range<u64>],
+        ) {
+            self.logical_ranges
+                .lock()
+                .unwrap()
+                .extend_from_slice(logical_ranges);
+            self.physical_ranges
+                .lock()
+                .unwrap()
+                .extend_from_slice(physical_ranges);
+            self.record_request(physical_ranges);
+        }
+
+        fn records_cloud_reader_attempts(&self) -> bool {
+            true
+        }
+
+        fn record_cloud_reader_attempt(&self, body_bytes: u64, failed: bool) {
+            self.cloud_attempts.fetch_add(1, Ordering::Relaxed);
+            self.cloud_bytes.fetch_add(body_bytes, Ordering::Relaxed);
+            if failed {
+                self.cloud_failures.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        fn records_read_lifecycle(&self) -> bool {
+            true
+        }
+
+        fn record_read_started(&self, _queue_time: Duration) {
+            self.started.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn record_read_completed(&self, _read_time: Duration) {
+            self.completed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn record_aggregated_stats(&self, iops: u64, requests: u64, bytes_read: u64) {
+            self.iops.fetch_add(iops, Ordering::Relaxed);
+            self.requests.fetch_add(requests, Ordering::Relaxed);
+            self.bytes_read.fetch_add(bytes_read, Ordering::Relaxed);
+        }
+    }
+
+    #[rstest]
+    #[case::standard(false)]
+    #[case::lite(true)]
+    #[tokio::test]
+    async fn io_stats_with_recorder_forwards_all_events_and_isolates_concurrent_reads(
+        #[case] use_lite_scheduler: bool,
+    ) {
+        let forwarded = Arc::new(FullForwardingRecorder::default());
+        let io_stats = IoStats::with_recorder(forwarded.clone());
+        let recorder = io_stats.recorder();
+
+        assert!(recorder.records_cloud_reader_attempts());
+        assert!(recorder.records_read_lifecycle());
+        recorder.record_fragments_selected(3);
+        recorder.record_cloud_reader_attempt(512, false);
+        recorder.record_cloud_reader_attempt(128, true);
+        io_stats.record_request(&[0..64]);
+        recorder.record_request_transform(&[0..10, 20..30], &[0..30]);
+        io_stats.add_scan_stats(&ScanStats {
+            iops: 5,
+            requests: 2,
+            bytes_read: 400,
+        });
+
+        let snap = io_stats.snapshot();
+        assert_eq!(snap.requests, 4);
+        assert_eq!(snap.iops, 7);
+        assert_eq!(snap.bytes_read, 494);
+        assert_eq!(forwarded.fragments_selected.load(Ordering::Relaxed), 3);
+        assert_eq!(forwarded.requests.load(Ordering::Relaxed), 4);
+        assert_eq!(forwarded.iops.load(Ordering::Relaxed), 7);
+        assert_eq!(forwarded.bytes_read.load(Ordering::Relaxed), 494);
+        assert_eq!(
+            *forwarded.logical_ranges.lock().unwrap(),
+            vec![0..10, 20..30]
+        );
+        assert_eq!(*forwarded.physical_ranges.lock().unwrap(), vec![0..30]);
+        assert_eq!(forwarded.cloud_attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(forwarded.cloud_bytes.load(Ordering::Relaxed), 640);
+        assert_eq!(forwarded.cloud_failures.load(Ordering::Relaxed), 1);
+
+        // Concurrent reads on one shared FileScheduler/ScanScheduler with distinct
+        // `IoStats::with_recorder` sinks must never cross-contaminate.
+        let path = Path::parse("concurrent-wrapped-stats").unwrap();
+        let object_store = Arc::new(ObjectStore::memory());
+        object_store.put(&path, &vec![0; 16_000]).await.unwrap();
+        let scheduler = ScanScheduler::new(
+            object_store,
+            SchedulerConfig {
+                use_lite_scheduler: Some(use_lite_scheduler),
+                ..SchedulerConfig::default_for_testing()
+            },
+        );
+        let shared_file = scheduler
+            .open_file(&path, &CachedFileSize::unknown())
+            .await
+            .unwrap()
+            .with_block_size(0);
+
+        let rec_a = Arc::new(FullForwardingRecorder::default());
+        let rec_b = Arc::new(FullForwardingRecorder::default());
+        let stats_a = IoStats::with_recorder(rec_a.clone());
+        let stats_b = IoStats::with_recorder(rec_b.clone());
+
+        let (res_a, res_b, res_untracked) = tokio::join!(
+            shared_file
+                .with_io_stats(stats_a.recorder())
+                .submit_request(vec![0..500], 0),
+            shared_file
+                .with_io_stats(stats_b.recorder())
+                .submit_request(vec![2_000..3_200, 10_000..10_300], 0),
+            shared_file.submit_request(vec![5_000..5_700], 0),
+        );
+        res_a.unwrap();
+        res_b.unwrap();
+        res_untracked.unwrap();
+
+        let snap_a = stats_a.snapshot();
+        assert_eq!(snap_a.requests, 1);
+        assert_eq!(snap_a.iops, 1);
+        assert_eq!(snap_a.bytes_read, 500);
+        assert_eq!(rec_a.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.iops.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.bytes_read.load(Ordering::Relaxed), 500);
+        assert_eq!(rec_a.started.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_a.completed.load(Ordering::Relaxed), 1);
+
+        let snap_b = stats_b.snapshot();
+        assert_eq!(snap_b.requests, 1);
+        assert_eq!(snap_b.iops, 2);
+        assert_eq!(snap_b.bytes_read, 1_500);
+        assert_eq!(rec_b.requests.load(Ordering::Relaxed), 1);
+        assert_eq!(rec_b.iops.load(Ordering::Relaxed), 2);
+        assert_eq!(rec_b.bytes_read.load(Ordering::Relaxed), 1_500);
+        assert_eq!(rec_b.started.load(Ordering::Relaxed), 2);
+        assert_eq!(rec_b.completed.load(Ordering::Relaxed), 2);
+
+        let total = scheduler.stats();
+        assert_eq!(total.bytes_read, 500 + 1_500 + 700);
     }
 
     #[tokio::test(flavor = "multi_thread")]

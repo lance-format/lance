@@ -2683,6 +2683,78 @@ async fn test_flat_knn_large_limit_preserves_global_order(
 }
 
 #[rstest]
+#[case::flat(false, None, None)]
+#[case::indexed(true, None, None)]
+#[case::indexed_filter(true, Some("id >= 3"), None)]
+#[case::indexed_refine(true, None, Some(2))]
+#[tokio::test]
+async fn test_knn_large_k_with_few_rows(
+    #[case] build_index: bool,
+    #[case] filter: Option<&str>,
+    #[case] refine_factor: Option<u32>,
+    #[values(2, (isize::MAX as usize / std::mem::size_of::<u64>()) + 1)] k: usize,
+    #[values(false, true)] null_vectors: bool,
+) {
+    let mut vectors = array::cycle_vec(array::step::<Float32Type>(), Dimension::from(2));
+    if null_vectors {
+        vectors = vectors.with_nulls(&[false, false, false, true]);
+    }
+    let mut dataset = gen_batch()
+        .col("id", array::step::<UInt32Type>())
+        .col("vec", vectors)
+        .into_ram_dataset(FragmentCount::from(2), FragmentRowCount::from(4))
+        .await
+        .unwrap();
+    assert_eq!(dataset.get_fragments().len(), 2);
+    if build_index {
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec_idx".to_owned()),
+                &VectorIndexParams::ivf_flat(1, MetricType::L2),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut scan = dataset.scan();
+    scan.nearest("vec", &Float32Array::from(vec![0.0, 0.0]), k)
+        .unwrap();
+    scan.use_index(build_index).project(&["id"]).unwrap();
+    if let Some(filter) = filter {
+        scan.filter(filter).unwrap().prefilter(true);
+    }
+    if let Some(factor) = refine_factor {
+        scan.refine(factor);
+    }
+    let batch = scan.try_into_batch().await.unwrap();
+    let expected = (0_u32..8)
+        .filter(|id| !null_vectors || id % 4 != 3)
+        .filter(|id| filter.is_none() || *id >= 3)
+        .take(k)
+        .collect::<Vec<_>>();
+    let actual = batch["id"].as_primitive::<UInt32Type>();
+    assert_eq!(actual.values().as_ref(), expected);
+    let matches = actual
+        .values()
+        .iter()
+        .filter(|id| expected.contains(id))
+        .count();
+    let recall = matches as f32 / expected.len() as f32;
+    assert!(
+        recall >= 0.5,
+        "recall={recall}, k={k}, indexed={build_index}"
+    );
+    let distances = batch[DIST_COL].as_primitive::<Float32Type>();
+    for (id, distance) in actual.values().iter().zip(distances.values()) {
+        let x = (id * 2) as f32;
+        let y = x + 1.0;
+        assert_eq!(*distance, x * x + y * y);
+    }
+}
+
+#[rstest]
 #[tokio::test]
 async fn test_refine_factor(
     #[values(LanceFileVersion::Legacy, LanceFileVersion::Stable)]
@@ -4665,13 +4737,8 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
     let mut query = vec![0.0; DIM];
     query[0] = 1.0;
     let query = Float32Array::from(query);
-    let scale = if metric == DistanceType::Cosine && !exact_refine {
-        2.0
-    } else {
-        1.0
-    };
     // Fixture ranges are expressed as 1 - cos. L2 on unit vectors is twice
-    // that, as are native quantized cosine scores without exact refinement.
+    // that.
     let metric_scale = if metric == DistanceType::L2 { 2.0 } else { 1.0 };
     let mut exact = dataset.scan();
     exact
@@ -4702,10 +4769,7 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         scanner.refine(2);
     }
     if let Some((lower, upper)) = range {
-        scanner.distance_range(
-            Some(lower * metric_scale * scale),
-            Some(upper * metric_scale * scale),
-        );
+        scanner.distance_range(Some(lower * metric_scale), Some(upper * metric_scale));
     }
     let plan = scanner.explain_plan(false).await.unwrap();
     if exact_refine {
@@ -4732,13 +4796,11 @@ async fn test_quantized_refinement_merges_unindexed_distance_scales(
         .enumerate()
     {
         if let Some((lower, upper)) = range {
-            assert!(
-                (lower * metric_scale * scale..upper * metric_scale * scale).contains(distance)
-            );
+            assert!((lower * metric_scale..upper * metric_scale).contains(distance));
         }
         if RowAddress::from(ids[row]).fragment_id() == 4 {
             let offset = RowAddress::from(ids[row]).row_offset();
-            let expected_distance = (1.0 - (0.7 + offset as f32 * 0.0001)) * metric_scale * scale;
+            let expected_distance = (1.0 - (0.7 + offset as f32 * 0.0001)) * metric_scale;
             assert!((distance - expected_distance).abs() < 1e-5);
         } else {
             assert!(

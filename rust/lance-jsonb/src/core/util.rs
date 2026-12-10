@@ -321,33 +321,33 @@ impl OwnedJsonb {
                     }
                     JsonbItem::Number(num) => match num {
                         NumberItem::Raw(data) => {
-                            let jentry = JEntry::make_number_jentry(data.len());
+                            let jentry = JEntry::make_number_jentry(data.len())?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(data);
                         }
                         NumberItem::Number(num) => {
                             let mut data = vec![];
                             let len = num.compact_encode(&mut data)?;
-                            let jentry = JEntry::make_number_jentry(len);
+                            let jentry = JEntry::make_number_jentry(len)?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(&data);
                         }
                     },
                     JsonbItem::String(s) => {
-                        let jentry = JEntry::make_string_jentry(s.len());
+                        let jentry = JEntry::make_string_jentry(s.len())?;
                         buf.write_u32::<BigEndian>(jentry.encoded())?;
                         buf.extend_from_slice(s.as_bytes());
                     }
                     JsonbItem::Extension(ext) => match ext {
                         ExtensionItem::Raw(data) => {
-                            let jentry = JEntry::make_extension_jentry(data.len());
+                            let jentry = JEntry::make_extension_jentry(data.len())?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(data);
                         }
                         ExtensionItem::Extension(ext) => {
                             let mut data = vec![];
                             let len = ext.compact_encode(&mut data)?;
-                            let jentry = JEntry::make_extension_jentry(len);
+                            let jentry = JEntry::make_extension_jentry(len)?;
                             buf.write_u32::<BigEndian>(jentry.encoded())?;
                             buf.extend_from_slice(&data);
                         }
@@ -623,4 +623,19 @@ pub(super) fn jentry_to_jsonb_item(jentry: JEntry, data: &[u8]) -> Result<JsonbI
         _ => return Err(Error::InvalidJsonb),
     };
     Ok(item)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    #[test]
+    fn test_payload_too_large_for_the_format_is_an_error() {
+        // One byte more than a JEntry's 28 bits describe.
+        let text = Cow::Owned("a".repeat(0x1000_0000));
+        let error = OwnedJsonb::from_item(JsonbItem::String(text)).unwrap_err();
+        assert!(error.to_string().contains("does not fit"), "{error}");
+    }
 }

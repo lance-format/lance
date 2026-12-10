@@ -25,6 +25,7 @@ on:
       - ci/check_dependency_age.py
       - ci/check_advisory_ignores.py
       - ci/arrow_upgrade.py
+      - ci/check_arrow_row_goldens.py
 
 permissions:
   contents: read
@@ -50,6 +51,8 @@ jobs:
           components: rustfmt
       - name: Check formatting
         run: cargo fmt -- --check
+      - name: Check Arrow row golden cases
+        run: python3 ci/check_arrow_row_goldens.py
 
   protobuf:
     name: Check protobuf sources and build without protoc
@@ -431,10 +434,6 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
       - uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
-      - name: Install protoc
-        uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # protoc
-        with:
-          tool: protoc
       - name: Install cargo-nextest
         uses: taiki-e/install-action@66068bfca13dcb2ea07c3f613ca2836a37c755d5 # nextest
         with:

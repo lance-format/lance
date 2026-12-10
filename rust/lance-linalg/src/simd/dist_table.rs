@@ -131,8 +131,8 @@ pub fn sum_4bit_dist_table(
     dist_table: &[u8],
     dists: &mut [u16],
 ) {
-    // A `u16` slice is also a valid `MaybeUninit<u16>` slice. The dispatched
-    // kernels overwrite every output slot.
+    // SAFETY: A `u16` slice is also a valid `MaybeUninit<u16>` slice. The
+    // dispatched kernels overwrite every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u16>>(), dists.len())
     };
@@ -173,7 +173,7 @@ lance_core::target_kernel! {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
         dists.fill(MaybeUninit::new(0));
-        // Every slot was initialized immediately above.
+        // SAFETY: Every slot was initialized immediately above.
         let dists = unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u16>(), n) };
         sum_4bit_dist_table_scalar(code_len, &codes[..n * code_len], dist_table, dists);
     }
@@ -192,7 +192,7 @@ lance_core::target_kernel! {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
         for i in (0..n).step_by(BATCH_SIZE) {
-            // The bounds asserted above cover every load of the batch.
+            // SAFETY: The bounds asserted above cover every load of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_avx2(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -218,6 +218,8 @@ lance_core::target_kernel! {
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
         let mut i = 0;
         while i + 2 * BATCH_SIZE <= n {
+            // SAFETY: The asserted input bounds cover both code batches and the table; `dists` has
+            // 64 slots for the two unaligned 32-slot stores.
             unsafe {
                 let (ret_a, ret_b) = sum_dist_table_chunk_pair_avx512(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -231,7 +233,7 @@ lance_core::target_kernel! {
             i += 2 * BATCH_SIZE;
         }
         if i < n {
-            // The bounds asserted above cover every load of the batch.
+            // SAFETY: The bounds asserted above cover every load of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_avx512(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -257,7 +259,7 @@ lance_core::target_kernel! {
         assert_row_major_bounds(n, code_len, codes, dist_table, BATCH_SIZE);
         let mut i = 0;
         while i + 2 * BATCH_SIZE <= n {
-            // The bounds asserted above cover every load and store of both batches.
+            // SAFETY: The bounds asserted above cover every load and store of both batches.
             unsafe {
                 let (sums_a, sums_b) = sum_dist_table_chunk_pair_neon(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -276,7 +278,7 @@ lance_core::target_kernel! {
             i += 2 * BATCH_SIZE;
         }
         if i < n {
-            // The bounds asserted above cover every load and store of the batch.
+            // SAFETY: The bounds asserted above cover every load and store of the batch.
             unsafe {
                 sum_dist_table_32bytes_batch_neon(
                     &codes[i * code_len..(i + BATCH_SIZE) * code_len],
@@ -340,8 +342,8 @@ pub fn sum_4bit_dist_table_u32(
     dist_table: &[u8],
     dists: &mut [u32],
 ) {
-    // A `u32` slice is also a valid `MaybeUninit<u32>` slice. The chunk loop
-    // overwrites every output slot.
+    // SAFETY: A `u32` slice is also a valid `MaybeUninit<u32>` slice. The
+    // chunk loop overwrites every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u32>>(), dists.len())
     };
@@ -399,6 +401,8 @@ lance_core::target_kernel! {
                     chunk_end - chunk_start,
                     &mut chunk_dists,
                 );
+                // SAFETY: The `SUM_U16` kernel initializes every one of the `BATCH_SIZE` temporary
+                // output slots before this view is created.
                 let chunk_dists = unsafe {
                     std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u16>(), BATCH_SIZE)
                 };
@@ -442,6 +446,8 @@ lance_core::target_kernel! {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
                 let mut chunk_dists = [MaybeUninit::<u16>::uninit(); BATCH_SIZE];
+                // SAFETY: the chunk slices satisfy the asserted kernel bounds;
+                // the kernel initializes all 32 `u16` slots before the four loads.
                 unsafe {
                     sum_dist_table_32bytes_batch_avx2(
                         &batch_codes[bytes.clone()],
@@ -455,6 +461,8 @@ lance_core::target_kernel! {
                     sum3 = _mm256_add_epi32(sum3, _mm256_cvtepu16_epi32(_mm_loadu_si128(ptr.add(3))));
                 }
             }
+            // SAFETY: `i + BATCH_SIZE <= n`, so the four unaligned stores initialize exactly 32
+            // `u32` output slots.
             unsafe {
                 let out = dists.as_mut_ptr().add(i) as *mut __m256i;
                 _mm256_storeu_si256(out, sum0);
@@ -587,6 +595,8 @@ lance_core::target_kernel! {
             for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The chunk slices satisfy the kernel input bounds, and the dispatch
+                // candidate provides its AVX-512 features.
                 let (ret_a, ret_b) = unsafe {
                     sum_dist_table_chunk_pair_avx512(
                         &batch_a[bytes.clone()],
@@ -611,6 +621,8 @@ lance_core::target_kernel! {
                     _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(ret_b)),
                 );
             }
+            // SAFETY: The batch loop bounds reserve all output slots written by these unaligned
+            // AVX-512 stores.
             unsafe {
                 let out = dists.as_mut_ptr().add(i) as *mut __m512i;
                 _mm512_storeu_si512(out, sum_a_lo);
@@ -627,6 +639,8 @@ lance_core::target_kernel! {
             for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
+                // SAFETY: The chunk slices satisfy the kernel input bounds, and the dispatch
+                // candidate provides its AVX-512 features.
                 let ret = unsafe {
                     sum_dist_table_chunk_avx512(&batch_codes[bytes.clone()], &dist_table[bytes])
                 };
@@ -635,6 +649,8 @@ lance_core::target_kernel! {
                 sum_lo = _mm512_add_epi32(sum_lo, lo);
                 sum_hi = _mm512_add_epi32(sum_hi, hi);
             }
+            // SAFETY: The batch loop bounds reserve all output slots written by these unaligned
+            // AVX-512 stores.
             unsafe {
                 let out = dists.as_mut_ptr().add(i) as *mut __m512i;
                 _mm512_storeu_si512(out, sum_lo);
@@ -667,7 +683,7 @@ lance_core::target_kernel! {
             for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
-                // The bounds asserted above cover every load and store of both batches.
+                // SAFETY: The bounds asserted above cover every load and store of both batches.
                 unsafe {
                     let (chunk_a, chunk_b) = sum_dist_table_chunk_pair_neon(
                         &batch_a[bytes.clone()],
@@ -696,7 +712,7 @@ lance_core::target_kernel! {
             for chunk_start in (0..code_len).step_by(SAFE_U16_CODE_LEN) {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let bytes = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
-                // The bounds asserted above cover every load and store of the batch.
+                // SAFETY: The bounds asserted above cover every load and store of the batch.
                 unsafe {
                     let chunk = sum_dist_table_chunk_neon(
                         &batch_codes[bytes.clone()],
@@ -760,8 +776,8 @@ pub fn sum_4bit_hacc_dist_table(
     hacc_dist_table: &[u8],
     dists: &mut [u32],
 ) {
-    // A `u32` slice is also a valid `MaybeUninit<u32>` slice. The dispatched
-    // kernels overwrite every output slot.
+    // SAFETY: A `u32` slice is also a valid `MaybeUninit<u32>` slice. The
+    // dispatched kernels overwrite every slot in `dists[..n]`.
     let dists = unsafe {
         std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<MaybeUninit<u32>>(), dists.len())
     };
@@ -802,7 +818,7 @@ lance_core::target_kernel! {
         let n = dists.len();
         assert_row_major_bounds(n, code_len, codes, hacc_dist_table, 64);
         dists.fill(MaybeUninit::new(0));
-        // Every slot was initialized immediately above.
+        // SAFETY: Every slot was initialized immediately above.
         let dists = unsafe { std::slice::from_raw_parts_mut(dists.as_mut_ptr().cast::<u32>(), n) };
         sum_4bit_hacc_dist_table_scalar(code_len, &codes[..n * code_len], hacc_dist_table, dists);
     }
@@ -926,6 +942,8 @@ lance_core::target_kernel! {
 
                 let mut c_idx = code_start;
                 while c_idx + 2 <= code_end {
+                    // SAFETY: The two-column loop and asserted bounds cover the 64-byte code load
+                    // and both 64-byte table loads.
                     unsafe {
                         let c = _mm512_loadu_si512(batch_codes.as_ptr().add(c_idx * 32) as *const __m512i);
                         let lo = _mm512_and_si512(c, low_mask);
@@ -953,6 +971,8 @@ lance_core::target_kernel! {
                     c_idx += 2;
                 }
                 if c_idx < code_end {
+                    // SAFETY: One code column remains, and each masked load reads exactly its
+                    // 32-byte code or table half.
                     unsafe {
                         let mask32: __mmask64 = 0x0000_0000_FFFF_FFFF;
                         let c = _mm512_maskz_loadu_epi8(mask32, batch_codes.as_ptr().add(c_idx * 32) as *const i8);
@@ -1003,6 +1023,8 @@ lance_core::target_kernel! {
                 sum_lo = _mm512_add_epi32(sum_lo, _mm512_add_epi32(low_lo, high_lo));
                 sum_hi = _mm512_add_epi32(sum_hi, _mm512_add_epi32(low_hi, high_hi));
             }
+            // SAFETY: `i + BATCH_SIZE <= n`, so the two unaligned stores
+            // initialize exactly 32 `u32` output slots; AVX-512 is enabled.
             unsafe {
                 let out = dists.as_mut_ptr().add(i) as *mut __m512i;
                 _mm512_storeu_si512(out, sum_lo);
@@ -1038,7 +1060,7 @@ lance_core::target_kernel! {
                 let code_range = code_start * BATCH_SIZE..code_end * BATCH_SIZE;
                 let table_range = code_start * 64..code_end * 64;
                 if code_start == 0 {
-                    // The bounds asserted above cover every load of the chunk.
+                    // SAFETY: The bounds asserted above cover every load of the chunk.
                     unsafe {
                         sum_hacc_dist_table_32bytes_batch_avx2(
                             &batch_codes[code_range],
@@ -1048,6 +1070,8 @@ lance_core::target_kernel! {
                     }
                 } else {
                     let mut chunk_dists = [MaybeUninit::<u32>::uninit(); BATCH_SIZE];
+                    // SAFETY: The chunk slices satisfy the asserted kernel bounds, and the kernel
+                    // initializes all 32 temporary output slots.
                     unsafe {
                         sum_hacc_dist_table_32bytes_batch_avx2(
                             &batch_codes[code_range],
@@ -1055,11 +1079,11 @@ lance_core::target_kernel! {
                             &mut chunk_dists,
                         );
                     }
-                    // The kernel above initializes every temporary output slot.
+                    // SAFETY: The kernel above initializes every temporary output slot.
                     let chunk_dists = unsafe {
                         std::slice::from_raw_parts(chunk_dists.as_ptr().cast::<u32>(), BATCH_SIZE)
                     };
-                    // The first code chunk initialized every output slot.
+                    // SAFETY: The first code chunk initialized every output slot.
                     let batch_dists = unsafe {
                         std::slice::from_raw_parts_mut(
                             batch_dists.as_mut_ptr().cast::<u32>(),
@@ -1185,7 +1209,7 @@ lance_core::target_kernel! {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
                 let table_range = chunk_start * 64..chunk_end * 64;
-                // The bounds asserted above cover every load and store of both batches.
+                // SAFETY: The bounds asserted above cover every load and store of both batches.
                 unsafe {
                     let ((low_a, high_a), (low_b, high_b)) = sum_hacc_chunk_pair_neon(
                         &batch_a[code_range.clone()],
@@ -1217,7 +1241,7 @@ lance_core::target_kernel! {
                 let chunk_end = (chunk_start + SAFE_U16_CODE_LEN).min(code_len);
                 let code_range = chunk_start * BATCH_SIZE..chunk_end * BATCH_SIZE;
                 let table_range = chunk_start * 64..chunk_end * 64;
-                // The bounds asserted above cover every load and store of the batch.
+                // SAFETY: The bounds asserted above cover every load and store of the batch.
                 unsafe {
                     let (low, high) = sum_hacc_chunk_neon(
                         &batch_codes[code_range],
@@ -1997,7 +2021,7 @@ lance_core::target_kernel! {
             dists.fill(0);
             return;
         }
-        // The checks above bound every full-width access; the tail is masked.
+        // SAFETY: The checks above bound every full-width access; the tail is masked.
         unsafe { sum_transposed_all_avx512(n, code_len, codes, dist_table, dists) };
     }
 }
@@ -2013,7 +2037,7 @@ lance_core::target_kernel! {
             0
         } else {
             sum_transposed_in_batches(n, |start| {
-                // The checks above bound every load and store of the batch.
+                // SAFETY: The checks above bound every load and store of the batch.
                 unsafe { sum_transposed_batch_avx2(start, n, code_len, codes, dist_table, dists) }
             })
         };
@@ -2032,7 +2056,7 @@ lance_core::target_kernel! {
             0
         } else {
             sum_transposed_in_batches(n, |start| {
-                // The checks above bound every load and store of the batch.
+                // SAFETY: The checks above bound every load and store of the batch.
                 unsafe { sum_transposed_batch_neon(start, n, code_len, codes, dist_table, dists) }
             })
         };
@@ -2207,7 +2231,7 @@ lance_core::target_kernel! {
             filter_transposed_rows_scalar(n, code_len, codes, dist_table, threshold, on_batch);
             return;
         }
-        // The check above bounds every full-width access; the tail is masked.
+        // SAFETY: The check above bounds every full-width access; the tail is masked.
         unsafe {
             filter_transposed_all_avx512(n, code_len, codes, dist_table, threshold, on_batch)
         };
@@ -2231,7 +2255,7 @@ lance_core::target_kernel! {
             return;
         }
         filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
-            // The check above bounds every load of a batch within `0..n`.
+            // SAFETY: The check above bounds every load of a batch within `0..n`.
             unsafe {
                 filter_transposed_batch_avx2(start, n, code_len, codes, dist_table, threshold, sums)
             }
@@ -2256,7 +2280,7 @@ lance_core::target_kernel! {
             return;
         }
         filter_transposed_in_batches(n, threshold, on_batch, |start, threshold, sums| {
-            // The check above bounds every load of a batch within `0..n`.
+            // SAFETY: The check above bounds every load of a batch within `0..n`.
             unsafe {
                 filter_transposed_batch_neon(start, n, code_len, codes, dist_table, threshold, sums)
             }
@@ -2977,7 +3001,7 @@ lance_core::target_kernel! {
             sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
             return;
         }
-        // The checks above bound every load and store of the kernel.
+        // SAFETY: The checks above bound every load and store of the kernel.
         unsafe { sum_f32_transposed_all_avx512(n, code_len, codes, dist_table, dists) };
     }
 }
@@ -2993,7 +3017,7 @@ lance_core::target_kernel! {
             sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
             return;
         }
-        // The checks above bound every load and store of the kernel.
+        // SAFETY: The checks above bound every load and store of the kernel.
         unsafe { sum_f32_transposed_all_avx2(n, code_len, codes, dist_table, dists) };
     }
 }
@@ -3009,7 +3033,7 @@ lance_core::target_kernel! {
             sum_f32_transposed_rows_scalar(n, codes, f32_tables(dist_table), dists);
             return;
         }
-        // The checks above bound every load and store of the kernel.
+        // SAFETY: The checks above bound every load and store of the kernel.
         unsafe { sum_f32_transposed_all_neon(n, code_len, codes, dist_table, dists) };
     }
 }
@@ -3067,7 +3091,7 @@ lance_core::target_kernel! {
         dists: &mut [f32],
     ) {
         let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
-        // The checks above bound every access of the kernel.
+        // SAFETY: The checks above bound every access of the kernel.
         unsafe { sum_f32_selected_rows_avx512(n, code_len, codes, dist_table, rows, dists) };
     }
 }
@@ -3084,7 +3108,7 @@ lance_core::target_kernel! {
         dists: &mut [f32],
     ) {
         let (code_len, dists) = f32_rows_bounds(codes, dist_table, n, rows, dists);
-        // The checks above bound every access of the kernel.
+        // SAFETY: The checks above bound every access of the kernel.
         unsafe { sum_f32_selected_rows_avx2(n, code_len, codes, dist_table, rows, dists) };
     }
 }
@@ -3751,7 +3775,10 @@ mod tests {
             kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
             let actual = buf[..n]
                 .iter()
-                .map(|dist| unsafe { dist.assume_init() })
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
                 .collect::<Vec<_>>();
             assert_eq!(
                 actual,
@@ -3760,9 +3787,10 @@ mod tests {
                 candidate.name()
             );
             assert!(
-                buf[n..]
-                    .iter()
-                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
                 "{} clobbered trailing canary at code_len {code_len}, num_batches {num_batches}",
                 candidate.name()
             );
@@ -3800,6 +3828,7 @@ mod tests {
             kernel.call(&codes, &hacc_dist_table, code_len, &mut buf[..n]);
             for (idx, slot) in buf[..n].iter().enumerate() {
                 assert_eq!(
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
                     unsafe { slot.assume_init() },
                     expected,
                     "{} saturation mismatch at row {idx}, code_len {code_len}",
@@ -3807,9 +3836,10 @@ mod tests {
                 );
             }
             assert!(
-                buf[n..]
-                    .iter()
-                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
                 "{} clobbered trailing canary",
                 candidate.name()
             );
@@ -3848,7 +3878,10 @@ mod tests {
             kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
             let actual = buf[..n]
                 .iter()
-                .map(|dist| unsafe { dist.assume_init() })
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
                 .collect::<Vec<_>>();
             assert_eq!(
                 actual,
@@ -3857,9 +3890,10 @@ mod tests {
                 candidate.name()
             );
             assert!(
-                buf[n..]
-                    .iter()
-                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
                 "{} clobbered trailing canary at code_len {code_len}",
                 candidate.name()
             );
@@ -3919,7 +3953,10 @@ mod tests {
             kernel.call(&codes, &dist_table, code_len, &mut buf[..n]);
             let actual = buf[..n]
                 .iter()
-                .map(|dist| unsafe { dist.assume_init() })
+                .map(|dist| {
+                    // SAFETY: the kernel initializes every output slot in `buf[..n]`.
+                    unsafe { dist.assume_init() }
+                })
                 .collect::<Vec<_>>();
             assert_eq!(
                 actual,
@@ -3928,9 +3965,10 @@ mod tests {
                 candidate.name()
             );
             assert!(
-                buf[n..]
-                    .iter()
-                    .all(|slot| unsafe { slot.assume_init() } == CANARY),
+                buf[n..].iter().all(|slot| {
+                    // SAFETY: every trailing canary slot was initialized with `CANARY`.
+                    (unsafe { slot.assume_init() }) == CANARY
+                }),
                 "{} clobbered trailing canary at code_len {code_len}",
                 candidate.name()
             );

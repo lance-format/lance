@@ -4,9 +4,80 @@
 use super::*;
 use lance_core::cache::CacheLoadOrigin;
 
-struct PackedPostingChunk {
-    groups: Vec<(u32, u32, PostingListGroup)>,
-    positions: Vec<(u32, Positions)>,
+/// Extract per-token shared position streams directly from a raw chunk batch
+/// and project the batch down to posting columns only, releasing Arrow position
+/// column buffers before posting group planning or `shrink_to_fit`.
+fn extract_shared_positions_and_strip_columns(
+    batch: RecordBatch,
+    chunk_start: u32,
+    codec: PositionStreamCodec,
+) -> Result<(RecordBatch, Vec<(u32, Positions)>)> {
+    let num_rows = batch.num_rows();
+    let schema = batch.schema_ref();
+    let payload_idx = schema.index_of(COMPRESSED_POSITION_COL)?;
+    let offsets_idx = schema.index_of(POSITION_BLOCK_OFFSET_COL)?;
+    let posting_columns: Vec<usize> = (0..batch.num_columns())
+        .filter(|&col| col != payload_idx && col != offsets_idx)
+        .collect();
+    let posting_batch = batch.project(&posting_columns)?;
+    let mut positions = Vec::with_capacity(num_rows);
+    if num_rows == 1 {
+        let offsets = batch
+            .column(offsets_idx)
+            .as_list_opt::<i32>()
+            .ok_or_else(|| Error::index("position block offsets must be List<UInt32>"))?;
+        let values = offsets
+            .values()
+            .as_primitive_opt::<UInt32Type>()
+            .ok_or_else(|| Error::index("position block offsets must contain UInt32 values"))?;
+        let start_offset = offsets.value_offsets()[0] as usize;
+        let end_offset = offsets.value_offsets()[1] as usize;
+        let block_offsets = values.values()[start_offset..end_offset].to_vec();
+        let payload = batch
+            .column(payload_idx)
+            .as_binary_opt::<i64>()
+            .ok_or_else(|| Error::index("compressed position column must be LargeBinary"))?
+            .clone();
+        // Drop `batch` before `from_arrow` so `payload` holds the sole strong
+        // reference to its Arrow buffer and can take ownership without copying
+        // when compact.
+        drop(batch);
+        positions.push((
+            chunk_start,
+            Positions::new(CompressedPositionStorage::SharedStream(
+                SharedPositionStream::from_arrow(codec, block_offsets, payload),
+            )),
+        ));
+    } else {
+        let payload = batch
+            .column(payload_idx)
+            .as_binary_opt::<i64>()
+            .ok_or_else(|| Error::index("compressed position column must be LargeBinary"))?;
+        let offsets = batch
+            .column(offsets_idx)
+            .as_list_opt::<i32>()
+            .ok_or_else(|| Error::index("position block offsets must be List<UInt32>"))?;
+        let values = offsets
+            .values()
+            .as_primitive_opt::<UInt32Type>()
+            .ok_or_else(|| Error::index("position block offsets must contain UInt32 values"))?;
+        for slot in 0..num_rows {
+            let start_offset = offsets.value_offsets()[slot] as usize;
+            let end_offset = offsets.value_offsets()[slot + 1] as usize;
+            positions.push((
+                chunk_start + slot as u32,
+                Positions::new(CompressedPositionStorage::SharedStream(
+                    SharedPositionStream::new(
+                        codec,
+                        values.values()[start_offset..end_offset].to_vec(),
+                        bytes::Bytes::copy_from_slice(payload.value(slot)),
+                    ),
+                )),
+            ));
+        }
+        drop(batch);
+    }
+    Ok((posting_batch, positions))
 }
 
 impl PostingListReader {
@@ -226,39 +297,201 @@ impl PostingListReader {
         Ok(())
     }
 
+    fn prewarm_ranges(
+        &self,
+        grouping: &PostingGrouping,
+        chunk_tokens_override: Option<usize>,
+        file_size_bytes: u64,
+    ) -> (Vec<(usize, usize)>, usize, u64) {
+        let token_count = self.len();
+        let total_postings = match &self.metadata {
+            PostingMetadata::V2 { metadata } => metadata
+                .get()
+                .map(|loaded| loaded.lengths.iter().map(|&len| u64::from(len)).sum())
+                .unwrap_or(0),
+            PostingMetadata::LegacyV1 { .. } => 0,
+        };
+        if let Some(chunk_tokens) = chunk_tokens_override {
+            let chunk_tokens = chunk_tokens.max(1);
+            return (
+                prewarm_chunk_ranges(grouping, token_count, chunk_tokens),
+                chunk_tokens,
+                total_postings,
+            );
+        }
+        if let PostingMetadata::V2 { metadata } = &self.metadata
+            && let Some(loaded) = metadata.get()
+        {
+            let ranges = prewarm_weighted_chunk_ranges(
+                grouping,
+                &loaded.lengths,
+                file_size_bytes,
+                PREWARM_READ_CHUNK_TARGET_BYTES,
+            );
+            let avg_chunk_tokens = if ranges.is_empty() {
+                0
+            } else {
+                token_count.div_ceil(ranges.len())
+            };
+            return (ranges, avg_chunk_tokens, total_postings);
+        }
+        let chunk_tokens = posting_read_chunk_tokens_for_target(
+            token_count,
+            file_size_bytes,
+            PREWARM_READ_CHUNK_TARGET_BYTES,
+        )
+        .max(1);
+        (
+            prewarm_chunk_ranges(grouping, token_count, chunk_tokens),
+            chunk_tokens,
+            total_postings,
+        )
+    }
+
+    fn should_use_direct_position_read(
+        &self,
+        token_id: usize,
+        file_size_bytes: u64,
+        total_postings: u64,
+        direct_position_threshold_bytes: u64,
+    ) -> bool {
+        if !whole_positions::enabled() || self.is_legacy_layout() {
+            return false;
+        }
+        if direct_position_threshold_bytes == 0 {
+            return true;
+        }
+        let PostingMetadata::V2 { metadata } = &self.metadata else {
+            return false;
+        };
+        let Some(loaded) = metadata.get() else {
+            return false;
+        };
+        let Some(&length) = loaded.lengths.get(token_id) else {
+            return false;
+        };
+        estimated_token_bytes(length, file_size_bytes, total_postings)
+            >= direct_position_threshold_bytes
+    }
+
+    /// Read one prewarm chunk, extract and publish `SharedStream` positions
+    /// directly into `warm_cache`, and return a posting-only `RecordBatch` so
+    /// downstream group planning and `shrink_to_fit` never retain or recopy
+    /// position columns.
+    #[allow(clippy::too_many_arguments)]
+    async fn read_and_publish_chunk_positions(
+        &self,
+        tok_start: usize,
+        tok_end: usize,
+        with_position: bool,
+        file_size_bytes: u64,
+        total_postings: u64,
+        direct_position_threshold_bytes: u64,
+        warm_cache: &WeakLanceCache,
+    ) -> Result<RecordBatch> {
+        let position_codec = match (with_position, self.positions_layout) {
+            (true, PositionsLayout::SharedStream(codec)) => Some(codec),
+            _ => None,
+        };
+        let Some(codec) = position_codec else {
+            return self
+                .read_chunk_batch(tok_start, tok_end, with_position)
+                .await;
+        };
+
+        if tok_end - tok_start == 1
+            && self.should_use_direct_position_read(
+                tok_start,
+                file_size_bytes,
+                total_postings,
+                direct_position_threshold_bytes,
+            )
+        {
+            let token_id = u32::try_from(tok_start)
+                .map_err(|_| Error::index("posting token start exceeds u32"))?;
+            let reader = self.reader.get().await?;
+            if let Some(stream) =
+                whole_positions::try_read(reader.as_ref(), token_id, codec).await?
+            {
+                warm_cache
+                    .insert_with_key(
+                        &PositionKey { token_id },
+                        Arc::new(Positions::new(CompressedPositionStorage::SharedStream(
+                            stream,
+                        ))),
+                    )
+                    .await;
+                return self.read_chunk_batch(tok_start, tok_end, false).await;
+            }
+        }
+
+        let batch = self.read_chunk_batch(tok_start, tok_end, true).await?;
+        let chunk_start = u32::try_from(tok_start)
+            .map_err(|_| Error::index("posting token start exceeds u32"))?;
+        let (posting_batch, positions) = spawn_blocking(move || {
+            extract_shared_positions_and_strip_columns(batch, chunk_start, codec)
+        })
+        .await
+        .map_err(|err| {
+            Error::internal(format!(
+                "Failed to extract prewarm positions in blocking task: {err}"
+            ))
+        })??;
+        for (token_id, positions) in positions {
+            warm_cache
+                .insert_with_key(&PositionKey { token_id }, Arc::new(positions))
+                .await;
+        }
+        Ok(posting_batch)
+    }
+
     async fn prewarm_byte_groups(
         &self,
         max_bytes: usize,
         with_position: bool,
         chunk_tokens_override: Option<usize>,
         chunk_concurrency: usize,
+        direct_position_threshold_bytes: u64,
     ) -> Result<usize> {
         let token_count = self.len();
-        let chunk_tokens = chunk_tokens_override
-            .unwrap_or_else(|| {
-                posting_read_chunk_tokens(token_count, self.posting_data_size_bytes())
-            })
-            .max(1);
-        let ranges = prewarm_chunk_ranges(&PostingGrouping::None, token_count, chunk_tokens);
+        let file_size_bytes = self.posting_data_size_bytes();
+        let (ranges, _, total_postings) = self.prewarm_ranges(
+            &PostingGrouping::None,
+            chunk_tokens_override,
+            file_size_bytes,
+        );
         let chunk_count = ranges.len();
-        let concurrency = chunk_concurrency.max(1);
+        let effective_concurrency = chunk_concurrency.clamp(1, PREWARM_MAX_CONCURRENCY);
+        let read_concurrency = effective_concurrency.min(2);
+        let inline_metadata =
+            with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
+        let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(max_bytes)));
         let reads = stream::iter(ranges)
-            .map(|(start, end)| async move {
-                self.read_chunk_batch(start, end, with_position)
+            .map(|(start, end)| {
+                let warm_cache = &warm_cache;
+                async move {
+                    self.read_and_publish_chunk_positions(
+                        start,
+                        end,
+                        with_position,
+                        file_size_bytes,
+                        total_postings,
+                        direct_position_threshold_bytes,
+                        warm_cache,
+                    )
                     .await
                     .map(|batch| (batch, end == token_count))
+                }
             })
-            .buffered(concurrency);
-        // Planning is ordered, but packing runs concurrently. The unfinished
-        // tail owns compact buffers rather than pinning the previous read chunk.
+            .buffered(read_concurrency);
+        // Planning is ordered, but packing runs concurrently. Position columns
+        // have already been stripped and published, so the unfinished tail owns
+        // only compact posting buffers.
         let prepared = reads.then(move |result| {
             let planner = planner.clone();
             async move {
                 let (batch, last) = result?;
-                // A tail can include large positions. The sequential `then`
-                // transfers the planner between blocking workers without
-                // copying those buffers on the async executor.
                 spawn_blocking(move || {
                     let mut planner = planner.lock().map_err(|error| {
                         Error::internal(format!("posting group planner lock poisoned: {error}"))
@@ -274,28 +507,26 @@ impl PostingListReader {
             }
         });
         let published = prepared
-            .map(|result| async move {
-                let chunk = self.build_packed_groups(result?, with_position).await?;
-                // Keep publication inside the buffered future: a spill waiting for
-                // backpressure must not stop polling other chunks' reads and builds.
-                for (token_id, positions) in chunk.positions {
-                    self.index_cache
-                        .insert_with_key(&PositionKey { token_id }, Arc::new(positions))
-                        .await;
+            .map(|result| {
+                let warm_cache = &warm_cache;
+                async move {
+                    let groups = self.build_packed_groups(result?, inline_metadata).await?;
+                    // Keep publication inside the buffered future: a spill waiting for
+                    // backpressure must not stop polling other chunks' reads and builds.
+                    let mut ends = Vec::with_capacity(groups.len());
+                    for (start, end, group) in groups {
+                        warm_cache
+                            .insert_with_key(
+                                &posting_list_group_cache_key(start, end, self.has_impacts),
+                                Arc::new(group),
+                            )
+                            .await;
+                        ends.push(end);
+                    }
+                    Result::Ok(ends)
                 }
-                let mut ends = Vec::with_capacity(chunk.groups.len());
-                for (start, end, group) in chunk.groups {
-                    self.index_cache
-                        .insert_with_key(
-                            &posting_list_group_cache_key(start, end, self.has_impacts),
-                            Arc::new(group),
-                        )
-                        .await;
-                    ends.push(end);
-                }
-                Result::Ok(ends)
             })
-            .buffered(concurrency);
+            .buffered(effective_concurrency);
         futures::pin_mut!(published);
         let mut ends = Vec::new();
         while let Some(chunk_ends) = published.try_next().await? {
@@ -305,7 +536,7 @@ impl PostingListReader {
             let bounds = Arc::new(PostingGroupBoundaries { ends });
             // Publish only a complete directory. A missing/evicted group is a
             // normal cache miss; a missing directory retains the cold-read policy.
-            self.index_cache
+            warm_cache
                 .insert_with_key(
                     &PostingGroupBoundariesKey {
                         max_bytes,
@@ -320,13 +551,29 @@ impl PostingListReader {
     }
 
     /// Stream the partition's posting lists into the cache in bounded token-row chunks
-    /// (read -> build -> insert -> drop), so peak resident set is ~one chunk. Returns
+    /// (read -> build -> insert -> drop), so peak resident set stays bounded. Returns
     /// the chunk count (tests assert it split). `chunk_tokens_override` is test-only.
     pub(super) async fn prewarm_posting_lists_chunked(
         &self,
         with_position: bool,
         chunk_tokens_override: Option<usize>,
         chunk_concurrency: usize,
+    ) -> Result<usize> {
+        self.prewarm_posting_lists_chunked_with_threshold(
+            with_position,
+            chunk_tokens_override,
+            chunk_concurrency,
+            PREWARM_DIRECT_POSITION_THRESHOLD_BYTES,
+        )
+        .await
+    }
+
+    pub(super) async fn prewarm_posting_lists_chunked_with_threshold(
+        &self,
+        with_position: bool,
+        chunk_tokens_override: Option<usize>,
+        chunk_concurrency: usize,
+        direct_position_threshold_bytes: u64,
     ) -> Result<usize> {
         if with_position && !self.has_positions() {
             return Err(Error::invalid_input(
@@ -344,6 +591,7 @@ impl PostingListReader {
                     with_position,
                     chunk_tokens_override,
                     chunk_concurrency,
+                    direct_position_threshold_bytes,
                 )
                 .await;
         }
@@ -355,18 +603,18 @@ impl PostingListReader {
         let use_packed_groups = grouping.is_grouped()
             && (!with_position
                 || matches!(self.positions_layout, PositionsLayout::SharedStream(_)));
+        let inline_metadata =
+            with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
         // Packed groups reuse the reader's bulk metadata at query time, so they
         // do not need the temporary full-partition metadata clones used by the
         // materialized fallback.
         let state = (!use_packed_groups).then(|| self.chunk_build_state());
         let token_count = self.len();
         let posting_data_size_bytes = self.posting_data_size_bytes();
-        let chunk_tokens = chunk_tokens_override
-            .unwrap_or_else(|| posting_read_chunk_tokens(token_count, posting_data_size_bytes))
-            .max(1);
-        let chunk_ranges = prewarm_chunk_ranges(&grouping, token_count, chunk_tokens);
+        let (chunk_ranges, chunk_tokens, total_postings) =
+            self.prewarm_ranges(&grouping, chunk_tokens_override, posting_data_size_bytes);
         let chunk_count = chunk_ranges.len();
-        let chunk_concurrency = chunk_concurrency.max(1);
+        let chunk_concurrency = chunk_concurrency.clamp(1, PREWARM_MAX_CONCURRENCY);
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
 
         let read_build_start = Instant::now();
@@ -377,23 +625,21 @@ impl PostingListReader {
                 let warm_cache = &warm_cache;
                 async move {
                     if use_packed_groups {
-                        let chunk = self
+                        let groups = self
                             .build_packed_chunk(
                                 tok_start,
                                 tok_end,
                                 token_count,
                                 grouping,
                                 with_position,
+                                inline_metadata,
+                                posting_data_size_bytes,
+                                total_postings,
+                                direct_position_threshold_bytes,
+                                warm_cache,
                             )
                             .await?;
-                        // Keep per-term keys so persisted positions remain independently
-                        // readable after their posting group leaves memory.
-                        for (token_id, positions) in chunk.positions {
-                            warm_cache
-                                .insert_with_key(&PositionKey { token_id }, Arc::new(positions))
-                                .await;
-                        }
-                        for (start, end, group) in chunk.groups {
+                        for (start, end, group) in groups {
                             warm_cache
                                 .insert_with_key(
                                     &posting_list_group_cache_key(start, end, self.has_impacts),
@@ -449,7 +695,7 @@ impl PostingListReader {
 
     /// Loop-invariant inputs shared by every chunk build: the metadata vecs
     /// (`Arc`d so chunks share them without re-cloning) plus codec/layout.
-    fn chunk_build_state(&self) -> ChunkBuildState {
+    pub(super) fn chunk_build_state(&self) -> ChunkBuildState {
         let (offsets, max_scores, lengths) = match &self.metadata {
             PostingMetadata::LegacyV1 {
                 offsets,
@@ -474,7 +720,7 @@ impl PostingListReader {
     /// Read one token-row chunk and build its posting lists off the runtime thread.
     /// Shared buffers are retained only by that chunk's returned posting lists;
     /// callers bound the number of concurrently retained chunks.
-    async fn build_chunk_postings(
+    pub(super) async fn build_chunk_postings(
         &self,
         tok_start: usize,
         tok_end: usize,
@@ -547,9 +793,10 @@ impl PostingListReader {
         Ok(posting_lists)
     }
 
-    /// Build compact v2 groups directly from one posting-row chunk. Each group
-    /// slice is deep-copied once, so it owns only its Arrow buffers without
-    /// materializing a `Vec<PostingList>` or retaining the full chunk.
+    /// Build compact v2 groups directly from one posting-row chunk. Shared
+    /// positions are stripped and published before group slicing so `shrink_to_fit`
+    /// only copies posting columns and never retains or recopies position buffers.
+    #[allow(clippy::too_many_arguments)]
     async fn build_packed_chunk(
         &self,
         tok_start: usize,
@@ -557,12 +804,25 @@ impl PostingListReader {
         token_count: usize,
         grouping: &PostingGrouping,
         with_position: bool,
-    ) -> Result<PackedPostingChunk> {
+        inline_metadata: bool,
+        file_size_bytes: u64,
+        total_postings: u64,
+        direct_position_threshold_bytes: u64,
+        warm_cache: &WeakLanceCache,
+    ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
         debug_assert!(grouping.is_grouped());
         debug_assert!(!self.is_legacy_layout());
 
         let chunk_batch = self
-            .read_chunk_batch(tok_start, tok_end, with_position)
+            .read_and_publish_chunk_positions(
+                tok_start,
+                tok_end,
+                with_position,
+                file_size_bytes,
+                total_postings,
+                direct_position_threshold_bytes,
+                warm_cache,
+            )
             .await?;
         let groups = grouping
             .ranges_for_chunk(tok_start, tok_end, token_count)
@@ -575,18 +835,14 @@ impl PostingListReader {
                 )
             })
             .collect();
-        self.build_packed_groups(groups, with_position).await
+        self.build_packed_groups(groups, inline_metadata).await
     }
 
     async fn build_packed_groups(
         &self,
         batches: Vec<PostingGroupBatch>,
-        with_position: bool,
-    ) -> Result<PackedPostingChunk> {
-        let position_codec = match (with_position, self.positions_layout) {
-            (true, PositionsLayout::SharedStream(codec)) => Some(codec),
-            _ => None,
-        };
+        inline_metadata: bool,
+    ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
         let posting_tail_codec = self.posting_tail_codec;
         let block_size = self.block_size;
         let num_docs = self.modern_num_docs;
@@ -596,74 +852,44 @@ impl PostingListReader {
             ));
         };
         let metadata = metadata.clone();
-        let chunk = spawn_blocking(move || {
-            let loaded = metadata.get().ok_or_else(|| Error::internal(
-                "packed prewarm requires loaded posting metadata"
-            ))?;
+        let groups = spawn_blocking(move || {
+            let loaded = metadata.get().ok_or_else(|| {
+                Error::internal("packed prewarm requires loaded posting metadata")
+            })?;
             let mut groups = Vec::with_capacity(batches.len());
-            let mut positions = Vec::new();
             for (start, end, batch) in batches {
-                let group_len = (end - start) as usize;
                 let mut group_batch = batch.shrink_to_fit()?;
-                if position_codec.is_some() {
+                if inline_metadata {
                     // Position prewarm keeps metadata inline for hits after reopen.
-                    group_batch = group_batch.try_with_column(
-                        Field::new(MAX_SCORE_COL, DataType::Float32, false),
-                        Arc::new(Float32Array::from(loaded.max_scores[start as usize..end as usize].to_vec())),
-                    )?.try_with_column(
-                        Field::new(LENGTH_COL, DataType::UInt32, false),
-                        Arc::new(UInt32Array::from(loaded.lengths[start as usize..end as usize].to_vec())),
-                    )?;
-                }
-                let group_batch = if let Some(codec) = position_codec {
-                    let payload = group_batch.column_by_name(COMPRESSED_POSITION_COL)
-                        .and_then(|column| column.as_binary_opt::<i64>())
-                        .ok_or_else(|| Error::index("compressed position column must be LargeBinary"))?;
-                    let offsets = group_batch.column_by_name(POSITION_BLOCK_OFFSET_COL)
-                        .and_then(|column| column.as_list_opt::<i32>())
-                        .ok_or_else(|| Error::index("position block offsets must be List<UInt32>"))?;
-                    let values = offsets.values().as_primitive_opt::<UInt32Type>()
-                        .ok_or_else(|| Error::index("position block offsets must contain UInt32 values"))?;
-                    for slot in 0..group_len {
-                        let start_offset = offsets.value_offsets()[slot] as usize;
-                        let end_offset = offsets.value_offsets()[slot + 1] as usize;
-                        positions.push((start + slot as u32, Positions(
-                            CompressedPositionStorage::SharedStream(SharedPositionStream::new(
-                                codec,
-                                values.values()[start_offset..end_offset].to_vec(),
-                                bytes::Bytes::copy_from_slice(payload.value(slot)),
+                    group_batch = group_batch
+                        .try_with_column(
+                            Field::new(MAX_SCORE_COL, DataType::Float32, false),
+                            Arc::new(Float32Array::from(
+                                loaded.max_scores[start as usize..end as usize].to_vec(),
                             )),
-                        )));
-                    }
-                    let schema = group_batch.schema_ref();
-                    let position_columns = [schema.index_of(COMPRESSED_POSITION_COL)?, schema.index_of(POSITION_BLOCK_OFFSET_COL)?];
-                    let posting_columns = (0..group_batch.num_columns()).filter(|column| !position_columns.contains(column)).collect::<Vec<_>>();
-                    group_batch.project(&posting_columns)?
-                } else { group_batch };
+                        )?
+                        .try_with_column(
+                            Field::new(LENGTH_COL, DataType::UInt32, false),
+                            Arc::new(UInt32Array::from(
+                                loaded.lengths[start as usize..end as usize].to_vec(),
+                            )),
+                        )?;
+                }
                 let group = PostingListGroup::new_packed_with_block_size(
                     group_batch,
                     posting_tail_codec,
                     block_size,
                 )?;
                 if let Some(num_docs) = num_docs {
-                    for token_id in start..end {
-                        let posting = group
-                            .posting_list(
-                                (token_id - start) as usize,
-                                Some(loaded.max_scores[token_id as usize]),
-                                Some(loaded.lengths[token_id as usize]),
-                            )?
-                            .ok_or_else(|| {
-                                Error::index(format!(
-                                    "token {token_id} is missing from prewarm posting group [{start}, {end})"
-                                ))
-                            })?;
-                        Self::validate_modern_posting(token_id, &posting, num_docs)?;
-                    }
+                    group.validate_modern_doc_ids(
+                        start,
+                        Some(&loaded.lengths[start as usize..end as usize]),
+                        num_docs,
+                    )?;
                 }
                 groups.push((start, end, group));
             }
-            Result::Ok(PackedPostingChunk { groups, positions })
+            Result::Ok(groups)
         })
         .await
         .map_err(|err| {
@@ -671,12 +897,12 @@ impl PostingListReader {
                 "Failed to build packed prewarm posting groups in blocking task: {err}"
             ))
         })??;
-        for (start, end, _) in &chunk.groups {
+        for (start, end, _) in &groups {
             for token_id in *start..*end {
                 self.publish_modern_posting_validated(token_id).await?;
             }
         }
-        Ok(chunk)
+        Ok(groups)
     }
 
     /// Strip positions into their own per-token cache entries (the posting cache
@@ -744,7 +970,10 @@ impl PostingListReader {
     ) {
         if with_position && let Some(positions) = posting_list.take_positions() {
             warm_cache
-                .insert_with_key(&PositionKey { token_id }, Arc::new(Positions(positions)))
+                .insert_with_key(
+                    &PositionKey { token_id },
+                    Arc::new(Positions::new(positions)),
+                )
                 .await;
         }
     }
@@ -870,11 +1099,26 @@ impl PostingListReader {
     /// is not available in metadata, so those reads stay at one token per batch.
     /// For row-based legacy indexes, persisted posting row offsets provide the
     /// best available bound.
-    fn posting_read_chunk_ranges(
+    pub(super) fn posting_read_chunk_ranges(
         &self,
         max_tokens: usize,
         max_list_children: u64,
         with_position: bool,
+    ) -> Result<Vec<(usize, usize)>> {
+        self.posting_read_chunk_ranges_with_byte_target(
+            max_tokens,
+            max_list_children,
+            with_position,
+            None,
+        )
+    }
+
+    pub(super) fn posting_read_chunk_ranges_with_byte_target(
+        &self,
+        max_tokens: usize,
+        max_list_children: u64,
+        with_position: bool,
+        target_chunk_bytes: Option<u64>,
     ) -> Result<Vec<(usize, usize)>> {
         if with_position
             && matches!(&self.metadata, PostingMetadata::V2 { .. })
@@ -885,11 +1129,27 @@ impl PostingListReader {
                 .collect());
         }
 
+        let weighted_budget = target_chunk_bytes.and_then(|target_bytes| {
+            let file_size_bytes = self.posting_data_size_bytes();
+            let PostingMetadata::V2 { metadata } = &self.metadata else {
+                return None;
+            };
+            let loaded = metadata.get()?;
+            let total_postings: u64 = loaded.lengths.iter().map(|&len| u64::from(len)).sum();
+            (target_bytes > 0 && file_size_bytes > 0 && total_postings > 0).then_some((
+                loaded.lengths.as_slice(),
+                file_size_bytes,
+                total_postings,
+                target_bytes,
+            ))
+        });
+
         let mut ranges = Vec::new();
         let mut tok_start = 0usize;
         while tok_start < self.len() {
             let mut tok_end = tok_start;
             let mut list_children = 0u64;
+            let mut chunk_bytes = 0u64;
             while tok_end < self.len() && tok_end - tok_start < max_tokens {
                 let next_children = self.max_list_children_for_token(tok_end, with_position);
                 if next_children > max_list_children {
@@ -901,6 +1161,17 @@ impl PostingListReader {
                     && list_children.saturating_add(next_children) > max_list_children
                 {
                     break;
+                }
+                if let Some((lengths, file_size_bytes, total_postings, target_bytes)) =
+                    weighted_budget
+                {
+                    let next_bytes =
+                        estimated_token_bytes(lengths[tok_end], file_size_bytes, total_postings);
+                    if tok_end > tok_start && chunk_bytes.saturating_add(next_bytes) > target_bytes
+                    {
+                        break;
+                    }
+                    chunk_bytes = chunk_bytes.saturating_add(next_bytes);
                 }
                 list_children = list_children.saturating_add(next_children);
                 tok_end += 1;
@@ -977,7 +1248,7 @@ impl PostingListReader {
         &self,
         token_id: u32,
         metrics: &dyn MetricsCollector,
-    ) -> Result<CompressedPositionStorage> {
+    ) -> Result<Arc<Positions>> {
         let result = self.index_cache.get_or_insert_with_key_hit(PositionKey { token_id }, || async move {
             let positions = match self.positions_layout {
                 PositionsLayout::None => {
@@ -988,7 +1259,8 @@ impl PostingListReader {
                 PositionsLayout::LegacyPerDoc => {
                     let batch = self
                         .reader
-                        .get().await?
+                        .for_query(Some(metrics))
+                        .await?
                         .read_range(self.posting_list_range(token_id), Some(&[POSITION_COL]))
                         .await
                         .map_err(|e| match e {
@@ -1000,17 +1272,15 @@ impl PostingListReader {
                     )
                 }
                 PositionsLayout::SharedStream(codec) => {
-                    if whole_positions::enabled() && !self.is_legacy_layout() {
-                        let reader = self.reader.get().await?;
-                        if let Some(stream) = whole_positions::try_read(
-                            reader.as_ref(), token_id, codec,
-                        ).await? {
-                            return Ok(Positions(CompressedPositionStorage::SharedStream(stream)));
-                        }
+                    let reader = self.reader.for_query(Some(metrics)).await?;
+                    if whole_positions::enabled()
+                        && !self.is_legacy_layout()
+                        && let Some(stream) =
+                            whole_positions::try_read(reader.as_ref(), token_id, codec).await?
+                    {
+                        return Ok(Positions::new(CompressedPositionStorage::SharedStream(stream)));
                     }
-                    let batch = self
-                        .reader
-                        .get().await?
+                    let batch = reader
                         .read_range(
                             self.posting_list_range(token_id),
                             Some(&[COMPRESSED_POSITION_COL, POSITION_BLOCK_OFFSET_COL]),
@@ -1035,14 +1305,14 @@ impl PostingListReader {
                     ))
                 }
             };
-            Result::Ok(Positions(positions))
+            Result::Ok(Positions::new(positions))
         }).await;
         match &result {
             Ok((_, true)) => metrics.record_index_cache_hit(),
             _ => metrics.record_index_cache_miss(),
         }
         let (positions, _) = result?;
-        Ok(positions.0.clone())
+        Ok(positions)
     }
 
     fn posting_list_range(&self, token_id: u32) -> Range<usize> {

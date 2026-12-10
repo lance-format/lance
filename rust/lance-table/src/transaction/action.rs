@@ -16,7 +16,7 @@
 //! load rather than skipped.
 //!
 //! Each action lives in its own module and owns everything about itself: its
-//! definition, how it is applied, which coordinates it writes, and its wire
+//! definition, how it is applied, which parts it touches, and its wire
 //! encoding. This module holds the shared vocabulary and dispatches to them.
 //!
 //! ```text
@@ -144,12 +144,15 @@ pub use add_overlays::AddOverlays;
 pub use adjust_index_coverage::{AdjustIndexCoverage, AdjustIndexCoverageParts};
 pub use alter_field::AlterField;
 pub use append_frag_reuse_transition::{AppendFragReuseTransition, FragReuseMapping};
+pub use apply::ApplyError;
 pub use assert_cells_unchanged::AssertCellsUnchanged;
 pub use assert_unique_keys::AssertUniqueKeys;
 pub use config_update::{ConfigUpdate, FieldMetadataUpdate};
 pub use drop_field::DropField;
 pub use drop_index::DropIndex;
-pub use footprint::{ConfigMap, Coordinate, Footprint};
+pub use footprint::{
+    Collision, ConfigMap, Conflict, ConflictCause, Footprint, Part, Verdict, Window,
+};
 pub use refresh_row_version_metadata::RefreshRowVersionMetadata;
 pub use remove_fragment::RemoveFragment;
 pub use remove_index_segment::RemoveIndexSegment;
@@ -162,10 +165,10 @@ pub use tombstone_field_data::TombstoneFieldData;
 pub use trim_frag_reuse::TrimFragReuse;
 pub use update_compacted_sstables::UpdateCompactedSsTables;
 
-use apply::ApplyState;
+use apply::{ApplyResult, ApplyState};
 use lance_core::deepsize::DeepSizeOf;
 use lance_core::{
-    ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID, Result,
+    ROW_CREATED_AT_VERSION_FIELD_ID, ROW_ID_FIELD_ID, ROW_LAST_UPDATED_AT_VERSION_FIELD_ID,
 };
 
 /// A reference to a counter-allocated fragment id or base id that may not have
@@ -401,6 +404,9 @@ impl CompositeOperation {
 /// the exact squash behavior is up to the implementing system.
 #[derive(Debug, Clone, PartialEq, DeepSizeOf)]
 pub struct UserStep {
+    /// What the user did, in their terms. Shown to end users in commit
+    /// conflict errors, which name the step that conflicted rather than its
+    /// actions; an empty description is shown as the step's position.
     pub description: String,
     pub actions: Vec<Action>,
 }
@@ -447,13 +453,13 @@ macro_rules! define_action {
             }
 
             /// Fold this action into the state the next manifest is built from.
-            fn apply(&self, state: &mut ApplyState) -> Result<()> {
+            fn apply(&self, state: &mut ApplyState) -> ApplyResult<()> {
                 match self {
                     $(Self::$variant(action) => action.apply(state),)*
                 }
             }
 
-            /// Record the coordinates this action writes.
+            /// Record the parts this action touches.
             fn footprint(&self, footprint: &mut Footprint) {
                 match self {
                     $(Self::$variant(action) => action.footprint(footprint),)*

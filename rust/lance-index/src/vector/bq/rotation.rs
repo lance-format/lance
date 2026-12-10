@@ -124,9 +124,13 @@ mod x86 {
                 let cmp = _mm256_cmpeq_epi32(test, bit_select);
                 let xor_mask = _mm256_and_si256(cmp, sign_flip);
 
+                // SAFETY: chunk_idx < values.len() / 8 leaves eight readable
+                // and writable floats; AVX2 is enabled and alignment is not required.
                 let ptr = unsafe { values.as_mut_ptr().add(chunk_idx * 8) };
+                // SAFETY: ptr addresses the eight-float chunk established above.
                 let vec = unsafe { _mm256_loadu_ps(ptr) };
                 let out = _mm256_xor_ps(vec, _mm256_castsi256_ps(xor_mask));
+                // SAFETY: ptr addresses that same writable eight-float chunk.
                 unsafe { _mm256_storeu_ps(ptr, out) };
             }
 
@@ -148,7 +152,11 @@ mod aarch64 {
         #[candidate(pub(super) FLIP_SIGNS_NEON: FlipSignsFn)]
         pub(super) fn flip_signs_neon(values: &mut [f32], signs: &[u8]) {
             let full_chunks = values.len() / 8;
+            // SAFETY: each temporary array contains four initialized u32 values
+            // and remains live for the unaligned NEON load.
             let bit_select_lo = unsafe { vld1q_u32([0x01u32, 0x02, 0x04, 0x08].as_ptr()) };
+            // SAFETY: this temporary also contains four initialized u32 values
+            // and remains live for the unaligned NEON load.
             let bit_select_hi = unsafe { vld1q_u32([0x10u32, 0x20, 0x40, 0x80].as_ptr()) };
             let sign_flip = vdupq_n_u32(0x8000_0000);
 
@@ -157,9 +165,14 @@ mod aarch64 {
                 let flip_lo = vandq_u32(vtstq_u32(mask_vec, bit_select_lo), sign_flip);
                 let flip_hi = vandq_u32(vtstq_u32(mask_vec, bit_select_hi), sign_flip);
 
+                // SAFETY: chunk_idx < values.len() / 8 leaves eight floats;
+                // f32 and u32 have the same size and alignment.
                 let ptr = unsafe { values.as_mut_ptr().add(chunk_idx * 8) as *mut u32 };
+                // SAFETY: ptr addresses the first four floats in that chunk.
                 let v0 = unsafe { vld1q_u32(ptr) };
+                // SAFETY: ptr + 4 addresses the second four floats in that chunk.
                 let v1 = unsafe { vld1q_u32(ptr.add(4)) };
+                // SAFETY: both stores cover the same eight readable/writable floats.
                 unsafe {
                     vst1q_u32(ptr, veorq_u32(v0, flip_lo));
                     vst1q_u32(ptr.add(4), veorq_u32(v1, flip_hi));
@@ -181,12 +194,15 @@ mod aarch64 {
         // Stage half = 1: pair (2k, 2k+1) across 8 floats per iteration.
         let mut i = 0;
         while i < len {
+            // SAFETY: len is a multiple of eight and i < len, so four floats remain.
             let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            // SAFETY: the same loop bound leaves four more floats at i + 4.
             let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
             let evens = vuzp1q_f32(v0, v1);
             let odds = vuzp2q_f32(v0, v1);
             let sums = vaddq_f32(evens, odds);
             let diffs = vsubq_f32(evens, odds);
+            // SAFETY: both stores cover the eight floats loaded above.
             unsafe {
                 vst1q_f32(ptr.add(i), vzip1q_f32(sums, diffs));
                 vst1q_f32(ptr.add(i + 4), vzip2q_f32(sums, diffs));
@@ -197,12 +213,15 @@ mod aarch64 {
         // Stage half = 2: pair (4k..4k+2, 4k+2..4k+4) across 8 floats per iteration.
         let mut i = 0;
         while i < len {
+            // SAFETY: len is a multiple of eight and i < len, so four floats remain.
             let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            // SAFETY: the same loop bound leaves four more floats at i + 4.
             let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
             let left = vcombine_f32(vget_low_f32(v0), vget_low_f32(v1));
             let right = vcombine_f32(vget_high_f32(v0), vget_high_f32(v1));
             let sums = vaddq_f32(left, right);
             let diffs = vsubq_f32(left, right);
+            // SAFETY: both stores cover the eight floats loaded above.
             unsafe {
                 vst1q_f32(
                     ptr.add(i),
@@ -224,10 +243,15 @@ mod aarch64 {
             while base < len {
                 let mut j = 0;
                 while j < half {
+                    // SAFETY: base + j < base + half <= len for every power-of-two stage.
                     let l_ptr = unsafe { ptr.add(base + j) };
+                    // SAFETY: base + half + j < base + step <= len in this block.
                     let r_ptr = unsafe { ptr.add(base + half + j) };
+                    // SAFETY: j advances by four up to half, leaving four floats at l_ptr.
                     let lv = unsafe { vld1q_f32(l_ptr) };
+                    // SAFETY: the same bound leaves four floats at r_ptr.
                     let rv = unsafe { vld1q_f32(r_ptr) };
+                    // SAFETY: both stores cover the disjoint four-float runs loaded above.
                     unsafe {
                         vst1q_f32(l_ptr, vaddq_f32(lv, rv));
                         vst1q_f32(r_ptr, vsubq_f32(lv, rv));
@@ -247,8 +271,11 @@ mod aarch64 {
         let simd_len = half & !3;
         let mut i = 0;
         while i < simd_len {
+            // SAFETY: i < simd_len leaves four floats in the left half.
             let lv = unsafe { vld1q_f32(ptr.add(i)) };
+            // SAFETY: half + i + 4 <= 2 * half <= values.len().
             let rv = unsafe { vld1q_f32(ptr.add(half + i)) };
+            // SAFETY: both stores cover the disjoint four-float runs loaded above.
             unsafe {
                 vst1q_f32(ptr.add(i), vaddq_f32(lv, rv));
                 vst1q_f32(ptr.add(half + i), vsubq_f32(lv, rv));
@@ -256,6 +283,8 @@ mod aarch64 {
             i += 4;
         }
         while i < half {
+            // SAFETY: i < half and half + i < values.len(), so both scalar
+            // loads and stores address distinct elements of values.
             unsafe {
                 let lx = *ptr.add(i);
                 let ry = *ptr.add(half + i);
@@ -274,8 +303,11 @@ mod aarch64 {
         let simd_len = len & !7;
         let mut i = 0;
         while i < simd_len {
+            // SAFETY: i < simd_len leaves eight floats, including four at i.
             let v0 = unsafe { vld1q_f32(ptr.add(i)) };
+            // SAFETY: the same bound leaves four floats at i + 4.
             let v1 = unsafe { vld1q_f32(ptr.add(i + 4)) };
+            // SAFETY: both stores cover the eight floats loaded above.
             unsafe {
                 vst1q_f32(ptr.add(i), vmulq_f32(v0, fvec));
                 vst1q_f32(ptr.add(i + 4), vmulq_f32(v1, fvec));
@@ -283,6 +315,7 @@ mod aarch64 {
             i += 8;
         }
         while i < len {
+            // SAFETY: i < len, so this scalar element is readable and writable.
             unsafe {
                 *ptr.add(i) *= factor;
             }

@@ -279,7 +279,9 @@ async fn load_proposed_history(
     proposed_manifest: &Manifest,
     entry: &IndexMetadata,
 ) -> Result<Arc<FragReuseIndexDetails>> {
-    let proposed = base.with_manifest_view(Arc::new(proposed_manifest.clone()));
+    let proposed = base
+        .view()
+        .try_with_manifest_view(Arc::new(proposed_manifest.clone()))?;
     load_frag_reuse_index_details(&proposed, entry)
         .await
         .map_err(|error| match error {
@@ -570,17 +572,17 @@ async fn validate_non_stable_v0_trim(
     else {
         return Ok(());
     };
-    if !replaces_frag_reuse_entry(new_indices, removed_indices) {
+    if !removed_indices.iter().any(is_frag_reuse_index_entry) {
         return Ok(());
     }
     let base_indices = load_all_indices(base, None).await?;
-    let (Ok(Some(replaced)), Ok(Some(proposed))) = (
+    let (Ok(Some(replaced)), Ok(proposed)) = (
         sole_v0_entry(&base_indices),
         sole_v0_entry(proposed_indices),
     ) else {
         return Ok(());
     };
-    if replaced == proposed
+    if proposed == Some(replaced)
         && replaced.base_id.is_none_or(|id| {
             base.manifest.base_paths.get(&id) == proposed_manifest.base_paths.get(&id)
         })
@@ -588,10 +590,38 @@ async fn validate_non_stable_v0_trim(
         return Ok(());
     }
     let recorded = load_frag_reuse_index_details(base, replaced).await?;
-    let published = load_proposed_history(base, proposed_manifest, proposed).await?;
-    let Some(dropped) =
-        first_dropped_required_version(&recorded.versions, &published.versions, proposed_indices)?
-    else {
+    let published = match proposed {
+        Some(entry) => Some(load_proposed_history(base, proposed_manifest, entry).await?),
+        None => None,
+    };
+    let kept = published
+        .as_ref()
+        .map_or(&[][..], |entry| entry.versions.as_slice());
+    let live_claims;
+    let indices = if published.is_none() {
+        // Removing the whole v0 entry safely loses coverage on retired
+        // sources. A projected claim on a live fragment would survive.
+        let live: RoaringBitmap = proposed_manifest
+            .fragments
+            .iter()
+            .map(|fragment| fragment.id as u32)
+            .collect();
+        live_claims = proposed_indices
+            .iter()
+            .filter(|index| !is_system_index(index))
+            .cloned()
+            .map(|mut index| {
+                if let Some(bitmap) = &mut index.fragment_bitmap {
+                    *bitmap &= &live;
+                }
+                index
+            })
+            .collect::<Vec<_>>();
+        live_claims.as_slice()
+    } else {
+        proposed_indices
+    };
+    let Some(dropped) = first_dropped_required_version(&recorded.versions, kept, indices)? else {
         return Ok(());
     };
     let seen = read.load().await.map_err(|error| {

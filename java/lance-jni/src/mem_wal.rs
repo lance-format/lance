@@ -477,8 +477,8 @@ fn inner_scanner_limit(
     limit: JObject,
     offset: JObject,
 ) -> Result<()> {
-    let limit = env.get_u64_opt(&limit)?.map(|v| v as i64);
-    let offset = env.get_u64_opt(&offset)?.map(|v| v as i64);
+    let limit = env.get_long_opt(&limit)?;
+    let offset = env.get_long_opt(&offset)?;
     with_lsm_scanner(env, &this, |scanner| Ok(scanner.limit(limit, offset)?))
 }
 
@@ -1154,8 +1154,8 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
     import_vec_to_rust(env, list_obj, |env, obj| {
         let shard_id = env.get_string_from_method(&obj, "shardId")?;
         let uuid = parse_uuid(&shard_id)?;
-        let spec_id = env.get_u32_from_method(&obj, "specId")?;
-        let current_generation = env.get_u64_from_method(&obj, "currentGeneration")?;
+        let spec_id = env.get_u32_bits_from_method(&obj, "specId")?;
+        let current_generation = env.get_u64_bits_from_method(&obj, "currentGeneration")?;
         let mut snapshot = ShardSnapshot::new(uuid)
             .with_spec_id(spec_id)
             .with_current_generation(current_generation);
@@ -1164,7 +1164,7 @@ fn read_shard_snapshots(env: &mut JNIEnv, list_obj: &JObject) -> Result<Vec<Shar
             .call_method(&obj, "sstables", "()Ljava/util/List;", &[])?
             .l()?;
         for sstable in import_vec(env, &sstable_list)? {
-            let generation = env.get_u64_from_method(&sstable, "generation")?;
+            let generation = env.get_u64_bits_from_method(&sstable, "generation")?;
             let path = env.get_string_from_method(&sstable, "path")?;
             snapshot = snapshot.with_sstable(generation, path);
         }
@@ -1529,7 +1529,7 @@ fn sharding_spec_from_java(env: &mut JNIEnv, spec: &JObject) -> Result<ShardingS
     }
 
     env.with_local_frame(32, |env| {
-        let spec_id = env.call_method(spec, "specId", "()I", &[])?.i()? as u32;
+        let spec_id = env.get_u32_bits_from_method(spec, "specId")?;
         let fields_obj = env
             .call_method(spec, "fields", "()Ljava/util/List;", &[])?
             .l()?;

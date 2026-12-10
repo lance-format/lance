@@ -30,7 +30,9 @@ use std::collections::HashMap;
 use std::num::NonZero;
 use std::sync::Arc;
 
-use crate::arrow_compat::{reject_java_narrow_decimals, reject_java_narrow_decimals_in_type};
+use crate::arrow_compat::{
+    narrow_reader_for_lance, reject_java_narrow_decimals, reject_java_narrow_decimals_in_type,
+};
 use crate::blocking_dataset::clone_dataset;
 use crate::blocking_dataset::conversions::extract_namespace_info;
 use crate::error::{Error, Result};
@@ -566,9 +568,26 @@ fn inner_update_column<'local>(
     };
     let stream_ptr = arrow_array_stream_addr as *mut FFI_ArrowArrayStream;
     let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr) }?;
-    reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
     let left_on_str: String = left_on.extract(env)?;
     let right_on_str: String = right_on.extract(env)?;
+    let mut target: ArrowSchema = fragment.schema().into();
+    if left_on_str != right_on_str {
+        // The right key is not a column to update. Match it against the left
+        // key even if its name coincides with an unrelated stored column.
+        let join_key = target
+            .column_with_name(&left_on_str)
+            .map(|(_, field)| Arc::new(field.clone().with_name(&right_on_str)));
+        target = ArrowSchema::new(
+            target
+                .fields()
+                .iter()
+                .filter(|field| field.name() != &right_on_str)
+                .cloned()
+                .chain(join_key)
+                .collect::<Vec<_>>(),
+        );
+    }
+    let reader = narrow_reader_for_lance(Box::new(reader), &target)?;
     let options = UpdateJoinOptions::default().with_skip_null(skip_null);
     let r = block_on(fragment.update_columns_with_options(
         reader,

@@ -58,6 +58,7 @@ def test_compaction_options_keys_are_optional():
     assert CompactionOptions.__required_keys__ == frozenset()
     assert "source_budget_mode" in CompactionOptions.__optional_keys__
     assert "data_cache_bytes" in CompactionOptions.__optional_keys__
+    assert "reclaim_dead_columns" in CompactionOptions.__optional_keys__
 
 
 @pytest.mark.parametrize("api", ["optimizer", "execute", "plan"])
@@ -328,6 +329,76 @@ def test_compact_files_repacks_columns(tmp_path: Path):
     assert [s["fields_per_file"] for s in stats] == [[4], [4]]
     assert dataset.to_table() == expected
     assert [f.fragment_id for f in dataset.get_fragments()] == [0, 1]
+
+
+def test_compact_files_reclaims_dead_columns(tmp_path: Path):
+    dataset = _backfilled(tmp_path)
+    uri = tmp_path / "dataset"
+    original_version = dataset.version
+    original = dataset.to_table()
+    dataset.drop_columns(["b"])
+    expected = dataset.to_table()
+
+    fragments = dataset.get_fragments()
+    fragment_ids = [f.fragment_id for f in fragments]
+    old_paths = [uri / "data" / f.metadata.files[0].path for f in fragments]
+    other_files = [f.metadata.files[1:] for f in fragments]
+    assert not Compaction.plan(dataset, {"target_rows_per_fragment": 4}).tasks
+    opts: CompactionOptions = {"reclaim_dead_columns": True, "scope": "repack_columns"}
+    plan = Compaction.plan(dataset, opts)
+    assert [task.kind for task in plan.tasks] == ["repack_columns"] * 2
+    assert [task.repack_files for task in plan.tasks] == [[[0]]] * 2
+
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (2, 2)
+    assert (metrics.fragments_added, metrics.fragments_removed) == (0, 0)
+    fragments = dataset.get_fragments()
+    assert [f.fragment_id for f in fragments] == fragment_ids
+    assert [f.metadata.files[:-1] for f in fragments] == other_files
+    assert all(path.exists() for path in old_paths)
+    assert lance.dataset(uri, version=original_version).to_table() == original
+    assert dataset.to_table() == expected
+
+    version = dataset.version
+    assert not Compaction.plan(dataset, opts).tasks
+    metrics = dataset.optimize.compact_files(
+        reclaim_dead_columns=True, scope="repack_columns"
+    )
+    assert (metrics.files_added, metrics.files_removed) == (0, 0)
+    assert dataset.version == version
+
+    dataset.cleanup_old_versions(retain_versions=1)
+    assert not any(path.exists() for path in old_paths)
+    for files in other_files:
+        assert all((uri / "data" / f.path).exists() for f in files)
+    assert lance.dataset(uri).to_table() == expected
+
+
+@pytest.mark.parametrize("api", ["optimizer", "plan"])
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"scope": "rewrite_fragments"}, "scope=rewrite_fragments"),
+        ({"compaction_mode": "force_binary_copy"}, "compaction_mode=force_binary_copy"),
+    ],
+)
+def test_reclaim_dead_columns_rejects_incompatible_options(
+    tmp_path, api, options, message
+):
+    dataset = _backfilled(tmp_path)
+    dataset.drop_columns(["b"])
+    version = dataset.version
+    data_dir = tmp_path / "dataset" / "data"
+    files = set(data_dir.iterdir())
+    with pytest.raises(ValueError, match=message):
+        if api == "optimizer":
+            dataset.optimize.compact_files(reclaim_dead_columns=True, **options)
+        else:
+            Compaction.plan(dataset, dict(reclaim_dead_columns=True, **options))
+    assert dataset.version == version
+    assert set(data_dir.iterdir()) == files
 
 
 def test_distributed_repack(tmp_path: Path):
@@ -1031,18 +1102,24 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
     tmp_path: Path, srid_recording_enabled: bool
 ):
     base_dir = tmp_path / "dataset"
-    data = pa.table({"i": range(3_000), "category": ["a", "b", "c"] * 1_000})
+    vectors = np.random.default_rng(0).random((3_000, 8), dtype=np.float32)
+    data = vec_to_table(vectors).append_column("i", pa.array(range(3_000)))
     dataset = lance.write_dataset(
         data, base_dir, max_rows_per_file=1_000, enable_stable_row_ids=True
     )
-    # NGram still stores row IDs; new Bitmap indexes now store row addresses.
-    dataset.create_scalar_index("category", "NGRAM")
+    # Every scalar index type now stores row addresses; vector indices still
+    # store stable row IDs.
+    dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     options = dict(target_rows_per_fragment=3_000, defer_index_remap=True)
-    refusal = "category_idx" if srid_recording_enabled else SRID_RECORDING_REFUSED
+    refusal = (
+        r"vector_idx.*stores stable row IDs"
+        if srid_recording_enabled
+        else SRID_RECORDING_REFUSED
+    )
     with pytest.raises(OSError, match=refusal):
         dataset.optimize.compact_files(**options)
 
-    dataset.drop_index("category_idx")
+    dataset.drop_index("vector_idx")
     if not srid_recording_enabled:
         with pytest.raises(OSError, match=SRID_RECORDING_REFUSED):
             dataset.optimize.compact_files(**options)
@@ -1051,8 +1128,8 @@ def test_defer_index_remap_with_stable_row_ids_allows_only_address_indices(
         return
     dataset.optimize.compact_files(**options)
     assert any(idx.name == "__lance_frag_reuse" for idx in dataset.describe_indices())
-    with pytest.raises(ValueError, match="fragment reuse index"):
-        dataset.create_scalar_index("category", "NGRAM")
+    with pytest.raises(ValueError, match="vector indices store stable row IDs"):
+        dataset.create_index("vector", "IVF_FLAT", num_partitions=1)
     # A BTree stores row addresses, which the history translates.
     dataset.create_scalar_index("i", "BTREE")
     assert "i_idx" in dataset.scanner(filter="i = 7").explain_plan()

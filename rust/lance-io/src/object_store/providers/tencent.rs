@@ -7,14 +7,13 @@ use std::sync::Arc;
 use opendal::{Operator, services::Cos};
 use url::Url;
 
-use crate::object_store::opendal_store::OpendalStore;
 use crate::object_store::{
     CommitHandlerType, DEFAULT_CLOUD_BLOCK_SIZE, DEFAULT_CLOUD_IO_PARALLELISM,
     DEFAULT_MAX_IOP_SIZE, ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions,
 };
 use lance_core::error::{Error, Result};
 
-use super::opendal::finish_opendal_operator;
+use super::opendal::finish_opendal_store;
 
 #[derive(Default, Debug)]
 pub struct TencentStoreProvider;
@@ -84,9 +83,8 @@ impl ObjectStoreProvider for TencentStoreProvider {
 
         let operator = Operator::from_iter::<Cos>(config_map)
             .map_err(|e| Error::invalid_input(format!("Failed to create COS operator: {:?}", e)))?;
-        let operator = finish_opendal_operator(operator, storage_options.client_max_retries());
-
-        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(OpendalStore::new(operator));
+        let store = finish_opendal_store(operator, storage_options.client_max_retries());
+        let inner: Arc<dyn object_store::ObjectStore> = Arc::new(store);
 
         let mut url = base_path;
         if !url.path().ends_with('/') {
@@ -101,6 +99,8 @@ impl ObjectStoreProvider for TencentStoreProvider {
             mutation_backend: None,
             _external_blob_origin: None,
             local_dir_operations: None,
+            table_scope: None,
+            hf_revision_can_change: false,
             local_fsync: false,
             block_size,
             max_iop_size: *DEFAULT_MAX_IOP_SIZE,

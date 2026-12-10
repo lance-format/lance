@@ -1138,3 +1138,1099 @@ fn required_write_child_field<'a>(
             ))
         })
 }
+
+/// Estimate the materialized byte cost of copying `len` contiguous rows starting at `start`
+/// out of `array` without allocating a copy.
+pub(super) fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    if len == 0 || start >= array.len() {
+        return 0;
+    }
+    let len = len.min(array.len() - start);
+    let end = start + len;
+    match array.data_type() {
+        DataType::Null => 0,
+        DataType::Boolean => len.div_ceil(8).max(1),
+        dt if dt.primitive_width().is_some() => {
+            len.saturating_mul(dt.primitive_width().unwrap_or(1))
+        }
+        DataType::FixedSizeBinary(width) => len.saturating_mul((*width).max(0) as usize).max(len),
+        DataType::Utf8 => {
+            let offsets = array.as_string::<i32>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeUtf8 => {
+            let offsets = array.as_string::<i64>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Binary => {
+            let offsets = array.as_binary::<i32>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeBinary => {
+            let offsets = array.as_binary::<i64>().value_offsets();
+            let data_bytes = (offsets[end] - offsets[start]).max(0) as usize;
+            data_bytes.saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Utf8View => {
+            let views = array.as_string_view();
+            let mut total = len.saturating_mul(16);
+            for idx in start..end {
+                if views.is_valid(idx) {
+                    let bytes = views.value(idx).len();
+                    if bytes > 12 {
+                        total = total.saturating_add(bytes);
+                    }
+                }
+            }
+            total
+        }
+        DataType::BinaryView => {
+            let views = array.as_binary_view();
+            let mut total = len.saturating_mul(16);
+            for idx in start..end {
+                if views.is_valid(idx) {
+                    let bytes = views.value(idx).len();
+                    if bytes > 12 {
+                        total = total.saturating_add(bytes);
+                    }
+                }
+            }
+            total
+        }
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            array_range_bytes(
+                fsl.values().as_ref(),
+                start.saturating_mul(stride),
+                len.saturating_mul(stride),
+            )
+            .saturating_add(len.div_ceil(8))
+        }
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(list.values().as_ref(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(list.values().as_ref(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i64>()))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            array_range_bytes(map.entries(), child_start, child_len)
+                .saturating_add(len.saturating_mul(std::mem::size_of::<i32>()))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array
+                .columns()
+                .iter()
+                .fold(len.div_ceil(8), |acc, child| {
+                    acc.saturating_add(array_range_bytes(child.as_ref(), start, len))
+                })
+        }
+        DataType::Dictionary(key_type, _) => {
+            len.saturating_mul(key_type.primitive_width().unwrap_or(4))
+        }
+        _ => array.slice(start, len).get_array_memory_size(),
+    }
+}
+
+/// Peak temporary child-index selection workspace allocated by `arrow_select::take::take`
+/// when selecting `len` rows starting at `start` from `array`.
+fn take_selection_workspace_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    if len == 0 || start >= array.len() {
+        return 0;
+    }
+    let len = len.min(array.len() - start);
+    match array.data_type() {
+        DataType::FixedSizeList(_, size) => {
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            let child_len = len.saturating_mul(stride);
+            child_len
+                .saturating_mul(std::mem::size_of::<u32>())
+                .saturating_add(take_selection_workspace_bytes(
+                    fsl.values().as_ref(),
+                    start.saturating_mul(stride),
+                    child_len,
+                ))
+        }
+        DataType::Utf8 | DataType::LargeUtf8 | DataType::Binary | DataType::LargeBinary => {
+            // `arrow_select::take::take_bytes` allocates a temporary `Vec<(usize, usize)>`
+            // (16 B per valid output row) of source byte ranges whenever any output row is null.
+            let valid_len = if array.null_count() == 0 {
+                len
+            } else {
+                (start..start + len)
+                    .filter(|&row| array.is_valid(row))
+                    .count()
+            };
+            valid_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().fold(0usize, |acc, child| {
+                acc.saturating_add(take_selection_workspace_bytes(child.as_ref(), start, len))
+            })
+        }
+        _ => 0,
+    }
+}
+
+/// Peak temporary child-index selection workspace allocated by `arrow_select::interleave::interleave`
+/// when selecting `len` rows starting at `start` from `array`.
+fn interleave_selection_workspace_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+    if len == 0 || start >= array.len() {
+        return 0;
+    }
+    let len = len.min(array.len() - start);
+    let end = start + len;
+    match array.data_type() {
+        DataType::FixedSizeList(field, size) => {
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            let child_len = len.saturating_mul(stride);
+            let child_indices = if field.data_type().is_primitive() {
+                0
+            } else {
+                child_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+            };
+            child_indices.saturating_add(interleave_selection_workspace_bytes(
+                fsl.values().as_ref(),
+                start.saturating_mul(stride),
+                child_len,
+            ))
+        }
+        DataType::List(field) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            let child_indices = if field.data_type().is_primitive() {
+                0
+            } else {
+                child_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+            };
+            child_indices.saturating_add(interleave_selection_workspace_bytes(
+                list.values().as_ref(),
+                child_start,
+                child_len,
+            ))
+        }
+        DataType::LargeList(field) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            let child_indices = if field.data_type().is_primitive() {
+                0
+            } else {
+                child_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+            };
+            child_indices.saturating_add(interleave_selection_workspace_bytes(
+                list.values().as_ref(),
+                child_start,
+                child_len,
+            ))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let child_start = offsets[start].max(0) as usize;
+            let child_len = (offsets[end] - offsets[start]).max(0) as usize;
+            child_len
+                .saturating_mul(std::mem::size_of::<(usize, usize)>())
+                .saturating_add(interleave_selection_workspace_bytes(
+                    map.entries(),
+                    child_start,
+                    child_len,
+                ))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().fold(0usize, |acc, child| {
+                acc.saturating_add(interleave_selection_workspace_bytes(
+                    child.as_ref(),
+                    start,
+                    len,
+                ))
+            })
+        }
+        DataType::RunEndEncoded(_, _) => {
+            len.saturating_mul(std::mem::size_of::<(usize, usize)>() * 2 + 8)
+        }
+        _ => 0,
+    }
+}
+
+fn is_narrow_nullable_leaf(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Null | DataType::Boolean | DataType::Int8 | DataType::UInt8 => true,
+        DataType::FixedSizeBinary(width) => *width <= 1,
+        DataType::Dictionary(key_type, _) => {
+            matches!(key_type.as_ref(), DataType::Int8 | DataType::UInt8)
+        }
+        DataType::FixedSizeList(field, size) => {
+            let stride = (*size).max(0) as usize;
+            match field.data_type() {
+                DataType::Boolean => stride < 16,
+                dt => dt
+                    .primitive_width()
+                    .is_some_and(|w| stride.saturating_mul(w) < std::mem::size_of::<u16>()),
+            }
+        }
+        _ => false,
+    }
+}
+
+fn blank_type_repdef_workspace_bytes(
+    data_type: &DataType,
+    specials: usize,
+    has_enclosing_rep: bool,
+    has_enclosing_fsl: bool,
+) -> usize {
+    if specials == 0 {
+        return 0;
+    }
+    match data_type {
+        DataType::List(field)
+        | DataType::LargeList(field)
+        | DataType::ListView(field)
+        | DataType::LargeListView(field)
+        | DataType::Map(field, _) => specials
+            .saturating_mul(std::mem::size_of::<i64>())
+            .saturating_add(blank_type_repdef_workspace_bytes(
+                field.data_type(),
+                specials,
+                true,
+                has_enclosing_fsl,
+            )),
+        DataType::Struct(fields) => fields.iter().fold(0usize, |acc, field| {
+            acc.saturating_add(blank_type_repdef_workspace_bytes(
+                field.data_type(),
+                specials,
+                has_enclosing_rep,
+                has_enclosing_fsl,
+            ))
+        }),
+        DataType::FixedSizeList(field, size)
+            if matches!(field.data_type(), DataType::Struct(_)) =>
+        {
+            let stride = (*size).max(0) as usize;
+            let child_specials = specials.saturating_mul(stride);
+            blank_type_repdef_workspace_bytes(
+                field.data_type(),
+                child_specials,
+                has_enclosing_rep,
+                true,
+            )
+            .max(child_specials.saturating_mul(6))
+        }
+        _ => {
+            if has_enclosing_rep {
+                specials.saturating_mul(14)
+            } else if has_enclosing_fsl {
+                specials.saturating_mul(6)
+            } else if is_narrow_nullable_leaf(data_type) {
+                specials.saturating_mul(std::mem::size_of::<u16>())
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn blank_take_repdef_workspace_bytes(
+    array: &dyn Array,
+    start: usize,
+    len: usize,
+    specials: usize,
+    has_enclosing_rep: bool,
+    has_enclosing_fsl: bool,
+) -> usize {
+    let len = if start >= array.len() {
+        0
+    } else {
+        len.min(array.len() - start)
+    };
+    if len == 0 && specials == 0 {
+        return 0;
+    }
+    let end = start + len;
+    match array.data_type() {
+        DataType::List(_) => {
+            let list = array.as_list::<i32>();
+            let offsets = list.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| list.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(blank_take_repdef_workspace_bytes(
+                    list.values().as_ref(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                    has_enclosing_fsl,
+                ))
+        }
+        DataType::LargeList(_) => {
+            let list = array.as_list::<i64>();
+            let offsets = list.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| list.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(blank_take_repdef_workspace_bytes(
+                    list.values().as_ref(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                    has_enclosing_fsl,
+                ))
+        }
+        DataType::Map(_, _) => {
+            let map = array.as_map();
+            let offsets = map.value_offsets();
+            let (child_start, child_len, own_specials) = if len == 0 {
+                (0, 0, 0)
+            } else {
+                let cs = offsets[start].max(0) as usize;
+                let cl = (offsets[end] - offsets[start]).max(0) as usize;
+                let sp = (start..end)
+                    .filter(|&i| map.is_null(i) || offsets[i] == offsets[i + 1])
+                    .count();
+                (cs, cl, sp)
+            };
+            len.saturating_mul(std::mem::size_of::<i64>())
+                .saturating_add(blank_take_repdef_workspace_bytes(
+                    map.entries(),
+                    child_start,
+                    child_len,
+                    specials.saturating_add(own_specials),
+                    true,
+                    has_enclosing_fsl,
+                ))
+        }
+        DataType::Struct(_) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().fold(0usize, |acc, child| {
+                acc.saturating_add(blank_take_repdef_workspace_bytes(
+                    child.as_ref(),
+                    start,
+                    len,
+                    specials,
+                    has_enclosing_rep,
+                    has_enclosing_fsl,
+                ))
+            })
+        }
+        DataType::FixedSizeList(field, size)
+            if matches!(field.data_type(), DataType::Struct(_)) =>
+        {
+            let fsl = array.as_fixed_size_list();
+            let stride = (*size).max(0) as usize;
+            let child_len = len.saturating_mul(stride);
+            let child_specials = specials.saturating_mul(stride);
+            blank_take_repdef_workspace_bytes(
+                fsl.values().as_ref(),
+                start.saturating_mul(stride),
+                child_len,
+                child_specials,
+                has_enclosing_rep,
+                true,
+            )
+            .max(child_len.saturating_add(child_specials).saturating_mul(6))
+        }
+        _ => {
+            let total_len = len.saturating_add(specials);
+            if has_enclosing_rep {
+                total_len.saturating_mul(14)
+            } else if has_enclosing_fsl {
+                total_len.saturating_mul(6)
+            } else if is_narrow_nullable_leaf(array.data_type()) {
+                total_len.saturating_mul(std::mem::size_of::<u16>())
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn blank_plan_encoder_repdef_workspace_bytes(
+    plan: &BlankPlan,
+    array: &dyn Array,
+    count: usize,
+    has_enclosing_rep: bool,
+    has_enclosing_fsl: bool,
+) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    match plan {
+        BlankPlan::Take => blank_take_repdef_workspace_bytes(
+            array,
+            0,
+            count,
+            0,
+            has_enclosing_rep,
+            has_enclosing_fsl,
+        ),
+        BlankPlan::Interleave(filler) => blank_type_repdef_workspace_bytes(
+            filler.data_type(),
+            count,
+            has_enclosing_rep,
+            has_enclosing_fsl,
+        ),
+        BlankPlan::List { .. } | BlankPlan::Map { .. } => {
+            blank_type_repdef_workspace_bytes(array.data_type(), count, true, has_enclosing_fsl)
+        }
+        BlankPlan::FixedSizeList { child, .. } => {
+            let fsl = array.as_fixed_size_list();
+            let is_structural_fsl = matches!(
+                array.data_type(),
+                DataType::FixedSizeList(field, _) if matches!(field.data_type(), DataType::Struct(_))
+            );
+            if !is_structural_fsl {
+                return if has_enclosing_rep {
+                    count.saturating_mul(14)
+                } else if has_enclosing_fsl {
+                    count.saturating_mul(6)
+                } else {
+                    0
+                };
+            }
+            let stride = fsl.value_length().max(0) as usize;
+            let child_count = count.saturating_mul(stride);
+            blank_plan_encoder_repdef_workspace_bytes(
+                child,
+                fsl.values().as_ref(),
+                child_count,
+                has_enclosing_rep,
+                true,
+            )
+            .max(child_count.saturating_mul(6))
+        }
+        BlankPlan::Struct(child_plans) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().zip(child_plans).fold(
+                0usize,
+                |acc, (child, child_plan)| {
+                    acc.saturating_add(blank_plan_encoder_repdef_workspace_bytes(
+                        child_plan,
+                        child.as_ref(),
+                        count,
+                        has_enclosing_rep,
+                        has_enclosing_fsl,
+                    ))
+                },
+            )
+        }
+    }
+}
+
+/// Output bytes plus temporary Arrow selection workspace for copying `count` repeated blank rows
+/// using row 0 of `array` (or `filler` for `Interleave`), excluding top-level `add_blanks_with_plans`
+/// row-selection indices and file-encoder rep/def workspace.
+fn blank_plan_rows_bytes(plan: &BlankPlan, array: &dyn Array, count: usize) -> usize {
+    if count == 0 {
+        return 0;
+    }
+    match plan {
+        BlankPlan::Take => array_range_bytes(array, 0, count)
+            .saturating_add(take_selection_workspace_bytes(array, 0, count)),
+        BlankPlan::Interleave(filler) => {
+            let filler_ref = filler.as_ref();
+            let output_bytes = match filler_ref.data_type() {
+                DataType::Null => 0,
+                DataType::Boolean => count.div_ceil(8).max(1),
+                dt if dt.primitive_width().is_some() => {
+                    count.saturating_mul(dt.primitive_width().unwrap_or(1))
+                }
+                _ => count.saturating_mul(array_range_bytes(filler_ref, 0, 1)),
+            };
+            let workspace_bytes =
+                count.saturating_mul(interleave_selection_workspace_bytes(filler_ref, 0, 1));
+            output_bytes.saturating_add(workspace_bytes)
+        }
+        BlankPlan::List { .. } => {
+            let offset_width = match array.data_type() {
+                DataType::LargeList(_) => std::mem::size_of::<i64>(),
+                _ => std::mem::size_of::<i32>(),
+            };
+            count
+                .saturating_mul(offset_width)
+                .saturating_add(count.div_ceil(8))
+        }
+        BlankPlan::Map { .. } => count
+            .saturating_mul(std::mem::size_of::<i32>())
+            .saturating_add(count.div_ceil(8)),
+        BlankPlan::FixedSizeList { child, .. } => {
+            let fsl = array.as_fixed_size_list();
+            let stride = fsl.value_length().max(0) as usize;
+            let child_count = count.saturating_mul(stride);
+            let child_take_ws = if child.needs_take() {
+                child_count.saturating_mul(std::mem::size_of::<u32>())
+            } else {
+                0
+            };
+            let child_interleave_ws = if child.needs_interleave() {
+                child_count.saturating_mul(std::mem::size_of::<(usize, usize)>())
+            } else {
+                0
+            };
+            count
+                .div_ceil(8)
+                .saturating_add(child_take_ws)
+                .saturating_add(child_interleave_ws)
+                .saturating_add(blank_plan_rows_bytes(
+                    child,
+                    fsl.values().as_ref(),
+                    child_count,
+                ))
+        }
+        BlankPlan::Struct(child_plans) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().zip(child_plans).fold(
+                count.div_ceil(8),
+                |acc, (child, child_plan)| {
+                    acc.saturating_add(blank_plan_rows_bytes(child_plan, child.as_ref(), count))
+                },
+            )
+        }
+    }
+}
+
+/// Exact per-deleted-row materialized byte cost plus temporary Arrow selection workspace for
+/// `plan` when restoring from row 0 of `array`.
+#[cfg(test)]
+pub(super) fn blank_row_bytes(plan: &BlankPlan, array: &dyn Array) -> usize {
+    let top_take = if plan.needs_take() {
+        std::mem::size_of::<u32>()
+    } else {
+        0
+    };
+    let top_interleave = if plan.needs_interleave() {
+        std::mem::size_of::<(usize, usize)>()
+    } else {
+        0
+    };
+    blank_plan_rows_bytes(plan, array, 1)
+        .saturating_add(blank_plan_encoder_repdef_workspace_bytes(
+            plan, array, 1, false, false,
+        ))
+        .saturating_add(top_take)
+        .saturating_add(top_interleave)
+}
+
+/// Total per-deleted-row materialized byte cost plus temporary selection and encoder rep/def
+/// workspace across all columns of `batch` for `plans`.
+pub(super) fn batch_blank_row_bytes(batch: &RecordBatch, plans: &[BlankPlan]) -> usize {
+    debug_assert_eq!(batch.num_columns(), plans.len());
+    let top_take = if plans.iter().any(BlankPlan::needs_take) {
+        std::mem::size_of::<u32>()
+    } else {
+        0
+    };
+    let top_interleave = if plans.iter().any(BlankPlan::needs_interleave) {
+        std::mem::size_of::<(usize, usize)>()
+    } else {
+        0
+    };
+    batch
+        .columns()
+        .iter()
+        .zip(plans)
+        .fold(
+            top_take.saturating_add(top_interleave),
+            |acc, (col, plan)| {
+                acc.saturating_add(blank_plan_rows_bytes(plan, col.as_ref(), 1))
+                    .saturating_add(blank_plan_encoder_repdef_workspace_bytes(
+                        plan,
+                        col.as_ref(),
+                        1,
+                        false,
+                        false,
+                    ))
+            },
+        )
+        .max(1)
+}
+
+/// Peak materialized bytes plus temporary Arrow selection workspace incurred by
+/// [`add_blanks_with_plans`] for live rows `[start, start + len)` of `array` under `plan`.
+fn live_rows_restoration_bytes(
+    plan: &BlankPlan,
+    array: &dyn Array,
+    start: usize,
+    len: usize,
+) -> usize {
+    if len == 0 || start >= array.len() {
+        return 0;
+    }
+    let len = len.min(array.len() - start);
+    match plan {
+        BlankPlan::Take => array_range_bytes(array, start, len)
+            .saturating_add(take_selection_workspace_bytes(array, start, len)),
+        BlankPlan::Interleave(_) => array_range_bytes(array, start, len)
+            .saturating_add(interleave_selection_workspace_bytes(array, start, len)),
+        BlankPlan::List { .. } => {
+            let offset_width = match array.data_type() {
+                DataType::LargeList(_) => std::mem::size_of::<i64>(),
+                _ => std::mem::size_of::<i32>(),
+            };
+            len.saturating_mul(offset_width)
+                .saturating_add(len.div_ceil(8))
+        }
+        BlankPlan::Map { .. } => len
+            .saturating_mul(std::mem::size_of::<i32>())
+            .saturating_add(len.div_ceil(8)),
+        BlankPlan::FixedSizeList { child, .. } => {
+            let fsl = array.as_fixed_size_list();
+            let stride = fsl.value_length().max(0) as usize;
+            let child_start = start.saturating_mul(stride);
+            let child_len = len.saturating_mul(stride);
+            let child_take_ws = if child.needs_take() {
+                child_len.saturating_mul(std::mem::size_of::<u32>())
+            } else {
+                0
+            };
+            let child_interleave_ws = if child.needs_interleave() {
+                child_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+            } else {
+                0
+            };
+            len.div_ceil(8)
+                .saturating_add(child_take_ws)
+                .saturating_add(child_interleave_ws)
+                .saturating_add(live_rows_restoration_bytes(
+                    child,
+                    fsl.values().as_ref(),
+                    child_start,
+                    child_len,
+                ))
+        }
+        BlankPlan::Struct(child_plans) => {
+            let struct_array = array.as_struct();
+            struct_array.columns().iter().zip(child_plans).fold(
+                len.div_ceil(8),
+                |acc, (child, child_plan)| {
+                    acc.saturating_add(live_rows_restoration_bytes(
+                        child_plan,
+                        child.as_ref(),
+                        start,
+                        len,
+                    ))
+                },
+            )
+        }
+    }
+}
+
+fn batch_live_row_restoration_bytes(batch: &RecordBatch, plans: &[BlankPlan], row: usize) -> usize {
+    let top_take = if plans.iter().any(BlankPlan::needs_take) {
+        std::mem::size_of::<u32>()
+    } else {
+        0
+    };
+    let top_interleave = if plans.iter().any(BlankPlan::needs_interleave) {
+        std::mem::size_of::<(usize, usize)>()
+    } else {
+        0
+    };
+    batch
+        .columns()
+        .iter()
+        .zip(plans)
+        .fold(
+            top_take.saturating_add(top_interleave),
+            |acc, (col, plan)| {
+                acc.saturating_add(live_rows_restoration_bytes(plan, col.as_ref(), row, 1))
+            },
+        )
+        .max(1)
+}
+
+pub(super) enum RestoredSubChunk {
+    /// Contiguous deleted run preceding the next live sub-chunk.
+    BlankRun(u32),
+    /// Slice `batch.slice(start, len)` with rebased strictly inter-live blank offsets.
+    Live {
+        start: usize,
+        len: usize,
+        inter_live_offsets: Vec<u32>,
+    },
+}
+
+/// Partition `batch` and its strictly inter-live `inter_live_deleted` offsets into bounded
+/// sub-chunks so every [`add_blanks_with_plans`] invocation stays within `max_restored_bytes`
+/// (including Arrow `take`/`interleave` child-index workspace), always advancing by at least one
+/// live row.
+pub(super) fn plan_inter_live_subchunks(
+    batch: &RecordBatch,
+    plans: &[BlankPlan],
+    inter_live_deleted: &[u32],
+    max_restored_bytes: usize,
+) -> Vec<RestoredSubChunk> {
+    let num_live = batch.num_rows();
+    if inter_live_deleted.is_empty() || num_live <= 1 {
+        return vec![RestoredSubChunk::Live {
+            start: 0,
+            len: num_live,
+            inter_live_offsets: inter_live_deleted.to_vec(),
+        }];
+    }
+
+    let max_restored_bytes = max_restored_bytes.max(1);
+    let mut steps = Vec::new();
+    let mut sub_start = 0usize;
+    let mut del_idx = 0usize;
+
+    while sub_start < num_live {
+        let mut leading = 0u32;
+        while del_idx < inter_live_deleted.len()
+            && inter_live_deleted[del_idx] as usize == sub_start + del_idx
+        {
+            leading += 1;
+            del_idx += 1;
+        }
+        if leading > 0 {
+            steps.push(RestoredSubChunk::BlankRun(leading));
+        }
+
+        let base_phys = sub_start + del_idx;
+        // `add_blanks_with_plans(batch.slice(sub_start, len), ...)` copies row 0 of the
+        // sub-chunk (`batch[sub_start]`) for any `BlankPlan::Take` column, so price each
+        // sub-chunk's inter-live blanks from its own starting row.
+        let sub_blank_bytes = batch_blank_row_bytes(&batch.slice(sub_start, 1), plans);
+        let mut sub_end = sub_start + 1;
+        let mut sub_peak_bytes = batch_live_row_restoration_bytes(batch, plans, sub_start);
+        let mut sub_offsets = Vec::new();
+
+        while sub_end < num_live {
+            let mut next_del_idx = del_idx;
+            while next_del_idx < inter_live_deleted.len()
+                && inter_live_deleted[next_del_idx] as usize == sub_end + next_del_idx
+            {
+                next_del_idx += 1;
+            }
+            let gap_deletes = next_del_idx - del_idx;
+            let row_peak = batch_live_row_restoration_bytes(batch, plans, sub_end);
+            let added = row_peak.saturating_add(gap_deletes.saturating_mul(sub_blank_bytes));
+            if sub_peak_bytes.saturating_add(added) > max_restored_bytes {
+                break;
+            }
+            for &raw_off in &inter_live_deleted[del_idx..next_del_idx] {
+                sub_offsets.push(raw_off - base_phys as u32);
+            }
+            del_idx = next_del_idx;
+            sub_peak_bytes = sub_peak_bytes.saturating_add(added);
+            sub_end += 1;
+        }
+
+        steps.push(RestoredSubChunk::Live {
+            start: sub_start,
+            len: sub_end - sub_start,
+            inter_live_offsets: sub_offsets,
+        });
+        sub_start = sub_end;
+    }
+
+    debug_assert_eq!(del_idx, inter_live_deleted.len());
+    steps
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{BooleanArray, FixedSizeListArray, Int32Array};
+    use arrow_schema::{Field, Schema as ArrowSchema};
+
+    #[test]
+    fn test_blank_row_bytes_includes_fixed_size_list_selection_workspace() {
+        let n = 32_768usize;
+        let fsl = Arc::new(
+            FixedSizeListArray::try_new(
+                Arc::new(Field::new("item", DataType::Boolean, true)),
+                n as i32,
+                Arc::new(BooleanArray::from(vec![true; n])),
+                None,
+            )
+            .unwrap(),
+        );
+        // `BlankPlan::Take` expands `n` `u32` child indices inside `arrow_select::take::take`.
+        let take_cost = blank_row_bytes(&BlankPlan::Take, fsl.as_ref());
+        assert!(
+            take_cost >= n * std::mem::size_of::<u32>() + n / 8,
+            "expected Take blank cost >= {} B, got {take_cost}",
+            n * std::mem::size_of::<u32>() + n / 8
+        );
+
+        // `BlankPlan::FixedSizeList` expands `child_take_indices` (4 B/elem) directly.
+        let fsl_plan = BlankPlan::FixedSizeList {
+            child: Box::new(BlankPlan::Take),
+            blank_is_null: true,
+        };
+        let fsl_cost = blank_row_bytes(&fsl_plan, fsl.as_ref());
+        assert!(
+            fsl_cost >= n * std::mem::size_of::<u32>() + n / 8,
+            "expected FixedSizeList blank cost >= {} B, got {fsl_cost}",
+            n * std::mem::size_of::<u32>() + n / 8
+        );
+    }
+
+    #[test]
+    fn test_plan_inter_live_subchunks_splits_oversized_fixed_size_list_restoration() {
+        let n = 32_768usize;
+        let num_live = 16usize;
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new(
+                "mask",
+                DataType::FixedSizeList(
+                    Arc::new(Field::new("item", DataType::Boolean, true)),
+                    n as i32,
+                ),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int32Array::from((0..num_live as i32).collect::<Vec<_>>())),
+                Arc::new(
+                    FixedSizeListArray::try_new(
+                        Arc::new(Field::new("item", DataType::Boolean, true)),
+                        n as i32,
+                        Arc::new(BooleanArray::from(vec![true; n * num_live])),
+                        None,
+                    )
+                    .unwrap(),
+                ),
+            ],
+        )
+        .unwrap();
+        let plans = blank_plans(&batch, ConcreteFileVersion::V2_1, None).unwrap();
+        // Physical layout: live 0, DEL, DEL, live 1, DEL, live 2, ..., live 15
+        // Inter-live deleted offsets relative to live row 0: [1, 2, 4, 7, 10]
+        let inter_live_deleted = vec![1u32, 2, 4, 7, 10];
+        // Tight 512 KiB budget -> each row costs ~135 KiB, so must split into multiple sub-chunks.
+        let steps = plan_inter_live_subchunks(&batch, &plans, &inter_live_deleted, 512 * 1024);
+        assert!(
+            steps.len() > 2,
+            "expected oversized restoration chunk to split into multiple bounded steps, got {}",
+            steps.len()
+        );
+
+        // Reconstruct exact physical row layout (`Some(id)` for live, `None` for blank) and verify
+        // 100% parity with monolithic `add_blanks_with_plans`.
+        let expected_batch =
+            add_blanks_with_plans(batch.clone(), &inter_live_deleted, &plans).unwrap();
+        let mut rebuilt_physical_rows = 0usize;
+        let mut rebuilt_live_rows = 0usize;
+        let mut blank_positions = Vec::new();
+        for step in steps {
+            match step {
+                RestoredSubChunk::BlankRun(count) => {
+                    for _ in 0..count {
+                        blank_positions.push(rebuilt_physical_rows as u32);
+                        rebuilt_physical_rows += 1;
+                    }
+                }
+                RestoredSubChunk::Live {
+                    start,
+                    len,
+                    inter_live_offsets,
+                } => {
+                    assert!(
+                        len <= 4,
+                        "sub-chunk live row count {len} exceeded 512 KiB budget"
+                    );
+                    let sub = batch.slice(start, len);
+                    let restored = if inter_live_offsets.is_empty() {
+                        sub
+                    } else {
+                        for &off in &inter_live_offsets {
+                            blank_positions.push((rebuilt_physical_rows as u32) + off);
+                        }
+                        add_blanks_with_plans(sub, &inter_live_offsets, &plans).unwrap()
+                    };
+                    rebuilt_physical_rows += restored.num_rows();
+                    rebuilt_live_rows += len;
+                }
+            }
+        }
+        assert_eq!(rebuilt_live_rows, num_live);
+        assert_eq!(rebuilt_physical_rows, expected_batch.num_rows());
+        assert_eq!(blank_positions, inter_live_deleted);
+    }
+
+    #[test]
+    fn test_plan_inter_live_subchunks_reprices_blanks_from_subchunk_row_zero() {
+        // Under a 200 KiB budget with `BlankPlan::Take`:
+        // - Row 0 is tiny (5 B), row 1 is 150 KiB -> sub-chunk 0 absorbs [row 0, row 1] (~150 KiB).
+        // - Row 2 is 150 KiB -> exceeds 200 KiB when added to sub-chunk 0, so sub-chunk 1 starts
+        //   at `sub_start = 2` (150 KiB).
+        // - Between row 2 and row 3 ("tiny3") lie 10 deleted rows. Because `add_blanks_with_plans`
+        //   on `batch.slice(2, ...)` replicates row 2 (150 KiB) for each blank (~1.5 MiB),
+        //   sub-chunk 1 MUST reprice blanks from row 2 and split the 10-row gap into `BlankRun(10)`
+        //   instead of absorbing it under row 0's 29 B blank cost.
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            false,
+        )]));
+        let wide = "x".repeat(150 * 1024);
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(arrow_array::StringArray::from(vec![
+                "tiny0",
+                wide.as_str(),
+                wide.as_str(),
+                "tiny3",
+            ]))],
+        )
+        .unwrap();
+        let plans = vec![BlankPlan::Take];
+        // Physical layout: live 0 (pos 0), live 1 (pos 1), live 2 (pos 2),
+        // 10 blanks (pos 3..=12), live 3 (pos 13).
+        let inter_live_deleted: Vec<u32> = (3..=12).collect();
+
+        let steps = plan_inter_live_subchunks(&batch, &plans, &inter_live_deleted, 200 * 1024);
+        assert!(
+            steps
+                .iter()
+                .any(|step| matches!(step, RestoredSubChunk::BlankRun(10))),
+            "sub-chunk starting at wide row 2 must reprice blanks from row 2 and split the 10-row gap into BlankRun(10)"
+        );
+        for step in &steps {
+            if let RestoredSubChunk::Live {
+                start,
+                inter_live_offsets,
+                ..
+            } = step
+                && *start == 2
+            {
+                assert!(
+                    inter_live_offsets.is_empty(),
+                    "wide row 2 must not replicate itself across inter-live blanks within a 200 KiB budget"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_blank_row_bytes_includes_expanded_list_over_structural_fsl_repdef_workspace() {
+        let struct_fields =
+            arrow_schema::Fields::from(vec![Field::new("a", DataType::Int32, true)]);
+        let empty_struct: ArrayRef = Arc::new(arrow_array::StructArray::new(
+            struct_fields.clone(),
+            vec![Arc::new(Int32Array::from(Vec::<i32>::new()))],
+            None,
+        ));
+        let fsl_item = Arc::new(Field::new("item", DataType::Struct(struct_fields), true));
+        let empty_fsl: ArrayRef =
+            Arc::new(FixedSizeListArray::try_new(fsl_item, 8_192, empty_struct, None).unwrap());
+        let list_arr = arrow_array::ListArray::new(
+            Arc::new(Field::new("item", empty_fsl.data_type().clone(), true)),
+            arrow_buffer::OffsetBuffer::new(vec![0i32, 0].into()),
+            empty_fsl,
+            None,
+        );
+        let plan = BlankPlan::List {
+            blank_is_null: true,
+        };
+        let cost = blank_row_bytes(&plan, &list_arr);
+        assert!(
+            cost >= 8_192 * 14,
+            "restored List<FSL<Struct, 8192>> blank must price expanded rep/def workspace (>= {}), got {cost}",
+            8_192 * 14
+        );
+    }
+
+    #[test]
+    fn test_blank_row_bytes_includes_fsl_struct_take_encoder_def_levels() {
+        // V2.1 `FixedSizeList<Struct<b0..b15: Boolean>, 2048>` restored via `BlankPlan::Take`
+        // (and via `BlankPlan::FixedSizeList` with all-`Take` struct fields): each blank row
+        // expands 2,048 * 16 = 32,768 `u16` definition levels across all 16 sibling struct
+        // fields simultaneously during `StructStructuralEncoder::maybe_encode`.
+        let stride = 2_048usize;
+        let num_fields = 16usize;
+        let fields: Vec<Field> = (0..num_fields)
+            .map(|i| Field::new(format!("b{i}"), DataType::Boolean, true))
+            .collect();
+        let cols: Vec<ArrayRef> = (0..num_fields)
+            .map(|_| {
+                let mut vals = vec![Some(true); stride];
+                vals[0] = None;
+                Arc::new(BooleanArray::from(vals)) as ArrayRef
+            })
+            .collect();
+        let struct_arr: ArrayRef =
+            Arc::new(arrow_array::StructArray::new(fields.into(), cols, None));
+        let fsl = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", struct_arr.data_type().clone(), true)),
+            stride as i32,
+            struct_arr,
+            None,
+        )
+        .unwrap();
+
+        let expected_min = num_fields * stride * 6;
+        let take_cost = blank_row_bytes(&BlankPlan::Take, &fsl);
+        assert!(
+            take_cost >= expected_min,
+            "Take blank on FSL<Struct<16 Booleans>, 2048> must price >= {expected_min} B, got {take_cost}"
+        );
+
+        let fsl_plan = BlankPlan::FixedSizeList {
+            child: Box::new(BlankPlan::Struct(
+                (0..num_fields).map(|_| BlankPlan::Take).collect(),
+            )),
+            blank_is_null: true,
+        };
+        let fsl_cost = blank_row_bytes(&fsl_plan, &fsl);
+        assert!(
+            fsl_cost >= expected_min,
+            "FixedSizeList<Struct<Take>> blank must price >= {expected_min} B, got {fsl_cost}"
+        );
+
+        // Narrow nullable `FixedSizeBinary(1)` blank must also include its 2 B `u16` def level.
+        let fsb1 = arrow_array::FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            [Some([1u8]), None].into_iter(),
+            1,
+        )
+        .unwrap();
+        assert!(blank_row_bytes(&BlankPlan::Take, &fsb1) >= 1 + 2 + std::mem::size_of::<u32>());
+    }
+}

@@ -495,6 +495,8 @@ mod tests {
     use lance_file::versions::v1::reader::FileReader as V1FileReader;
     use lance_index::IndexType;
     use lance_index::scalar::{BuiltinIndexType, ScalarIndexParams};
+    #[cfg(feature = "aws")]
+    use lance_io::object_store::ObjectStoreRegistry;
     use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
     use lance_io::stream::RecordBatchStreamAdapter as LanceRecordBatchStreamAdapter;
     use lance_io::traits::Reader;
@@ -503,6 +505,113 @@ mod tests {
         VariantArray, json_to_variant, shred_variant, unshred_variant, variant_to_json,
     };
     use rstest::rstest;
+    #[cfg(feature = "aws")]
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::default_mode(false, 200, Some("*"))]
+    #[case::existing_object(false, 412, Some("*"))]
+    #[case::disabled(true, 200, None)]
+    #[tokio::test]
+    async fn test_s3_single_put_for_new_data_file(
+        #[case] disable_conditional_put: bool,
+        #[case] status: u16,
+        #[case] expected_header: Option<&str>,
+    ) {
+        let server = MockServer::start().await;
+        let response = match status {
+            200 => ResponseTemplate::new(200).insert_header("etag", "\"data-file\""),
+            _ => ResponseTemplate::new(412).set_body_string(
+                "<Error><Code>PreconditionFailed</Code><Message>Object exists</Message></Error>",
+            ),
+        };
+        Mock::given(method("PUT"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        let mut storage_options = HashMap::from([
+            ("endpoint".into(), server.uri()),
+            ("region".into(), "us-east-1".into()),
+            ("access_key_id".into(), "test".into()),
+            ("secret_access_key".into(), "test".into()),
+            ("allow_http".into(), "true".into()),
+            ("use_opendal".into(), "false".into()),
+        ]);
+        if disable_conditional_put {
+            storage_options.insert("aws_conditional_put".into(), "disabled".into());
+        }
+        let store_params = ObjectStoreParams {
+            storage_options_accessor: Some(Arc::new(StorageOptionsAccessor::with_static_options(
+                storage_options,
+            ))),
+            ..Default::default()
+        };
+        let (object_store, base_dir) = ObjectStore::from_uri_and_params(
+            Arc::new(ObjectStoreRegistry::default()),
+            "s3://bucket/table",
+            &store_params,
+        )
+        .await
+        .unwrap();
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            batch.schema(),
+            futures::stream::iter([Ok(batch)]),
+        ));
+
+        let result = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            object_store,
+            &base_dir,
+            schema,
+            stream,
+            WriteParams::default(),
+            None,
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method.as_str(), "PUT");
+        assert!(request.url.path().starts_with("/bucket/table/data/"));
+        assert!(request.url.query().is_none());
+        assert_eq!(
+            request
+                .headers
+                .get("if-none-match")
+                .map(|value| value.to_str().unwrap()),
+            expected_header
+        );
+        if status == 412 {
+            let error = result.unwrap_err();
+            let cause: &(dyn std::error::Error + 'static) = &error;
+            assert!(
+                std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
+                    error.downcast_ref::<object_store::Error>(),
+                    Some(object_store::Error::AlreadyExists { .. })
+                )),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("single PUT"));
+        } else {
+            let (fragments, _) = result.unwrap();
+            assert_eq!(fragments.len(), 1);
+            assert_eq!(fragments[0].physical_rows, Some(3));
+            assert_eq!(
+                request.url.path(),
+                format!("/bucket/table/data/{}", fragments[0].files[0].path),
+            );
+            assert_eq!(
+                fragments[0].files[0].file_size_bytes.get().unwrap().get(),
+                request.body.len() as u64,
+            );
+        }
+    }
 
     async fn scan_sorted_ids(dataset: &Dataset) -> Vec<i32> {
         let batches = dataset
@@ -1805,7 +1914,10 @@ mod tests {
         }
 
         assert_eq!(scan_sorted_ids(&dataset).await, (0..5).collect::<Vec<_>>());
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..5).collect::<Vec<_>>());
 
         // Test validation: cannot specify both target_bases and target_base_names_or_paths
@@ -1905,7 +2017,10 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(file_bases, vec![Some(2), Some(1)]);
 
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, vec![0, 1]);
     }
 
@@ -2020,7 +2135,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_multi_base_write_read_with_base_scoped_storage_options() {
-        use crate::dataset::builder::DatasetBuilder;
         use lance_core::utils::tempfile::TempStrDir;
         use lance_testing::datagen::{BatchGenerator, IncrementingInt32};
 
@@ -2074,8 +2188,8 @@ mod tests {
             );
         }
 
-        // Reopen with the same flat options and scan through the base store.
-        let dataset = DatasetBuilder::from_uri(primary_dir.as_str())
+        // Reopen with the base options carried by the writer.
+        let dataset = crate::utils::test::reopen_with_base_bindings(&dataset)
             .with_storage_options(scoped_options)
             .load()
             .await
@@ -2181,7 +2295,10 @@ mod tests {
                 .all(|file| file.base_id == Some(2))
         }));
 
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..2).collect::<Vec<_>>());
 
         // Test validation: cannot specify initial_bases in OVERWRITE mode
@@ -2314,7 +2431,10 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..2).chain(0..4).collect();
         expected.sort_unstable();
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Test validation: cannot specify initial_bases in APPEND mode
@@ -3694,7 +3814,10 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..6).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
     }
 
@@ -3788,7 +3911,10 @@ mod tests {
 
         let mut expected: Vec<i32> = (0..3).chain(0..9).chain(0..6).collect();
         expected.sort_unstable();
-        let reopened = Dataset::open(&primary_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, expected);
 
         // Cannot be combined with explicit target bases.
@@ -3916,7 +4042,10 @@ mod tests {
             .flat_map(|f| f.metadata().files.iter().map(|file| file.base_id))
             .collect();
         assert_eq!(file_bases, vec![None, Some(1), Some(2)]);
-        let reopened = Dataset::open(&create_uri).await.unwrap();
+        let reopened = crate::utils::test::reopen_with_base_bindings(&dataset)
+            .load()
+            .await
+            .unwrap();
         assert_eq!(scan_sorted_ids(&reopened).await, (0..9).collect::<Vec<_>>());
     }
 

@@ -153,7 +153,9 @@ pub(super) fn prepare_reader(
                         return reader.read_all(batch_size).await;
                     };
                     let rows = fragment.physical_rows().await? as u64;
-                    let estimate = reader.estimate_read(vec![0..rows].into()).await?;
+                    let estimate = reader
+                        .estimate_read_for_budget(vec![0..rows].into())
+                        .await?;
                     let unit = admission.reserve(rows, estimate).await;
                     let tasks = reader
                         .with_io_stats(unit.clone())
