@@ -64,7 +64,7 @@ use datafusion::common::{Column as DFColumn, TableReference};
 use datafusion::error::DataFusionError;
 use datafusion::{
     catalog::{Session, TableProvider, streaming::StreamingTable},
-    execution::{TaskContext, context::SessionContext},
+    execution::{TaskContext, context::SessionContext, runtime_env::RuntimeEnv},
     logical_expr::{self, Expr, JoinType, TableType},
     physical_expr::{EquivalenceProperties, PhysicalExpr},
     physical_plan::{
@@ -594,10 +594,10 @@ pub struct MergeInsertJob {
     // The caller's parameters for the data files this job writes. Kept out of
     // `MergeInsertParams`, which the logical plan compares and hashes.
     write_params: Arc<WriteParams>,
-    // A job-local context shared by retry replay, indexed execution, and
-    // partial-update sorting, including across commit retries.
+    // Shared by the replay and write stages, including across commit retries.
     spill_session_context: SessionContext,
     spill_execution_options: LanceExecutionOptions,
+    uses_caller_runtime: bool,
 }
 
 /// Build a merge insert operation.
@@ -648,6 +648,7 @@ pub struct MergeInsertBuilder {
     dataset: Arc<Dataset>,
     params: MergeInsertParams,
     write_params: Arc<WriteParams>,
+    runtime_env: Option<Arc<RuntimeEnv>>,
 }
 
 /// Resolve the merge insert target bases against the base paths registered in

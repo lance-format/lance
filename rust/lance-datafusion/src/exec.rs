@@ -14,12 +14,16 @@ use chrono::{DateTime, Utc};
 
 use arrow_schema::Schema as ArrowSchema;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::execution::memory_pool::PeakRecordingPool;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
     catalog::{TableProvider, streaming::StreamingTable},
     dataframe::DataFrame,
-    execution::{TaskContext, context::SessionContext},
+    execution::{
+        TaskContext,
+        context::{SessionConfig, SessionContext},
+        memory_pool::{MemoryLimit, PeakRecordingPool},
+        runtime_env::RuntimeEnv,
+    },
     logical_expr::LogicalPlan,
     physical_plan::{
         DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -125,10 +129,50 @@ impl ExecutionPlan for TracedExec {
 }
 
 pub fn new_session_context(options: &LanceExecutionOptions) -> SessionContext {
-    let ctx =
-        SessionContext::new_with_config_rt(new_session_config(options), new_runtime_env(options));
-    register_functions(&ctx);
-    ctx
+    session_with_lance_functions(new_session_config(options), new_runtime_env(options))
+}
+
+/// Creates an uncached Lance session using the caller's DataFusion runtime.
+///
+/// Lance builds the session configuration and registers its functions. The runtime
+/// supplies the memory pool, spill policy, and other runtime services. With
+/// spilling enabled in the runtime, sort headroom uses the pool's reported limit, or
+/// `options.mem_pool_size()` if the pool has no known finite limit.
+///
+/// ```
+/// use std::sync::Arc;
+/// use datafusion::execution::runtime_env::RuntimeEnv;
+/// use lance_datafusion::exec::{LanceExecutionOptions, new_session_context_with_runtime};
+///
+/// # fn example(runtime: Arc<RuntimeEnv>) {
+/// let options = LanceExecutionOptions::default();
+/// let session = new_session_context_with_runtime(&options, runtime.clone());
+/// assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+/// # }
+/// ```
+pub fn new_session_context_with_runtime(
+    options: &LanceExecutionOptions,
+    runtime: Arc<RuntimeEnv>,
+) -> SessionContext {
+    let mut sizing_options = options.clone();
+    // The runtime owns spilling policy. Size sort headroom below from the same
+    // pool and disk manager the sort will execute with.
+    sizing_options.use_spilling = false;
+    let mut config = new_session_config(&sizing_options);
+    if runtime.disk_manager.tmp_files_enabled() {
+        if let MemoryLimit::Finite(limit) = runtime.memory_pool.memory_limit() {
+            sizing_options.mem_pool_size = Some(limit as u64);
+        }
+        config =
+            config.with_sort_spill_reservation_bytes(sizing_options.sort_spill_reservation_bytes());
+    }
+    session_with_lance_functions(config, runtime)
+}
+
+fn session_with_lance_functions(config: SessionConfig, runtime: Arc<RuntimeEnv>) -> SessionContext {
+    let session = SessionContext::new_with_config_rt(config, runtime);
+    register_functions(&session);
+    session
 }
 
 /// Build a fresh operation-owned session that records DataFusion pool reservations.
@@ -141,10 +185,10 @@ pub fn new_session_context_with_memory_tracking(
     let mut runtime = Arc::try_unwrap(new_runtime_env(options))
         .map_err(|_| Error::internal("new operation runtime unexpectedly shared"))?;
     runtime.memory_pool = Arc::new(PeakRecordingPool::new(runtime.memory_pool));
-    let context =
-        SessionContext::new_with_config_rt(new_session_config(options), Arc::new(runtime));
-    register_functions(&context);
-    Ok(context)
+    Ok(session_with_lance_functions(
+        new_session_config(options),
+        Arc::new(runtime),
+    ))
 }
 
 /// Cache key for session contexts based on resolved configuration values.
@@ -422,10 +466,9 @@ pub async fn analyze_plan_with_context(
             .build(),
     );
 
-    let session_ctx = get_session_context(&options);
     let task_context = match task_context {
         Some(task_context) => task_context,
-        None => get_task_context(&session_ctx, &options)?,
+        None => get_task_context(&get_session_context(&options), &options)?,
     };
     assert_eq!(analyze.properties().partitioning.partition_count(), 1);
     let mut stream = analyze
@@ -697,7 +740,10 @@ pub async fn provider_to_stream(
 mod tests {
     use super::*;
     use arrow_array::record_batch;
-    use datafusion::execution::memory_pool::{MemoryConsumer, PeakRecordingPool};
+    use datafusion::execution::{
+        memory_pool::{GreedyMemoryPool, MemoryConsumer, PeakRecordingPool},
+        runtime_env::RuntimeEnvBuilder,
+    };
     use datafusion_common::DataFusionError;
 
     use datafusion::execution::memory_pool::MemoryLimit;
@@ -1300,9 +1346,36 @@ mod tests {
         }
     }
 
-    // Regression: analyze must run under a caller-provided TaskContext so nodes
-    // that read a session-config extension at execute time see it. Without the
-    // context the node's execution error must be propagated.
+    #[test]
+    fn caller_runtime_is_isolated_from_session_cache() {
+        let options = LanceExecutionOptions {
+            target_partition: Some(2),
+            mem_pool_size: Some(1024 * 1024),
+            ..Default::default()
+        };
+        let cached = get_session_context(&options);
+        let runtime_with_limit = |bytes| {
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::new(GreedyMemoryPool::new(bytes)))
+                .build_arc()
+                .unwrap()
+        };
+        let first = runtime_with_limit(3000);
+        let second = runtime_with_limit(6000);
+        for (runtime, reservation) in [(first, 1000), (second, 2000)] {
+            let session = new_session_context_with_runtime(&options, runtime.clone());
+            assert!(Arc::ptr_eq(&session.runtime_env(), &runtime));
+            assert!(!Arc::ptr_eq(&cached.runtime_env(), &runtime));
+            let config = session.copied_config();
+            assert_eq!(config.target_partitions(), 2);
+            assert_eq!(
+                config.options().execution.sort_spill_reservation_bytes,
+                reservation
+            );
+        }
+    }
+
+    // Analyze must pass the caller's session-config extensions to the plan.
     #[tokio::test]
     async fn test_analyze_plan_uses_provided_task_context() {
         use std::sync::atomic::{AtomicBool, Ordering};

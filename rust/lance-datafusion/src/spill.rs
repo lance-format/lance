@@ -78,6 +78,9 @@ impl ReplaySpillMetrics {
 struct ReplayWriter {
     inner: Box<dyn Write + Send>,
     metrics: Arc<ReplaySpillMetrics>,
+    // A blocking write can outlive the cancelled drain and its provider.
+    // Keep the managed file and its quota charge alive until the writer drops.
+    _spill_file: Option<Arc<dyn SpillFile>>,
 }
 
 impl Write for ReplayWriter {
@@ -103,6 +106,8 @@ impl Write for ReplayWriter {
 struct ReplayReader {
     inner: std::fs::File,
     metrics: Arc<ReplaySpillMetrics>,
+    // Keep the disk charge while a cancelled stream still has a read in flight.
+    _spill_file: Option<Arc<dyn SpillFile>>,
 }
 
 impl Read for ReplayReader {
@@ -159,6 +164,7 @@ pub fn create_replay_spill(
     };
 
     let receiver = SpillReceiver {
+        managed_spill: None,
         status_receiver,
         path,
         schema,
@@ -314,9 +320,8 @@ pub async fn materialize_stream(
 /// across replay and operator spill files. Dropping the provider aborts an
 /// unfinished background drain of the source.
 ///
-/// The manager must belong to one operation and must be discarded if any spill
-/// reports an error. Operation-scoped ownership prevents failed accounting from
-/// affecting a later job.
+/// The disk manager must provide local file paths for replay readers. A spill
+/// error is returned to the readers without switching to another directory.
 ///
 /// # Examples
 ///
@@ -393,6 +398,7 @@ pub async fn spilling_table_provider_with_metrics(
     sender.metrics = metrics.clone();
     receiver.metrics = metrics;
     sender.managed_spill = Some(spill_file.clone());
+    receiver.managed_spill = Some(spill_file);
 
     // Drain the one-shot source into the spill once, in the background. The spill
     // tees to memory/disk so the first reader can consume batches as they arrive
@@ -431,9 +437,8 @@ pub async fn spilling_table_provider_with_metrics(
 
     let partition = Arc::new(SpillPartition {
         schema: schema.clone(),
+        drain_handle: Arc::new(AbortOnDropHandle::new(drain_handle)),
         receiver,
-        _drain_handle: Arc::new(AbortOnDropHandle::new(drain_handle)),
-        _spill_file: spill_file,
     });
     Ok(Arc::new(StreamingTable::try_new(schema, vec![partition])?))
 }
@@ -461,14 +466,10 @@ impl<T> Drop for AbortOnDropHandle<T> {
 /// task draining the source are kept alive for as long as this partition exists.
 struct SpillPartition {
     schema: SchemaRef,
+    // The sender must outlive its readers. Holding the handle also cancels an
+    // incomplete drain once the provider and stream readers are dropped.
+    drain_handle: Arc<AbortOnDropHandle<SpillSender>>,
     receiver: SpillReceiver,
-    // Keeps the background drain task (which owns the `SpillSender`) alive. The
-    // `SpillSender` must outlive the readers or they error out, so we hold the
-    // handle rather than detaching it. It is declared before the spill file so
-    // cancellation is requested before spill cleanup begins.
-    _drain_handle: Arc<AbortOnDropHandle<SpillSender>>,
-    // Keeps the DiskManager-owned spill file alive and accounts its disk usage.
-    _spill_file: Arc<dyn SpillFile>,
 }
 
 impl std::fmt::Debug for SpillPartition {
@@ -486,13 +487,10 @@ impl PartitionStream for SpillPartition {
 
     fn execute(&self, _ctx: Arc<TaskContext>) -> SendableRecordBatchStream {
         let stream = self.receiver.read();
-        let drain_handle = self._drain_handle.clone();
-        let spill_file = self._spill_file.clone();
+        let drain_handle = self.drain_handle.clone();
         let stream = stream.map(move |batch| {
-            // The reader may outlive the provider and physical plan that
-            // created it. Keep the drain and spill file alive until this
-            // stream itself is dropped.
-            let _keep_alive = (&drain_handle, &spill_file);
+            // The reader may outlive the provider and physical plan.
+            let _keep_alive = &drain_handle;
             batch
         });
         Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream))
@@ -501,6 +499,7 @@ impl PartitionStream for SpillPartition {
 
 #[derive(Clone)]
 pub struct SpillReceiver {
+    managed_spill: Option<Arc<dyn SpillFile>>,
     status_receiver: tokio::sync::watch::Receiver<WriteStatus>,
     path: PathBuf,
     schema: Arc<Schema>,
@@ -521,7 +520,12 @@ impl SpillReceiver {
     /// If the spill has been dropped, an error will be returned.
     pub fn read(&self) -> SendableRecordBatchStream {
         let rx = self.status_receiver.clone();
-        let reader = SpillReader::new(rx, self.path.clone(), self.metrics.clone());
+        let reader = SpillReader::new(
+            rx,
+            self.path.clone(),
+            self.managed_spill.clone(),
+            self.metrics.clone(),
+        );
 
         let stream = futures::stream::try_unfold(reader, move |mut reader| async move {
             match reader.read().await {
@@ -539,6 +543,7 @@ struct SpillReader {
     pub batches_read: usize,
     receiver: tokio::sync::watch::Receiver<WriteStatus>,
     state: SpillReaderState,
+    managed_spill: Option<Arc<dyn SpillFile>>,
     metrics: Arc<ReplaySpillMetrics>,
 }
 
@@ -551,12 +556,14 @@ impl SpillReader {
     fn new(
         receiver: tokio::sync::watch::Receiver<WriteStatus>,
         spill_path: PathBuf,
+        managed_spill: Option<Arc<dyn SpillFile>>,
         metrics: Arc<ReplaySpillMetrics>,
     ) -> Self {
         Self {
             batches_read: 0,
             receiver,
             state: SpillReaderState::Buffered { spill_path },
+            managed_spill,
             metrics,
         }
     }
@@ -590,7 +597,12 @@ impl SpillReader {
 
     async fn get_reader(&mut self) -> Result<&AsyncStreamReader, ArrowError> {
         if let SpillReaderState::Buffered { spill_path } = &self.state {
-            let reader = AsyncStreamReader::open(spill_path.clone(), self.metrics.clone()).await?;
+            let reader = AsyncStreamReader::open(
+                spill_path.clone(),
+                self.managed_spill.take(),
+                self.metrics.clone(),
+            )
+            .await?;
             // Skip batches we've already read before the writer started spilling.
             // The read batches were spilled to the file for the benefit of
             // future readers, as the spill is replay-able.
@@ -928,7 +940,7 @@ impl AsyncStreamWriter {
         metrics: Arc<ReplaySpillMetrics>,
     ) -> Result<Self, ArrowError> {
         let writer = tokio::task::spawn_blocking(move || {
-            let writer: Box<dyn Write + Send> = if let Some(spill) = managed_spill {
+            let writer: Box<dyn Write + Send> = if let Some(spill) = &managed_spill {
                 Box::new(
                     spill
                         .open_writer()
@@ -942,6 +954,7 @@ impl AsyncStreamWriter {
                 Box::new(ReplayWriter {
                     inner: writer,
                     metrics,
+                    _spill_file: managed_spill,
                 }),
                 &schema,
             )
@@ -1006,12 +1019,17 @@ struct AsyncStreamReader {
 }
 
 impl AsyncStreamReader {
-    pub async fn open(path: PathBuf, metrics: Arc<ReplaySpillMetrics>) -> Result<Self, ArrowError> {
+    pub async fn open(
+        path: PathBuf,
+        managed_spill: Option<Arc<dyn SpillFile>>,
+        metrics: Arc<ReplaySpillMetrics>,
+    ) -> Result<Self, ArrowError> {
         let reader = tokio::task::spawn_blocking(move || {
             let file = std::fs::File::open(&path).map_err(ArrowError::from)?;
             let reader = BufReader::new(ReplayReader {
                 inner: file,
                 metrics,
+                _spill_file: managed_spill,
             });
             StreamReader::try_new(reader, None)
         })
@@ -1687,6 +1705,34 @@ mod tests {
             "unexpected shared replay quota error: {error}"
         );
         drop(first);
+    }
+
+    #[tokio::test]
+    async fn test_replay_writer_keeps_managed_spill_alive() {
+        let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
+        let disk_manager = Arc::new(DiskManager::builder().build().unwrap());
+        let spill_file = disk_manager
+            .create_tmp_file("testing replay writer")
+            .unwrap();
+        let path = spill_file.path().unwrap().to_owned();
+        let writer = AsyncStreamWriter::open(
+            path.clone(),
+            batch.schema(),
+            Some(spill_file),
+            Arc::new(ReplaySpillMetrics::default()),
+        )
+        .await
+        .unwrap();
+
+        // When the drain is cancelled, an in-flight blocking write may be
+        // the only owner left. Writes still need a live file and quota charge.
+        writer.write(batch).await.unwrap();
+        let actual_bytes = path.metadata().unwrap().len();
+        assert!(actual_bytes > 0);
+        assert_eq!(disk_manager.used_disk_space(), actual_bytes);
+        drop(writer);
+        assert!(!path.exists());
+        assert_eq!(disk_manager.used_disk_space(), 0);
     }
 
     #[tokio::test]
