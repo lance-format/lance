@@ -268,15 +268,14 @@ struct AimdOptions<'a, F> {
 }
 
 impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
-    fn resolve<T: std::str::FromStr>(
+    fn resolve_optional<T: std::str::FromStr>(
         &self,
         generic_key: &str,
         category_key: Option<&str>,
-        default: T,
-    ) -> lance_core::Result<T> {
+    ) -> lance_core::Result<Option<T>> {
         for key in category_key.into_iter().chain(std::iter::once(generic_key)) {
             if let Some(value) = self.storage_options.and_then(|options| options.get(key)) {
-                return value.parse().map_err(|_| {
+                return value.parse().map(Some).map_err(|_| {
                     lance_core::Error::invalid_input(format!(
                         "Invalid value for storage option '{key}': '{value}'"
                     ))
@@ -284,14 +283,25 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
             }
             let env_key = key.to_ascii_uppercase();
             if let Some(value) = (self.get_env)(&env_key) {
-                return value.parse().map_err(|_| {
+                return value.parse().map(Some).map_err(|_| {
                     lance_core::Error::invalid_input(format!(
                         "Invalid value for env var '{env_key}': '{value}'"
                     ))
                 });
             }
         }
-        Ok(default)
+        Ok(None)
+    }
+
+    fn resolve<T: std::str::FromStr>(
+        &self,
+        generic_key: &str,
+        category_key: Option<&str>,
+        default: T,
+    ) -> lance_core::Result<T> {
+        Ok(self
+            .resolve_optional(generic_key, category_key)?
+            .unwrap_or(default))
     }
 
     fn controller(&self, category: &str, defaults: AimdConfig) -> lance_core::Result<AimdConfig> {
@@ -310,6 +320,138 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
             additive_increment: resolve("additive_increment", defaults.additive_increment)?,
             ..defaults
         })
+    }
+
+    /// Resolve a category controller where a provider raised `defaults.initial_rate`
+    /// above `AimdConfig::default().initial_rate` (currently native AWS S3 Express
+    /// reads). If the caller lowers `max_rate` into
+    /// `[AimdConfig::default().initial_rate, defaults.initial_rate)` without
+    /// setting `initial_rate`, clamp the implicit default `initial_rate` down to
+    /// `max_rate` so existing `max_rate`-only configs keep working. Explicit
+    /// `initial_rate` overrides, `max_rate = 0` (unlimited), `max_rate` below the
+    /// generic default initial rate, and non-Express stores keep exact existing
+    /// validation behavior.
+    #[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+    fn controller_with_raised_default_initial(
+        &self,
+        category: &str,
+        defaults: AimdConfig,
+    ) -> lance_core::Result<AimdConfig> {
+        let generic_default_initial = AimdConfig::default().initial_rate;
+        if defaults.initial_rate <= generic_default_initial {
+            return self.controller(category, defaults);
+        }
+        let explicit_initial: Option<f64> = self.resolve_optional(
+            "lance_aimd_initial_rate",
+            Some(&format!("lance_aimd_{category}_initial_rate")),
+        )?;
+        let resolve = |field, default| {
+            self.resolve(
+                &format!("lance_aimd_{field}"),
+                Some(&format!("lance_aimd_{category}_{field}")),
+                default,
+            )
+        };
+        let min_rate = resolve("min_rate", defaults.min_rate)?;
+        let max_rate = resolve("max_rate", defaults.max_rate)?;
+        let initial_rate = match explicit_initial {
+            Some(rate) => rate,
+            None if max_rate.is_finite()
+                && max_rate >= generic_default_initial
+                && max_rate < defaults.initial_rate
+                && (!min_rate.is_finite() || min_rate <= max_rate) =>
+            {
+                max_rate
+            }
+            None => defaults.initial_rate,
+        };
+        Ok(AimdConfig {
+            initial_rate,
+            min_rate,
+            max_rate,
+            decrease_factor: resolve("decrease_factor", defaults.decrease_factor)?,
+            additive_increment: resolve("additive_increment", defaults.additive_increment)?,
+            ..defaults
+        })
+    }
+}
+
+/// Provider-specific internal AIMD defaults passed into [`shared_throttle_state`].
+///
+/// Allows a provider (e.g., native AWS S3 Express) to configure a higher default
+/// read burst capacity without raising the burst capacity of `write`, `delete`,
+/// or `list` operations and without altering the public [`AimdThrottleConfig`] API.
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ThrottleDefaults {
+    pub(crate) config: AimdThrottleConfig,
+    pub(crate) read_burst_capacity: Option<u32>,
+}
+
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+impl From<AimdThrottleConfig> for ThrottleDefaults {
+    fn from(config: AimdThrottleConfig) -> Self {
+        Self {
+            config,
+            read_burst_capacity: None,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "aws", feature = "azure", feature = "gcp"))]
+impl ThrottleDefaults {
+    pub(crate) fn with_read_burst_capacity(self, read_burst_capacity: u32) -> Self {
+        Self {
+            read_burst_capacity: Some(read_burst_capacity),
+            ..self
+        }
+    }
+
+    fn resolve_options(
+        self,
+        storage_options: Option<&HashMap<String, String>>,
+        get_env: impl Fn(&str) -> Option<String>,
+    ) -> lance_core::Result<(AimdThrottleConfig, u32)> {
+        let options = AimdOptions {
+            storage_options,
+            get_env,
+        };
+        let backoff_multiplier = options.resolve(
+            "lance_aimd_backoff_multiplier",
+            None,
+            self.config.backoff_multiplier,
+        )?;
+        validate_backoff_multiplier(backoff_multiplier)?;
+        let explicit_burst: Option<u32> =
+            options.resolve_optional("lance_aimd_burst_capacity", None)?;
+        let burst_capacity = explicit_burst.unwrap_or(self.config.burst_capacity);
+        let read_burst_capacity = explicit_burst
+            .or(self.read_burst_capacity)
+            .unwrap_or(self.config.burst_capacity);
+        let config = AimdThrottleConfig {
+            backoff_multiplier,
+            read: options.controller_with_raised_default_initial("read", self.config.read)?,
+            write: options.controller("write", self.config.write)?,
+            delete: options.controller("delete", self.config.delete)?,
+            list: options.controller("list", self.config.list)?,
+            burst_capacity,
+            max_retries: options.resolve(
+                "lance_aimd_max_retries",
+                None,
+                self.config.max_retries,
+            )?,
+            min_backoff_ms: options.resolve(
+                "lance_aimd_min_backoff_ms",
+                None,
+                self.config.min_backoff_ms,
+            )?,
+            max_backoff_ms: options.resolve(
+                "lance_aimd_max_backoff_ms",
+                None,
+                self.config.max_backoff_ms,
+            )?,
+        };
+        Ok((config, read_burst_capacity))
     }
 }
 
@@ -331,8 +473,12 @@ struct OperationThrottle {
 }
 
 impl OperationThrottle {
-    fn new(aimd_config: AimdConfig, config: &AimdThrottleConfig) -> lance_core::Result<Self> {
-        let burst_capacity = f64::from(config.burst_capacity);
+    fn new(
+        aimd_config: AimdConfig,
+        burst_capacity: u32,
+        config: &AimdThrottleConfig,
+    ) -> lance_core::Result<Self> {
+        let burst_capacity = f64::from(burst_capacity);
         let initial_rate = aimd_config.initial_rate;
         let controller = AimdController::new(aimd_config)?;
         Ok(Self {
@@ -542,6 +688,14 @@ pub(crate) struct AimdThrottleState {
 
 impl AimdThrottleState {
     pub(crate) fn new(config: AimdThrottleConfig) -> lance_core::Result<Self> {
+        let burst_capacity = config.burst_capacity;
+        Self::new_with_read_burst(config, burst_capacity)
+    }
+
+    pub(crate) fn new_with_read_burst(
+        config: AimdThrottleConfig,
+        read_burst_capacity: u32,
+    ) -> lance_core::Result<Self> {
         // A retry draws its backoff from `min..=max`, and sampling an empty
         // range panics, so a range that cannot be sampled is rejected while
         // the store is being built rather than on the first throttled request.
@@ -554,10 +708,26 @@ impl AimdThrottleState {
         }
         validate_backoff_multiplier(config.backoff_multiplier)?;
         Ok(Self {
-            read: Arc::new(OperationThrottle::new(config.read.clone(), &config)?),
-            write: Arc::new(OperationThrottle::new(config.write.clone(), &config)?),
-            delete: Arc::new(OperationThrottle::new(config.delete.clone(), &config)?),
-            list: Arc::new(OperationThrottle::new(config.list.clone(), &config)?),
+            read: Arc::new(OperationThrottle::new(
+                config.read.clone(),
+                read_burst_capacity,
+                &config,
+            )?),
+            write: Arc::new(OperationThrottle::new(
+                config.write.clone(),
+                config.burst_capacity,
+                &config,
+            )?),
+            delete: Arc::new(OperationThrottle::new(
+                config.delete.clone(),
+                config.burst_capacity,
+                &config,
+            )?),
+            list: Arc::new(OperationThrottle::new(
+                config.list.clone(),
+                config.burst_capacity,
+                &config,
+            )?),
         })
     }
 
@@ -610,9 +780,9 @@ static SHARED_THROTTLE_STATES: LazyLock<
 pub(crate) fn shared_throttle_state(
     store_prefix: &str,
     params: &ObjectStoreParams,
-    defaults: AimdThrottleConfig,
+    defaults: ThrottleDefaults,
 ) -> lance_core::Result<Option<AimdThrottleState>> {
-    let config =
+    let (config, read_burst_capacity) =
         defaults.resolve_options(params.storage_options(), |key| std::env::var(key).ok())?;
     if config.is_disabled() {
         return Ok(None);
@@ -624,7 +794,7 @@ pub(crate) fn shared_throttle_state(
     if let Some(state) = states.get(&key).and_then(WeakThrottleState::upgrade) {
         return Ok(Some(state));
     }
-    let state = AimdThrottleState::new(config)?;
+    let state = AimdThrottleState::new_with_read_burst(config, read_burst_capacity)?;
     // Entries whose stores are gone can only be replaced, never hit, so drop them
     // while the map is being grown anyway.
     states.retain(|_, weak| weak.upgrade().is_some());
@@ -1650,6 +1820,154 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
         assert!(err.to_string().contains("lance_aimd_read_max_rate"));
+    }
+
+    #[test]
+    fn test_read_only_burst_default_leaves_other_categories_at_100() {
+        let express_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_initial_rate(10_000.0)
+                    .with_additive_increment(2_000.0)
+                    .with_max_rate(20_000.0),
+            ),
+        )
+        .with_read_burst_capacity(500);
+
+        let (config, read_burst) = express_defaults
+            .clone()
+            .resolve_options(None, |_| None)
+            .unwrap();
+        assert_eq!(read_burst, 500);
+        assert_eq!(config.burst_capacity, 100);
+        let state = AimdThrottleState::new_with_read_burst(config, read_burst).unwrap();
+        assert_eq!(state.read.burst_capacity, 500.0);
+        assert_eq!(state.write.burst_capacity, 100.0);
+        assert_eq!(state.delete.burst_capacity, 100.0);
+        assert_eq!(state.list.burst_capacity, 100.0);
+
+        // Explicit burst_capacity storage option overrides all four categories.
+        let params = params_with(&[("lance_aimd_burst_capacity", "150")]);
+        let (config, read_burst) = express_defaults
+            .clone()
+            .resolve_options(params.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(read_burst, 150);
+        assert_eq!(config.burst_capacity, 150);
+        let state = AimdThrottleState::new_with_read_burst(config, read_burst).unwrap();
+        assert_eq!(state.read.burst_capacity, 150.0);
+        assert_eq!(state.write.burst_capacity, 150.0);
+        assert_eq!(state.delete.burst_capacity, 150.0);
+        assert_eq!(state.list.burst_capacity, 150.0);
+
+        // Explicit burst_capacity env var also overrides all four categories.
+        let (config, read_burst) = express_defaults
+            .resolve_options(None, |key| {
+                (key == "LANCE_AIMD_BURST_CAPACITY").then(|| "120".to_owned())
+            })
+            .unwrap();
+        assert_eq!(read_burst, 120);
+        assert_eq!(config.burst_capacity, 120);
+    }
+
+    #[test]
+    fn test_raised_express_default_initial_rate_max_rate_compatibility() {
+        let standard_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_additive_increment(600.0)
+                    .with_max_rate(20_000.0),
+            ),
+        );
+        let express_defaults = ThrottleDefaults::from(
+            AimdThrottleConfig::default().with_read_aimd(
+                AimdConfig::default()
+                    .with_initial_rate(10_000.0)
+                    .with_additive_increment(2_000.0)
+                    .with_max_rate(20_000.0),
+            ),
+        )
+        .with_read_burst_capacity(500);
+
+        // max_rate = 1000 (< generic default initial 2000) still fails on standard S3,
+        // S3 Express, and public AimdThrottleConfig::from_storage_options.
+        let low_max = params_with(&[("lance_aimd_read_max_rate", "1000")]);
+        let public_cfg =
+            AimdThrottleConfig::from_storage_options(low_max.storage_options()).unwrap();
+        assert_eq!(public_cfg.read.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new(public_cfg).is_err());
+
+        for defaults in [standard_defaults.clone(), express_defaults.clone()] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(low_max.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when max_rate=1000 < default initial_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("initial_rate"));
+        }
+
+        // max_rate = 5000 (in [2000, 10000)) keeps standard S3 at initial 2000 and
+        // clamps implicit S3 Express read initial_rate to 5000 so existing configs stay valid.
+        let mid_max = params_with(&[("lance_aimd_read_max_rate", "5000")]);
+        let (std_cfg, std_burst) = standard_defaults
+            .clone()
+            .resolve_options(mid_max.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(std_cfg.read.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new_with_read_burst(std_cfg, std_burst).is_ok());
+
+        let (exp_cfg, exp_burst) = express_defaults
+            .clone()
+            .resolve_options(mid_max.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(exp_cfg.read.initial_rate, 5_000.0);
+        assert_eq!(exp_cfg.read.max_rate, 5_000.0);
+        assert_eq!(exp_cfg.write.initial_rate, 2_000.0);
+        assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
+
+        // max_rate = 0 keeps unlimited semantics and preserves Express default initial_rate.
+        let unlimited = params_with(&[("lance_aimd_read_max_rate", "0")]);
+        let (exp_cfg, exp_burst) = express_defaults
+            .clone()
+            .resolve_options(unlimited.storage_options(), |_| None)
+            .unwrap();
+        assert_eq!(exp_cfg.read.initial_rate, 10_000.0);
+        assert_eq!(exp_cfg.read.max_rate, 0.0);
+        assert!(AimdThrottleState::new_with_read_burst(exp_cfg, exp_burst).is_ok());
+
+        // Explicit initial_rate > max_rate is still rejected on both paths.
+        let bad_explicit = params_with(&[
+            ("lance_aimd_read_initial_rate", "12000"),
+            ("lance_aimd_read_max_rate", "5000"),
+        ]);
+        for defaults in [standard_defaults.clone(), express_defaults.clone()] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(bad_explicit.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when explicit initial_rate > max_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("initial_rate"));
+        }
+
+        // Invalid min_rate > max_rate still reports min_rate error on both paths.
+        let bad_min = params_with(&[
+            ("lance_aimd_read_min_rate", "6000"),
+            ("lance_aimd_read_max_rate", "5000"),
+        ]);
+        for defaults in [standard_defaults, express_defaults] {
+            let (cfg, read_burst) = defaults
+                .resolve_options(bad_min.storage_options(), |_| None)
+                .unwrap();
+            let Err(err) = AimdThrottleState::new_with_read_burst(cfg, read_burst) else {
+                panic!("expected InvalidInput when min_rate > max_rate");
+            };
+            assert!(matches!(err, lance_core::Error::InvalidInput { .. }));
+            assert!(err.to_string().contains("min_rate"));
+        }
     }
 
     #[rstest]
