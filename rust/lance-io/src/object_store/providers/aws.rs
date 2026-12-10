@@ -43,7 +43,7 @@ use crate::object_store::{
     ObjectStore, ObjectStoreParams, ObjectStoreProvider, StorageOptions, StorageOptionsAccessor,
     dynamic_credentials::{NamespaceCredentialsProvider, build_dynamic_credential_provider},
     throttle::{
-        AimdThrottleConfig, AimdThrottleState, Transport, cloud_http_connector,
+        AimdThrottleConfig, AimdThrottleState, ThrottleDefaults, Transport, cloud_http_connector,
         reject_http_connector_for_opendal, shared_throttle_state, with_throttling,
     },
 };
@@ -136,18 +136,38 @@ impl ResolvedS3StorageOptions {
         effective_s3_endpoint(&self.options)
     }
 
-    fn throttle_defaults(&self, is_s3_express: bool, use_opendal: bool) -> AimdThrottleConfig {
+    fn throttle_defaults(&self, is_s3_express: bool, use_opendal: bool) -> ThrottleDefaults {
         let defaults = AimdThrottleConfig::default();
-        if is_s3_express || use_opendal || self.effective_endpoint().is_some() {
-            return defaults;
+        if use_opendal || self.effective_endpoint().is_some() {
+            return ThrottleDefaults::from(defaults);
+        }
+        if is_s3_express {
+            // AWS S3 Express One Zone directory buckets sustain up to 200,000
+            // GET/HEAD and 100,000 PUT/DELETE requests/s per bucket without
+            // prefix sharding. Keep write, delete, and list on the conservative
+            // defaults (burst 100, initial 2,000, max 10,000), give reads a
+            // 250-request burst buffer for parallel cold reads, and ramp reads
+            // from 5,000 to 20,000 requests/s (+2,000 per healthy 1 s window).
+            // Read AIMD observes post-SDK-retry outcomes per 1 s window.
+            return ThrottleDefaults::from(
+                defaults.with_read_aimd(
+                    AimdConfig::default()
+                        .with_initial_rate(5_000.0)
+                        .with_additive_increment(2_000.0)
+                        .with_max_rate(20_000.0),
+                ),
+            )
+            .with_read_burst_capacity(250);
         }
         // A bucket may spread reads across several partitioned prefixes. Keep
         // the initial pressure per process and let healthy windows probe above
         // the single-prefix request rate. A throttled window halves the rate.
-        defaults.with_read_aimd(
-            AimdConfig::default()
-                .with_additive_increment(600.0)
-                .with_max_rate(20_000.0),
+        ThrottleDefaults::from(
+            defaults.with_read_aimd(
+                AimdConfig::default()
+                    .with_additive_increment(600.0)
+                    .with_max_rate(20_000.0),
+            ),
         )
     }
 
@@ -1693,19 +1713,53 @@ mod tests {
     fn test_s3_read_rate_defaults() {
         let native = ResolvedS3StorageOptions::new(HashMap::new(), None, None).unwrap();
         let defaults = native.throttle_defaults(false, false);
+        assert_eq!(defaults.read_burst_capacity, None);
         assert_eq!(
-            defaults.read.initial_rate,
+            defaults.config.burst_capacity,
+            AimdThrottleConfig::default().burst_capacity
+        );
+        assert_eq!(
+            defaults.config.read.initial_rate,
             AimdConfig::default().initial_rate
         );
-        assert_eq!(defaults.read.additive_increment, 600.0);
-        assert_eq!(defaults.read.max_rate, 20_000.0);
-        for category in [defaults.write, defaults.delete, defaults.list] {
+        assert_eq!(defaults.config.read.additive_increment, 600.0);
+        assert_eq!(defaults.config.read.max_rate, 20_000.0);
+        for category in [
+            defaults.config.write,
+            defaults.config.delete,
+            defaults.config.list,
+        ] {
+            assert_eq!(category.initial_rate, AimdConfig::default().initial_rate);
             assert_eq!(
                 category.additive_increment,
                 AimdConfig::default().additive_increment
             );
             assert_eq!(category.max_rate, AimdConfig::default().max_rate);
         }
+
+        // Native AWS S3 Express One Zone raises only read defaults and read burst.
+        let express = native.throttle_defaults(true, false);
+        assert_eq!(express.read_burst_capacity, Some(250));
+        assert_eq!(
+            express.config.burst_capacity,
+            AimdThrottleConfig::default().burst_capacity
+        );
+        assert_eq!(express.config.read.initial_rate, 5_000.0);
+        assert_eq!(express.config.read.additive_increment, 2_000.0);
+        assert_eq!(express.config.read.max_rate, 20_000.0);
+        for category in [
+            express.config.write,
+            express.config.delete,
+            express.config.list,
+        ] {
+            assert_eq!(category.initial_rate, AimdConfig::default().initial_rate);
+            assert_eq!(
+                category.additive_increment,
+                AimdConfig::default().additive_increment
+            );
+            assert_eq!(category.max_rate, AimdConfig::default().max_rate);
+        }
+
         let custom = ResolvedS3StorageOptions::new(
             HashMap::from([(
                 AmazonS3ConfigKey::Endpoint,
@@ -1715,16 +1769,29 @@ mod tests {
             None,
         )
         .unwrap();
-        for config in [
-            native.throttle_defaults(true, false),
+        for defaults in [
             native.throttle_defaults(false, true),
+            native.throttle_defaults(true, true),
             custom.throttle_defaults(false, false),
+            custom.throttle_defaults(true, false),
         ] {
+            assert_eq!(defaults.read_burst_capacity, None);
             assert_eq!(
-                config.read.additive_increment,
+                defaults.config.burst_capacity,
+                AimdThrottleConfig::default().burst_capacity
+            );
+            assert_eq!(
+                defaults.config.read.initial_rate,
+                AimdConfig::default().initial_rate
+            );
+            assert_eq!(
+                defaults.config.read.additive_increment,
                 AimdConfig::default().additive_increment
             );
-            assert_eq!(config.read.max_rate, AimdConfig::default().max_rate);
+            assert_eq!(
+                defaults.config.read.max_rate,
+                AimdConfig::default().max_rate
+            );
         }
     }
 

@@ -2041,5 +2041,12 @@ async fn test_count_rows_falls_back_to_files() {
     fragments[2].physical_rows = Some(1);
     manifest.fragments = Arc::new(fragments);
     dataset.manifest = Arc::new(manifest);
+    assert_eq!(
+        crate::dataset::fragment_slice_planning_metadata(
+            dataset.manifest(),
+            &dataset.fragments()[2]
+        ),
+        (None, false)
+    );
     assert_eq!(dataset.count_rows(None).await.unwrap(), 24);
 }

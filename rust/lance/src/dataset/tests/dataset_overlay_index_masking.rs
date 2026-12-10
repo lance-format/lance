@@ -12,7 +12,9 @@ use futures::TryStreamExt;
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Float32Type, Int32Type, UInt64Type};
-use arrow_array::{ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, Int32Array, RecordBatch, RecordBatchIterator, StringArray, record_batch,
+};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use lance_core::utils::address::RowAddress;
 use lance_index::IndexType;
@@ -441,16 +443,15 @@ async fn test_fragment_pruning_retains_overlay_matches(
     #[values(false, true)] stable_row_ids: bool,
 ) {
     let mut dataset = create_base_dataset_with(stable_row_ids).await;
+    let batch = record_batch!(("id", Int32, [12]), ("age", Int32, [120])).unwrap();
     dataset
-        .create_index(
-            &["age"],
-            IndexType::ZoneMap,
+        .append(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
             None,
-            &scalar_params(IndexType::ZoneMap),
-            true,
         )
         .await
         .unwrap();
+    commit_single_fragment_segments(&mut dataset, "age", IndexType::ZoneMap, "age_idx").await;
 
     let snapshot = dataset.clone();
     let dataset = overlay_age(dataset, "pruning_age_overlay", 0, &[(1, Some(999))]).await;
@@ -466,6 +467,19 @@ async fn test_fragment_pruning_retains_overlay_matches(
             .await
             .unwrap()
             .is_empty()
+    );
+
+    let filter = crate::dataset::scanner::ExprFilter::Sql("age IN (60, 999)".into());
+    assert_eq!(
+        snapshot
+            .candidate_fragment_ids(filter.clone())
+            .await
+            .unwrap(),
+        RoaringBitmap::from_iter([1])
+    );
+    assert_eq!(
+        dataset.candidate_fragment_ids(filter).await.unwrap(),
+        RoaringBitmap::from_iter([0, 1])
     );
 
     let mut scan = dataset.scan();

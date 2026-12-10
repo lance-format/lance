@@ -842,12 +842,13 @@ def find_duplicate_pairs(
     hamming    number of differing bits
     =========  ==========================================================
 
-    Quantized cosine renormalizes the reconstructions, as exact or refined
-    search does. Unrefined ANN search over a quantized cosine index reports the
-    squared L2 of normalized vectors instead, roughly twice this value. A pair
-    qualifies when its finite distance is ``<= distance_threshold``. Distances
-    are bit-identical regardless of ``memory_limit``, ``max_concurrency`` and
-    whether this function or :func:`find_duplicate_pairs_in_partition` is used.
+    Pairwise cosine renormalizes both reconstructed vectors. Dense scanner
+    results for IVF_PQ, IVF_SQ, IVF_RQ, IVF_HNSW_PQ, and IVF_HNSW_SQ use the
+    same cosine distance units. Quantization and reconstruction may lead to
+    different scores. A pair qualifies when its finite distance is
+    ``<= distance_threshold``. Distances are bit-identical regardless of
+    ``memory_limit``, ``max_concurrency`` and whether this function or
+    :func:`find_duplicate_pairs_in_partition` is used.
 
     Returns a reader with non-null ``row_id_a: uint64``, ``row_id_b: uint64``
     and ``distance: float32`` columns, containing every qualifying unordered

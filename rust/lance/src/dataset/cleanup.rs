@@ -6149,32 +6149,35 @@ mod tests {
         let (field, column) = values.finish().unwrap().into_parts();
         let schema = Arc::new(managed_blob_schema(vec![field]));
         let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
-        // The write below loads the child through base 7, so the managed-blob
-        // writer needs an explicit region to skip the live S3 region lookup.
+        // The blob writer resolves existing bases through the open child handle,
+        // so bind the region there to avoid a live S3 region lookup.
         let storage_options = HashMap::from([
             ("region".to_string(), "us-east-1".to_string()),
             ("aws_access_key_id".to_string(), "test".to_string()),
             ("aws_secret_access_key".to_string(), "test".to_string()),
         ]);
+        let child = DatasetBuilder::from_uri(uri.as_str())
+            .with_branch("child", Some(child.version_id()))
+            .with_base_store_params(
+                "s3://bucket-b/orders",
+                ObjectStoreParams {
+                    storage_options_accessor: Some(Arc::new(
+                        StorageOptionsAccessor::with_static_options(storage_options.clone()),
+                    )),
+                    ..Default::default()
+                },
+            )
+            .load()
+            .await
+            .unwrap();
         Dataset::write(
             RecordBatchIterator::new([Ok(batch)], schema),
             Arc::new(child),
-            Some(
-                WriteParams {
-                    mode: WriteMode::Overwrite,
-                    data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
-                    ..Default::default()
-                }
-                .with_base_store_params(
-                    "s3://bucket-b/orders",
-                    ObjectStoreParams {
-                        storage_options_accessor: Some(Arc::new(
-                            StorageOptionsAccessor::with_static_options(storage_options.clone()),
-                        )),
-                        ..Default::default()
-                    },
-                ),
-            ),
+            Some(WriteParams {
+                mode: WriteMode::Overwrite,
+                data_storage_version: Some(lance_file::version::LanceFileVersion::V2_2),
+                ..Default::default()
+            }),
         )
         .await
         .unwrap();

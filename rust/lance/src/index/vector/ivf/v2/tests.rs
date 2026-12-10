@@ -4653,10 +4653,15 @@ async fn test_vector_index_types_use_physical_files_and_cache_only_types() {
 }
 
 #[rstest]
-#[case::rq_declared_flat(true)]
-#[case::flat_declared_rq(false)]
+#[case::rq_declared_flat(IndexType::IvfRq, true)]
+#[case::flat_declared_rq(IndexType::IvfRq, false)]
+#[case::sq_declared_flat(IndexType::IvfSq, true)]
+#[case::flat_declared_sq(IndexType::IvfSq, false)]
 #[tokio::test]
-async fn test_cosine_scanner_uses_physical_index_type_for_bounds(#[case] is_rq: bool) {
+async fn test_cosine_scanner_uses_physical_index_type_for_bounds(
+    #[case] quantized_type: IndexType,
+    #[case] physical_quantized: bool,
+) {
     use crate::index::vector::details::vector_index_details;
 
     let vector = |first_coords: &[f32]| {
@@ -4678,7 +4683,7 @@ async fn test_cosine_scanner_uses_physical_index_type_for_bounds(#[case] is_rq: 
         ),
         (
             "vector",
-            Arc::new(vector(&[0.90, 0.65, 0.59, 0.40])) as ArrayRef,
+            Arc::new(vector(&[1.0, 0.65, 0.59, 0.40])) as ArrayRef,
         ),
     ])
     .unwrap();
@@ -4704,9 +4709,21 @@ async fn test_cosine_scanner_uses_physical_index_type_for_bounds(#[case] is_rq: 
         *signs = (i * 37 + 19) as u8;
     }
     rq.rotation = Some(rotation);
-    let rq = VectorIndexParams::with_ivf_rq_params(DistanceType::Cosine, ivf.clone(), rq);
+    let quantized = if quantized_type == IndexType::IvfSq {
+        VectorIndexParams::with_ivf_sq_params(
+            DistanceType::Cosine,
+            ivf.clone(),
+            SQBuildParams::default(),
+        )
+    } else {
+        VectorIndexParams::with_ivf_rq_params(DistanceType::Cosine, ivf.clone(), rq)
+    };
     let flat = VectorIndexParams::with_ivf_flat_params(DistanceType::Cosine, ivf);
-    let (physical, declaration) = if is_rq { (&rq, &flat) } else { (&flat, &rq) };
+    let (physical, declaration) = if physical_quantized {
+        (&quantized, &flat)
+    } else {
+        (&flat, &quantized)
+    };
     let segment = build_vector_segment(&mut dataset, physical, vec![0]).await;
     let correct = commit_raw_index_segments(
         &dataset,
@@ -4753,7 +4770,11 @@ async fn test_cosine_scanner_uses_physical_index_type_for_bounds(#[case] is_rq: 
             &[1, 2],
             "exact={exact}, distances={distances:?}"
         );
-        let tolerance = if !is_rq || exact { 1e-5 } else { 0.01 };
+        let tolerance = if !physical_quantized || exact {
+            1e-5
+        } else {
+            0.01
+        };
         for (&distance, expected) in distances.iter().zip([0.35, 0.41]) {
             assert!((0.30..0.50).contains(&distance));
             assert!((distance - expected).abs() < tolerance);

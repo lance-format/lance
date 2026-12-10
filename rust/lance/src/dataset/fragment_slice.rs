@@ -4,7 +4,10 @@
 use crate::Dataset;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
+use lance_file::version::ConcreteFileVersion;
 use lance_select::{RowAddrSelection, RowAddrTreeMap};
+use lance_table::format::{Fragment, Manifest};
+use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
 use std::collections::BTreeMap;
 
@@ -21,6 +24,41 @@ pub struct FragmentSlice {
     pub row_offset: u64,
     /// Number of physical slots. Zero selects no rows but still validates the offset.
     pub row_count: u64,
+}
+
+pub(super) fn supports_physical_row_selection(manifest: &Manifest) -> bool {
+    manifest.data_storage_format.lance_file_format() != ConcreteFileVersion::V1
+}
+
+/// Return the trusted manifest physical row count and whether a fragment can
+/// be split without reading its data files. Pass a fragment from the given
+/// manifest. The row count can be known even when the storage format disallows
+/// splitting. Query options and actual slice ranges are checked by the scanner.
+///
+/// ```
+/// # use lance::{Dataset, dataset::fragment_slice_planning_metadata};
+/// # fn example(dataset: &Dataset) {
+/// for fragment in dataset.iter_fragments() {
+///     let (physical_rows, can_split) =
+///         fragment_slice_planning_metadata(dataset.manifest(), fragment);
+///     // Use the physical count for slice planning only if can_split is true.
+/// #   let _ = (physical_rows, can_split);
+/// }
+/// # }
+/// ```
+pub fn fragment_slice_planning_metadata(
+    manifest: &Manifest,
+    fragment: &Fragment,
+) -> (Option<usize>, bool) {
+    let physical_rows = trusted_manifest_physical_rows(manifest, fragment);
+    let can_split = physical_rows.is_some()
+        && supports_physical_row_selection(manifest)
+        && !fragment.files.is_empty()
+        && fragment.files.iter().all(|file| {
+            file.file_version()
+                .is_ok_and(|version| version != ConcreteFileVersion::V1)
+        });
+    (physical_rows, can_split)
 }
 
 pub(super) async fn physical_rows_from_slices(

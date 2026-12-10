@@ -22,6 +22,7 @@ use crate::dataset::{
 };
 use crate::datatypes::Schema;
 use crate::io::commit::load_and_sort_new_transactions;
+#[cfg(feature = "substrait")]
 use crate::io::exec::table_identifier::{
     open_dataset_from_table_identifier, resolve_dataset,
     table_identifier_from_dataset_with_manifest,
@@ -39,6 +40,7 @@ use arrow_array::types::UInt64Type;
 use arrow_array::{Int8DictionaryArray, StringArray};
 use arrow_array::{RecordBatchIterator, UInt32Array, types::Int32Type};
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+use chrono::{DateTime, Utc};
 use lance_core::utils::tempfile::{TempDir, TempStdDir, TempStrDir};
 use lance_core::utils::testing::{ProxyObjectStore, ProxyObjectStorePolicy};
 use lance_datagen::{BatchCount, RowCount, array, gen_batch};
@@ -46,9 +48,10 @@ use lance_file::version::LanceFileVersion;
 use lance_io::local::to_local_path;
 use lance_io::object_store::{ObjectStore, ObjectStoreParams, ObjectStoreProvider};
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
-use lance_table::format::is_detached_version;
+use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
+use lance_table::io::commit::write_manifest_file_to_path;
 use mock_instant::thread_local::MockClock;
-use tokio::sync::Barrier;
+use tokio::sync::{Barrier, Notify};
 
 use crate::dataset::refs::{
     Ref, Refs, base_branches_contents_path, branch_contents_path, tag_path,
@@ -2730,58 +2733,61 @@ async fn test_physical_branch_reads_stay_within_the_supplied_prefix() {
     let error = opened.checkout_version(1).await.unwrap_err();
     assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
     assert!(error.to_string().contains("base_store_params"), "{error}");
-    let identifier = table_identifier_from_dataset_with_manifest(&opened)
-        .await
-        .unwrap();
-    assert!(identifier.table_root_uri.is_none());
-    assert!(identifier.branch.is_none());
-    let restored = open_dataset_from_table_identifier(&identifier)
-        .await
-        .unwrap();
-    assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
-    assert_eq!(
-        restored.refs.storage_root().path,
-        opened.refs.storage_root().path
-    );
-
-    let rooted = Arc::new(main.checkout_branch("work").await.unwrap());
-    let rooted_identifier = table_identifier_from_dataset_with_manifest(&rooted)
-        .await
-        .unwrap();
-    assert_eq!(rooted_identifier.uri, identifier.uri);
-    assert_eq!(rooted_identifier.version, identifier.version);
-    assert_eq!(
-        rooted_identifier.table_root_uri.as_deref(),
-        Some(main.uri())
-    );
-    assert_eq!(rooted_identifier.branch.as_deref(), Some("work"));
-    for (dataset, table) in [
-        (&rooted, Some(&rooted_identifier)),
-        (&restored, Some(&identifier)),
-        (&rooted, None),
-    ] {
-        let resolved = resolve_dataset(Some(dataset.clone()), table).await.unwrap();
-        assert!(Arc::ptr_eq(dataset, &resolved));
-    }
-
-    let mut missing_branch = rooted_identifier.clone();
-    missing_branch.branch = None;
-    let mut different_root = rooted_identifier.clone();
-    different_root.table_root_uri = Some(opened.uri().to_string());
-    let mut different_branch = rooted_identifier.clone();
-    different_branch.branch = Some("sibling".to_string());
-    for (dataset, table) in [
-        (&rooted, &identifier),
-        (&restored, &rooted_identifier),
-        (&rooted, &missing_branch),
-        (&rooted, &different_root),
-        (&rooted, &different_branch),
-    ] {
-        let error = resolve_dataset(Some(dataset.clone()), Some(table))
+    #[cfg(feature = "substrait")]
+    {
+        let identifier = table_identifier_from_dataset_with_manifest(&opened)
             .await
-            .unwrap_err();
-        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
-        assert!(error.to_string().contains("branch scope"), "{error}");
+            .unwrap();
+        assert!(identifier.table_root_uri.is_none());
+        assert!(identifier.branch.is_none());
+        let restored = open_dataset_from_table_identifier(&identifier)
+            .await
+            .unwrap();
+        assert_eq!(restored.scan().try_into_batch().await.unwrap(), expected);
+        assert_eq!(
+            restored.refs.storage_root().path,
+            opened.refs.storage_root().path
+        );
+
+        let rooted = Arc::new(main.checkout_branch("work").await.unwrap());
+        let rooted_identifier = table_identifier_from_dataset_with_manifest(&rooted)
+            .await
+            .unwrap();
+        assert_eq!(rooted_identifier.uri, identifier.uri);
+        assert_eq!(rooted_identifier.version, identifier.version);
+        assert_eq!(
+            rooted_identifier.table_root_uri.as_deref(),
+            Some(main.uri())
+        );
+        assert_eq!(rooted_identifier.branch.as_deref(), Some("work"));
+        for (dataset, table) in [
+            (&rooted, Some(&rooted_identifier)),
+            (&restored, Some(&identifier)),
+            (&rooted, None),
+        ] {
+            let resolved = resolve_dataset(Some(dataset.clone()), table).await.unwrap();
+            assert!(Arc::ptr_eq(dataset, &resolved));
+        }
+
+        let mut missing_branch = rooted_identifier.clone();
+        missing_branch.branch = None;
+        let mut different_root = rooted_identifier.clone();
+        different_root.table_root_uri = Some(opened.uri().to_string());
+        let mut different_branch = rooted_identifier.clone();
+        different_branch.branch = Some("sibling".to_string());
+        for (dataset, table) in [
+            (&rooted, &identifier),
+            (&restored, &rooted_identifier),
+            (&rooted, &missing_branch),
+            (&rooted, &different_root),
+            (&rooted, &different_branch),
+        ] {
+            let error = resolve_dataset(Some(dataset.clone()), Some(table))
+                .await
+                .unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains("branch scope"), "{error}");
+        }
     }
 
     for other in ["main", "sibling"] {
@@ -6655,7 +6661,11 @@ struct ManifestReadProbe {
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
+    manifest_gets: Arc<AtomicUsize>,
+    manifest_lists: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
+    get_gate: Option<Arc<ManifestGetGate>>,
+    fail_manifest_list: bool,
 }
 
 impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
@@ -6670,7 +6680,11 @@ impl lance_io::object_store::WrappingObjectStore for ManifestReadProbe {
             interrupt_if_match: self.interrupt_if_match.clone(),
             in_flight: self.in_flight.clone(),
             peak_in_flight: self.peak_in_flight.clone(),
+            manifest_gets: self.manifest_gets.clone(),
+            manifest_lists: self.manifest_lists.clone(),
             listed_manifests: self.listed_manifests.clone(),
+            get_gate: self.get_gate.clone(),
+            fail_manifest_list: self.fail_manifest_list,
         })
     }
 
@@ -6699,6 +6713,26 @@ struct SpillManifestReplacement {
     reads_after_replacement: AtomicUsize,
 }
 
+#[derive(Debug, Default)]
+struct ManifestGetGate {
+    path: Path,
+    was_started: AtomicBool,
+    started: Notify,
+    resume: Notify,
+    resume_after_get: Option<Path>,
+    wait_for_start: Option<Path>,
+    deny_get: bool,
+    wrap_not_found: bool,
+}
+
+struct InFlightManifestRead<'a>(&'a AtomicUsize);
+
+impl Drop for InFlightManifestRead<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, AtomicOrdering::SeqCst);
+    }
+}
+
 #[derive(Debug)]
 struct ManifestReadProbeStore {
     inner: Arc<dyn OSObjectStore>,
@@ -6710,7 +6744,11 @@ struct ManifestReadProbeStore {
     interrupt_if_match: Arc<AtomicBool>,
     in_flight: Arc<AtomicUsize>,
     peak_in_flight: Arc<AtomicUsize>,
+    manifest_gets: Arc<AtomicUsize>,
+    manifest_lists: Arc<AtomicUsize>,
     listed_manifests: Arc<AtomicUsize>,
+    get_gate: Option<Arc<ManifestGetGate>>,
+    fail_manifest_list: bool,
 }
 
 impl std::fmt::Display for ManifestReadProbeStore {
@@ -6741,6 +6779,10 @@ impl OSObjectStore for ManifestReadProbeStore {
     async fn get_opts(&self, path: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         if !path.as_ref().contains("_versions/") {
             return self.inner.get_opts(path, options).await;
+        }
+        let is_head = options.head;
+        if !is_head {
+            self.manifest_gets.fetch_add(1, AtomicOrdering::SeqCst);
         }
         let spill_replacement = self.spill_replacement.as_ref().filter(|r| &r.path == path);
         if let Some(replacement) = spill_replacement
@@ -6780,19 +6822,52 @@ impl OSObjectStore for ManifestReadProbeStore {
             return Ok(result);
         }
         let in_flight = self.in_flight.fetch_add(1, AtomicOrdering::SeqCst) + 1;
+        let _in_flight = InFlightManifestRead(&self.in_flight);
         self.peak_in_flight
             .fetch_max(in_flight, AtomicOrdering::SeqCst);
+        if let Some(gate) = &self.get_gate
+            && !is_head
+        {
+            if gate.wait_for_start.as_ref() == Some(path) {
+                gate.started.notified().await;
+            }
+            if &gate.path == path && !gate.was_started.swap(true, AtomicOrdering::SeqCst) {
+                gate.started.notify_one();
+                gate.resume.notified().await;
+                if gate.deny_get {
+                    return Err(object_store::Error::PermissionDenied {
+                        path: path.to_string(),
+                        source: "manifest read denied by test probe".into(),
+                    });
+                }
+            }
+        }
         tokio::time::sleep(Duration::from_millis(20)).await;
-        let omit_etag = if options.head {
+        let omit_etag = if is_head {
             self.omit_listing_etag
         } else {
             self.omit_body_etag
         };
-        let full_get = !options.head && options.range.is_none();
+        let full_get = !is_head && options.range.is_none();
         let result = self
             .inner
             .get_opts(path, options)
             .await
+            .map_err(|error| {
+                if matches!(error, object_store::Error::NotFound { .. })
+                    && self
+                        .get_gate
+                        .as_ref()
+                        .is_some_and(|gate| gate.wrap_not_found && &gate.path == path)
+                {
+                    object_store::Error::Generic {
+                        store: "ManifestReadProbe",
+                        source: Box::new(error),
+                    }
+                } else {
+                    error
+                }
+            })
             .and_then(|mut result| {
                 if omit_etag {
                     result.meta.e_tag = None;
@@ -6806,7 +6881,12 @@ impl OSObjectStore for ManifestReadProbeStore {
                 }
                 Ok(result)
             });
-        self.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
+        if let Some(gate) = &self.get_gate
+            && !is_head
+            && gate.resume_after_get.as_ref() == Some(path)
+        {
+            gate.resume.notify_one();
+        }
         result
     }
 
@@ -6818,6 +6898,16 @@ impl OSObjectStore for ManifestReadProbeStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(prefix) = prefix.filter(|path| path.filename() == Some("_versions")) {
+            self.manifest_lists.fetch_add(1, AtomicOrdering::SeqCst);
+            if self.fail_manifest_list {
+                let error = object_store::Error::NotFound {
+                    path: prefix.to_string(),
+                    source: "manifest listing failed in test probe".into(),
+                };
+                return futures::stream::iter([Err(error)]).boxed();
+            }
+        }
         let listed_manifests = self.listed_manifests.clone();
         let omit_listing_etag = self.omit_listing_etag;
         self.inner
@@ -7366,6 +7456,360 @@ async fn test_versions_descending_page_enumerates_all_when_it_cannot_stop_early(
 
 fn version_ids(versions: &[crate::dataset::Version]) -> Vec<u64> {
     versions.iter().map(|version| version.version).collect()
+}
+
+#[cfg_attr(coverage, coverage(off))]
+async fn write_timestamped_manifests(versions: impl IntoIterator<Item = (u64, u64)>) -> Dataset {
+    let dataset = Dataset::write(
+        id_rows(0, 1),
+        "memory://",
+        Some(WriteParams {
+            enable_v2_manifest_paths: true,
+            store_params: Some(ObjectStoreParams {
+                io_parallelism: Some(64),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let mut manifest = dataset.manifest().clone();
+    for (version, seconds) in versions {
+        manifest.version = version;
+        manifest.timestamp_nanos = u128::from(seconds) * 1_000_000_000;
+        write_manifest_file_to_path(
+            &dataset.table_state.object_store,
+            &mut manifest,
+            None,
+            &history_manifest_path(&dataset, version),
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    dataset
+}
+
+#[cfg_attr(coverage, coverage(off))]
+fn history_manifest_path(dataset: &Dataset, version: u64) -> Path {
+    ManifestNamingScheme::V2.manifest_path(&dataset.table_state.base, version)
+}
+
+#[rstest]
+#[case::no_match(10, None)]
+#[case::equal_timestamps_are_excluded(20, Some(2))]
+#[case::highest_id_wins(21, Some(5))]
+#[tokio::test]
+async fn test_version_as_of_orders_by_version(#[case] cutoff: i64, #[case] expected: Option<u64>) {
+    let dataset = write_timestamped_manifests([
+        (1, 30),
+        (2, 10),
+        (4, 20),
+        (5, 20),
+        (DETACHED_VERSION_MASK, 1),
+    ])
+    .await;
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(Arc::new(ManifestGetGate {
+            path: history_manifest_path(&dataset, 5),
+            // Version 5 can finish only after version 2's earlier timestamp is read.
+            resume_after_get: Some(history_manifest_path(&dataset, 2)),
+            ..Default::default()
+        })),
+        ..Default::default()
+    });
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(cutoff, 0).unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
+        .await
+        .expect("a lower version must finish reading while the highest is gated")
+        .unwrap();
+    assert_eq!(version, expected);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_version_as_of_uses_current_branch_history() {
+    let dir = TempStrDir::default();
+    let mut root = Dataset::write(id_rows(0, 1), dir.as_str(), None)
+        .await
+        .unwrap();
+    let mut branch = root.create_branch("dev", 1, None).await.unwrap();
+    branch.append(id_rows(1, 1), None).await.unwrap();
+    let older_branch_snapshot = branch.checkout_version(1).await.unwrap();
+
+    let cutoff = DateTime::<Utc>::MAX_UTC;
+    assert_eq!(root.version_as_of(cutoff).await.unwrap(), Some(1));
+    assert_eq!(
+        older_branch_snapshot.version_as_of(cutoff).await.unwrap(),
+        Some(2)
+    );
+
+    root.delete_branch("dev").await.unwrap();
+    let replacement = root.create_branch("dev", 1, None).await.unwrap();
+    assert_eq!(replacement.version_as_of(cutoff).await.unwrap(), Some(1));
+
+    let error = older_branch_snapshot
+        .version_as_of(cutoff)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::RefNotFound { .. }), "{error}");
+    assert!(error.to_string().contains("branch dev"), "{error}");
+}
+
+#[tokio::test]
+async fn test_version_as_of_drops_prefetched_reads() {
+    let dataset = write_timestamped_manifests([(1, 1), (2, 2)]).await;
+    let gate = Arc::new(ManifestGetGate {
+        path: history_manifest_path(&dataset, 1),
+        wait_for_start: Some(history_manifest_path(&dataset, 2)),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(3, 0).unwrap();
+    let version = tokio::time::timeout(Duration::from_secs(2), dataset.version_as_of(cutoff))
+        .await
+        .expect("the newest match must resolve without the gated older read")
+        .unwrap();
+    assert_eq!(version, Some(2));
+    assert!(gate.was_started.load(AtomicOrdering::SeqCst));
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[derive(Clone, Copy)]
+enum ManifestReadRace {
+    CleanupRecent,
+    DeleteCandidate { wrap_not_found: bool },
+    DenyCandidate,
+    CorruptCandidate,
+    ReplaceWithWrongVersion,
+}
+
+#[rstest]
+#[case::cleanup_recent(ManifestReadRace::CleanupRecent)]
+#[case::delete_candidate(ManifestReadRace::DeleteCandidate { wrap_not_found: false })]
+#[case::wrapped_not_found(ManifestReadRace::DeleteCandidate { wrap_not_found: true })]
+#[case::deny_candidate(ManifestReadRace::DenyCandidate)]
+#[case::corrupt_candidate(ManifestReadRace::CorruptCandidate)]
+#[case::wrong_version(ManifestReadRace::ReplaceWithWrongVersion)]
+#[tokio::test]
+async fn test_version_as_of_manifest_read_race(#[case] race: ManifestReadRace) {
+    // Only versions 18 and 20 qualify. Version 24 is the first read after the recent page.
+    let dataset = write_timestamped_manifests((1..=40).map(|version| {
+        let seconds = if matches!(version, 18 | 20) { 1 } else { 2 };
+        (version, seconds)
+    }))
+    .await;
+    let gated_version = if matches!(race, ManifestReadRace::CleanupRecent) {
+        24
+    } else {
+        20
+    };
+    let gate = Arc::new(ManifestGetGate {
+        path: history_manifest_path(&dataset, gated_version),
+        deny_get: matches!(race, ManifestReadRace::DenyCandidate),
+        wrap_not_found: matches!(
+            race,
+            ManifestReadRace::DeleteCandidate {
+                wrap_not_found: true
+            }
+        ),
+        ..Default::default()
+    });
+    let probe = Arc::new(ManifestReadProbe {
+        get_gate: Some(gate.clone()),
+        ..Default::default()
+    });
+    let wrapped = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::join!(wrapped.version_as_of(cutoff), async {
+            gate.started.notified().await;
+            let store = &dataset.table_state.object_store.inner;
+            match race {
+                ManifestReadRace::CleanupRecent => {
+                    for version in 25..=30 {
+                        store
+                            .delete(&history_manifest_path(&dataset, version))
+                            .await
+                            .unwrap();
+                    }
+                }
+                ManifestReadRace::DeleteCandidate { .. } => store.delete(&gate.path).await.unwrap(),
+                ManifestReadRace::CorruptCandidate => {
+                    let size = store.head(&gate.path).await.unwrap().size;
+                    store
+                        .put(&gate.path, vec![0; size as usize].into())
+                        .await
+                        .unwrap();
+                }
+                ManifestReadRace::ReplaceWithWrongVersion => {
+                    store
+                        .copy(&history_manifest_path(&dataset, 18), &gate.path)
+                        .await
+                        .unwrap();
+                }
+                ManifestReadRace::DenyCandidate => (),
+            }
+            gate.resume.notify_one();
+        })
+    })
+    .await
+    .expect("lookup must reach the gated read before resolving");
+    match race {
+        ManifestReadRace::CleanupRecent => assert_eq!(result.unwrap(), Some(20)),
+        ManifestReadRace::DeleteCandidate { .. } => assert_eq!(result.unwrap(), Some(18)),
+        ManifestReadRace::DenyCandidate => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::IO { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("manifest read denied by test probe"),
+                "{error}"
+            );
+        }
+        ManifestReadRace::CorruptCandidate => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error.to_string().contains("magic number does not match"),
+                "{error}"
+            );
+        }
+        ManifestReadRace::ReplaceWithWrongVersion => {
+            let error = result.unwrap_err();
+            assert!(matches!(error, Error::CorruptFile { .. }), "{error}");
+            assert!(
+                error
+                    .to_string()
+                    .contains("expected manifest version 20, found 18"),
+                "{error}"
+            );
+        }
+    }
+    assert_eq!(probe.manifest_lists.load(AtomicOrdering::SeqCst), 1);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_version_as_of_propagates_listing_not_found() {
+    let dataset = write_timestamped_manifests([(1, 1)]).await;
+    let dataset = dataset.with_object_store_wrappers([Arc::new(ManifestReadProbe {
+        fail_manifest_list: true,
+        ..Default::default()
+    })
+        as Arc<dyn lance_io::object_store::WrappingObjectStore>]);
+    let cutoff = DateTime::<Utc>::from_timestamp(2, 0).unwrap();
+    let error = dataset.version_as_of(cutoff).await.unwrap_err();
+    assert!(matches!(error, Error::NotFound { .. }), "{error}");
+    assert!(error.to_string().contains("_versions"), "{error}");
+}
+
+#[rstest]
+#[case::first(Some(1))]
+#[case::sixteenth(Some(16))]
+#[case::seventeenth(Some(17))]
+#[case::hundredth(Some(100))]
+#[case::no_match(None)]
+#[tokio::test]
+async fn test_version_as_of_manifest_io(#[case] rank: Option<u64>) {
+    const VERSIONS: u64 = 192;
+    const PAGE: usize = 16;
+    const WINDOW: usize = 64;
+    let dataset =
+        write_timestamped_manifests((1..=VERSIONS).map(|version| (version, version))).await;
+    let probe = Arc::new(ManifestReadProbe::default());
+    let dataset = dataset.with_object_store_wrappers([
+        probe.clone() as Arc<dyn lance_io::object_store::WrappingObjectStore>
+    ]);
+    assert_eq!(dataset.table_state.object_store.io_parallelism(), WINDOW);
+    let expected = rank.map(|rank| VERSIONS + 1 - rank);
+    let cutoff = DateTime::<Utc>::from_timestamp(expected.unwrap_or(0) as i64 + 1, 0).unwrap();
+    let page = dataset
+        .versions_with_options(0, Some(PAGE), true)
+        .await
+        .unwrap();
+    let in_page = page.iter().find(|version| version.timestamp < cutoff);
+    let baseline = if let Some(version) = in_page {
+        Some(version.version)
+    } else {
+        dataset
+            .versions()
+            .await
+            .unwrap()
+            .iter()
+            .rfind(|version| version.timestamp < cutoff)
+            .map(|version| version.version)
+    };
+    assert_eq!(baseline, expected);
+    let baseline_gets = probe.manifest_gets.swap(0, AtomicOrdering::SeqCst);
+    let baseline_lists = probe.manifest_lists.swap(0, AtomicOrdering::SeqCst);
+    let baseline_entries = probe.listed_manifests.swap(0, AtomicOrdering::SeqCst);
+    probe.peak_in_flight.store(0, AtomicOrdering::SeqCst);
+
+    assert_eq!(dataset.version_as_of(cutoff).await.unwrap(), expected);
+    let gets = probe.manifest_gets.load(AtomicOrdering::SeqCst);
+    let lists = probe.manifest_lists.load(AtomicOrdering::SeqCst);
+    let entries = probe.listed_manifests.load(AtomicOrdering::SeqCst);
+    let peak = probe.peak_in_flight.load(AtomicOrdering::SeqCst);
+    let subscriber = tracing_subscriber::fmt()
+        .with_test_writer()
+        .with_ansi(false)
+        .without_time()
+        .finish();
+    tracing::subscriber::with_default(subscriber, || {
+        tracing::info!(
+            ?rank,
+            baseline_gets,
+            baseline_lists,
+            baseline_entries,
+            gets,
+            lists,
+            entries
+        );
+    });
+
+    let baseline_entries_expected = PAGE
+        + if in_page.is_some() {
+            0
+        } else {
+            VERSIONS as usize
+        };
+    assert_eq!(baseline_gets, baseline_entries_expected);
+    assert_eq!(baseline_entries, baseline_entries_expected);
+    assert_eq!(baseline_lists, if in_page.is_some() { 1 } else { 2 });
+    assert_eq!(lists, 1);
+    assert_eq!(probe.in_flight.load(AtomicOrdering::SeqCst), 0);
+    match rank.map(|rank| rank as usize) {
+        Some(rank) if rank <= PAGE => {
+            assert!((rank..=baseline_gets).contains(&gets));
+            assert_eq!(entries, PAGE);
+            assert!(peak <= PAGE);
+        }
+        Some(rank) => {
+            assert!(gets < baseline_gets);
+            assert!((rank..=rank + WINDOW - 1).contains(&entries));
+            assert!((rank..=entries).contains(&gets));
+            assert!(peak <= WINDOW);
+        }
+        None => {
+            assert_eq!(gets, VERSIONS as usize);
+            assert_eq!(entries, VERSIONS as usize);
+            assert!(peak <= WINDOW);
+        }
+    }
 }
 
 async fn write_versions(uri: &str, count: i32, enable_v2_manifest_paths: bool) -> Dataset {

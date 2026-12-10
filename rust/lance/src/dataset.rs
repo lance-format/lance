@@ -5,7 +5,7 @@
 //!
 
 use arrow_array::{RecordBatch, RecordBatchReader};
-use chrono::Duration;
+use chrono::{DateTime, Duration, Utc};
 use futures::future::BoxFuture;
 use futures::stream::{self, StreamExt, TryStreamExt};
 use futures::{FutureExt, Stream};
@@ -127,6 +127,7 @@ pub(crate) mod versions;
 pub mod write;
 
 pub use data_file::DataFileTarget;
+pub use fragment_slice::fragment_slice_planning_metadata;
 pub use lance_table_runtime::write::DataFilePart;
 
 pub(crate) use take::row_offsets_to_row_addresses;
@@ -1111,6 +1112,25 @@ impl Dataset {
     /// Get the full manifest of the dataset version.
     pub fn manifest(&self) -> &Manifest {
         self.table_view().manifest()
+    }
+
+    /// Whether this snapshot's storage format permits physical row selection.
+    ///
+    /// This checks only the storage format. Individual ranges and scan options
+    /// are validated by [`Scanner::with_fragment_slices`] and scan planning.
+    ///
+    /// ```
+    /// # use lance::{Dataset, Result};
+    /// # use lance::dataset::scanner::FragmentSlice;
+    /// # async fn example(dataset: &Dataset, slice: FragmentSlice) -> Result<()> {
+    /// if dataset.supports_physical_row_selection() {
+    ///     dataset.scan().with_fragment_slices(&[slice]).await?;
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn supports_physical_row_selection(&self) -> bool {
+        fragment_slice::supports_physical_row_selection(self.manifest())
     }
 
     pub fn manifest_location(&self) -> &ManifestLocation {
@@ -2744,6 +2764,48 @@ impl Dataset {
     /// read only a page, or [`Self::count_versions`] to avoid reading manifests at all.
     pub async fn versions(&self) -> Result<Vec<Version>> {
         self.table_state.versions().await
+    }
+
+    /// Return the highest retained version ID on the current branch whose commit
+    /// timestamp is strictly earlier than `cutoff`.
+    ///
+    /// Detached versions and manifests removed during the lookup are skipped.
+    /// Returns `None` if no retained version qualifies. Concurrent cleanup can
+    /// also remove the returned version before it is checked out.
+    /// Returns [`Error::RefNotFound`] if the handle's branch has been deleted or
+    /// recreated.
+    ///
+    /// ```
+    /// # use chrono::{DateTime, Utc};
+    /// # use lance::{Dataset, Result};
+    /// # async fn example(dataset: &Dataset, cutoff: DateTime<Utc>) -> Result<()> {
+    /// if let Some(version) = dataset.version_as_of(cutoff).await? {
+    ///     let snapshot = dataset.checkout_version(version).await?;
+    ///     assert_eq!(snapshot.version_id(), version);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn version_as_of(&self, cutoff: DateTime<Utc>) -> Result<Option<u64>> {
+        self.version_as_of_matching(|timestamp| Ok(timestamp < cutoff))
+            .await?
+    }
+
+    /// Resolve a version using an embedder's timestamp comparison.
+    #[doc(hidden)]
+    pub async fn version_as_of_matching<E>(
+        &self,
+        matches_timestamp: impl FnMut(DateTime<Utc>) -> std::result::Result<bool, E>,
+    ) -> Result<std::result::Result<Option<u64>, E>> {
+        let table = self.table_view();
+        table.ensure_branch_exists().await?;
+        let version = self
+            .table_state
+            .version_as_of_matching(matches_timestamp)
+            .await?;
+        // A named branch can be deleted and recreated while its manifests are read.
+        table.ensure_branch_exists().await?;
+        Ok(version)
     }
 
     /// Get one page of versions in the current version history.
