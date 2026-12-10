@@ -487,6 +487,8 @@ mod tests {
     use async_trait::async_trait;
     use datafusion::{error::DataFusionError, physical_plan::stream::RecordBatchStreamAdapter};
     use datafusion_physical_plan::RecordBatchStream;
+    #[cfg(feature = "aws")]
+    use futures::StreamExt;
     use futures::TryStreamExt;
     use lance_core::utils::tempfile::TempStrDir;
     use lance_datafusion::chunker::chunk_stream;
@@ -506,19 +508,13 @@ mod tests {
     };
     use rstest::rstest;
     #[cfg(feature = "aws")]
-    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method};
 
     #[cfg(feature = "aws")]
-    #[rstest]
-    #[case::default_mode(false, 200, Some("*"))]
-    #[case::existing_object(false, 412, Some("*"))]
-    #[case::disabled(true, 200, None)]
-    #[tokio::test]
-    async fn test_s3_single_put_for_new_data_file(
-        #[case] disable_conditional_put: bool,
-        #[case] status: u16,
-        #[case] expected_header: Option<&str>,
-    ) {
+    async fn mock_s3_data_put(
+        status: u16,
+        disable_conditional_put: bool,
+    ) -> (MockServer, Arc<ObjectStore>, Path) {
         let server = MockServer::start().await;
         let response = match status {
             200 => ResponseTemplate::new(200).insert_header("etag", "\"data-file\""),
@@ -555,6 +551,69 @@ mod tests {
         )
         .await
         .unwrap();
+        (server, object_store, base_dir)
+    }
+
+    #[cfg(feature = "aws")]
+    async fn assert_only_s3_data_put(
+        server: &MockServer,
+        data_dir: &str,
+        expected_header: Option<&str>,
+    ) -> Request {
+        let mut requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            requests.len(),
+            1,
+            "expected one PUT and no other S3 requests, got {:?}",
+            requests
+                .iter()
+                .map(|request| (&request.method, &request.url))
+                .collect::<Vec<_>>()
+        );
+        let request = requests.pop().unwrap();
+        let (parent, filename) = request.url.path().rsplit_once('/').unwrap();
+        assert_eq!(request.method.as_str(), "PUT");
+        assert_eq!(parent, data_dir);
+        assert!(filename.ends_with(".lance"));
+        assert!(request.url.query().is_none());
+        assert_eq!(
+            request
+                .headers
+                .get("if-none-match")
+                .map(|value| value.to_str().unwrap()),
+            expected_header
+        );
+        request
+    }
+
+    #[cfg(feature = "aws")]
+    fn assert_s3_conditional_create_conflict(error: &Error) {
+        let cause: &(dyn std::error::Error + 'static) = error;
+        assert!(
+            std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
+                error.downcast_ref::<object_store::Error>(),
+                Some(object_store::Error::AlreadyExists { .. })
+            )),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("single PUT"), "{error}");
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::default_mode(false, 200, Some("*"), 1024)]
+    #[case::existing_object(false, 412, Some("*"), 1024)]
+    #[case::existing_object_at_row_limit(false, 412, Some("*"), 3)]
+    #[case::disabled(true, 200, None, 1024)]
+    #[tokio::test]
+    async fn test_s3_single_put_for_new_data_file(
+        #[case] disable_conditional_put: bool,
+        #[case] status: u16,
+        #[case] expected_header: Option<&str>,
+        #[case] max_rows_per_file: usize,
+    ) {
+        let (server, object_store, base_dir) =
+            mock_s3_data_put(status, disable_conditional_put).await;
         let batch = arrow_array::record_batch!(("id", Int32, [1, 2, 3])).unwrap();
         let schema = Schema::try_from(batch.schema().as_ref()).unwrap();
         let stream = Box::pin(RecordBatchStreamAdapter::new(
@@ -569,35 +628,17 @@ mod tests {
             &base_dir,
             schema,
             stream,
-            WriteParams::default(),
+            WriteParams {
+                max_rows_per_file,
+                ..Default::default()
+            },
             None,
         )
         .await;
 
-        let requests = server.received_requests().await.unwrap();
-        assert_eq!(requests.len(), 1);
-        let request = &requests[0];
-        assert_eq!(request.method.as_str(), "PUT");
-        assert!(request.url.path().starts_with("/bucket/table/data/"));
-        assert!(request.url.query().is_none());
-        assert_eq!(
-            request
-                .headers
-                .get("if-none-match")
-                .map(|value| value.to_str().unwrap()),
-            expected_header
-        );
+        let request = assert_only_s3_data_put(&server, "/bucket/table/data", expected_header).await;
         if status == 412 {
-            let error = result.unwrap_err();
-            let cause: &(dyn std::error::Error + 'static) = &error;
-            assert!(
-                std::iter::successors(Some(cause), |error| error.source()).any(|error| matches!(
-                    error.downcast_ref::<object_store::Error>(),
-                    Some(object_store::Error::AlreadyExists { .. })
-                )),
-                "{error:?}"
-            );
-            assert!(error.to_string().contains("single PUT"));
+            assert_s3_conditional_create_conflict(&result.unwrap_err());
         } else {
             let (fragments, _) = result.unwrap();
             assert_eq!(fragments.len(), 1);
@@ -611,6 +652,82 @@ mod tests {
                 request.body.len() as u64,
             );
         }
+    }
+
+    #[cfg(feature = "aws")]
+    #[rstest]
+    #[case::external_dataset_root(true, "/bucket/table/data")]
+    #[case::external_data_directory(false, "/bucket/table")]
+    #[tokio::test]
+    async fn test_s3_create_conflict_cleans_up_completed_fragment(
+        #[case] is_dataset_root: bool,
+        #[case] s3_data_dir: &str,
+    ) {
+        let (server, s3_store, s3_base) = mock_s3_data_put(412, false).await;
+        let completed_store = Arc::new(ObjectStore::memory());
+        let completed_base = Path::from("completed");
+        let completed_data_dir = if is_dataset_root {
+            completed_base.clone().join(DATA_DIR)
+        } else {
+            completed_base.clone()
+        };
+        let target_bases = vec![
+            TargetBaseInfo {
+                base_id: 1,
+                object_store: completed_store.clone(),
+                base_dir: completed_base,
+                is_dataset_root,
+            },
+            TargetBaseInfo {
+                base_id: 2,
+                object_store: s3_store.clone(),
+                base_dir: s3_base,
+                is_dataset_root,
+            },
+        ];
+        let batch = id_batch(3);
+        let schema = Schema::try_from(batch.schema_ref().as_ref()).unwrap();
+        let arrow_schema = batch.schema();
+        let batches = futures::stream::iter([Ok(batch.clone())]).chain(futures::stream::once({
+            let completed_store = completed_store.clone();
+            async move {
+                let files: Vec<_> = completed_store
+                    .list(Some(completed_data_dir))
+                    .try_collect()
+                    .await
+                    .unwrap();
+                assert_eq!(files.len(), 1, "first fragment must already be written");
+                Ok(batch)
+            }
+        }));
+
+        let error = write_fragments_internal(
+            ConcreteFileVersion::V2_2,
+            None,
+            s3_store,
+            &Path::from("primary"),
+            schema,
+            Box::pin(RecordBatchStreamAdapter::new(arrow_schema, batches)),
+            WriteParams {
+                max_rows_per_file: 3,
+                ..Default::default()
+            },
+            Some(target_bases),
+        )
+        .await
+        .unwrap_err();
+
+        assert_s3_conditional_create_conflict(&error);
+        assert_only_s3_data_put(&server, s3_data_dir, Some("*")).await;
+        assert!(
+            completed_store
+                .list(None)
+                .try_next()
+                .await
+                .unwrap()
+                .is_none(),
+            "completed fragment should be cleaned up after the later conflict"
+        );
     }
 
     async fn scan_sorted_ids(dataset: &Dataset) -> Vec<i32> {
