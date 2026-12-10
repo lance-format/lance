@@ -305,7 +305,7 @@ impl<'a> TransactionRebase<'a> {
             })?),
         };
         let (current_deletions, initial_deletions, written) = futures::try_join!(
-            read_fragment_deletion_bitmap(dataset, &current),
+            read_fragment_deletion_bitmap(dataset, current),
             read_fragment_deletion_bitmap(dataset, initial),
             async {
                 match &ours {
