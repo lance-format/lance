@@ -1029,8 +1029,9 @@ async fn remap_index_tagged(dataset: &mut Dataset, index_id: &Uuid) -> Result<()
 /// settings, since their zones cannot be remapped in place.
 ///
 /// Segments are visited in manifest order and each one is committed on its
-/// own, so the manifest may advance several times in one call. A segment that
-/// is already caught up, blocked by a partial compaction, withdrawn or without
+/// own, so the manifest may advance several times in one call. Segments that
+/// disappear when a commit rebases over concurrent changes are skipped. A
+/// segment that is already caught up, blocked by a partial compaction, withdrawn or without
 /// coverage, bitmap-less, over the remap budget or of a type this build cannot
 /// remap is skipped with a log and the pass continues. Corrupt metadata, a
 /// history this build cannot interpret, and I/O or translation failures return
@@ -1055,9 +1056,8 @@ pub async fn remap_column_index(
 
     let index_name = name.unwrap_or(format!("{column}_idx"));
 
-    // Every stored segment of the name is visited. A committed remap appends
-    // its replacement at the end of the list and the per-segment remap
-    // re-reads the manifest by uuid, so the uuids taken here stay valid.
+    // Snapshot every stored segment of the name. A committed remap appends
+    // its replacement, but rebasing can also remove a sibling in this snapshot.
     // Tagged tables resolve from the stored list: the query listing may
     // exclude a straddled segment that maintenance must still reach.
     let tagged = crate::index::loading::load_all_indices(dataset)
@@ -1109,6 +1109,22 @@ pub async fn remap_column_index(
     }
 
     for index in &segments {
+        // An earlier remap may have rebased over a concurrent update that
+        // pruned this segment. Check stored metadata, since the query listing
+        // may hide a tagged segment that maintenance still needs to visit.
+        if !crate::index::loading::load_all_indices(dataset)
+            .await?
+            .iter()
+            .any(|current| current.uuid == index.uuid)
+        {
+            log::info!(
+                "Skipping remap of index {} ({}): segment is absent from manifest version {}",
+                index.name,
+                index.uuid,
+                dataset.manifest.version
+            );
+            continue;
+        }
         if tagged {
             remap_index_tagged(dataset, &index.uuid).await?;
         } else {
