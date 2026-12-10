@@ -52,7 +52,7 @@ async fn table_with_staged_append(uri: &str) -> (Dataset, StagedTransaction) {
         .execute(vec![id_batch(0..4)])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([10, 11])]).await.unwrap();
     (dataset, tx)
 }

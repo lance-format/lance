@@ -22,7 +22,7 @@ async fn test_append_params_preserve_layout_and_format(
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     let progress = Arc::new(std::sync::Mutex::new(Vec::new()));
     let reported = progress.clone();
     let mut params = WriteParams {
@@ -165,7 +165,7 @@ async fn test_unsupported_append_params_do_not_write(
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -231,7 +231,7 @@ async fn test_append_params_use_writer_validation(#[case] streaming: bool) {
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     let previous = tx.staged_dataset().unwrap();
     let params = WriteParams {
         mode: WriteMode::Append,
@@ -286,7 +286,7 @@ async fn test_appends_are_private_until_one_commit(
         .await
         .unwrap();
     let version = dataset.version().version;
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [2, 3])).unwrap()])
         .await
         .unwrap();
@@ -353,7 +353,7 @@ async fn test_read_only_commit_returns_the_original_snapshot_after_a_concurrent_
         .await
         .unwrap();
     let original_version = dataset.version().version;
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     let reader = tx.scan().unwrap();
     assert_eq!(
         tx.scan().unwrap().try_into_batch().await.unwrap(),
@@ -394,8 +394,8 @@ async fn test_concurrent_append_obeys_the_read_contract(
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut first = dataset.begin_transaction().await.unwrap();
-    let mut second = dataset.begin_transaction().await.unwrap();
+    let mut first = dataset.begin_experimental_transaction().await.unwrap();
+    let mut second = dataset.begin_experimental_transaction().await.unwrap();
     first
         .append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
@@ -485,7 +485,7 @@ async fn test_failed_write_preserves_the_snapshot_and_abort_preserves_the_scanne
         .execute(vec![batch.clone()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![batch.clone()]).await.unwrap();
     let source = RecordBatchStreamAdapter::new(
         batch.schema(),
@@ -544,7 +544,7 @@ async fn test_publication_uses_the_existing_outcome_check(
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -597,7 +597,7 @@ async fn test_rejected_append_keeps_the_previous_snapshot(
         .execute(vec![id_batch([0])])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
@@ -635,7 +635,7 @@ async fn test_two_appends_allocate_distinct_local_fragment_ids_and_commit_togeth
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -664,7 +664,7 @@ async fn test_unknown_publication_keeps_the_files_readable() {
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -718,7 +718,7 @@ async fn test_an_existing_index_reads_staged_appends_and_the_old_snapshot() {
         )
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [2, 3])).unwrap()])
         .await
         .unwrap();
@@ -761,7 +761,7 @@ async fn test_a_cancelled_append_and_an_open_scan_survive_abort() {
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     let batch = record_batch!(("id", Int32, [1])).unwrap();
     tx.append(vec![batch.clone()]).await.unwrap();
     let previous = tx.staged_dataset().unwrap();
@@ -793,7 +793,7 @@ async fn test_an_open_reader_does_not_keep_aged_staged_files() {
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
         .await
         .unwrap();
@@ -1102,7 +1102,7 @@ async fn test_checkout_latest_replaces_staged_index_metadata() {
         .execute(vec![record_batch!(("id", Int32, [0, 1])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [2, 3])).unwrap()])
         .await
         .unwrap();
@@ -1183,7 +1183,7 @@ async fn test_cleanup_rejects_a_staged_snapshot() {
         .execute(vec![record_batch!(("id", Int32, [0, 1])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![record_batch!(("id", Int32, [2])).unwrap()])
         .await
         .unwrap();
@@ -1228,7 +1228,7 @@ async fn test_blind_appends_build_no_snapshot_until_a_read() {
         .execute(vec![record_batch!(("id", Int32, [0])).unwrap()])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     assert!(tx.state.staged_dataset.is_none());
 
     tx.append(vec![record_batch!(("id", Int32, [1])).unwrap()])
@@ -1276,7 +1276,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
         .unwrap();
     let base_version = dataset.version_id();
 
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     assert_eq!(tx.base_version(), base_version);
     assert!(tx.state.staged_dataset.is_none());
     assert!(!tx.state.requires_original_version);
@@ -1290,7 +1290,7 @@ async fn test_blind_append_preserves_base_indices_across_concurrent_append() {
     assert!(tx.state.staged_dataset.is_none());
     assert!(!tx.state.requires_original_version);
 
-    let mut racer = dataset.begin_transaction().await.unwrap();
+    let mut racer = dataset.begin_experimental_transaction().await.unwrap();
     racer
         .append(vec![
             record_batch!(("id", Int32, [4]), ("val", Int32, [50])).unwrap(),
@@ -1326,7 +1326,7 @@ async fn test_merge_insert_prepared_on_a_staged_snapshot_is_refused() {
         ])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![
         record_batch!(("id", Int32, [3]), ("b", Int32, [30])).unwrap(),
     ])
@@ -1366,7 +1366,7 @@ enum Uncommitted {
 #[case::staged_snapshot(Uncommitted::StagedSnapshot)]
 #[case::detached_version(Uncommitted::DetachedVersion)]
 #[tokio::test]
-async fn test_begin_transaction_requires_a_committed_mainline_snapshot(
+async fn test_begin_experimental_transaction_requires_a_committed_mainline_snapshot(
     #[case] uncommitted: Uncommitted,
 ) {
     let dir = TempStrDir::default();
@@ -1374,7 +1374,7 @@ async fn test_begin_transaction_requires_a_committed_mainline_snapshot(
     let error = match uncommitted {
         Uncommitted::StagedSnapshot => snapshot_from_scan_plan(&mut tx)
             .await
-            .begin_transaction()
+            .begin_experimental_transaction()
             .await
             .err()
             .unwrap(),
@@ -1390,7 +1390,7 @@ async fn test_begin_transaction_requires_a_committed_mainline_snapshot(
                 .execute(written)
                 .await
                 .unwrap()
-                .begin_transaction()
+                .begin_experimental_transaction()
                 .await
                 .err()
                 .unwrap()
@@ -1462,7 +1462,7 @@ async fn test_append_refuses_a_fragment_its_actions_cannot_express(
         .execute(vec![id_batch([0])])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
@@ -1494,7 +1494,7 @@ async fn test_unreserved_row_ids_leave_the_previous_snapshot() {
         .execute(vec![id_batch([0])])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append(vec![id_batch([1])]).await.unwrap();
     let before = tx.staged_dataset().unwrap();
     let mut written = InsertBuilder::new(before.clone())
@@ -1523,6 +1523,7 @@ async fn test_append_routes_files_to_a_committed_base() {
     let dir = lance_core::utils::tempfile::TempDir::default();
     let registered_base = dir.std_path().join("registered");
     std::fs::create_dir_all(&registered_base).unwrap();
+    let registered_uri = format!("file://{}", registered_base.display());
     let primary_uri = format!("file://{}", dir.std_path().join("primary").display());
     let dataset = InsertBuilder::new(primary_uri.as_str())
         .with_params(&WriteParams {
@@ -1530,7 +1531,7 @@ async fn test_append_routes_files_to_a_committed_base() {
                 id: 1,
                 name: Some("registered".to_string()),
                 is_dataset_root: true,
-                path: format!("file://{}", registered_base.display()),
+                path: registered_uri.clone(),
             }]),
             ..Default::default()
         })
@@ -1539,7 +1540,7 @@ async fn test_append_routes_files_to_a_committed_base() {
         .unwrap();
     assert_eq!(dataset.manifest.fragments[0].files[0].base_id, None);
 
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append_with_params(
         vec![id_batch([1, 2])],
         &WriteParams {
@@ -1554,7 +1555,14 @@ async fn test_append_routes_files_to_a_committed_base() {
     assert_eq!(ids(&staged).await, [0, 1, 2]);
 
     tx.commit().await.unwrap();
-    let reopened = Dataset::open(primary_uri.as_str()).await.unwrap();
+    let reopened = crate::DatasetBuilder::from_uri(primary_uri.as_str())
+        .with_base_store_params(
+            registered_uri,
+            lance_io::object_store::ObjectStoreParams::default(),
+        )
+        .load()
+        .await
+        .unwrap();
     assert_eq!(reopened.manifest.fragments[1].files[0].base_id, Some(1));
     assert_eq!(ids(&reopened).await, [0, 1, 2]);
 }
@@ -1574,7 +1582,7 @@ async fn test_repeated_appends_without_legacy_blob_never_rebuild_snapshot(
         .execute(vec![id_batch([0])])
         .await
         .unwrap();
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     assert!(!tx.state.append_context_dirty);
     tx.append(vec![id_batch([1])]).await.unwrap();
     assert!(!tx.state.append_context_dirty);
@@ -1626,7 +1634,7 @@ async fn test_legacy_blob_promotion_rebuilds_append_schema_once() {
         data_storage_version: Some(LanceFileVersion::V2_2),
         ..Default::default()
     };
-    let mut tx = dataset.begin_transaction().await.unwrap();
+    let mut tx = dataset.begin_experimental_transaction().await.unwrap();
     tx.append_with_params(vec![batch(1, b"first-v22")], &v22_params)
         .await
         .unwrap();

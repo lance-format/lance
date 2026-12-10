@@ -2277,7 +2277,7 @@ async fn test_staged_commit_after_a_scan_does_not_rebase_past_a_racer() {
     });
     handler.arm();
 
-    let mut staged = dataset.begin_transaction().await.unwrap();
+    let mut staged = dataset.begin_experimental_transaction().await.unwrap();
     staged
         .append(vec![record_batch!(("id", Int32, [3])).unwrap()])
         .await

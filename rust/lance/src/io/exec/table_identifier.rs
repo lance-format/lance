@@ -128,22 +128,14 @@ pub async fn resolve_dataset(
 #[cfg(test)]
 mod tests {
     use super::*;
-<<<<<<< HEAD
-    use arrow_array::types::UInt32Type;
-    use arrow_array::{RecordBatchIterator, record_batch};
-=======
     use arrow_array::cast::AsArray;
     use arrow_array::types::UInt32Type;
     use arrow_array::{RecordBatchIterator, record_batch};
     use datafusion::prelude::SessionContext;
->>>>>>> 988c7e4e1 (feat(dataset): add append-only staged transactions)
     use lance_datagen::{array, gen_batch};
     use rstest::rstest;
     use std::collections::HashMap;
 
-<<<<<<< HEAD
-    async fn make_test_dataset() -> (Dataset, tempfile::TempDir) {
-=======
     use crate::dataset::{InsertBuilder, WriteMode, WriteParams};
     use crate::io::exec::filtered_read::{FilteredReadExec, FilteredReadOptions};
     use crate::io::exec::filtered_read_proto::{
@@ -151,8 +143,7 @@ mod tests {
         filtered_read_exec_to_proto_with_table, filtered_read_exec_to_proto_with_table_v2,
     };
 
-    async fn make_test_dataset() -> (Arc<Dataset>, tempfile::TempDir) {
->>>>>>> 988c7e4e1 (feat(dataset): add append-only staged transactions)
+    async fn make_test_dataset() -> (Dataset, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let batch = gen_batch()
             .col("x", array::step::<UInt32Type>())
@@ -178,7 +169,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let mut transaction = dataset.begin_transaction().await.unwrap();
+        let mut transaction = dataset.begin_experimental_transaction().await.unwrap();
         transaction
             .append(vec![record_batch!(("x", UInt32, [1])).unwrap()])
             .await

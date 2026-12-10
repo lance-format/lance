@@ -58,7 +58,7 @@ pub use lance_table::format::STAGED_VERSION;
 /// # use lance::{Dataset, Result};
 /// # use arrow_array::RecordBatch;
 /// # async fn example(dataset: &Dataset, batches: Vec<RecordBatch>) -> Result<()> {
-/// let mut tx = dataset.begin_transaction().await?;
+/// let mut tx = dataset.begin_experimental_transaction().await?;
 /// tx.append(batches).await?;
 /// let rows = tx.scan()?.try_into_batch().await?;
 /// let committed = tx.commit().await?;
@@ -200,7 +200,7 @@ impl Dataset {
     /// Begin an experimental append transaction from this committed version.
     ///
     /// See [`StagedTransaction`].
-    pub async fn begin_transaction(&self) -> Result<StagedTransaction> {
+    pub async fn begin_experimental_transaction(&self) -> Result<StagedTransaction> {
         self.ensure_published()?;
         if is_detached_version(self.manifest.version) {
             return Err(Error::not_supported(format!(
