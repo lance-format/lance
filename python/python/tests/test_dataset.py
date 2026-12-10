@@ -6115,6 +6115,18 @@ def test_delete_data(tmp_path: Path):
     assert dataset.count_rows() == 0
 
 
+def test_delete_rejects_trailing_clause(tmp_path: Path):
+    data = pa.table({"a": [0, 1, 2, 3], "b": [10, 20, 30, 40]})
+    dataset = lance.write_dataset(data, tmp_path, max_rows_per_file=2)
+    assert len(dataset.get_fragments()) == 2
+
+    with pytest.raises(OSError, match="found LIMIT after it"):
+        dataset.delete("a > 0 LIMIT 1")
+    reopened = lance.dataset(tmp_path)
+    assert reopened.version == 1
+    assert reopened.to_table() == data
+
+
 @pytest.mark.parametrize(
     "predicate, remaining_ids",
     [

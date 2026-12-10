@@ -663,6 +663,11 @@ For example, the following filter string is acceptable:
     OR NOT note['created']
 ```
 
+A filter is one expression, optionally followed by `;`. Anything after it, such
+as `LIMIT 1`, `ORDER BY a` or a second expression, is rejected with an error. To
+bound the result, use the scan's `limit` and `offset` options, as shown in
+[Reading Lance Dataset](#reading-lance-dataset).
+
 Nested fields can be accessed using the subscripts. Struct fields can be
 subscripted using field names, while list fields can be subscripted using
 indices.
