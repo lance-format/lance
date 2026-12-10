@@ -495,6 +495,29 @@ impl Footprint {
         self.did.opaque
     }
 
+    /// This footprint with deletions it would merge taken as replaced, for a
+    /// transaction that does not say which rows it deletes: without them a
+    /// concurrent deletion cannot be merged, so it conflicts.
+    pub fn without_merged_deletions(mut self) -> Self {
+        let merged: Vec<Part> = self
+            .parts
+            .keys()
+            .filter(|part| matches!(part, Part::MergedDeletions(_)))
+            .cloned()
+            .collect();
+        for part in merged {
+            let Part::MergedDeletions(fragment) = part else {
+                unreachable!()
+            };
+            let steps = self.parts.remove(&part).unwrap_or_default();
+            self.parts
+                .entry(Part::Deletions(fragment))
+                .or_default()
+                .extend(steps);
+        }
+        self
+    }
+
     /// Record that this transaction needs `part` unchanged since it read.
     pub(super) fn touch(&mut self, part: Part) {
         let steps = self.parts.entry(part).or_default();
