@@ -359,7 +359,7 @@ impl<F: Fn(&str) -> Option<String>> AimdOptions<'_, F> {
             None if max_rate.is_finite()
                 && max_rate >= generic_default_initial
                 && max_rate < defaults.initial_rate
-                && (!min_rate.is_finite() || min_rate <= max_rate) =>
+                && min_rate <= max_rate =>
             {
                 max_rate
             }
