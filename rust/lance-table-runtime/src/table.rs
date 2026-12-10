@@ -810,9 +810,13 @@ impl TableState {
     ) -> Result<std::result::Result<Option<u64>, E>> {
         // Keep the cost of recent lookups within the existing 16-version fast path.
         const RECENT_VERSIONS: usize = 16;
+        // External stores can list detached versions alongside branch history.
         let mut locations = self
             .commit_handler
             .list_manifest_locations(&self.base, &self.object_store, true)
+            .try_filter(|location| {
+                std::future::ready(!lance_table::format::is_detached_version(location.version))
+            })
             .fuse();
         let recent: Vec<ManifestLocation> = locations
             .by_ref()
