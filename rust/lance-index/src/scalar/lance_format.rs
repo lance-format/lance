@@ -90,9 +90,10 @@ pub trait FtsDocumentColumns: std::fmt::Debug + Send + Sync {
     async fn append(&self, documents: RecordBatch, schema: Arc<Schema>) -> Result<RecordBatch>;
 }
 
-/// Shared map from relative index filename to exact `(size_bytes, file_metadata_size_bytes)`
-/// recorded by writers, copies, and renames within one index directory.
-type WrittenMetadataSizes = Arc<Mutex<HashMap<String, (u64, NonZero<u64>)>>>;
+/// Shared map from relative index filename to exact `Some((size_bytes, file_metadata_size_bytes))`
+/// recorded by writers, copies, and renames within one index directory, or `None` as a tombstone
+/// invalidating any inherited manifest hint after an unverified overwrite, rename, or delete.
+type WrittenMetadataSizes = Arc<Mutex<HashMap<String, Option<(u64, NonZero<u64>)>>>>;
 
 /// An index store that serializes scalar indices using the lance format
 ///
@@ -265,8 +266,9 @@ impl LanceIndexStore {
             .map(|f| {
                 let file_metadata_size_bytes = written
                     .get(&f.path)
-                    .filter(|&&(size_bytes, _)| size_bytes == f.size_bytes)
-                    .map(|&(_, meta_size)| meta_size);
+                    .and_then(|entry| *entry)
+                    .filter(|&(size_bytes, _)| size_bytes == f.size_bytes)
+                    .map(|(_, meta_size)| meta_size);
                 lance_table::format::IndexFile {
                     path: f.path,
                     size_bytes: f.size_bytes,
@@ -277,28 +279,32 @@ impl LanceIndexStore {
     }
 
     /// Look up a validated `file_metadata_size_bytes` hint for `name` whose recorded file
-    /// length matches `actual_size`.
+    /// length matches `actual_size`. Tombstoned entries (`Some(None)`) block fallback to
+    /// inherited manifest hints after an unverified overwrite, rename, or delete.
     fn lookup_verified_metadata_size(&self, name: &str, actual_size: u64) -> Option<NonZero<u64>> {
-        let from_written = {
+        let written_entry = {
             let written = self
                 .written_metadata_sizes
                 .lock()
                 .expect("written_metadata_sizes lock poisoned");
-            written
-                .get(name)
-                .filter(|&&(recorded_size, _)| recorded_size == actual_size)
-                .map(|&(_, meta_size)| meta_size)
+            written.get(name).copied()
         };
-        let candidate = from_written.or_else(|| {
-            let recorded_size = self.file_sizes.get(name).copied()?;
-            if recorded_size != actual_size {
-                return None;
+        let candidate = match written_entry {
+            Some(Some((recorded_size, meta_size))) => {
+                (recorded_size == actual_size).then_some(meta_size)?
             }
-            self.file_metadata_sizes
-                .get(name)
-                .copied()
-                .and_then(NonZero::new)
-        })?;
+            Some(None) => return None,
+            None => {
+                let recorded_size = self.file_sizes.get(name).copied()?;
+                if recorded_size != actual_size {
+                    return None;
+                }
+                self.file_metadata_sizes
+                    .get(name)
+                    .copied()
+                    .and_then(NonZero::new)?
+            }
+        };
         (candidate.get() >= FOOTER_LEN as u64 && candidate.get() <= actual_size)
             .then_some(candidate)
     }
@@ -313,7 +319,19 @@ impl LanceIndexStore {
         default_read_size: usize,
         io_buffer_size: u64,
     ) -> Option<usize> {
-        let meta_size = self.file_metadata_sizes.get(name).copied()?;
+        let meta_size = {
+            let written = self
+                .written_metadata_sizes
+                .lock()
+                .expect("written_metadata_sizes lock poisoned");
+            match written.get(name).copied() {
+                Some(Some((recorded_size, meta_size))) => {
+                    (recorded_size == file_size).then_some(meta_size.get())?
+                }
+                Some(None) => return None,
+                None => self.file_metadata_sizes.get(name).copied()?,
+            }
+        };
         if meta_size < FOOTER_LEN as u64 || meta_size > file_size {
             return None;
         }
@@ -484,7 +502,7 @@ impl IndexWriter for LanceIndexWriter {
             .expect("written_metadata_sizes lock poisoned")
             .insert(
                 self.path.clone(),
-                (size_bytes, result.metadata_size_bytes()),
+                Some((size_bytes, result.metadata_size_bytes())),
             );
         Ok(IndexFile {
             path: self.path.clone(),
@@ -506,7 +524,7 @@ impl IndexWriter for LanceIndexWriter {
             .expect("written_metadata_sizes lock poisoned")
             .insert(
                 self.path.clone(),
-                (size_bytes, result.metadata_size_bytes()),
+                Some((size_bytes, result.metadata_size_bytes())),
             );
         Ok(IndexFile {
             path: self.path.clone(),
@@ -1321,14 +1339,10 @@ impl IndexStore for LanceIndexStore {
                         .written_metadata_sizes
                         .lock()
                         .expect("written_metadata_sizes lock poisoned");
-                    match copied_hint {
-                        Some(meta_size) => {
-                            dest_written.insert(new_name.to_string(), (actual_size, meta_size));
-                        }
-                        None => {
-                            dest_written.remove(new_name);
-                        }
-                    }
+                    dest_written.insert(
+                        new_name.to_string(),
+                        copied_hint.map(|meta_size| (actual_size, meta_size)),
+                    );
                 }
                 Ok(IndexFile {
                     path: new_name.to_string(),
@@ -1367,16 +1381,12 @@ impl IndexStore for LanceIndexStore {
                 .lock()
                 .expect("written_metadata_sizes lock poisoned");
             if name != new_name {
-                written.remove(name);
+                written.insert(name.to_string(), None);
             }
-            match renamed_hint {
-                Some(meta_size) => {
-                    written.insert(new_name.to_string(), (actual_size, meta_size));
-                }
-                None => {
-                    written.remove(new_name);
-                }
-            }
+            written.insert(
+                new_name.to_string(),
+                renamed_hint.map(|meta_size| (actual_size, meta_size)),
+            );
         }
         Ok(IndexFile {
             path: new_name.to_string(),
@@ -1390,7 +1400,7 @@ impl IndexStore for LanceIndexStore {
         self.written_metadata_sizes
             .lock()
             .expect("written_metadata_sizes lock poisoned")
-            .remove(name);
+            .insert(name.to_string(), None);
         Ok(())
     }
 
@@ -3721,6 +3731,43 @@ mod tests {
             .await?;
         let mismatch_enriched = dest_store.enrich_table_index_files(vec![mismatch_copied]);
         assert_eq!(mismatch_enriched[0].file_metadata_size_bytes, None);
+
+        // Equal-length overwrite of a file with an inherited persisted manifest hint MUST
+        // tombstone that hint so a subsequent copy to another name does NOT resurrect it.
+        let persisted_dest = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dest_dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        )
+        .with_file_sizes(HashMap::from([(
+            "a.lance".to_string(),
+            index_file.size_bytes,
+        )]))
+        .with_file_metadata_sizes(HashMap::from([("a.lance".to_string(), meta_size)]));
+        // Seed `a.lance` on disk, then overwrite with an equal-length file from an unhinted store.
+        let _ = hinted_store
+            .copy_index_file_to(&index_file.path, "a.lance", &dest_store)
+            .await?;
+        let unhinted_src = LanceIndexStore::with_format_version(
+            object_store.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+            ConcreteFileVersion::V2_2,
+        );
+        let overwritten = unhinted_src
+            .copy_index_file_to(&index_file.path, "a.lance", &persisted_dest)
+            .await?;
+        assert_eq!(overwritten.size_bytes, index_file.size_bytes);
+        let copied_after_overwrite = persisted_dest
+            .copy_index_file_to("a.lance", "b.lance", &persisted_dest)
+            .await?;
+        let after_overwrite_enriched =
+            persisted_dest.enrich_table_index_files(vec![copied_after_overwrite]);
+        assert_eq!(
+            after_overwrite_enriched[0].file_metadata_size_bytes, None,
+            "equal-length unhinted overwrite must tombstone inherited manifest hint on later copy"
+        );
 
         // 5. for_index_dir clears file_sizes, file_metadata_sizes, AND written_metadata_sizes.
         let switched = writer_store.for_index_dir(dest_dir, Arc::new(LanceCache::no_cache()));

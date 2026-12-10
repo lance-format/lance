@@ -1250,9 +1250,30 @@ pub(crate) async fn finalize_segment_files_if_needed(
         return Ok(None);
     }
 
+    let listed_sizes: HashMap<String, u64> =
+        lance_table::format::list_index_files_with_sizes(object_store, &index_dir)
+            .await?
+            .into_iter()
+            .map(|f| (f.path, f.size_bytes))
+            .collect();
+    let verified_metadata_sizes: HashMap<String, u64> = segment
+        .files
+        .as_ref()
+        .map(|files| {
+            files
+                .iter()
+                .filter_map(|f| {
+                    let meta_size = f.file_metadata_size_bytes?.get();
+                    (listed_sizes.get(&f.path) == Some(&f.size_bytes))
+                        .then(|| (f.path.clone(), meta_size))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?
-        .with_file_sizes(segment.file_size_map())
-        .with_file_metadata_sizes(segment.file_metadata_size_map());
+        .with_file_sizes(listed_sizes)
+        .with_file_metadata_sizes(verified_metadata_sizes);
     let store = Arc::new(bind_document_columns(dataset, store, &segment.covering_fields).await?);
     let files = lance_index::scalar::inverted::builder::merge_index_files_with_options(
         object_store,
@@ -1298,11 +1319,11 @@ async fn promote_finalized_segment(
     segment: &IndexMetadata,
     details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
-    let files = match finalize_segment_files_if_needed(dataset, segment).await? {
+    let mut files = match finalize_segment_files_if_needed(dataset, segment).await? {
         Some(files) => files,
         None => {
             let store = LanceIndexStore::from_dataset_for_new(dataset, &segment.uuid)?;
-            let mut listed = index_files_to_table(
+            index_files_to_table(
                 store
                     .list_files_with_sizes()
                     .await?
@@ -1311,26 +1332,26 @@ async fn promote_finalized_segment(
                         !lance_index::scalar::inverted::builder::is_staged_path(&file.path)
                     })
                     .collect(),
-            );
-            if let Some(input_files) = &segment.files {
-                let input_hints: HashMap<&str, (u64, std::num::NonZero<u64>)> = input_files
-                    .iter()
-                    .filter_map(|f| {
-                        f.file_metadata_size_bytes
-                            .map(|meta_size| (f.path.as_str(), (f.size_bytes, meta_size)))
-                    })
-                    .collect();
-                for file in &mut listed {
-                    if let Some(&(expected_size, meta_size)) = input_hints.get(file.path.as_str())
-                        && file.size_bytes == expected_size
-                    {
-                        file.file_metadata_size_bytes = Some(meta_size);
-                    }
-                }
-            }
-            listed
+            )
         }
     };
+    if let Some(input_files) = &segment.files {
+        let input_hints: HashMap<&str, (u64, std::num::NonZero<u64>)> = input_files
+            .iter()
+            .filter_map(|f| {
+                f.file_metadata_size_bytes
+                    .map(|meta_size| (f.path.as_str(), (f.size_bytes, meta_size)))
+            })
+            .collect();
+        for file in &mut files {
+            if file.file_metadata_size_bytes.is_none()
+                && let Some(&(expected_size, meta_size)) = input_hints.get(file.path.as_str())
+                && file.size_bytes == expected_size
+            {
+                file.file_metadata_size_bytes = Some(meta_size);
+            }
+        }
+    }
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"

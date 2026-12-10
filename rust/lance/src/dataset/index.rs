@@ -1160,5 +1160,79 @@ mod tests {
                 f.path
             );
         }
+
+        // 5. Stale staged `size_bytes` (-1 byte on staging metadata file) must NOT break
+        // direct commit: finalizer reads authoritative storage sizes and still succeeds.
+        let mut stale_staged = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+            .name("fts_stale_size".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let meta_entry = stale_staged
+            .files
+            .as_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|f| f.path.ends_with("_metadata.lance"))
+            .expect("staged build must emit a staged metadata file");
+        meta_entry.size_bytes = meta_entry.size_bytes.saturating_sub(1);
+        dataset
+            .commit_existing_index_segments("fts_stale_size", "text", vec![stale_staged])
+            .await
+            .unwrap();
+        let stale_committed = dataset
+            .load_index_by_name("fts_stale_size")
+            .await
+            .unwrap()
+            .expect("fts_stale_size committed despite stale staged size_bytes");
+        assert!(
+            stale_committed
+                .files
+                .as_ref()
+                .unwrap()
+                .iter()
+                .any(|f| f.path.starts_with("part_") && f.path.ends_with("_docs.lance"))
+        );
+
+        // 6. Single-segment promotion with a finalized receipt: calling
+        // `merge_existing_index_segments` twice on the same staged segment hits the receipt
+        // fast-return branch (`Some(files)` without writer) on the second call and MUST still
+        // preserve `file_metadata_size_bytes` from matching input hints.
+        let staged_receipt = dataset
+            .create_index_builder(&["text"], IndexType::Inverted, &fts_params)
+            .name("fts_receipt_promote".to_string())
+            .fragments(vec![0])
+            .execute_uncommitted()
+            .await
+            .unwrap();
+        let first_promoted = dataset
+            .merge_existing_index_segments(vec![staged_receipt])
+            .await
+            .unwrap();
+        let first_hints: HashMap<String, Option<std::num::NonZero<u64>>> = first_promoted
+            .files
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|f| (f.path.clone(), f.file_metadata_size_bytes))
+            .collect();
+        assert!(
+            first_hints.values().all(Option::is_some),
+            "first promotion should populate all file_metadata_size_bytes"
+        );
+        let second_promoted = dataset
+            .merge_existing_index_segments(vec![first_promoted])
+            .await
+            .unwrap();
+        for f in second_promoted.files.as_ref().unwrap() {
+            assert_eq!(
+                f.file_metadata_size_bytes,
+                first_hints.get(&f.path).copied().flatten(),
+                "second single-segment promotion (receipt return) must preserve hint for {}",
+                f.path
+            );
+        }
     }
 }
