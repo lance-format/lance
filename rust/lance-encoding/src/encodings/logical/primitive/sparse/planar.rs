@@ -5,8 +5,8 @@
 
 use super::super::field::fixed_width_decoded_bytes;
 use super::super::structural_encoder::{
-    DensePageEncoding, FixedSizeListLayouts, FixedSizeListPage, PageFinalizer,
-    PrimitiveEncodeAttempt,
+    DensePageEncoding, FixedSizeListFallback, FixedSizeListLayouts, FixedSizeListPage,
+    FixedSizeListRequest, PageFinalizer, PrimitiveEncodeAttempt,
 };
 use super::*;
 use crate::compression::{PlanarDecompressionStrategy, VariableWidthOffsets};
@@ -20,6 +20,17 @@ use crate::format::{pb23, planar::sparse_values_from_execution};
 use arrow_array::new_null_array;
 use arrow_buffer::ArrowNativeType;
 use arrow_data::transform::MutableArrayData;
+
+pub(in crate::encodings::logical::primitive) fn materialize_sparse_values(
+    arrays: &[ArrayRef],
+    positions: &SparsePositionPlan,
+) -> Result<DataBlock> {
+    let array = gather_materialized_values(arrays, positions)?;
+    Ok(
+        DataBlock::from_arrays_with_deferred_bit_width(&[array], positions.len())
+            .remove_outer_validity(),
+    )
+}
 
 fn gather_materialized_values(
     arrays: &[ArrayRef],
@@ -540,11 +551,42 @@ pub(in crate::encodings::logical::primitive) fn encode(
                 None
             };
             let compact = if has_omitted_slots && bitpack {
-                let materialized = gather_materialized_values(&arrays, &positions)?;
-                Some(build_block(&[materialized], positions.len()).remove_outer_validity())
+                Some(materialize_sparse_values(&arrays, &positions)?)
             } else {
                 None
             };
+            if let Some(slots_ref) = slots
+                && let Some(bss_config) =
+                    list_page.deferred_bss_config(slots_ref, has_omitted_slots)?
+            {
+                let data_block = match data {
+                    Some(data) => data,
+                    None => build_block(&arrays, plan.num_visible_items).remove_outer_validity(),
+                };
+                return Ok(PrimitiveEncodeAttempt::FixedSizeList(Box::new(
+                    FixedSizeListRequest {
+                        column_idx: ctx.column_idx,
+                        field: ctx.field.clone(),
+                        compression_strategy: compression,
+                        data_block,
+                        compact,
+                        repdef,
+                        leaf_validity: validity,
+                        row_number,
+                        num_rows,
+                        buffer_alignment: ctx.buffer_alignment,
+                        layouts: FixedSizeListLayouts::Auto { flat_is_chunked },
+                        bss_config,
+                        fallback: FixedSizeListFallback::Sparse {
+                            flat_is_chunked,
+                            num_visible_items: plan.num_visible_items,
+                            arrays,
+                            positions,
+                        },
+                        finalizer: PageFinalizer::SparsePlanar { plan, num_rows },
+                    },
+                )));
+            }
             let list_page = list_page.try_encode(slots, compact.as_ref(), validity.as_ref())?;
             (list_page, compact)
         } else {

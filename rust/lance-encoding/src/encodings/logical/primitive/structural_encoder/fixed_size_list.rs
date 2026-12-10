@@ -70,20 +70,33 @@ struct CompressedLeafCandidate {
     cost: u64,
 }
 
+pub(in crate::encodings::logical::primitive) enum FixedSizeListFallback {
+    Dense {
+        encoding_metadata: Arc<HashMap<String, String>>,
+        miniblock_chunk_size: MiniblockChunkSize,
+    },
+    Sparse {
+        flat_is_chunked: bool,
+        num_visible_items: u64,
+        arrays: Vec<ArrayRef>,
+        positions: crate::encodings::logical::primitive::sparse::SparsePositionPlan,
+    },
+}
+
 pub(in crate::encodings::logical::primitive) struct FixedSizeListRequest {
-    pub(super) column_idx: u32,
-    pub(super) field: Field,
-    pub(super) encoding_metadata: Arc<HashMap<String, String>>,
-    pub(super) compression_strategy: Arc<dyn CompressionStrategy>,
-    pub(super) data_block: DataBlock,
-    pub(super) repdef: SerializedRepDefs,
-    pub(super) leaf_validity: Option<BooleanBuffer>,
-    pub(super) row_number: u64,
-    pub(super) num_rows: u64,
-    pub(super) buffer_alignment: u64,
-    pub(super) layouts: FixedSizeListLayouts,
-    pub(super) miniblock_chunk_size: MiniblockChunkSize,
-    pub(super) bss_config: CompressionConfig,
+    pub(in crate::encodings::logical::primitive) column_idx: u32,
+    pub(in crate::encodings::logical::primitive) field: Field,
+    pub(in crate::encodings::logical::primitive) compression_strategy: Arc<dyn CompressionStrategy>,
+    pub(in crate::encodings::logical::primitive) data_block: DataBlock,
+    pub(in crate::encodings::logical::primitive) compact: Option<DataBlock>,
+    pub(in crate::encodings::logical::primitive) repdef: SerializedRepDefs,
+    pub(in crate::encodings::logical::primitive) leaf_validity: Option<BooleanBuffer>,
+    pub(in crate::encodings::logical::primitive) row_number: u64,
+    pub(in crate::encodings::logical::primitive) num_rows: u64,
+    pub(in crate::encodings::logical::primitive) buffer_alignment: u64,
+    pub(in crate::encodings::logical::primitive) layouts: FixedSizeListLayouts,
+    pub(in crate::encodings::logical::primitive) bss_config: CompressionConfig,
+    pub(in crate::encodings::logical::primitive) fallback: FixedSizeListFallback,
     pub(in crate::encodings::logical::primitive) finalizer: PageFinalizer,
 }
 
@@ -110,23 +123,12 @@ impl FixedSizeListRequest {
             num_rows: self.num_rows,
             buffer_alignment: self.buffer_alignment,
             layouts: self.layouts,
-            is_sparse: false,
+            is_sparse: matches!(self.fallback, FixedSizeListFallback::Sparse { .. }),
         }
     }
 
     pub(super) async fn encode_async(mut self) -> Result<EncodedPage> {
-        let target = self.compression_strategy.minichunk_size(&self.field)?;
-        let context = MiniBlockCompressionContext::new(
-            u64::from(self.repdef.repetition_levels.is_some())
-                + u64::from(self.repdef.definition_levels.is_some()),
-            true,
-            true,
-        );
-        let context = if let Some(target) = target {
-            context.with_fixed_width_chunk_target(target)
-        } else {
-            context
-        };
+        let (target, context) = self.as_page().miniblock_context()?;
         let mut leaf_context = context;
         let num_items = self.data_block.num_values();
         let mut leaf: Option<CompressedLeafCandidate> = None;
@@ -158,33 +160,13 @@ impl FixedSizeListRequest {
                     return Ok((self, FslLeafEval::Stop));
                 };
                 let (data, encoding) = values.finish_miniblock_leaf(compressed, leaf_encoding)?;
-                let list_page = self.as_page();
-                let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
-                    list_page.repdef,
+                let eval = self.as_page().eval_leaf_candidate(
                     num_items,
-                    list_page.strategy,
-                    &data.chunks,
-                )?;
-                if let Some(cost) = list_page.chunked_cost(
-                    num_items,
-                    &data.chunks,
-                    &levels,
-                    &encoding,
+                    data,
+                    encoding,
                     current_context,
-                    true,
-                )? {
-                    return Ok((
-                        self,
-                        FslLeafEval::Selected(Box::new(CompressedLeafCandidate {
-                            data,
-                            encoding,
-                            levels,
-                            cost,
-                        })),
-                    ));
-                }
-                let first_chunk_values = data.chunks[0].num_values(0, num_items);
-                Ok((self, FslLeafEval::Retry { first_chunk_values }))
+                )?;
+                Ok((self, eval))
             })
             .await?;
             self = request_back;
@@ -212,7 +194,7 @@ impl FixedSizeListRequest {
                 && let Some(encoded) = list_page.finish_try_encode(
                     &self.data_block,
                     values,
-                    None,
+                    self.compact.as_ref(),
                     self.leaf_validity.as_ref(),
                     target,
                     context,
@@ -226,61 +208,123 @@ impl FixedSizeListRequest {
             let Self {
                 column_idx,
                 field,
-                encoding_metadata,
                 compression_strategy,
                 data_block,
+                compact,
                 repdef,
                 row_number,
                 num_rows,
-                miniblock_chunk_size,
+                fallback,
                 finalizer,
                 ..
             } = self;
-            if PrimitiveStructuralEncoder::prefers_miniblock(&data_block, encoding_metadata.as_ref())
-            {
-                match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
-                    column_idx,
-                    field,
-                    compression_strategy,
-                    data_block,
-                    repdef,
-                    row_number,
-                    None,
-                    num_rows,
+            match fallback {
+                FixedSizeListFallback::Dense {
+                    encoding_metadata,
                     miniblock_chunk_size,
-                    None,
-                )? {
-                    DensePageEncoding::Encoded(page) => {
-                        Ok(FslAsyncOutcome::Encoded(finalizer.finalize(page)?))
-                    }
-                    DensePageEncoding::MiniBlock(mut req) => {
+                } => {
+                    if PrimitiveStructuralEncoder::prefers_miniblock(
+                        &data_block,
+                        encoding_metadata.as_ref(),
+                    ) {
+                        match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
+                            column_idx,
+                            field,
+                            compression_strategy,
+                            data_block,
+                            repdef,
+                            row_number,
+                            None,
+                            num_rows,
+                            miniblock_chunk_size,
+                            None,
+                        )? {
+                            DensePageEncoding::Encoded(page) => {
+                                Ok(FslAsyncOutcome::Encoded(finalizer.finalize(page)?))
+                            }
+                            DensePageEncoding::MiniBlock(mut req) => {
+                                req.finalizer = finalizer;
+                                Ok(FslAsyncOutcome::MiniBlock(req))
+                            }
+                            _ => Err(Error::internal(
+                                "prepare_or_encode_miniblock returned unexpected dense page variant",
+                            )),
+                        }
+                    } else if PrimitiveStructuralEncoder::prefers_fullzip(
+                        encoding_metadata.as_ref(),
+                    ) {
+                        let mut req = PrimitiveStructuralEncoder::prepare_full_zip(
+                            column_idx,
+                            &field,
+                            compression_strategy.as_ref(),
+                            data_block,
+                            repdef,
+                            row_number,
+                            num_rows,
+                        )?;
                         req.finalizer = finalizer;
-                        Ok(FslAsyncOutcome::MiniBlock(req))
+                        Ok(FslAsyncOutcome::FullZip(Box::new(req)))
+                    } else {
+                        Err(Error::invalid_input_source(
+                            format!(
+                                "Cannot determine structural encoding for field {}.  This typically indicates an invalid value of the field metadata key {}",
+                                field.name, STRUCTURAL_ENCODING_META_KEY
+                            )
+                            .into(),
+                        ))
                     }
-                    _ => Err(Error::internal(
-                        "prepare_or_encode_miniblock returned unexpected dense page variant",
-                    )),
                 }
-            } else if PrimitiveStructuralEncoder::prefers_fullzip(encoding_metadata.as_ref()) {
-                let mut req = PrimitiveStructuralEncoder::prepare_full_zip(
-                    column_idx,
-                    &field,
-                    compression_strategy.as_ref(),
-                    data_block,
-                    repdef,
-                    row_number,
-                    num_rows,
-                )?;
-                req.finalizer = finalizer;
-                Ok(FslAsyncOutcome::FullZip(Box::new(req)))
-            } else {
-                Err(Error::invalid_input_source(
-                    format!(
-                        "Cannot determine structural encoding for field {}.  This typically indicates an invalid value of the field metadata key {}",
-                        field.name, STRUCTURAL_ENCODING_META_KEY
-                    )
-                    .into(),
-                ))
+                FixedSizeListFallback::Sparse {
+                    flat_is_chunked,
+                    num_visible_items,
+                    arrays,
+                    positions,
+                } => {
+                    if flat_is_chunked {
+                        match PrimitiveStructuralEncoder::prepare_or_encode_miniblock(
+                            column_idx,
+                            field,
+                            compression_strategy,
+                            data_block,
+                            repdef,
+                            row_number,
+                            None,
+                            num_visible_items,
+                            MiniblockChunkSize::U32,
+                            None,
+                        )? {
+                            DensePageEncoding::Encoded(page) => {
+                                Ok(FslAsyncOutcome::Encoded(finalizer.finalize(page)?))
+                            }
+                            DensePageEncoding::MiniBlock(mut req) => {
+                                req.finalizer = finalizer;
+                                Ok(FslAsyncOutcome::MiniBlock(req))
+                            }
+                            _ => Err(Error::internal(
+                                "Sparse mini-block encoder returned unexpected dense page variant",
+                            )),
+                        }
+                    } else {
+                        let data = if let Some(data) = compact {
+                            data
+                        } else {
+                            crate::encodings::logical::primitive::sparse::planar::materialize_sparse_values(
+                                &arrays, &positions,
+                            )?
+                        };
+                        let mut req = PrimitiveStructuralEncoder::prepare_full_zip(
+                            column_idx,
+                            &field,
+                            compression_strategy.as_ref(),
+                            data,
+                            repdef,
+                            row_number,
+                            positions.len(),
+                        )?;
+                        req.finalizer = finalizer;
+                        Ok(FslAsyncOutcome::FullZip(Box::new(req)))
+                    }
+                }
             }
         })
         .await?;
@@ -308,13 +352,59 @@ impl FixedSizeListPage<'_> {
         }
     }
 
+    fn miniblock_context(&self) -> Result<(Option<u64>, MiniBlockCompressionContext)> {
+        let target = self.strategy.minichunk_size(self.field)?;
+        let context = MiniBlockCompressionContext::new(
+            u64::from(self.repdef.repetition_levels.is_some())
+                + u64::from(self.repdef.definition_levels.is_some()),
+            true,
+            true,
+        );
+        let context = if let Some(target) = target {
+            context.with_fixed_width_chunk_target(target)
+        } else {
+            context
+        };
+        Ok((target, context))
+    }
+
+    fn eval_leaf_candidate(
+        &self,
+        num_items: u64,
+        data: MiniBlockCompressed,
+        encoding: CompressiveEncoding,
+        context: MiniBlockCompressionContext,
+    ) -> Result<FslLeafEval> {
+        let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
+            self.repdef,
+            num_items,
+            self.strategy,
+            &data.chunks,
+        )?;
+        if let Some(cost) =
+            self.chunked_cost(num_items, &data.chunks, &levels, &encoding, context, true)?
+        {
+            return Ok(FslLeafEval::Selected(Box::new(CompressedLeafCandidate {
+                data,
+                encoding,
+                levels,
+                cost,
+            })));
+        }
+        let first_chunk_values = data.chunks[0].num_values(0, num_items);
+        Ok(FslLeafEval::Retry { first_chunk_values })
+    }
+
     /// Returns the general compression config when this page should defer
     /// ByteStreamSplit + General chunk compression to the async fan-out path.
     pub(crate) fn deferred_bss_config(
         &self,
         data: &DataBlock,
+        has_compact: bool,
     ) -> Result<Option<CompressionConfig>> {
-        if data.data_size() < PARALLEL_MIN_BYTES as u64 || !self.allows_chunked_candidates(false) {
+        if data.data_size() < PARALLEL_MIN_BYTES as u64
+            || !self.allows_chunked_candidates(has_compact)
+        {
             return Ok(None);
         }
         let Some(params) = self.strategy.fixed_size_list_miniblock_params(self.field) else {
@@ -367,18 +457,7 @@ impl FixedSizeListPage<'_> {
         let Some(values) = FixedSizeListValues::try_new(data)? else {
             return Ok(None);
         };
-        let target = self.strategy.minichunk_size(self.field)?;
-        let context = MiniBlockCompressionContext::new(
-            u64::from(self.repdef.repetition_levels.is_some())
-                + u64::from(self.repdef.definition_levels.is_some()),
-            true,
-            true,
-        );
-        let context = if let Some(target) = target {
-            context.with_fixed_width_chunk_target(target)
-        } else {
-            context
-        };
+        let (target, context) = self.miniblock_context()?;
         let num_items = data.num_values();
         let leaf = match leaf_params {
             Some(params) => self.leaf_candidate(&values, &params, num_items, context)?,
@@ -569,28 +648,19 @@ impl FixedSizeListPage<'_> {
         ) {
             let mut context = context;
             while let Some((data, encoding)) = values.compress_miniblock_leaf(codec, context)? {
-                let levels = PrimitiveStructuralEncoder::compress_miniblock_levels(
-                    self.repdef,
-                    num_items,
-                    self.strategy,
-                    &data.chunks,
-                )?;
-                if let Some(cost) =
-                    self.chunked_cost(num_items, &data.chunks, &levels, &encoding, context, true)?
-                {
-                    if best.as_ref().is_none_or(|candidate| cost < candidate.cost) {
-                        best = Some(CompressedLeafCandidate {
-                            data,
-                            encoding,
-                            levels,
-                            cost,
-                        });
+                match self.eval_leaf_candidate(num_items, data, encoding, context)? {
+                    FslLeafEval::Selected(candidate) => {
+                        if best.as_ref().is_none_or(|b| candidate.cost < b.cost) {
+                            best = Some(*candidate);
+                        }
+                        break;
                     }
-                    break;
-                }
-                if !context.reduce_fixed_width_chunk_limit(data.chunks[0].num_values(0, num_items))
-                {
-                    break;
+                    FslLeafEval::Retry { first_chunk_values } => {
+                        if !context.reduce_fixed_width_chunk_limit(first_chunk_values) {
+                            break;
+                        }
+                    }
+                    FslLeafEval::Stop => break,
                 }
             }
         }

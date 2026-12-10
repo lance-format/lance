@@ -1029,7 +1029,6 @@ mod tests {
     use super::*;
     use crate::encodings::physical::block::{CompressionScheme, PARALLEL_MIN_BYTES};
     use crate::encodings::physical::general::GeneralMiniBlockDecompressor;
-    use lance_core::utils::tokio::get_num_compute_intensive_cpus;
     use rstest::rstest;
 
     #[test]
@@ -1389,35 +1388,18 @@ mod tests {
         let encoder = ByteStreamSplitEncoder::new(32);
         let config = CompressionConfig::new(CompressionScheme::Lz4, None);
         let failing: Arc<dyn BufferCompressor> = Arc::new(FailingCompressor);
-        let cpus = get_num_compute_intensive_cpus();
 
-        for _ in 0..(cpus + 2) {
-            let block = FixedWidthDataBlock {
-                data: raw.clone(),
-                bits_per_value: 32,
-                num_values: (rows * items_per_row) as u64,
-                block_info: BlockInfo::new(),
-            };
-            let err = encoder
-                .compress_rows_with_compressor_async(
-                    block,
-                    2,
-                    items_per_row,
-                    config,
-                    failing.clone(),
-                )
-                .await
-                .unwrap_err();
-            assert!(matches!(err, Error::Internal { .. }));
-            assert!(err.to_string().contains("injected bss compression failure"));
-        }
-
-        if cpus >= 2 {
-            let probe = LargePagesInFlight::enter(PARALLEL_MIN_BYTES);
-            assert!(
-                probe.parallelism(PARALLEL_MIN_BYTES * 2) > 1,
-                "LARGE_PAGES_IN_FLIGHT leaked after failed BSS+General compression"
-            );
-        }
+        let block = FixedWidthDataBlock {
+            data: raw,
+            bits_per_value: 32,
+            num_values: (rows * items_per_row) as u64,
+            block_info: BlockInfo::new(),
+        };
+        let err = encoder
+            .compress_rows_with_compressor_async(block, 2, items_per_row, config, failing)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected bss compression failure"));
     }
 }

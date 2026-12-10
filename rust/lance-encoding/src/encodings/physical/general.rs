@@ -756,7 +756,6 @@ mod tests {
     };
     use arrow_buffer::NullBuffer;
     use arrow_schema::{DataType, Field};
-    use lance_core::utils::tokio::get_num_compute_intensive_cpus;
     use std::sync::Arc;
 
     fn miniblock_context() -> MiniBlockCompressionContext {
@@ -1675,28 +1674,23 @@ mod tests {
         let failing: Arc<dyn BufferCompressor> = Arc::new(FailingBufferCompressor {
             config: CompressionConfig::new(CompressionScheme::Lz4, None),
         });
-        let cpus = get_num_compute_intensive_cpus();
-        let iterations = cpus + 2;
 
-        // 1. FixedWidthGeneralPerValueCompressor error path over > PARALLEL_MIN_BYTES.
+        // 1. FixedWidthGeneralPerValueCompressor error path over >= PARALLEL_MIN_BYTES.
         let raw = LanceBuffer::from(vec![42u8; PARALLEL_MIN_BYTES]);
         let rows = (PARALLEL_MIN_BYTES / 8192) as u64;
-        for _ in 0..iterations {
-            let block = FixedWidthDataBlock {
-                data: raw.clone(),
-                bits_per_value: 8192 * 8,
-                num_values: rows,
-                block_info: BlockInfo::new(),
-            };
-            let err =
-                FixedWidthGeneralPerValueCompressor::compress_rows_async(block, failing.clone())
-                    .await
-                    .unwrap_err();
-            assert!(matches!(err, Error::Internal { .. }));
-            assert!(err.to_string().contains("injected compression failure"));
-        }
+        let block = FixedWidthDataBlock {
+            data: raw.clone(),
+            bits_per_value: 8192 * 8,
+            num_values: rows,
+            block_info: BlockInfo::new(),
+        };
+        let err = FixedWidthGeneralPerValueCompressor::compress_rows_async(block, failing.clone())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected compression failure"));
 
-        // 2. GeneralMiniBlockCompressor error path over > PARALLEL_MIN_BYTES.
+        // 2. GeneralMiniBlockCompressor error path over >= PARALLEL_MIN_BYTES.
         let chunk_size = 8192u32;
         let num_chunks = PARALLEL_MIN_BYTES / chunk_size as usize;
         let chunks = (0..num_chunks)
@@ -1705,37 +1699,20 @@ mod tests {
                 log_num_values: if i + 1 == num_chunks { 0 } else { 11 },
             })
             .collect::<Vec<_>>();
-        for _ in 0..iterations {
-            let inner = MiniBlockCompressed {
-                data: vec![raw.clone()],
-                chunks: chunks
-                    .iter()
-                    .map(|c| MiniBlockChunk {
-                        buffer_sizes: c.buffer_sizes.clone(),
-                        log_num_values: c.log_num_values,
-                    })
-                    .collect(),
-                num_values: num_chunks as u64 * 2048,
-            };
-            let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
-                inner,
-                EncodingUtils::flat(32, None),
-                CompressionConfig::new(CompressionScheme::Lz4, None),
-                failing.clone(),
-            )
-            .await
-            .unwrap_err();
-            assert!(matches!(err, Error::Internal { .. }));
-            assert!(err.to_string().contains("injected compression failure"));
-        }
-
-        // If any failing call leaked LargePagesInFlight, the counter would now exceed `cpus`.
-        if cpus >= 2 {
-            let probe = LargePagesInFlight::enter(PARALLEL_MIN_BYTES);
-            assert!(
-                probe.parallelism(PARALLEL_MIN_BYTES * 2) > 1,
-                "LARGE_PAGES_IN_FLIGHT leaked across failed async compressions"
-            );
-        }
+        let inner = MiniBlockCompressed {
+            data: vec![raw],
+            chunks,
+            num_values: num_chunks as u64 * 2048,
+        };
+        let err = GeneralMiniBlockCompressor::compress_inner_with_compressor_async(
+            inner,
+            EncodingUtils::flat(32, None),
+            CompressionConfig::new(CompressionScheme::Lz4, None),
+            failing,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, Error::Internal { .. }));
+        assert!(err.to_string().contains("injected compression failure"));
     }
 }

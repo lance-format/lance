@@ -66,7 +66,9 @@ use super::{
 use super::{constant, dict, miniblock, planar, sparse};
 
 mod fixed_size_list;
-pub(super) use fixed_size_list::{FixedSizeListLayouts, FixedSizeListPage, FixedSizeListRequest};
+pub(super) use fixed_size_list::{
+    FixedSizeListFallback, FixedSizeListLayouts, FixedSizeListPage, FixedSizeListRequest,
+};
 
 /// The serialized representation of full-zip data
 struct SerializedFullZip {
@@ -3285,22 +3287,25 @@ impl PrimitiveStructuralEncoder {
                 layouts,
                 is_sparse: false,
             };
-            if let Some(bss_config) = list_page.deferred_bss_config(&data_block)? {
+            if let Some(bss_config) = list_page.deferred_bss_config(&data_block, false)? {
                 return Ok(DensePageEncoding::FixedSizeList(Box::new(
                     FixedSizeListRequest {
                         column_idx,
                         field,
-                        encoding_metadata,
                         compression_strategy,
                         data_block,
+                        compact: None,
                         repdef,
                         leaf_validity,
                         row_number,
                         num_rows,
                         buffer_alignment,
                         layouts,
-                        miniblock_chunk_size,
                         bss_config,
+                        fallback: FixedSizeListFallback::Dense {
+                            encoding_metadata,
+                            miniblock_chunk_size,
+                        },
                         finalizer: PageFinalizer::None,
                     },
                 )));
