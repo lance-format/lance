@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import json
 import os
 import shutil
 import subprocess
@@ -74,8 +75,10 @@ def download_jieba():
 # the build flags differ too, so the CLI and the metadata.json must match this version.
 LINDERA_VERSION = "3.0.7"
 
+# The source archives lindera <LINDERA_VERSION> builds from (lindera-<lm>/build.rs):
+# their CSV files must be in the encoding that the metadata.json declares (UTF-8).
 LINDERA_DICTIONARY_URLS = {
-    "ipadic": "https://Lindera.dev/mecab-ipadic-2.7.0-20070801.tar.gz",
+    "ipadic": "https://Lindera.dev/mecab-ipadic-2.7.0-20250920.tar.gz",
     "ko-dic": "https://Lindera.dev/mecab-ko-dic-2.1.1-20180720.tar.gz",
     "unidic": "https://Lindera.dev/unidic-mecab-2.1.2.tar.gz",
 }
@@ -142,7 +145,13 @@ def download_lindera(lm: str):
     config_path = os.path.join(dirname, "config.yml")
     if not os.path.exists(config_path):
         with open(config_path, "w") as out:
-            out.write(f'segmenter:\n  mode: "normal"\n  dictionary: "{main_dirname}"\n')
+            # A JSON string is a valid YAML double-quoted scalar, with the
+            # backslashes of a Windows path and any quote escaped.
+            out.write(
+                "segmenter:\n"
+                '  mode: "normal"\n'
+                f"  dictionary: {json.dumps(main_dirname, ensure_ascii=False)}\n"
+            )
     print(f"language model is ready: lindera/{lm}")
 
 

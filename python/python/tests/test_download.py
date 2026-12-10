@@ -129,3 +129,25 @@ def test_download_lindera_rejects_unknown_model(fake_lindera):
     with pytest.raises(Exception, match="not supported"):
         download.download_lindera("cc-cedict")
     assert fake_lindera["commands"] == []
+
+
+def test_download_lindera_config_quotes_any_model_home(
+    tmp_path, fake_lindera, monkeypatch
+):
+    # A Windows home ("C:\Users\...") or a quote in the path must not break the YAML.
+    yaml = pytest.importorskip("yaml")
+    home = tmp_path / 'C:\\Users\\Alice "lance"'
+    monkeypatch.setattr(download, "LANGUAGE_MODEL_HOME", str(home))
+
+    download.download_lindera("ko-dic")
+
+    model_dir = home / "lindera" / "ko-dic"
+    config = yaml.safe_load((model_dir / "config.yml").read_text())
+    assert config["segmenter"]["dictionary"] == str(model_dir / "main")
+
+
+def test_lindera_ipadic_source_is_the_utf8_archive():
+    # lindera 3 metadata declares UTF-8; the 2007 IPADIC archive is EUC-JP.
+    assert download.LINDERA_DICTIONARY_URLS["ipadic"].endswith(
+        "mecab-ipadic-2.7.0-20250920.tar.gz"
+    )
