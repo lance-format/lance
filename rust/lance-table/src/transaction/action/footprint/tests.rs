@@ -1002,6 +1002,40 @@ fn test_an_append_over_a_merge_adding_a_nullable_field(
     assert_eq!(outcome(&append(), &merge), expected);
 }
 
+/// A field dropped earlier in the window is gone from what a later merge read,
+/// so the merge adding a column does not replace it.
+#[test]
+fn test_an_append_over_a_drop_then_a_merge_adding_a_column() {
+    let read = table();
+    let drop = Transaction::new(read.version, drop_c(), None);
+    let dropped = drop
+        .build_manifest(Some(&read), vec![], "tx.txn", &default_build_config())
+        .unwrap()
+        .0;
+    let mut schema = dropped.schema.clone();
+    let mut added = added_field("d", true);
+    added.id = read.schema.max_field_id().unwrap() + 1;
+    schema.fields.push(added);
+    let merge = Transaction::new(
+        dropped.version,
+        Operation::Merge {
+            fragments: dropped.fragments.as_ref().clone(),
+            schema,
+            preserves_nullability: true,
+        },
+        None,
+    );
+    let latest = merge
+        .build_manifest(Some(&dropped), vec![], "tx.txn", &default_build_config())
+        .unwrap()
+        .0;
+    let committed = vec![Footprint::of(&drop, &read), Footprint::of(&merge, &read)];
+    let pending = Footprint::of(&Transaction::new(read.version, append(), None), &read);
+
+    let verdict = pending.check(&Window::new(&read, &latest, committed));
+    assert!(matches!(verdict, Verdict::Compatible), "{verdict:?}");
+}
+
 /// Row ids a named operation's new fragments arrive carrying are claimed as
 /// an `AddFragment`'s are: two writers that spend the same reserved ids would
 /// leave one row id live in two fragments. Ids that do not decode, or that
