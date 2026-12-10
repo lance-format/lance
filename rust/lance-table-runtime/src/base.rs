@@ -426,6 +426,34 @@ impl TableView<'_> {
         }
     }
 
+    /// Return the current authorized storage binding if it has already been resolved.
+    /// The primary store is available immediately. This lookup performs no provider I/O.
+    ///
+    /// ```
+    /// # use lance_table_runtime::TableView;
+    /// # fn inspect(view: &TableView<'_>, base_id: u32) -> Option<usize> {
+    /// let store = view.resolved_object_store(Some(base_id))?;
+    /// Some(store.io_parallelism())
+    /// # }
+    /// ```
+    pub fn resolved_object_store(&self, base_id: Option<u32>) -> Option<Arc<ObjectStore>> {
+        let Some(base_id) = base_id else {
+            return Some(self.state.object_store.clone());
+        };
+        let base_path = self.manifest.base_paths.get(&base_id)?;
+        match self.state.base_binding(self.refs, &base_path.path).ok()? {
+            BaseBinding::Primary(_) => Some(self.state.object_store.clone()),
+            BaseBinding::External(_) => self
+                .state
+                .base_object_stores
+                .lock()
+                .ok()?
+                .get(&base_path.path)?
+                .get()
+                .cloned(),
+        }
+    }
+
     /// Clone this dataset with extra object store wrappers applied to all read stores.
     ///
     /// The returned dataset uses the wrappers for the already-open primary object
