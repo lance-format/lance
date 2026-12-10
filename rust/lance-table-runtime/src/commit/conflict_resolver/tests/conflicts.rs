@@ -962,16 +962,17 @@ fn test_update_conflicts_with_data_overlay() {
 /// Delete and a concurrent DataOverlay has already committed. The delete chose
 /// its rows from values read before the overlay, so it must retry when the
 /// overlay covers a row it deletes; an overlay on rows or fragments it keeps is
-/// compatible. The overlay covers physical offset 0 of its fragment.
+/// compatible. The first field in the overlay covers physical offset 0.
 #[rstest::rstest]
-#[case::deletes_overlaid_row(vec![1], vec![], Some((1, Some(vec![0, 5]))), 1, true)]
-#[case::deletes_other_rows(vec![1], vec![], Some((1, Some(vec![5]))), 1, false)]
-#[case::overlay_on_other_fragment(vec![1], vec![], Some((1, Some(vec![0]))), 0, false)]
-#[case::deletes_every_row(vec![1], vec![], Some((1, None)), 1, true)]
-#[case::no_rows_recorded_for_fragment(vec![1], vec![], Some((2, Some(vec![0]))), 1, true)]
-#[case::no_affected_rows(vec![1], vec![], None, 1, true)]
-#[case::removes_overlaid_fragment(vec![], vec![1], None, 1, true)]
-#[case::removes_other_fragment(vec![], vec![1], None, 0, false)]
+#[case::deletes_overlaid_row(vec![1], vec![], Some((1, Some(vec![0, 5]))), 1, None, true)]
+#[case::deletes_other_rows(vec![1], vec![], Some((1, Some(vec![5]))), 1, None, false)]
+#[case::deletes_row_overlaid_by_second_field(vec![1], vec![], Some((1, Some(vec![5]))), 1, Some(5), true)]
+#[case::overlay_on_other_fragment(vec![1], vec![], Some((1, Some(vec![0]))), 0, None, false)]
+#[case::deletes_every_row(vec![1], vec![], Some((1, None)), 1, None, true)]
+#[case::no_rows_recorded_for_fragment(vec![1], vec![], Some((2, Some(vec![0]))), 1, None, true)]
+#[case::no_affected_rows(vec![1], vec![], None, 1, None, true)]
+#[case::removes_overlaid_fragment(vec![], vec![1], None, 1, None, true)]
+#[case::removes_other_fragment(vec![], vec![1], None, 0, None, false)]
 fn test_delete_conflicts_with_data_overlay(
     #[case] updated_fragment_ids: Vec<u64>,
     #[case] deleted_fragment_ids: Vec<u64>,
@@ -979,6 +980,7 @@ fn test_delete_conflicts_with_data_overlay(
     // offsets select the whole fragment.
     #[case] deleted_rows: Option<(u32, Option<Vec<u32>>)>,
     #[case] overlay_fragment_id: u64,
+    #[case] second_field_offset: Option<u32>,
     #[case] expect_conflict: bool,
 ) {
     use lance_table::format::overlay::{DataOverlayFile, OverlayCoverage};
@@ -993,12 +995,23 @@ fn test_delete_conflicts_with_data_overlay(
         deleted_fragment_ids,
         predicate: "x > 2".to_string(),
     };
+    let first_field_offsets = RoaringBitmap::from_iter([0]);
+    let (fields, coverage) = match second_field_offset {
+        Some(offset) => (
+            vec![0, 1],
+            OverlayCoverage::sparse(vec![
+                first_field_offsets,
+                RoaringBitmap::from_iter([offset]),
+            ]),
+        ),
+        None => (vec![0], OverlayCoverage::dense(first_field_offsets)),
+    };
     let overlay = Operation::DataOverlay {
         groups: vec![DataOverlayGroup {
             fragment_id: overlay_fragment_id,
             overlays: vec![DataOverlayFile {
-                data_file: DataFile::new_legacy_from_fields("overlay.lance", vec![0], None),
-                coverage: OverlayCoverage::dense(RoaringBitmap::from_iter([0u32])),
+                data_file: DataFile::new_legacy_from_fields("overlay.lance", fields, None),
+                coverage,
                 committed_version: 0,
             }],
         }],
@@ -1031,10 +1044,12 @@ fn test_delete_conflicts_with_data_overlay(
     };
     let result = rebase.check_txn(&Transaction::new(0, overlay, None), 1);
     if expect_conflict {
+        let error = result.expect_err("delete should conflict with the overlay");
         assert!(
-            matches!(result, Err(Error::RetryableCommitConflict { .. })),
-            "delete should retryably conflict with the overlay, got {result:?}"
+            matches!(error, Error::RetryableCommitConflict { .. }),
+            "expected a retryable conflict, got {error}"
         );
+        assert!(error.to_string().contains("DataOverlay"), "{error}");
     } else {
         assert!(
             result.is_ok(),
