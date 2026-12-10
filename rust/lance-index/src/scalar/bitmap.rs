@@ -38,6 +38,7 @@ use lance_core::{
     error::LanceOptionExt,
     utils::tokio::get_num_compute_intensive_cpus,
 };
+use lance_index_utils::filter_keeps_nothing;
 use lance_io::object_store::ObjectStore;
 use lance_io::stream::RecordBatchStream;
 use lance_select::{NullableRowAddrSet, RowAddrSelection, RowAddrTreeMap, RowSetOps};
@@ -50,8 +51,7 @@ use super::{
     AnyQuery, IndexFile, IndexStore, LOOKUP_BATCH_SIZE, ScalarIndex, SearchOptions, lookup_batch,
 };
 use super::{
-    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult,
-    btree::{OrderableScalarValue, filter_keeps_nothing},
+    BuiltinIndexType, SargableQuery, ScalarIndexParams, SearchResult, btree::OrderableScalarValue,
 };
 use crate::cache_pb::BitmapIndexHeader;
 use crate::pbold;

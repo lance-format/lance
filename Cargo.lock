@@ -5152,6 +5152,7 @@ dependencies = [
  "lance-encoding",
  "lance-file",
  "lance-index-core",
+ "lance-index-utils",
  "lance-io",
  "lance-jsonb",
  "lance-linalg",
@@ -5208,6 +5209,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "lance-index-utils"
+version = "16.0.0-beta.13"
+dependencies = [
+ "lance-index-core",
+ "lance-select",
+ "roaring",
+ "rstest",
 ]
 
 [[package]]
