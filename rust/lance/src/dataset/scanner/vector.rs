@@ -35,6 +35,7 @@ use datafusion_physical_plan::projection::ProjectionExec;
 use lance_core::datatypes::OnMissing;
 use lance_core::error::LanceOptionExt;
 use lance_core::{ROW_ADDR, ROW_ID};
+use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
 use lance_index::pb::{VectorIndexDetails, vector_index_details::Compression};
 use lance_index::scalar::expression::ScalarIndexExpr;
@@ -726,13 +727,8 @@ impl Scanner {
         if self.external_row_mask.is_some() {
             return Ok(false);
         }
-        // Decide from the index metadata (no I/O) rather than opening the index
-        // to call `supports_batch_partition_search()`: this is a planning-time
-        // gate and the single-query path likewise avoids opening the index here.
-        // An IVF index with a flat-style sub-index (i.e. not HNSW) is exactly the
-        // set for which `supports_batch_partition_search()` is true; adaptive RQ
-        // compatibility further restricts eligibility below. The exec re-checks
-        // the trait as a defensive invariant. Legacy segments without details fall back.
+        // Use the manifest as a cheap rejection before inspecting physical
+        // cosine segments. The exec also checks the reader's capability.
         let all_support_batch_search = index_segments.iter().all(|index| {
             index
                 .index_details
@@ -753,6 +749,22 @@ impl Scanner {
         });
         if !all_support_batch_search {
             return Ok(false);
+        }
+        if q.metric_type == Some(MetricType::Cosine) {
+            // Legacy IVF_PQ may have recovered flat-style metadata while its
+            // reader cannot share a partition scan. Raw commits can also declare
+            // a flat sub-index over a physical graph. The same cached lookup
+            // supplies the physical types used for cosine distance conversion.
+            let capabilities = self
+                .dataset
+                .vector_index_capabilities_for_segments(&q.column, index_segments)
+                .await?;
+            let adaptive = q.maximum_nprobes != Some(q.minimum_nprobes);
+            if capabilities.into_iter().any(|(index_type, supported)| {
+                !supported || (adaptive && index_type == IndexType::IvfRq)
+            }) {
+                return Ok(false);
+            }
         }
         // The batch node searches only the index's own entries; unlike the
         // single-query path it does not reconcile data overlays (which block

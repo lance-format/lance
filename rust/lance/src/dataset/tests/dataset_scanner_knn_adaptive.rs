@@ -511,6 +511,7 @@ enum CosineIndexMetadata {
 #[case::pq_declared_flat(IndexType::IvfPq, CosineIndexMetadata::DeclaredFlat)]
 #[case::sq(IndexType::IvfSq, CosineIndexMetadata::Matching)]
 #[case::hnsw_pq(IndexType::IvfHnswPq, CosineIndexMetadata::Matching)]
+#[case::hnsw_pq_declared_flat(IndexType::IvfHnswPq, CosineIndexMetadata::DeclaredFlat)]
 #[case::hnsw_sq(IndexType::IvfHnswSq, CosineIndexMetadata::Matching)]
 #[tokio::test]
 async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
@@ -676,23 +677,22 @@ async fn test_cosine_pq_sq_scanner_scales_scores_and_bounds(
     // Use actual scores for exact endpoint membership. The first eight
     // indexed candidates are too close; a post-top-k filter would lose the page.
     let (lower, upper) = (public[8].1, public[11].1);
-    let bounded = scan(&dataset, key.as_ref(), 3, Some(lower), Some(upper))
+    let bounded = scan(&dataset, key.as_ref(), 4, Some(lower), Some(upper))
         .try_into_batch()
         .await
         .unwrap();
     assert_eq!(scores(&bounded), public[8..11]);
 
     let batch = scan(&dataset, &keys, 3, Some(0.30), Some(0.50));
-    if matches!(metadata, CosineIndexMetadata::Matching) {
-        assert_eq!(
-            batch
-                .explain_plan(false)
-                .await
-                .unwrap()
-                .contains("ANNIvfBatch"),
-            matches!(index_type, IndexType::IvfPq | IndexType::IvfSq)
-        );
-    }
+    assert_eq!(
+        batch
+            .explain_plan(false)
+            .await
+            .unwrap()
+            .contains("ANNIvfBatch"),
+        matches!(index_type, IndexType::IvfPq | IndexType::IvfSq)
+            && !matches!(metadata, CosineIndexMetadata::Legacy)
+    );
     let batch = batch.try_into_batch().await.unwrap();
     for query_index in 0..2 {
         let hits = scores(&rows_for_query(&batch, query_index));

@@ -22,6 +22,7 @@ use datafusion::physical_plan::union::UnionExec;
 use datafusion::prelude::Expr;
 use lance_core::datatypes::OnMissing;
 use lance_core::{Error, Result};
+use lance_index::IndexType;
 use tracing::instrument;
 
 use crate::dataset::Dataset;
@@ -240,13 +241,15 @@ async fn index_covers_all_fragments(dataset: &Dataset, name: &str) -> Result<boo
 /// Whether the scanner converts this index's approximate cosine scores.
 async fn scanner_normalizes_cosine(dataset: &Dataset, column: &str, name: &str) -> Result<bool> {
     let (vector_type, _) = get_vector_type(dataset.schema(), column)?;
-    if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
-        return Ok(false);
-    }
     let segments = dataset.load_indices_by_name(name).await?;
     let types = dataset
         .vector_index_types_for_segments(column, &segments)
         .await?;
+    if !matches!(vector_type, DataType::FixedSizeList(_, _)) {
+        // List queries bypass the dense scanner projection. The existing
+        // IVF_RQ WARP path already returns scores in cosine units.
+        return Ok(types.contains(&IndexType::IvfRq));
+    }
     let (_, output_scale) = vector_index_distance_scales(
         lance_linalg::distance::DistanceType::Cosine,
         types,
@@ -3794,8 +3797,11 @@ mod tests {
         }
     }
 
+    #[rstest::rstest]
+    #[case::xtr_hnsw_sq(false)]
+    #[case::warp_rq(true)]
     #[tokio::test]
-    async fn test_mem_wal_cosine_leaves_xtr_scores_on_native_scale() {
+    async fn test_mem_wal_multivector_cosine_preserves_arm_scale(#[case] use_rq: bool) {
         use arrow_array::{Array, ArrayRef, Float32Array, ListArray};
         use arrow_buffer::OffsetBuffer;
         use datafusion::prelude::SessionContext;
@@ -3803,20 +3809,25 @@ mod tests {
         use lance_arrow::FixedSizeListArrayExt;
         use lance_index::IndexType;
         use lance_index::vector::{
-            hnsw::builder::HnswBuildParams, ivf::IvfBuildParams, sq::builder::SQBuildParams,
+            bq::{RQBuildParams, RQRotationType},
+            hnsw::builder::HnswBuildParams,
+            ivf::IvfBuildParams,
+            sq::builder::SQBuildParams,
         };
         use lance_linalg::distance::DistanceType;
 
         use crate::index::vector::VectorIndexParams;
 
+        const DIM: usize = 32;
         let vectors = |cosines: &[f32]| {
             FixedSizeListArray::try_new_from_values(
-                Float32Array::from_iter_values(
-                    cosines
-                        .iter()
-                        .flat_map(|&x| [x, (1.0 - x * x).sqrt(), 0.0, 0.0]),
-                ),
-                4,
+                Float32Array::from_iter_values(cosines.iter().flat_map(|&x| {
+                    let mut vector = [0.0; DIM];
+                    vector[0] = x;
+                    vector[1] = (1.0 - x * x).sqrt();
+                    vector
+                })),
+                DIM as i32,
             )
             .unwrap()
         };
@@ -3842,12 +3853,20 @@ mod tests {
         .unwrap();
         let metric = DistanceType::Cosine;
         let ivf = IvfBuildParams::try_with_centroids(1, Arc::new(vectors(&[0.0]))).unwrap();
-        let params = VectorIndexParams::with_ivf_hnsw_sq_params(
-            metric,
-            ivf,
-            HnswBuildParams::default(),
-            SQBuildParams::default(),
-        );
+        let params = if use_rq {
+            VectorIndexParams::with_ivf_rq_params(
+                metric,
+                ivf,
+                RQBuildParams::with_rotation_type(8, RQRotationType::Fast),
+            )
+        } else {
+            VectorIndexParams::with_ivf_hnsw_sq_params(
+                metric,
+                ivf,
+                HnswBuildParams::default(),
+                SQBuildParams::default(),
+            )
+        };
         base.create_index(&["vector"], IndexType::Vector, None, &params, true)
             .await
             .unwrap();
@@ -3860,6 +3879,14 @@ mod tests {
             metric,
         )
         .with_distance_scale(2.0);
+        let (planner, expected): (_, &[(i32, f32)]) = if use_rq {
+            (
+                planner.with_distance_range(Some(0.7), Some(0.9)),
+                &[(2, 0.8)],
+            )
+        } else {
+            (planner, &[(0, 0.0), (1, 0.2), (2, 0.8)])
+        };
         let plan = planner
             .plan_search(&query, 3, 1, None, false, 1.0)
             .await
@@ -3871,12 +3898,11 @@ mod tests {
             .await
             .unwrap();
         let scores = collect_id_dist(&batches);
-        assert_eq!(
-            scores.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
-        for ((_, distance), expected) in scores.into_iter().zip([0.0_f32, 0.2, 0.8]) {
-            assert!((distance - expected).abs() < 0.02);
+        assert_eq!(scores.len(), expected.len(), "{scores:?}");
+        for ((id, distance), &(expected_id, expected_distance)) in scores.into_iter().zip(expected)
+        {
+            assert_eq!(id, expected_id);
+            assert!((distance - expected_distance).abs() < 0.02);
         }
     }
 
