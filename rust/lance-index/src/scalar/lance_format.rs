@@ -1615,10 +1615,7 @@ mod tests {
             cached_reader.read_range(0..1, Some(&["tag"])),
             fallback_reader.read_range(0..1, Some(&["id"])),
         )?;
-        assert_eq!(
-            tag.column(0).to_data(),
-            batch.column(1).slice(0, 1).to_data()
-        );
+        assert_eq!(tag.column(0).to_data(), Int32Array::from(vec![7]).to_data());
         assert_eq!(id.column(0).to_data(), ids.slice(0, 1).to_data());
         let delta = store.scheduler.stats().bytes_read - before.bytes_read;
         assert!(delta > 0);
