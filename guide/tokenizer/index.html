@@ -282,18 +282,21 @@ partitions.</p>
 <h3 id="downloading-the-model_1">Downloading the Model<a class="headerlink" href="#downloading-the-model_1" title="Permanent link">&para;</a></h3>
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-10-1"><a id="__codelineno-10-1" name="__codelineno-10-1" href="#__codelineno-10-1"></a>python<span class="w"> </span>-m<span class="w"> </span>lance.download<span class="w"> </span>lindera<span class="w"> </span>-l<span class="w"> </span><span class="o">[</span>ipadic<span class="p">|</span>ko-dic<span class="p">|</span>unidic<span class="o">]</span>
 </span></code></pre></div>
-<p>Note that the language models of Lindera need to be compiled. Please install lindera-cli first. For detailed steps, please refer to <a href="https://github.com/lindera/lindera/tree/main/lindera-cli">https://github.com/lindera/lindera/tree/main/lindera-cli</a>.</p>
+<p>Note that the language models of Lindera need to be compiled. Please install lindera-cli first, at the version of the lindera crate that Lance uses, because other major versions write a dictionary format Lance cannot read:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a>cargo<span class="w"> </span>install<span class="w"> </span>lindera-cli<span class="w"> </span>--version<span class="w"> </span><span class="m">3</span>.0.7<span class="w"> </span>--locked
+</span></code></pre></div>
+<p>The command also writes a <code>config.yml</code> next to the compiled dictionary, so <code>base_tokenizer="lindera/&lt;model&gt;"</code> works without further setup.</p>
 <p>The language model is stored by default in ${LANCE_LANGUAGE_MODEL_HOME}/lindera/[ipadic|ko-dic|unidic]</p>
 <h3 id="using-the-model_1">Using the Model<a class="headerlink" href="#using-the-model_1" title="Permanent link">&para;</a></h3>
-<div class="language-python highlight"><pre><span></span><code><span id="__span-11-1"><a id="__codelineno-11-1" name="__codelineno-11-1" href="#__codelineno-11-1"></a><span class="n">ds</span><span class="o">.</span><span class="n">create_scalar_index</span><span class="p">(</span><span class="s2">"text"</span><span class="p">,</span> <span class="s2">"INVERTED"</span><span class="p">,</span> <span class="n">base_tokenizer</span><span class="o">=</span><span class="s2">"lindera/ipadic"</span><span class="p">)</span>
+<div class="language-python highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="n">ds</span><span class="o">.</span><span class="n">create_scalar_index</span><span class="p">(</span><span class="s2">"text"</span><span class="p">,</span> <span class="s2">"INVERTED"</span><span class="p">,</span> <span class="n">base_tokenizer</span><span class="o">=</span><span class="s2">"lindera/ipadic"</span><span class="p">)</span>
 </span></code></pre></div>
 <h3 id="user-dictionaries_1">User Dictionaries<a class="headerlink" href="#user-dictionaries_1" title="Permanent link">&para;</a></h3>
 <p>Create a file named config.yml in the root directory of your model, or specify a custom YAML file using the <code>LINDERA_CONFIG_PATH</code> environment variable.
 If both are provided, the config.yml in the root directory will be used.
 For more detailed configuration methods, see the lindera documentation at <a href="https://github.com/lindera/lindera/">https://github.com/lindera/lindera/</a>.</p>
-<div class="language-yaml highlight"><pre><span></span><code><span id="__span-12-1"><a id="__codelineno-12-1" name="__codelineno-12-1" href="#__codelineno-12-1"></a><span class="nt">segmenter</span><span class="p">:</span>
-</span><span id="__span-12-2"><a id="__codelineno-12-2" name="__codelineno-12-2" href="#__codelineno-12-2"></a><span class="w">    </span><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="s">"normal"</span>
-</span><span id="__span-12-3"><a id="__codelineno-12-3" name="__codelineno-12-3" href="#__codelineno-12-3"></a><span class="w">    </span><span class="nt">dictionary</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/path/to/lindera/ipadic/main</span>
+<div class="language-yaml highlight"><pre><span></span><code><span id="__span-13-1"><a id="__codelineno-13-1" name="__codelineno-13-1" href="#__codelineno-13-1"></a><span class="nt">segmenter</span><span class="p">:</span>
+</span><span id="__span-13-2"><a id="__codelineno-13-2" name="__codelineno-13-2" href="#__codelineno-13-2"></a><span class="w">    </span><span class="nt">mode</span><span class="p">:</span><span class="w"> </span><span class="s">"normal"</span>
+</span><span id="__span-13-3"><a id="__codelineno-13-3" name="__codelineno-13-3" href="#__codelineno-13-3"></a><span class="w">    </span><span class="nt">dictionary</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">/path/to/lindera/ipadic/main</span>
 </span></code></pre></div>
 <h2 id="create-your-own-language-model">Create your own language model<a class="headerlink" href="#create-your-own-language-model" title="Permanent link">&para;</a></h2>
 <p>Put your language model into <code>LANCE_LANGUAGE_MODEL_HOME</code>.</p>
