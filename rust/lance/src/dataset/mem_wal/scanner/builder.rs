@@ -661,7 +661,7 @@ impl LsmScanner {
             SearchQuery::Vector(query) => self.plan_vector(query).await,
             SearchQuery::FullText(query) => self.plan_fts(query).await,
             SearchQuery::Scan => {
-                self.plan_scan(self.projection.as_deref(), self.ordering.as_deref())
+                self.plan_scan(self.projection.as_deref(), self.ordering.as_deref(), false)
                     .await
             }
         }
@@ -792,6 +792,7 @@ impl LsmScanner {
         &self,
         projection: Option<&[String]>,
         ordering: Option<&[ColumnOrdering]>,
+        is_prefix_count: bool,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let collector = self.build_collector();
         let base_schema = self.schema();
@@ -803,7 +804,8 @@ impl LsmScanner {
         // (`LsmPointLookupPlanner`), composed as a normal `ExecutionPlan` so a
         // `limit` still applies on top. Any other shape falls through to the
         // general scan, so this never changes results for unmatched queries.
-        if self.pk_columns.len() == 1
+        if !is_prefix_count
+            && self.pk_columns.len() == 1
             && self.offset.is_none()
             && !self.with_memtable_gen
             && !self.with_row_address
@@ -850,6 +852,7 @@ impl LsmScanner {
             Arc::clone(&self.identity_schema),
         );
         planner = planner.with_memtable_filter_indexes(self.memtable_filter_indexes);
+        planner = planner.with_prefix_count(is_prefix_count);
         if let (BaseSource::Table(dataset), Some(filter)) = (&self.base, &self.filter) {
             planner = planner.with_nested_btree(NestedBTree::for_scan(dataset, filter).await?);
         }
@@ -862,7 +865,9 @@ impl LsmScanner {
         if let Some(cache) = &self.sstable_cache {
             planner = planner.with_sstable_cache(cache.clone());
         }
-        if let Some(warmer) = &self.warmer {
+        if let Some(warmer) = &self.warmer
+            && !is_prefix_count
+        {
             planner = planner.with_warmer(warmer.clone());
         }
 
@@ -941,7 +946,9 @@ impl LsmScanner {
         let plan = if self.search.has_search() {
             self.create_plan().await?
         } else {
-            self.plan_scan(Some(&[]), None).await?
+            let is_prefix_count =
+                matches!(&self.base, BaseSource::PathOnly(_)) && !self.watermarks.is_empty();
+            self.plan_scan(Some(&[]), None, is_prefix_count).await?
         };
         Self::execute_created_plan(plan)?
             .try_fold(0u64, |count, batch| async move {
@@ -1634,6 +1641,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mask, [true, true, false]);
+
+        for (predicate, count) in [("id = 1", 1), ("id IN (1, 2, 3)", 2), ("name = 'match'", 1)] {
+            let scan = scanner()
+                .with_fresh_tier_watermark(shard, watermark)
+                .with_memtable_filter_indexes(true)
+                .filter(predicate)
+                .unwrap();
+            assert_eq!(scan.count_rows().await.unwrap(), count, "{predicate}");
+
+            let plan = scan.plan_scan(Some(&[]), None, true).await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(explain.contains("indexed_count=true"), "{explain}");
+            let plan = scan.create_plan().await.unwrap();
+            let explain = datafusion::physical_plan::displayable(plan.as_ref())
+                .indent(false)
+                .to_string();
+            assert!(!explain.contains("indexed_count=true"), "{explain}");
+        }
 
         for (scan, expected) in [(pinned, 1), (scanner(), 2)] {
             let batch = scan

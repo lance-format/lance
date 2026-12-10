@@ -20,11 +20,13 @@ use std::collections::HashSet;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use arrow_array::{Array, BooleanArray, RecordBatch, UInt64Array};
+use arrow_array::{Array, BooleanArray, RecordBatch, RecordBatchOptions, UInt64Array};
 use arrow_schema::SchemaRef;
+use arrow_select::filter::FilterBuilder;
+use datafusion::common::ScalarValue;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
-use datafusion::error::Result as DataFusionResult;
+use datafusion::error::{DataFusionError, Result as DataFusionResult};
 use datafusion::execution::TaskContext;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::apply_expression_roots;
@@ -37,8 +39,9 @@ use datafusion::physical_plan::{
 };
 use datafusion::prelude::Expr;
 use datafusion_physical_expr::{EquivalenceProperties, PhysicalExprRef};
-use futures::stream::{self, StreamExt};
+use futures::stream::{self, StreamExt, TryStreamExt};
 
+use crate::dataset::mem_wal::index::IndexStore;
 use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
 use crate::dataset::mem_wal::memtable::scanner::exec::{scan_record_batch, take_projected_columns};
 use crate::dataset::mem_wal::scanner::exec::compute_pk_hash;
@@ -60,6 +63,7 @@ pub struct MemTableDedupScanExec {
     filter_predicate: Option<PhysicalExprRef>,
     /// Original filter expression, for display only.
     filter_expr: Option<Expr>,
+    count_pk_index: Option<Arc<IndexStore>>,
 }
 
 impl Debug for MemTableDedupScanExec {
@@ -107,7 +111,155 @@ impl MemTableDedupScanExec {
             with_row_address,
             filter_predicate,
             filter_expr,
+            count_pk_index: None,
         }
+    }
+
+    pub(crate) fn with_count_pk_index(mut self, index: Arc<IndexStore>) -> Self {
+        self.count_pk_index = Some(index);
+        self
+    }
+
+    fn execute_indexed_count(&self, index: Arc<IndexStore>) -> SendableRecordBatchStream {
+        let store = self.batch_store.clone();
+        let max_row = store.max_visible_row(self.readable_count);
+        let batches = (0..self.readable_count).rev();
+        let pk_indices = self.pk_indices.clone();
+        let output = DedupOutput::from(self);
+        let stream = stream::iter(batches)
+            .then(move |batch_position| {
+                let result = (|| {
+                    let stored = store.get(batch_position).ok_or_else(|| {
+                        DataFusionError::Internal(format!(
+                            "MemTable count prefix is missing batch {batch_position}"
+                        ))
+                    })?;
+                    let Some(max_row) = max_row else {
+                        return Ok(None);
+                    };
+                    let mut key = Vec::with_capacity(pk_indices.len());
+                    output.filter_batch(&stored.data, stored.row_offset, |batch, row| {
+                        key.clear();
+                        for &col in &pk_indices {
+                            key.push(ScalarValue::try_from_array(batch.column(col), row)?);
+                        }
+                        // Probe at the captured prefix even if more rows have
+                        // been indexed since it was read.
+                        Ok(index.pk_is_newest(&key, stored.row_offset + row as u64, max_row))
+                    })
+                })();
+                async move {
+                    if matches!(result, Ok(None)) {
+                        // Remain cancellable even if every batch is filtered.
+                        tokio::task::yield_now().await;
+                    }
+                    result
+                }
+            })
+            .try_filter_map(|batch| std::future::ready(Ok(batch)));
+        Box::pin(RecordBatchStreamAdapter::new(
+            self.output_schema.clone(),
+            stream,
+        ))
+    }
+}
+
+struct DedupOutput {
+    schema: SchemaRef,
+    projection: Option<Vec<usize>>,
+    with_row_id: bool,
+    with_row_address: bool,
+    predicate: Option<PhysicalExprRef>,
+}
+
+impl From<&MemTableDedupScanExec> for DedupOutput {
+    fn from(exec: &MemTableDedupScanExec) -> Self {
+        Self {
+            schema: exec.output_schema.clone(),
+            projection: exec.projection.clone(),
+            with_row_id: exec.with_row_id,
+            with_row_address: exec.with_row_address,
+            predicate: exec.filter_predicate.clone(),
+        }
+    }
+}
+
+impl DedupOutput {
+    fn filter_batch(
+        &self,
+        batch: &RecordBatch,
+        row_offset: u64,
+        mut is_newest: impl FnMut(&RecordBatch, usize) -> DataFusionResult<bool>,
+    ) -> DataFusionResult<Option<RecordBatch>> {
+        let batch = scan_record_batch(batch)?;
+        let rows = batch.num_rows();
+        if rows == 0 {
+            return Ok(None);
+        }
+        let predicate = self
+            .predicate
+            .as_ref()
+            .map(|predicate| {
+                predicate
+                    .evaluate(&batch)?
+                    .into_array(rows)?
+                    .as_any()
+                    .downcast_ref::<BooleanArray>()
+                    .cloned()
+                    .ok_or_else(|| {
+                        DataFusionError::Internal(
+                            "Filter predicate did not evaluate to boolean".to_string(),
+                        )
+                    })
+            })
+            .transpose()?;
+        let mut keep = vec![false; rows];
+        for row in (0..rows).rev() {
+            let newest = is_newest(&batch, row)?;
+            keep[row] = newest
+                && predicate
+                    .as_ref()
+                    .is_none_or(|mask| mask.is_valid(row) && mask.value(row));
+        }
+        let mask = BooleanArray::from(keep);
+        let row_count = mask.true_count();
+        if row_count == 0 {
+            return Ok(None);
+        }
+        // Project before filtering so a PK-only count does not copy payload
+        // columns merely because they shared the source batch with a key.
+        let mut columns = match &self.projection {
+            Some(indices) => take_projected_columns(
+                batch.columns(),
+                batch.schema().fields(),
+                indices,
+                self.schema.as_ref(),
+                rows,
+            )?,
+            None => batch.columns().to_vec(),
+        };
+        let filter = FilterBuilder::new(&mask).optimize().build();
+        for column in &mut columns {
+            *column = filter.filter(column.as_ref())?;
+        }
+        if self.with_row_id || self.with_row_address {
+            let offsets = (0..rows)
+                .filter(|&row| mask.value(row))
+                .map(|row| row_offset + row as u64)
+                .collect::<Vec<_>>();
+            let offsets = Arc::new(UInt64Array::from(offsets));
+            if self.with_row_id {
+                columns.push(offsets.clone());
+            }
+            if self.with_row_address {
+                columns.push(offsets);
+            }
+        }
+        Ok(Some(RecordBatch::try_new_with_options(
+            self.schema.clone(),
+            columns,
+            &RecordBatchOptions::new().with_row_count(Some(row_count)),
+        )?))
     }
 }
 
@@ -129,14 +281,20 @@ impl DisplayAs for MemTableDedupScanExec {
         } else {
             ""
         };
+        let count = if self.count_pk_index.is_some() {
+            ", indexed_count=true"
+        } else {
+            ""
+        };
         match t {
             DisplayFormatType::Default | DisplayFormatType::Verbose => write!(
                 f,
-                "MemTableDedupScanExec: projection=[{}], with_row_id={}{}{}",
+                "MemTableDedupScanExec: projection=[{}], with_row_id={}{}{}{}",
                 projection_names.join(", "),
                 self.with_row_id,
                 row_addr_str,
-                filter_str
+                filter_str,
+                count
             ),
             DisplayFormatType::TreeRender => write!(
                 f,
@@ -187,6 +345,10 @@ impl ExecutionPlan for MemTableDedupScanExec {
         _partition: usize,
         _context: Arc<TaskContext>,
     ) -> DataFusionResult<SendableRecordBatchStream> {
+        if let Some(index) = &self.count_pk_index {
+            return Ok(self.execute_indexed_count(index.clone()));
+        }
+
         // Newest-first iteration: reverse batches here, rows are walked
         // back-to-front below.
         let mut batches = self
@@ -194,100 +356,15 @@ impl ExecutionPlan for MemTableDedupScanExec {
             .visible_batches_with_offsets(self.readable_count);
         batches.reverse();
 
-        let projection = self.projection.clone();
-        let schema = self.output_schema.clone();
-        let with_row_id = self.with_row_id;
-        let with_row_address = self.with_row_address;
-        let filter_predicate = self.filter_predicate.clone();
-        let pk_indices = self.pk_indices.clone();
-        let need_row_offsets = with_row_id || with_row_address;
-
-        // Cross-batch seen-set: first time a PK hash is seen (newest-first) wins.
+        let output = DedupOutput::from(self);
         let mut seen: HashSet<u64> = HashSet::new();
-        let mut out: Vec<DataFusionResult<RecordBatch>> = Vec::with_capacity(batches.len());
-
+        let mut out = Vec::with_capacity(batches.len());
         for (batch, row_offset) in batches {
-            let batch = scan_record_batch(&batch)?;
-            let n = batch.num_rows();
-            if n == 0 {
-                continue;
+            if let Some(emitted) = output.filter_batch(&batch, row_offset, |batch, row| {
+                Ok(seen.insert(compute_pk_hash(batch, &self.pk_indices, row)))
+            })? {
+                out.push(Ok(emitted));
             }
-
-            // Predicate mask over the original (forward) rows; null counts as
-            // no-match.
-            let filter_array = match &filter_predicate {
-                Some(predicate) => {
-                    let value = predicate.evaluate(&batch)?;
-                    let array = value.into_array(n)?;
-                    let Some(boolean) = array.as_any().downcast_ref::<BooleanArray>() else {
-                        return Err(datafusion::error::DataFusionError::Internal(
-                            "Filter predicate did not evaluate to boolean".to_string(),
-                        ));
-                    };
-                    Some(boolean.clone())
-                }
-                None => None,
-            };
-
-            // Walk newest-first; first insertion into `seen` is the newest
-            // occurrence (keep), later ones are older (drop). `seen` is
-            // updated even when the newest row fails the predicate so its
-            // older versions stay suppressed (no phantom).
-            let mut emit_forward = vec![false; n];
-            for j in (0..n).rev() {
-                let pk_hash = compute_pk_hash(&batch, &pk_indices, j);
-                let is_newest = seen.insert(pk_hash);
-                let passes = match &filter_array {
-                    Some(mask) => mask.is_valid(j) && mask.value(j),
-                    None => true,
-                };
-                emit_forward[j] = is_newest && passes;
-            }
-            let emit_mask = BooleanArray::from(emit_forward);
-
-            let emitted = arrow_select::filter::filter_record_batch(&batch, &emit_mask)?;
-            if emitted.num_rows() == 0 {
-                continue;
-            }
-
-            let filtered_offsets: Vec<u64> = if need_row_offsets {
-                (0..n)
-                    .filter(|&j| emit_mask.value(j))
-                    .map(|j| row_offset + j as u64)
-                    .collect()
-            } else {
-                vec![]
-            };
-
-            let emitted_schema = emitted.schema();
-            let mut columns: Vec<Arc<dyn Array>> = if let Some(ref indices) = projection {
-                match take_projected_columns(
-                    emitted.columns(),
-                    emitted_schema.fields(),
-                    indices,
-                    schema.as_ref(),
-                    emitted.num_rows(),
-                ) {
-                    Ok(cols) => cols,
-                    Err(e) => {
-                        out.push(Err(e));
-                        continue;
-                    }
-                }
-            } else {
-                emitted.columns().to_vec()
-            };
-            if with_row_id {
-                columns.push(Arc::new(UInt64Array::from(filtered_offsets.clone())));
-            }
-            if with_row_address {
-                columns.push(Arc::new(UInt64Array::from(filtered_offsets)));
-            }
-
-            out.push(
-                RecordBatch::try_new(schema.clone(), columns)
-                    .map_err(datafusion::error::DataFusionError::from),
-            );
         }
 
         let stream = stream::iter(out).boxed();
