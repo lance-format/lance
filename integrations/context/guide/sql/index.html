@@ -1074,6 +1074,21 @@ references immediately. Existing partition streams retain their own references.<
 <td>Which end of an estimate's plausible range <code>auto</code> compares with the thresholds, the memory pool and the deadline: <code>expected</code>, <code>low</code> or <code>high</code>.</td>
 </tr>
 <tr>
+<td><code>SQL_RACE</code></td>
+<td><code>off</code></td>
+<td>Which <code>auto</code> queries also run in the other of <code>single</code> and <code>streaming</code> when their first mode has not finished after <code>SQL_RACE_DELAY_MS</code>: <code>off</code>, <code>uncertain</code> (queries whose plausible estimated range spans the single threshold) or <code>always</code>. See <a href="#racing">Racing</a>.</td>
+</tr>
+<tr>
+<td><code>SQL_RACE_DELAY_MS</code></td>
+<td><code>1000</code></td>
+<td>How long a racing query's first mode runs alone.</td>
+</tr>
+<tr>
+<td><code>SQL_RACE_BUFFER_BYTES</code></td>
+<td>64 MiB</td>
+<td>Result bytes each attempt of a racing query may hold before one attempt's rows are published.</td>
+</tr>
+<tr>
 <td><code>SQL_COST_PROFILE</code></td>
 <td>unset</td>
 <td>A JSON file describing the reference node: <code>cores</code>, throughputs (<code>scan_bytes_per_second</code>, <code>operator_rows_per_second</code>, <code>spill_bytes_per_second</code>, <code>network_bytes_per_second</code>, <code>storage_bytes_per_second</code>, <code>output_bytes_per_second</code>), stage overheads (<code>streaming_stage_seconds</code>, <code>scales_stage_seconds</code>) and operator <code>weights</code>. Fields it leaves out keep their defaults. <code>lance-context-tpch calibrate</code> fits one to measured runs (see <a href="../sql-tpch/#calibrating-routing">Calibrating routing</a>).</td>
@@ -1855,6 +1870,132 @@ results and cancel requests sent to a member that does not own the query are
 forwarded once to the owner, which answers (the response carries
 <code>x-lance-query-owner</code>); when the owner cannot be reached they fail with
 <code>owner_unreachable</code>, and when it restarted, with <code>owner_lost</code>.</p>
+<h3 id="racing">Racing<a class="headerlink" href="#racing" title="Permanent link">&para;</a></h3>
+<p>An uncertain estimate can put a query in the slower mode. With <code>SQL_RACE</code>
+on, an <code>auto</code> query that could run in both <code>single</code> and <code>streaming</code> (and,
+with <code>uncertain</code>, whose plausible range spans <code>SQL_SINGLE_MAX_ESTIMATED_SECONDS</code>)
+starts in the mode <code>auto</code> chose, the primary. If the primary has not
+finished after <code>SQL_RACE_DELAY_MS</code>, the other mode, the alternative, starts
+too, but only if the node can plan and admit it at once. The alternative is
+planned while the primary runs: the primary never waits for it, and an
+alternative that cannot be planned never fails the query, though planning it
+shares the query runtime (<code>SQL_THREADS</code>) with the primary's work. It takes a
+planning slot only if one is free, and its plan must be ready within the
+delay or a second, whichever is longer. It never waits for a running slot
+or memory, never runs ahead of a query waiting in its admission class, and
+waits for its workers' reservations no longer than the delay or a second.
+Otherwise the primary runs alone. Requested modes, <code>EXPLAIN</code>,
+<code>EXPLAIN ANALYZE</code>, metadata statements and <code>scales</code> never race. Nor does a
+query whose streaming plan is not distributed (no stage of it runs as
+tasks): it would run on the owner alone in both modes. A query in
+<code>streaming</code> first is known not to be distributed when it is submitted, and
+does not race; a query in <code>single</code> first learns it only once its
+alternative is planned, which then does not start, so it reports a race its
+primary won alone, without <code>alternative_started_ms</code>. Nor does a query whose
+two modes' estimates of the state that cannot spill (per member) need more
+together than its own memory limit (<code>SQL_QUERY_MEMORY_LIMIT_BYTES</code>), which
+both attempts share. Whether a query races does not depend on the size of
+its result; the race buffer bounds what an attempt holds.</p>
+<p>Both attempts read the same table versions with the same parameters,
+session settings (the query's clock included) and deadline, and share the
+query's memory limit, but each runs a plan of its own: the alternative's
+is planned again from the query, since operators keep the state of an
+execution. An alternative that cannot be planned (no planning slot is free,
+or planning fails or takes too long), whose streaming plan is not
+distributed, or whose result schema is not the query's does not start.
+Neither attempt publishes a row while the other may still win: each holds
+its batches in a buffer charged to the query's memory, up to
+<code>SQL_RACE_BUFFER_BYTES</code>. The first attempt to finish wins; its rows are
+published, and the other attempt is cancelled and dropped at that moment,
+which stops its scans, tasks and exchanges (or its planning) and returns
+its memory, worker reservations and slot. An attempt whose buffer reaches
+<code>SQL_RACE_BUFFER_BYTES</code>, or whose rows the memory pool refuses (the query's
+limit or the node's), wins at that moment and publishes the rest of its rows
+as they come, so a large result never waits for the race, and a reader never
+sees rows from two attempts. Until the race is decided, an attempt that
+fails leaves the other to run alone, which then wins; once it is decided,
+the winner's failure fails the query. A primary that fails before the
+alternative starts fails the query, as without racing. Cancellation and the
+deadline stop both attempts. Racing delays the first rows of a query until
+the race is decided.</p>
+<p>The query's status reports the race in <code>race</code>, and so does the final record
+of its <a href="#results">NDJSON results</a>. Every query submitted to race reports
+one, whether or not its alternative starts: count the queries whose
+alternative started by <code>alternative_started_ms</code>, not by <code>race</code>.</p>
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>primary</code>, <code>alternative</code></td>
+<td>The modes, in the order they start. The query's <code>execution</code> (mode, distribution, admission) describes the primary, whichever attempt wins.</td>
+</tr>
+<tr>
+<td><code>delay_ms</code></td>
+<td>The delay before the alternative starts.</td>
+</tr>
+<tr>
+<td><code>state</code></td>
+<td><code>waiting</code> (the primary runs alone while the alternative is planned, or until the delay passes), <code>racing</code>, <code>decided</code> (one attempt's rows are published), or <code>ended</code> (the query ended before an attempt won).</td>
+</tr>
+<tr>
+<td><code>alternative_started_ms</code></td>
+<td>When the alternative started, after the primary. Absent until it starts, and for good when it does not.</td>
+</tr>
+<tr>
+<td><code>winner</code></td>
+<td>The attempt whose rows the query returns. <code>stats</code>, the history's final profile and the query metrics describe that attempt, except two statistics of the whole query: <code>stats.peak_memory_bytes</code>, the most both attempts and their race buffers held at once, and <code>stats.planning_ms</code>, the planning before the primary started, which does not include the alternative's.</td>
+</tr>
+<tr>
+<td><code>events</code></td>
+<td>What happened, in order: the alternative starting, with how long planning it took (<code>streaming started; it was planned in 35 ms</code>), or why it did not (it could not be planned or admitted at once, or its streaming plan is not distributed), an attempt that failed, and how the race was decided (an attempt finished first, filled the race buffer first, or was refused memory for its buffered rows, with the error that names the limit).</td>
+</tr>
+</tbody>
+</table>
+<p>The routing reason says when a query may race, and why an eligible query
+does not. Racing is off by default: it spends a second attempt's CPU,
+memory and workers for a shorter tail. Its other costs and limits:</p>
+<ul>
+<li>A racing query plans its alternative while its primary runs, on the same
+  query runtime, whether or not the alternative starts later. The planning
+  stops once the plan is ready or its time is up, or when the race ends,
+  however it ends: the primary finishing, filling its buffer, refused memory
+  or failing, cancellation or the deadline. So the query is planned twice (a
+  scan's sampled filter selectivity included), the second time next to its
+  primary's work, and a query in <code>single</code> first holds its rows until its
+  streaming plan turns out to be distributed or not.</li>
+<li>Both attempts share the query's memory limit: together they can pass it
+  where either alone would not, and the attempt that then fails leaves the
+  query to the other. Only the queries whose estimates already say so are
+  kept from racing; estimates can fall short. The check uses the end of the
+  estimated range that routing uses (<code>SQL_ROUTING_UNCERTAINTY</code>, the expected
+  estimate by default): a query whose high estimates together pass the limit
+  still races, and one whose primary alone is estimated to pass it does not,
+  though its alternative alone might have fit.</li>
+<li>While both attempts run, the query holds two admission slots: the node's
+  running queries and its admission gauges count it twice. The alternative
+  takes its slot and its memory budget when the delay passes, even if its
+  plan is not ready yet: with <code>SQL_RACE_DELAY_MS</code> under 1000 it can hold
+  them, with nothing running in them, until its plan is ready, at most a
+  second after the primary started.</li>
+<li>Both attempts are polled by the query's one task, so the work an attempt
+  does there (the operators of a <code>single</code> plan that do not run on tasks of
+  their own, the coordinating stage of a <code>streaming</code> plan) delays the
+  other's. The primary's batches are taken before the alternative is
+  admitted, so a primary batch that is ready when the delay passes is held,
+  and can decide the race, first.</li>
+<li>An alternative still waiting for a worker's answer to its reservation
+  when the race is decided abandons the call; slots that worker grants
+  anyway stay reserved until their lease expires (15 seconds).</li>
+<li>The query's <code>execution</code> and its history's mode and initial plan describe
+  the primary even when the alternative won; <code>stats</code> (but for
+  <code>peak_memory_bytes</code> and <code>planning_ms</code>), the history's final profile and
+  the query metrics describe the winner, which <code>race.winner</code> names.</li>
+</ul>
 <h2 id="tables">Tables<a class="headerlink" href="#tables" title="Permanent link">&para;</a></h2>
 <p>Each store registry is a SQL schema, and each registered store is a table:</p>
 <div class="language-text highlight"><pre><span></span><code><span id="__span-3-1"><a id="__codelineno-3-1" name="__codelineno-3-1" href="#__codelineno-3-1"></a>lance.&lt;kind&gt;.&lt;store name&gt;      kind: rollout | generic | datagen
@@ -2016,9 +2157,10 @@ plan's stages, for example <code>"distribution": {"distributed": true,
 <p><code>state</code> is <code>queued</code>, <code>running</code>, <code>succeeded</code>, <code>failed</code>, <code>cancelled</code> or
 <code>expired</code>; <code>results</code> is <code>pending</code>, <code>reading</code>, <code>streaming</code>, <code>delivered</code>,
 <code>spooled</code> (a committed replayable result) or <code>discarded</code>. A replayable query
-also reports <code>replay</code> (see <a href="#replayable-results">Replayable results</a>).
-<code>stats</code> reports planning, queueing, time to first batch and execution time in
-milliseconds, the rows produced and delivered, and where the query ran:</p>
+also reports <code>replay</code> (see <a href="#replayable-results">Replayable results</a>), and a
+racing query <code>race</code> (see <a href="#racing">Racing</a>). <code>stats</code> reports planning,
+queueing, time to first batch and execution time in milliseconds, the rows
+produced and delivered, and where the query ran:</p>
 <table>
 <thead>
 <tr>
@@ -2107,6 +2249,15 @@ failure. Only a <code>complete</code> record means the result is complete: an HT
 response that ends without one (for example because the connection broke) is
 not a successful result. Rows arrive in the order of the query's final plan, so
 <code>ORDER BY</code> order is preserved.</p>
+<p>The final record of a query submitted to race also carries <code>race</code>, the
+object its status reports (see <a href="#racing">Racing</a>), whether or not its
+alternative started, so a reader knows which attempt's rows it read without
+asking for the status:</p>
+<div class="language-text highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a>{"type":"complete","query_id":"...","row_count":500,"stats":{...},"race":{"primary":"streaming","alternative":"single","delay_ms":1000,"state":"decided","alternative_started_ms":1000,"winner":"single","events":["single started; it was planned in 35 ms","single finished first"]}}
+</span></code></pre></div>
+<p>An <code>error</code> record carries the race as it was when the record was written,
+which may not show yet that the query's end stopped the attempts. The final
+records of other queries have no <code>race</code>.</p>
 <p>NDJSON encodes records incrementally, with a soft byte target as well as a
 row target. A single row may exceed that target if it fits the memory budget.
 The server retains the memory charge until the last body-buffer reference is
@@ -2156,9 +2307,9 @@ and <code>limit</code> on a query that is not replayable are <code>400 invalid_r
 is <code>limit</code> with NDJSON. Rows come in the order of the query's final plan, so a
 query that needs a stable order across reads and pages must say <code>ORDER BY</code>.</p>
 <p>The query's status reports the spool as <code>replay</code>:</p>
-<div class="language-json highlight"><pre><span></span><code><span id="__span-8-1"><a id="__codelineno-8-1" name="__codelineno-8-1" href="#__codelineno-8-1"></a><span class="nt">"results"</span><span class="p">:</span><span class="w"> </span><span class="s2">"spooled"</span><span class="p">,</span>
-</span><span id="__span-8-2"><a id="__codelineno-8-2" name="__codelineno-8-2" href="#__codelineno-8-2"></a><span class="nt">"replay"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"committed"</span><span class="p">,</span><span class="w"> </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="mi">1000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">48318102</span><span class="p">,</span>
-</span><span id="__span-8-3"><a id="__codelineno-8-3" name="__codelineno-8-3" href="#__codelineno-8-3"></a><span class="w">           </span><span class="nt">"expires_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-12-09T09:00:00.000Z"</span><span class="p">}</span>
+<div class="language-json highlight"><pre><span></span><code><span id="__span-9-1"><a id="__codelineno-9-1" name="__codelineno-9-1" href="#__codelineno-9-1"></a><span class="nt">"results"</span><span class="p">:</span><span class="w"> </span><span class="s2">"spooled"</span><span class="p">,</span>
+</span><span id="__span-9-2"><a id="__codelineno-9-2" name="__codelineno-9-2" href="#__codelineno-9-2"></a><span class="nt">"replay"</span><span class="p">:</span><span class="w"> </span><span class="p">{</span><span class="nt">"state"</span><span class="p">:</span><span class="w"> </span><span class="s2">"committed"</span><span class="p">,</span><span class="w"> </span><span class="nt">"rows"</span><span class="p">:</span><span class="w"> </span><span class="mi">1000000</span><span class="p">,</span><span class="w"> </span><span class="nt">"bytes"</span><span class="p">:</span><span class="w"> </span><span class="mi">48318102</span><span class="p">,</span>
+</span><span id="__span-9-3"><a id="__codelineno-9-3" name="__codelineno-9-3" href="#__codelineno-9-3"></a><span class="w">           </span><span class="nt">"expires_at"</span><span class="p">:</span><span class="w"> </span><span class="s2">"2026-12-09T09:00:00.000Z"</span><span class="p">}</span>
 </span></code></pre></div>
 <p><code>state</code> is <code>writing</code> (the query runs; reads follow it), <code>committed</code> (complete
 and readable until <code>expires_at</code>), <code>failed</code> (the query did not succeed; neither
@@ -2763,6 +2914,7 @@ SQL runtime or dataset opener, so the pools retain that recorder's handles.</p>
       <a class="ld-toc__h2" href="#query-pools">Query pools</a>
       <a class="ld-toc__h3" href="#leased-worker-registration">Leased worker registration</a>
       <a class="ld-toc__h3" href="#routing">Routing</a>
+      <a class="ld-toc__h3" href="#racing">Racing</a>
       <a class="ld-toc__h2" href="#tables">Tables</a>
       <a class="ld-toc__h2" href="#statements">Statements</a>
       <a class="ld-toc__h2" href="#api">API</a>

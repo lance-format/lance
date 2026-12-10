@@ -2,3378 +2,3378 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
     <url>
          <loc>https://lance.org/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/sdk_docs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/communication/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/maintainers/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/pmc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/release/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/voting/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/namespace-impls/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/ray/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/spark/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/trino/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/lance/docs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/lance/general/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/lance/python/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/lance/release/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/project-specific/lance/rust/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/python/artifact_management/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/python/clip_training/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/python/flickr8k_dataset_creation/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/python/llm_dataset_creation/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/python/llm_training/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/rust/hnsw/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/rust/llm_dataset_creation/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/examples/rust/write_read_dataset/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/catalog/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/catalog/dir/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/catalog/rest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/file/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/file/encoding/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/file/versioning/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/bitmap/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/bloom_filter/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/btree/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/fmindex/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/fts/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/json/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/label_list/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/list_element/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/minhash_lsh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/ngram/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/rtree/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/zone_write_seeds/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/scalar/zonemap/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/system/frag_reuse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/system/mem_wal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/index/vector/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/object-relationship/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/errors/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AddColumnsEntry/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AddVirtualColumnEntry/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterColumnsEntry/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableAddColumnsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableAddColumnsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableAlterColumnsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableAlterColumnsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableBackfillColumnsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableBackfillColumnsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableDropColumnsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTableDropColumnsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionAction/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionSetProperty/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionSetStatus/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterTransactionUnsetProperty/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AlterVirtualColumnEntry/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AnalyzeTableQueryPlanRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/AnalyzeTableQueryPlanResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchCommitTablesRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchCommitTablesResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchCreateTableVersionsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchCreateTableVersionsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchDeleteTableVersionsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BatchDeleteTableVersionsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BooleanQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/BoostQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CommitTableOperation/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CommitTableResult/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CountTableRowsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateNamespaceRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateNamespaceResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableIndexRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableIndexResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableScalarIndexResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableTagRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableTagResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableVersionEntry/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableVersionRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/CreateTableVersionResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeclareTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeclareTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeleteFromTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeleteFromTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeleteTableTagRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeleteTableTagResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeregisterTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DeregisterTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeNamespaceRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeNamespaceResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableIndexStatsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableIndexStatsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableVersionRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTableVersionResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTransactionRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DescribeTransactionResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropNamespaceRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropNamespaceResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropTableIndexRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropTableIndexResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/DropTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ErrorResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ExplainTableQueryPlanRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ExplainTableQueryPlanResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/FragmentStats/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/FragmentSummary/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/FtsQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/GetTableStatsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/GetTableStatsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/GetTableTagVersionRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/GetTableTagVersionResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/Identity/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/IndexContent/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/InsertIntoTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/InsertIntoTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/JsonArrowDataType/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/JsonArrowField/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/JsonArrowSchema/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListNamespacesRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListNamespacesResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableIndicesRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableIndicesResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableTagsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableTagsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableVersionsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTableVersionsResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTablesRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/ListTablesResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/MatchQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/MergeInsertIntoTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/MergeInsertIntoTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/MultiMatchQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/NamespaceExistsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/PartitionField/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/PartitionSpec/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/PartitionTransform/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/PhraseQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/QueryTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/QueryTableRequestColumns/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/QueryTableRequestFullTextQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/QueryTableRequestVector/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RefreshMaterializedViewRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RefreshMaterializedViewResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RegisterTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RegisterTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RenameTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RenameTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RestoreTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/RestoreTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/StringFtsQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/StructuredFtsQuery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/TableBasicStats/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/TableExistsRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/TableVersion/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/TagContents/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableSchemaMetadataRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableSchemaMetadataResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableTagRequest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/UpdateTableTagResponse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/operations/models/VersionRange/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/biglake/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/dataproc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/glue/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/gravitino/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/hive2/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/hive3/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/iceberg/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/lance-dir/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/lance-rest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/onelake/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/polaris/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/template/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/namespace/supported-catalogs/unity/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/blob/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/branch_tag/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/clustering/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/data_overlay_file/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/fragment_metadata/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/layout/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/mem_wal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/row_id_lineage/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/schema/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/table_config/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/transaction/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/format/table/versioning/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/arrays/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/blob/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/data_evolution/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/data_types/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/distributed_indexing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/distributed_write/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/full_text_search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/indexing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/json/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/migration/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/object_store/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/observability/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/performance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/read_and_write/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/row_ids/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/scalar_indexing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/tags_and_branches/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/tokenizer/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/update_join/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/guide/vector_search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/datafusion/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/pytorch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/tensorflow/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/auto-dream/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/partitioned-namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/registry-etcd/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/sql-owner-recovery/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/sql-result-spool/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/sql-stage-cache/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/design/using-datagen-store/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/development/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/quickstart/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/rollouts/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/sql-tpch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/sql/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/guide/storage/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/specs/datagen-checkpoint-schema/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/specs/rollout-blob-streaming/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/specs/rollout-deployment/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/context/specs/rollout-schema-design/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/duckdb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/duckdb/cloud/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/duckdb/rest/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/duckdb/sql/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/config/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/install/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/performance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/ddl/create-catalog/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/ddl/create-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/dml/insert-into/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/dql/select/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/dql/time-travel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/flink/operations/dql/vector-search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/huggingface/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/huggingface/examples/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/compaction/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/data-evolution/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/distributed-indexing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/examples/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/read/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/ray/write/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/config/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/install/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/performance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/alter-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/create-branch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/create-index/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/create-namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/create-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/create-tag/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/describe-namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/describe-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/drop-branch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/drop-index/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/drop-namespace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/drop-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/drop-tag/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/optimize-index/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/optimize/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/refresh-index/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/set-unenforced-primary-key/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-branches/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-indexes/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-namespaces/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-tables/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-tags/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/show-tblproperties/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/ddl/vacuum/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/add-columns/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/delete/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/insert-into/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/insert-overwrite/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/update-columns/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dml/update/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dql/fts/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dql/hybrid-search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dql/search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dql/select/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/operations/dql/vector-search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/spark/vendors/databricks/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/config/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/install/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/performance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/data-types/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/alter-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/create-schema/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/create-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/describe-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/drop-schema/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/drop-table/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/show-columns/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/show-schemas/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/ddl/show-tables/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dml/delete/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dml/insert/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dml/merge/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dml/truncate/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dml/update/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/dql/select/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/integrations/trino/operations/procedures/vacuum/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/full-text-search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/java/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/pylance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/rust/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/spark/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/vector-search/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/quickstart/versioning/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/eddyxu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/changhiskhan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/da-tubi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jaichopra/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/renkai/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/asadullahfarooqi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yah01/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ananis25/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dacort/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dnsco/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gsilvestrin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wangfenjin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/haoxins/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gsajko/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hzhang86/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hui-zhang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ubuntu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mause/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/liweijie/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wjones127/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chebbychefneq/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/trueutkarsh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/tevinwang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alikefia/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/unkn-wn/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rok/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/michaelmior/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/westonpace/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/qianzhu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rmeng/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jacobbaumbach/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bert/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/weijun-h/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/universalmind303/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jerryyifei/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/prrao87/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alexkohler/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yliang412/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/martindurant/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lillianye/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/frankliee/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bubblecal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/beinan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/luqqiu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/krlmlr/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hokim98/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/tanaymeh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ayushexel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leoreeyang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/viplismism/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rgbkrk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kafonek/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/broccolispicy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/raunaks13/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/niyue/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/heiher/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/joshua-auchincloss/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/nickdarvey/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jiachengdb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/walterddr/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bitphinix/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/maxburke/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dsgibbons/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dentiny/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jacketsj/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/tonyf/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ankitvij-db/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/erikml-db/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/saintbacchus/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alexwilcoxson-rel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rpgreen/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jay-ju/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chenkovsky/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yanghua/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jleibs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/connellportrait/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/takaebato/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fecet/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/andrijazz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kemingy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vjc578db/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wkalt/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/renato2099/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ascillitoe/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lyang24/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alex766/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/timsaucer/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/td-sky/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alexandra-li/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/triandco/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/luohao/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jackye1995/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/huberty/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/haochengliu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/omahs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/upczsh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/majin1102/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kazuhitot/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xerryd/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leaves12138/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xuanwo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leopardracer/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wojiaodoubao/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ddupg/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bjurkovski/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kilavvy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/b4l/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dig-doug/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xhwhis/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jiaoew1991/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/owen/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mrhs121/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/taokevinkk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/laifu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chenghao-guo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/allenanswerzq/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jbapple/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lalitium/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/davidmyriel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/geruh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gurukiran20/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bryanck/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sbargaoui/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/emmanuel-ferdman/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/adi-ray/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fangbo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vlovich/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lorinlee/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/adrian-wang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/imededin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cmccabe/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xloya/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pimdh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ebyhr/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yannbyron/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/stefaiz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/test-user/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jaystarshot/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/erik-wang-lancedb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/eerri/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jmhsieh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/felix-schultz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/morales-t-netflix/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gordonmurray/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wayneli-vt/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/weiren/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ayao227/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/huyuanfeng2018/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jtuglu1/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/coldl/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yingjianwu98/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/stevie9868/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/niebayes/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zhangyue19921010/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zhangyue143/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chunshao90/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chunxutang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leiyuou/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fenfeng9/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fangyinc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jja725/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/goodqiang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shiyajuan123/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pablete/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dennyglee/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dowjones226/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/calvinqi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ethanrosenthal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/onigiriisabunny/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mattbasta/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/giusedroid/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/timothycarambat/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/akelad/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/tydunn/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/amankishore/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/re-n-y/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/nrothgit/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kevinshaffermorrison/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/noahshpak/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pmathsun/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ztorchan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fmeow/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mackrorysd/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/valkum/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hfutatzhanghb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rongou/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/c21/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/camilesing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jonasdedden/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hushengquan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xuqianjin-stars/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yinzheng-sun/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rockyyin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hh23485/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuqi1129/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/touch-of-grey/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/andreabozzo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lichuang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ex172000/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/youssef-tharwat/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dcfocus/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lance-community/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/durch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/huahuay/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hamersaw/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fatelei/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/nyl3532016/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/majian1998/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mikewhb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/arrowbowang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vivek-bharathan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/happy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chyyran/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dik654/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rahil-c/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/burlacio/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/apoc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/luciferyang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/aheev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hemantsudarshan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dardourimohamed/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cheungxi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shepmaster/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/a-sane/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cijiugechu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/erandagan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/amp/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wombatu-kun/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/esteban/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/acking-you/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/farmerchillax/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rocmarshal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ndpvt-web/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gallardot/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/keepromise/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/myandpr/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuchen-pipi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ivscheianu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ysbf/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/noreply/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/puchengy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pengw0048/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/summaryzb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mattiabonzi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ccmao1130/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pratik0316/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xuzha/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jerryjch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/justinrmiller/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shiwk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/atakanyenel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/guillesd/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lhoestq/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xiaguanglei/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/martji/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/siddiqueahmad/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/butnaruandrei/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/nier/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kushudai/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ragnorc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jiengup/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/nslance/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shenganzhang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/johnchak/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yongkang-zhai/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/brendanclement/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/plotor/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vip892766gma/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ar-maan05/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/geserdugarov/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xuanyu-z/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sezruby/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yyzhao2025/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gstamatakis95/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuju-huang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wending-y/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ykozxy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/alowator/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wayneadams/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ytyky/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/everysympathy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wangzheyan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fanng1/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/skyshineb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/aimanmalib/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zhangyang0418/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/julianyg/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/danielmao1/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/qingfeng-occ/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lixmgl/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuanggao/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ali2arslan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yesunbmh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jo-migo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/a-agmon/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kaan-simbe/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vibhujawa/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/charleshuang119/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/u70b3/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yangshangqing95/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/claydugo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wulansari999/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/tobocop2/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/stumpylog/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mehulbatra/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sbrunk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jiaqizho/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ecthlion/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mocobeta/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cswpy/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ywu342/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zouhuajian/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ilya-zlobintsev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leohoare/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yangjunz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dantasse/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mmatczuk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vinaysurtani/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/skycutter/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/paramt/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yichenw/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/professor-moody/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jackylee-ch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xixigoodluck/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/j7nhai/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shamirchen/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chilepiquin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dtolnay/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/keunhong/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ryan-stuart/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/fightboxing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zhangstar333/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mannxo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jimmy-xie-fleet/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/clearlove10-c/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/maswin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xtangxtang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/1fanwang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/farazshaikh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kangnan-li/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rupertmaiti2005/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zyt-yt/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dshepelev15/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sapnilb15/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/qiuyuhang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/beau-hartshorne/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ziwenzhang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gabriel39/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kaiqijinwow/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ther1sing3un/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/baburama/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/venkata91/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yangjie01/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/misterraindrop/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yasal/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ningsh7/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ringfa11/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sunyuechi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vgrigoriu/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/james-rms/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shoemoney/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/amunra/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/emil-ernerfeldt/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zehiko/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/terapyon/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kamronis/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/slachiewicz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ragingkore/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hellower/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zhuoxi2000/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zy-kkk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/clement-rey/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/a-erofeev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chenyu-x/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/breken-ai/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chensammi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/abhisheklearn12/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuvalif/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dsingh-exa/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/summer-devlin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wanglun/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rominparekh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ump45nose/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/colin-reid/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/twmb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/malinjawi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/karthiksenv/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/beautygua/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sarwarbhuiyan/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chastrlove/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/crossthebridgetpa/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mohammadhijjawi97/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jennifermell/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jprochazk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jischeng/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sliortega295-ops/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ppei-wang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hello-peter-tang/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/foobar/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/niraj-mx07/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xuzifu666/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hiltonhe/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jagrutipatilp/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/taozhiyi13/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rasmus-hansen/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/seanium/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/minhh-nguyen/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wansuimm/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/easyrev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shell-wataru/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rotty3000/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/linhongyu510/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/pjdurden/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ruslan-shaydullin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/geoffgscott/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jvdd/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/yuw1/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/stevestevenpoor/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/qidian99/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ryc111/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vera-rubin/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wirybeaver/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bugwz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/manucorporat/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dakenf/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/plusplusjiajia/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jan-exa/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ndabas/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ahmeddusuki/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/schmidt-jake/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/heartlinked/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cwj0bzxg/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/notaarushi019/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/luma-shangma/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/maomaodev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/samtin0x/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jzheng106/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xiyan-tr/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shu-chen-dot-ca/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/ethqunzhong/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/marigweizhi/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dupen01/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sohailshk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/cryptus-neoxys/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/epochex/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/zephyrywzhou/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/mxchenggggg/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/maharanay22/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dayan02dev/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sajjadpsavoji/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/helloluyifeng/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/printsamuel/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/borg93/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/smarra/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/winstonccc/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/henryivesjones/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/deeps1991/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jacoblbaum/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vaibhavdabas16/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/sarankumar1325/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/indian-boult/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kazimierzsier/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leninworld/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/g4lb/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/belovaf/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/definitelynotguru/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/rleungx/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/wzloic/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/gatewayj/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/smartlxh/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/lipeh1/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/curricane/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chenmch/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shlok-temp/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/isaac-dasari/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/antio2/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vishrayk/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/chetansahney/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/3286360470/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dubin555/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/isparshp/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jamxia155/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/penguinloafs/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/xingsuo-zbz/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/kevinwangsheng/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/bryancluo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/hieuvu0611/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/saudademjj/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/shangm2/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/storyicon/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/vibhanshu-s/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/codephage2020/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/probe/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/leeminjing/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/dengyue/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/flttgjq/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
     <url>
          <loc>https://lance.org/community/contributors/jiaqingguo/</loc>
-         <lastmod>2026-12-09</lastmod>
+         <lastmod>2026-12-10</lastmod>
     </url>
 </urlset>

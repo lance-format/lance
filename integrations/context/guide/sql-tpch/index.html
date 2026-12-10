@@ -572,6 +572,10 @@ wrong results) are recorded like every other run and never dropped.</p>
 <td>The server's statistics: planning, queueing, first-batch and execution times, rows, batches and bytes produced, distributed tasks (remote ones too), shuffle bytes and per-stage rows (task skew).</td>
 </tr>
 <tr>
+<td><code>race</code></td>
+<td>For a query submitted to race (<code>SQL_RACE</code>), its race from the final record: the primary and alternative modes, when the alternative started (<code>alternative_started_ms</code>, absent when it did not start, as for a query in <code>single</code> first whose streaming plan is not distributed), the <code>winner</code>, whose rows were returned and whose run <code>stats</code> describe (but for <code>peak_memory_bytes</code> and <code>planning_ms</code>, which describe the whole query), and what happened, how long the alternative's planning took included (see <a href="../sql/#racing">Racing</a>). Count the queries that raced by <code>alternative_started_ms</code>, not by <code>race</code>. Omitted when the query was not submitted to race, and in older samples.</td>
+</tr>
+<tr>
 <td><code>error</code>, <code>verified</code>, <code>mismatch</code></td>
 <td>The failure, or the verification result.</td>
 </tr>
