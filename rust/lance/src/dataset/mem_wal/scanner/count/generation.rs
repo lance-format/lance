@@ -56,11 +56,14 @@ impl Generation {
     ) -> Result<Self> {
         budget.check_caller()?;
         let (store, base) = scoped_store(uri, session, params).await?;
+        budget.check_caller()?;
         let handler = commit_handler_from_url_and_store(uri, &params.cloned(), &store).await?;
+        budget.check_caller()?;
         let location = handler.resolve_latest_location(&base, &store).await?;
+        budget.check_caller()?;
         let size = store.stat(&location.path).await?.size;
         let memory = budget.reserve(size.saturating_mul(128), "count generation manifest")?;
-        let data = read_exact(&store, &location.path, 0..size).await?;
+        let data = read_exact(&store, &location.path, 0..size, budget).await?;
         if data.len() < 20 || !data.ends_with(lance_file::format::MAGIC) {
             return Err(Error::corrupt_file(
                 location.path,
@@ -153,6 +156,7 @@ impl Generation {
             )
         };
         let deletions = if let Some(deletion) = &fragment.deletion_file {
+            budget.check_caller()?;
             if deletion.base_id.is_some() {
                 return Err(exhausted("count cannot bound an external deletion vector"));
             }
@@ -231,12 +235,13 @@ impl LegacyRows {
         {
             return Err(exhausted("count cannot bound a nested legacy data page"));
         }
+        budget.check_caller()?;
         let file_size = store.stat(path).await?.size;
         let memory = budget.reserve(
             file_size.saturating_mul(2),
             "count legacy file and page table",
         )?;
-        let bytes = read_exact(store, path, 0..file_size).await?;
+        let bytes = read_exact(store, path, 0..file_size, budget).await?;
         let staged = Arc::new(StagedTail::whole(path.clone(), bytes));
         let reader = LegacyFileReader::try_new_from_reader(
             path,

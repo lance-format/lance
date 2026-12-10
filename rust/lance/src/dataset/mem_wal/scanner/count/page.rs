@@ -197,7 +197,6 @@ impl ColumnRead<'_> {
         let input_memory = budget.reserve(encoded, "count encoded page")?;
         let mut buffers = Vec::new();
         for &(start, size) in descriptors {
-            budget.check_caller()?;
             let end = start
                 .checked_add(size)
                 .filter(|&end| end <= self.metadata.data.file_size())
@@ -205,7 +204,7 @@ impl ColumnRead<'_> {
                     Error::corrupt_file(self.path.clone(), "count page exceeds file size")
                 })?;
             let range = start..end;
-            let bytes = read_exact(self.store, self.path, range.clone()).await?;
+            let bytes = read_exact(self.store, self.path, range.clone(), budget).await?;
             buffers.push((range, bytes));
         }
         Ok(Arc::new(EncodedPage {
@@ -220,6 +219,7 @@ impl ColumnRead<'_> {
         budget: &Arc<CountBudget>,
         cache: &mut CountPageCache,
     ) -> Result<CountColumn> {
+        budget.check_caller()?;
         let data_type = self.schema.fields[0].data_type();
         let input = match cache.0.get(&self.column) {
             Some((_, input)) => input.clone(),

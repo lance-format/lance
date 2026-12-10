@@ -41,7 +41,7 @@ pub(super) async fn read_current(
     let footer_start = file_size
         .checked_sub(FOOTER_LEN as u64)
         .ok_or_else(|| Error::corrupt_file(path.clone(), "file is smaller than its footer"))?;
-    let footer = read_exact(&store, path, footer_start..file_size).await?;
+    let footer = read_exact(&store, path, footer_start..file_size, budget).await?;
     let major = u16::from_le_bytes(footer[32..34].try_into().unwrap());
     let minor = u16::from_le_bytes(footer[34..36].try_into().unwrap());
     if ConcreteFileVersion::from_footer_numbers(major, minor)? == ConcreteFileVersion::V1 {
@@ -66,11 +66,11 @@ pub(super) async fn read_current(
         ));
     }
 
-    budget.check_caller()?;
     let schema_buffer = read_exact(
         &store,
         path,
         global_offsets_start..global_offsets_start + BUFFER_DESCRIPTOR_BYTES,
+        budget,
     )
     .await?;
     let schema_start = read_u64(&schema_buffer, 0);
@@ -90,7 +90,7 @@ pub(super) async fn read_current(
         .checked_mul(METADATA_WORKSPACE_PER_BYTE)
         .ok_or_else(|| exhausted("count file metadata size overflow"))?;
     let memory = budget.reserve(workspace, "count file metadata")?;
-    let tail = read_exact(&store, path, tail_start..file_size).await?;
+    let tail = read_exact(&store, path, tail_start..file_size, budget).await?;
 
     let (finished, drained) = oneshot::channel();
     let reader = Arc::new(StagedTail {
@@ -123,9 +123,12 @@ pub(super) async fn read_exact(
     store: &ObjectStore,
     path: &Path,
     range: Range<u64>,
+    budget: &CountBudget,
 ) -> Result<Bytes> {
+    budget.check_caller()?;
     let expected = range.end - range.start;
     let bytes = store.read_range(path, range).await?;
+    budget.check_caller()?;
     if bytes.len() as u64 != expected {
         return Err(Error::corrupt_file(path.clone(), "short count file read"));
     }
@@ -215,5 +218,78 @@ impl Reader for StagedTail {
 
     fn get_all(&self) -> BoxFuture<'_, object_store::Result<Bytes>> {
         Box::pin(ready(self.get(0..self.file_size)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lance_io::object_store::WrappingObjectStore;
+    use lance_io::testing::MockObjectStore;
+    use object_store::{ObjectStore as Store, ObjectStoreExt, memory::InMemory};
+    use tokio::sync::{Notify, watch};
+
+    use super::*;
+    use crate::session::Session;
+
+    #[derive(Debug)]
+    struct TestStore(Arc<MockObjectStore>);
+
+    impl WrappingObjectStore for TestStore {
+        fn wrap(&self, _: &str, _: Arc<dyn Store>) -> Arc<dyn Store> {
+            self.0.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_count_drains_stat_without_starting_the_footer_read() {
+        use datafusion::prelude::{SessionConfig, SessionContext};
+
+        let path = Path::from("count.lance");
+        let original = Arc::new(InMemory::new());
+        original
+            .put(&path, Bytes::from_static(&[0; FOOTER_LEN]).into())
+            .await
+            .unwrap();
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let mut mock = MockObjectStore::new();
+        mock.expect_get_opts()
+            .withf(|_, opts| opts.head)
+            .once()
+            .returning({
+                let entered = entered.clone();
+                let release = release.clone();
+                move |path, opts| {
+                    let path = path.clone();
+                    let original = original.clone();
+                    let entered = entered.clone();
+                    let release = release.clone();
+                    Box::pin(async move {
+                        entered.notify_one();
+                        release.notified().await;
+                        original.get_opts(&path, opts).await
+                    })
+                }
+            });
+        let mut store = ObjectStore::memory();
+        store.apply_wrapper(&TestStore(Arc::new(mock)));
+
+        let (caller, cancellation) = watch::channel(());
+        let cfg = SessionConfig::new().with_extension(Arc::new(cancellation));
+        let session = Session::default()
+            .with_read_memory_limit(1024)
+            .with_datafusion_session(SessionContext::new_with_config(cfg));
+        let budget = CountBudget::from_session(&session).unwrap();
+        let read = tokio::spawn({
+            let budget = budget.clone();
+            async move { read_current(Arc::new(store), &path, &budget).await }
+        });
+        entered.notified().await;
+        drop(caller);
+        assert_eq!(budget.available(), 1024 - 2 * FOOTER_LEN as u64);
+        release.notify_one();
+        let result = read.await.unwrap();
+        assert!(matches!(result, Err(error) if error.to_string().contains("stream closed")));
+        assert_eq!(budget.available(), 1024);
     }
 }
