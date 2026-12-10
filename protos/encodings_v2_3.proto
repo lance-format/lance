@@ -94,8 +94,10 @@ message ZippedValues {
   DenseZipLevels levels = 2;
   oneof addressing {
     /* Width in bits of one fixed-width value frame, excluding dense control
-     * words. Must be positive, byte-aligned, and match the compression
-     * descriptor, including any fixed-size list child validity bytes.
+     * words. Must be byte-aligned and match the compression descriptor,
+     * including any fixed-size list child validity bytes. Must be positive,
+     * except zero is permitted when compression is a per-value Constant or an
+     * all-zero-width VariablePackedStruct.
      */
     uint32 bits_per_value = 3;
     // Width in bits of the variable-width length prefixes.
@@ -260,12 +262,17 @@ message Flat {
  *
  * In buffer-backed block and variable-width Zipped value positions, offsets
  * must be Flat with bits_per_value equal to 32 or 64 and Flat.data absent.
- * In both positions, values must be absent.
+ * In fixed-width Zipped value positions (top-level or as a fixed-width
+ * VariablePackedStruct field), offsets must be Range with
+ * uncompressed_bits_per_value equal to 32 or 64, start equal to 0, and
+ * positive step L (storing L raw bytes per value with no length prefix,
+ * bits_per_value = L * 8). In all of these positions, values must be absent.
  *
  * In mini-block positions, values must be absent. Offsets use plain 32/64-bit
  * Flat for the interleaved layout, or a non-Flat generic unsigned block codec
- * for separate chunk-relative offsets and value buffers. Generic offsets are
- * supported only in mini-block positions.
+ * for separate chunk-relative offsets and value buffers. Beyond fixed-width
+ * per-value Range offsets above, generic unsigned block offsets are supported
+ * only in mini-block positions.
  *
  * The input is a variable-width data block.
  * The output is a single fixed-width data block (the offsets) and
@@ -275,7 +282,7 @@ message Variable {
   // Describes how the offsets data block is compressed
   CompressiveEncoding offsets = 1;
   /* Buffer compression; must be absent in mini-block, buffer-backed block,
-   * and variable-width Zipped value positions.
+   * and Zipped value positions.
    */
   optional BufferCompression values = 2;
 }
@@ -289,11 +296,16 @@ message Constant {
    * (4 bytes) or u64 (8 bytes). The field is absent exactly when the
    * decoding unit has zero values.
    *
-   * Generic block and fixed per-value Constant decoders pass present bytes
-   * through as an opaque scalar and produce all nulls when the field is
-   * absent. For all-null leaves in per-value fixed-size-list encodings,
-   * writers omit the field and readers use the Constant variant as the
-   * all-null marker.
+   * In fixed per-value positions (top-level ZippedValues or a
+   * VariablePackedStruct child with bits_per_value = 0), value must be
+   * present and holds the scalar bytes (matching the leaf byte width for
+   * fixed-width scalars, one byte for Boolean, or raw bytes including an
+   * empty byte string when appropriate for binary/UTF-8 types); readers
+   * reject an absent value.
+   *
+   * For all-null leaves in FixedSizeList encodings (and generic block
+   * all-null positions), writers omit the field and readers use Constant
+   * with an absent value as the all-null marker.
    */
   optional bytes value = 1;
 }
@@ -304,8 +316,10 @@ message Constant {
  *
  * The value at index i is `start + step * i`. The container supplies the
  * number of values. Writers use this encoding only when step is positive and
- * the final value fits in the declared bit width. The sequence must contain
- * at least two values; empty and singleton sequences use Constant.
+ * the final value fits in the declared bit width. In generic unsigned blocks,
+ * the sequence must contain at least two values; empty and singleton
+ * sequences use Constant. In fixed-width Zipped Variable.offsets, Range with
+ * start = 0 and step = L describes equal-length L-byte values.
  *
  * The input is a u32 or u64 fixed-width data block.
  * There is no output buffer.
@@ -479,15 +493,21 @@ message PackedStruct {
   CompressiveEncoding values = 2;
 }
 
-/* Variable-width packed struct encoding
+/* Per-field packed struct encoding for ZippedValues.
  *
- * Each child value is compressed independently before being transposed into
- * a row-major layout. This preserves per-field compression boundaries at the
- * cost of disabling mini-block compression. The compression variant selects
- * this representation independently from fixed-width PackedStruct.
+ * Each child field of a non-empty struct is compressed independently before
+ * being transposed into a row-major layout, preserving per-field compression
+ * boundaries at the cost of disabling mini-block compression. When every
+ * field uses byte-aligned bits_per_value (including zero for Constant or
+ * all-zero-width nested VariablePackedStruct, and L * 8 for fixed-length
+ * Variable(Range)), the struct is valid in fixed-width ZippedValues
+ * (including bits_per_value = 0 when all fields are zero-width). If any
+ * field uses bits_per_length, the struct uses variable-width ZippedValues
+ * (bits_per_offset), where fixed-width fields remain permitted alongside
+ * variable-width fields.
  */
 message VariablePackedStruct {
-  // Per-field encoding metadata in struct order
+  // Per-field encoding metadata in struct order; must be non-empty.
   repeated FieldEncoding fields = 1;
 
   // Encoding description for a single child field
@@ -495,9 +515,12 @@ message VariablePackedStruct {
     // Compression applied to individual field values before transposition
     CompressiveEncoding value = 1;
     oneof layout {
-      // Bit width of each compressed value (when fixed width)
+      /* Bit width of each compressed value when fixed width. Must be
+       * byte-aligned; zero is permitted for Constant or an all-zero-width
+       * nested VariablePackedStruct.
+       */
       uint64 bits_per_value = 2;
-      // Bit width of the length prefix for variable-width compressed values
+      // Bit width of the length prefix (32 or 64) for variable-width compressed values
       uint64 bits_per_length = 3;
     }
   }

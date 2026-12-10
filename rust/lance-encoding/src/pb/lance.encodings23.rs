@@ -230,8 +230,10 @@ pub mod zipped_values {
     #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
     pub enum Addressing {
         /// Width in bits of one fixed-width value frame, excluding dense control
-        /// words. Must be positive, byte-aligned, and match the compression
-        /// descriptor, including any fixed-size list child validity bytes.
+        /// words. Must be byte-aligned and match the compression descriptor,
+        /// including any fixed-size list child validity bytes. Must be positive,
+        /// except zero is permitted when compression is a per-value Constant or an
+        /// all-zero-width VariablePackedStruct.
         #[prost(uint32, tag = "3")]
         BitsPerValue(u32),
         /// Width in bits of the variable-width length prefixes.
@@ -513,12 +515,17 @@ impl ::prost::Name for Flat {
 ///
 /// In buffer-backed block and variable-width Zipped value positions, offsets
 /// must be Flat with bits_per_value equal to 32 or 64 and Flat.data absent.
-/// In both positions, values must be absent.
+/// In fixed-width Zipped value positions (top-level or as a fixed-width
+/// VariablePackedStruct field), offsets must be Range with
+/// uncompressed_bits_per_value equal to 32 or 64, start equal to 0, and
+/// positive step L (storing L raw bytes per value with no length prefix,
+/// bits_per_value = L * 8). In all of these positions, values must be absent.
 ///
 /// In mini-block positions, values must be absent. Offsets use plain 32/64-bit
 /// Flat for the interleaved layout, or a non-Flat generic unsigned block codec
-/// for separate chunk-relative offsets and value buffers. Generic offsets are
-/// supported only in mini-block positions.
+/// for separate chunk-relative offsets and value buffers. Beyond fixed-width
+/// per-value Range offsets above, generic unsigned block offsets are supported
+/// only in mini-block positions.
 ///
 /// The input is a variable-width data block.
 /// The output is a single fixed-width data block (the offsets) and
@@ -529,7 +536,7 @@ pub struct Variable {
     #[prost(message, optional, boxed, tag = "1")]
     pub offsets: ::core::option::Option<::prost::alloc::boxed::Box<CompressiveEncoding>>,
     /// Buffer compression; must be absent in mini-block, buffer-backed block,
-    /// and variable-width Zipped value positions.
+    /// and Zipped value positions.
     #[prost(message, optional, tag = "2")]
     pub values: ::core::option::Option<BufferCompression>,
 }
@@ -552,11 +559,16 @@ pub struct Constant {
     /// (4 bytes) or u64 (8 bytes). The field is absent exactly when the
     /// decoding unit has zero values.
     ///
-    /// Generic block and fixed per-value Constant decoders pass present bytes
-    /// through as an opaque scalar and produce all nulls when the field is
-    /// absent. For all-null leaves in per-value fixed-size-list encodings,
-    /// writers omit the field and readers use the Constant variant as the
-    /// all-null marker.
+    /// In fixed per-value positions (top-level ZippedValues or a
+    /// VariablePackedStruct child with bits_per_value = 0), value must be
+    /// present and holds the scalar bytes (matching the leaf byte width for
+    /// fixed-width scalars, one byte for Boolean, or raw bytes including an
+    /// empty byte string when appropriate for binary/UTF-8 types); readers
+    /// reject an absent value.
+    ///
+    /// For all-null leaves in FixedSizeList encodings (and generic block
+    /// all-null positions), writers omit the field and readers use Constant
+    /// with an absent value as the all-null marker.
     #[prost(bytes = "bytes", optional, tag = "1")]
     pub value: ::core::option::Option<::prost::bytes::Bytes>,
 }
@@ -574,8 +586,10 @@ impl ::prost::Name for Constant {
 ///
 /// The value at index i is `start + step * i`. The container supplies the
 /// number of values. Writers use this encoding only when step is positive and
-/// the final value fits in the declared bit width. The sequence must contain
-/// at least two values; empty and singleton sequences use Constant.
+/// the final value fits in the declared bit width. In generic unsigned blocks,
+/// the sequence must contain at least two values; empty and singleton
+/// sequences use Constant. In fixed-width Zipped Variable.offsets, Range with
+/// start = 0 and step = L describes equal-length L-byte values.
 ///
 /// The input is a u32 or u64 fixed-width data block.
 /// There is no output buffer.
@@ -850,15 +864,21 @@ impl ::prost::Name for PackedStruct {
         "/lance.encodings23.PackedStruct".into()
     }
 }
-/// Variable-width packed struct encoding
+/// Per-field packed struct encoding for ZippedValues.
 ///
-/// Each child value is compressed independently before being transposed into
-/// a row-major layout. This preserves per-field compression boundaries at the
-/// cost of disabling mini-block compression. The compression variant selects
-/// this representation independently from fixed-width PackedStruct.
+/// Each child field of a non-empty struct is compressed independently before
+/// being transposed into a row-major layout, preserving per-field compression
+/// boundaries at the cost of disabling mini-block compression. When every
+/// field uses byte-aligned bits_per_value (including zero for Constant or
+/// all-zero-width nested VariablePackedStruct, and L * 8 for fixed-length
+/// Variable(Range)), the struct is valid in fixed-width ZippedValues
+/// (including bits_per_value = 0 when all fields are zero-width). If any
+/// field uses bits_per_length, the struct uses variable-width ZippedValues
+/// (bits_per_offset), where fixed-width fields remain permitted alongside
+/// variable-width fields.
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct VariablePackedStruct {
-    /// Per-field encoding metadata in struct order
+    /// Per-field encoding metadata in struct order; must be non-empty.
     #[prost(message, repeated, tag = "1")]
     pub fields: ::prost::alloc::vec::Vec<variable_packed_struct::FieldEncoding>,
 }
@@ -877,10 +897,12 @@ pub mod variable_packed_struct {
     pub mod field_encoding {
         #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Oneof)]
         pub enum Layout {
-            /// Bit width of each compressed value (when fixed width)
+            /// Bit width of each compressed value when fixed width. Must be
+            /// byte-aligned; zero is permitted for Constant or an all-zero-width
+            /// nested VariablePackedStruct.
             #[prost(uint64, tag = "2")]
             BitsPerValue(u64),
-            /// Bit width of the length prefix for variable-width compressed values
+            /// Bit width of the length prefix (32 or 64) for variable-width compressed values
             #[prost(uint64, tag = "3")]
             BitsPerLength(u64),
         }

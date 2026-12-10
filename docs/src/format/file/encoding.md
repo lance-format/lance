@@ -859,8 +859,12 @@ Variable compression is the uncompressed representation of variable-width data. 
 a buffer of offsets.
 
 In Lance 2.3 buffer-backed block positions and variable-width `Zipped` value positions, `Variable.offsets` must
-be `Flat` with `bits_per_value` equal to 32 or 64 and `Flat.data` absent. `Variable.values` must also be absent.
-The generic offset encodings described below are supported only in mini-block positions.
+be `Flat` with `bits_per_value` equal to 32 or 64 and `Flat.data` absent. In fixed-width `ZippedValues` positions
+(top-level or as a fixed-width `VariablePackedStruct` field), `Variable.offsets` uses
+`Range { uncompressed_bits_per_value: 32 | 64, start: 0, step: L }` with `L > 0` (see
+[Per-Value Packed Struct, Constant, and Fixed-Length Variable Values](#per-value-packed-struct-constant-and-fixed-length-variable-values)).
+In all of these positions, `Variable.values` must be absent. Beyond fixed-width per-value `Range` offsets,
+the generic offset encodings described below are supported only in mini-block positions.
 
 When applied in a mini-block context each block may have a different number of values. We walk through the values
 until we find the point that would exceed 4,096 bytes and then use the most recent power of 2 number of values that
