@@ -2861,7 +2861,7 @@ async fn legacy_row_id_segment(
         .unwrap()
     {
         Some(files) => lance_table::format::IndexMetadata {
-            files: Some(index_files_to_table(files)),
+            files: Some(files),
             ..segment
         },
         None => segment,

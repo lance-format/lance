@@ -579,6 +579,25 @@ pub(in crate::index) fn shared_segment_domain(
     Ok(results_are_row_addrs)
 }
 
+/// Result of building a scalar index into a [`LanceIndexStore`], carrying manifest-ready
+/// [`lance_table::format::IndexFile`] entries enriched with exact `file_metadata_size_bytes`.
+#[derive(Debug, Clone)]
+pub(in crate::index) struct BuiltScalarIndex {
+    pub(in crate::index) index_details: prost_types::Any,
+    pub(in crate::index) index_version: u32,
+    pub(in crate::index) files: Vec<lance_table::format::IndexFile>,
+}
+
+impl BuiltScalarIndex {
+    pub(in crate::index) fn from_created(created: CreatedIndex, store: &LanceIndexStore) -> Self {
+        Self {
+            index_details: created.index_details,
+            index_version: created.index_version,
+            files: store.enrich_table_index_files(created.files),
+        }
+    }
+}
+
 /// Build a Scalar Index (returns details to store in the manifest)
 #[allow(clippy::too_many_arguments)]
 #[instrument(level = "debug", skip_all)]
@@ -591,7 +610,7 @@ pub(super) async fn build_scalar_index(
     fragment_ids: Option<Vec<u32>>,
     preprocessed_data: Option<(SendableRecordBatchStream, TrainingCriteria)>,
     progress: Arc<dyn IndexBuildProgress>,
-) -> Result<CreatedIndex> {
+) -> Result<BuiltScalarIndex> {
     let inverted_params = (params.index_type.eq_ignore_ascii_case("inverted")
         || params.index_type.eq_ignore_ascii_case("fts"))
     .then(|| serde_json::from_str::<InvertedIndexParams>(params.params.as_deref().unwrap_or("{}")))
@@ -673,7 +692,7 @@ pub(super) async fn build_scalar_index(
                     .data_type()
             })
             .unwrap_or_else(|| field.data_type().clone());
-        return zonemap::build_segment_with_seeds(
+        let created = zonemap::build_segment_with_seeds(
             dataset,
             column,
             zone_map_params,
@@ -683,7 +702,8 @@ pub(super) async fn build_scalar_index(
             &index_store,
             progress.as_ref(),
         )
-        .await;
+        .await?;
+        return Ok(BuiltScalarIndex::from_created(created, &index_store));
     }
 
     progress.stage_start("load_data", None, "rows").await?;
@@ -778,7 +798,7 @@ pub(super) async fn build_scalar_index(
         // identity column.
     }
 
-    Ok(created_index)
+    Ok(BuiltScalarIndex::from_created(created_index, &index_store))
 }
 
 /// Fetches the scalar index plugin for a given index metadata

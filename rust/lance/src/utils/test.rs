@@ -1481,7 +1481,6 @@ pub async fn as_legacy_row_id_fts_segment(
 ) -> crate::Result<lance_table::format::IndexMetadata> {
     use crate::dataset::index::LanceIndexStoreExt;
     use lance_index::scalar::IndexStore;
-    use lance_index::scalar::index_files_to_table;
     use lance_index::scalar::inverted::{InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE};
     use lance_index::scalar::lance_format::LanceIndexStore;
 
@@ -1507,7 +1506,7 @@ pub async fn as_legacy_row_id_fts_segment(
     if let Some(files) =
         crate::index::scalar::inverted::finalize_segment_files_if_needed(dataset, &segment).await?
     {
-        segment.files = Some(index_files_to_table(files));
+        segment.files = Some(files);
     }
     Ok(segment)
 }

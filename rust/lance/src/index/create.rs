@@ -33,7 +33,7 @@ use lance_index::{IndexParams, IndexType, registry::plugin_name_from_details_url
 use lance_index::{
     metrics::NoOpMetricsCollector,
     scalar::{
-        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams, index_files_to_table,
+        BuiltinIndexType, LANCE_SCALAR_INDEX, ScalarIndexParams,
         inverted::tokenizer::InvertedIndexParams,
     },
 };
@@ -587,13 +587,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (IndexType::Scalar, LANCE_SCALAR_INDEX) => {
                 // Guess the index type
@@ -621,13 +615,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (IndexType::Inverted, _) => {
                 // Inverted index params.
@@ -647,13 +635,7 @@ impl<'a> CreateIndexBuilder<'a> {
                     progress.clone(),
                 )
                 .await
-                .map(|created| {
-                    (
-                        created.index_details,
-                        created.index_version,
-                        index_files_to_table(created.files),
-                    )
-                })?
+                .map(|created| (created.index_details, created.index_version, created.files))?
             }
             (
                 IndexType::Vector
@@ -1042,7 +1024,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
-                files: Some(index_files_to_table(created_index.files)),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
             };
@@ -1131,7 +1113,7 @@ impl<'a> CreateIndexBuilder<'a> {
                 index_version: created_index.index_version as i32,
                 created_at: Some(chrono::Utc::now()),
                 base_id: None,
-                files: Some(index_files_to_table(created_index.files)),
+                files: Some(created_index.files),
                 clustering_id: None,
                 metadata: Default::default(),
             };
@@ -6156,7 +6138,7 @@ mod tests {
         let mut legacy_segment = segment.clone();
         legacy_segment.uuid = legacy_uuid;
         legacy_segment.index_version = LABEL_LIST_NULLS_MIN_VERSION;
-        legacy_segment.files = Some(index_files_to_table(vec![legacy_file]));
+        legacy_segment.files = Some(lance_index::scalar::index_files_to_table(vec![legacy_file]));
 
         let err = dataset
             .merge_existing_index_segments(vec![legacy_segment.clone()])
