@@ -1298,6 +1298,10 @@ pub struct IndexMetrics {
 }
 
 impl IndexMetrics {
+    pub(crate) fn partitions_loaded(&self) -> usize {
+        self.parts_loaded.value()
+    }
+
     pub fn new(metrics: &ExecutionPlanMetricsSet, partition: usize) -> Self {
         Self {
             timings: IndexTiming::ALL.map(|stage| metrics.new_time(stage.name(), partition)),

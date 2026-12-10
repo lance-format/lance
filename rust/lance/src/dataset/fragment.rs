@@ -19,6 +19,7 @@ use futures::future::try_join_all;
 use futures::{FutureExt, Stream, StreamExt, TryStreamExt};
 use lance_core::datatypes::{BlobHandling, Schema, SchemaCompareOptions};
 use lance_core::utils::deletion::DeletionVector;
+use lance_core::utils::io_stats::IoStatsRecorder;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion::utils::StreamingWriteSource;
 use lance_encoding::decoder::DecoderPlugins;
@@ -402,9 +403,10 @@ impl FileFragment {
         projection: &Schema,
         read_config: FragReadConfig,
         open_cache: &FragmentOpenCache,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
     ) -> Result<FragmentReader> {
         self.core
-            .open_with_open_cache(projection, read_config, open_cache)
+            .open_with_open_cache_and_io_stats(projection, read_config, open_cache, io_stats)
             .await
     }
 

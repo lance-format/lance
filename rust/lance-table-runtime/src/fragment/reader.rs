@@ -62,7 +62,21 @@ impl FileFragment {
         read_config: FragReadConfig,
         open_cache: &FragmentOpenCache,
     ) -> Result<FragmentReader> {
-        self.open_impl(projection, read_config, Some(open_cache), None)
+        self.open_with_open_cache_and_io_stats(projection, read_config, open_cache, None)
+            .await
+    }
+
+    /// Like [`Self::open_with_open_cache`], recording current-format data-file I/O
+    /// while sharing the per-file open cache.
+    #[doc(hidden)]
+    pub async fn open_with_open_cache_and_io_stats(
+        &self,
+        projection: &Schema,
+        read_config: FragReadConfig,
+        open_cache: &FragmentOpenCache,
+        io_stats: Option<Arc<dyn IoStatsRecorder>>,
+    ) -> Result<FragmentReader> {
+        self.open_impl(projection, read_config, Some(open_cache), io_stats)
             .await
     }
 

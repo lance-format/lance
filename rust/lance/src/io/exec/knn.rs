@@ -101,6 +101,7 @@ use super::utils::{
 mod adaptive_probe;
 mod batch;
 mod batch_probe;
+mod batch_quantized;
 #[cfg(test)]
 mod empty_prefilter_tests;
 mod refine;
@@ -109,6 +110,7 @@ pub use topk::AnnTopK;
 pub mod warp;
 
 pub use batch::{ANNIvfBatchExec, new_knn_batch_exec};
+pub use batch_quantized::QuantizedBatchOptions;
 pub use refine::BatchRefineExec;
 
 use adaptive_probe::AutoProbePolicy;
@@ -1214,6 +1216,8 @@ struct BatchKnnCandidate {
 #[derive(Clone)]
 enum BatchKnnExtra {
     RowIdOnly,
+    RetainedVectorRoot(ArrayRef),
+    RetainedVectorPosition(u32),
     WithSlimBatch {
         slim_batch: Arc<RecordBatch>,
         row_index: u32,
@@ -2386,6 +2390,30 @@ impl PreFilter for CachedRestrictedPreFilter {
     fn filter_row_ids<'a>(&self, row_ids: Box<dyn Iterator<Item = &'a u64> + 'a>) -> Vec<u64> {
         self.mask().selected_indices(row_ids)
     }
+}
+
+async fn cached_quantized_partition<Fut: Future<Output = DataFusionResult<RecordBatch>> + Send>(
+    cache: Option<&QuantizedRefinementCache>,
+    partition_id: usize,
+    dist_q_c: f32,
+    load: impl FnOnce() -> Fut + Send,
+) -> DataFusionResult<RecordBatch> {
+    let Some(cache) = cache else {
+        return load().await;
+    };
+    let key = QuantizedRefinementKey {
+        identity: cache.identity,
+        partition_id,
+        dist_q_c,
+    };
+    let result = cache
+        .cache
+        .get_or_insert_with_key(key, || async {
+            let batch = load().await?;
+            QuantizedRefinementResult::copy_from(&batch)
+        })
+        .await?;
+    Ok(result.0.clone())
 }
 
 fn quantized_top_k(batch: &RecordBatch, query: &Query) -> Result<RecordBatch> {
