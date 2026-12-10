@@ -37,6 +37,7 @@ pub(super) struct DecodedRTreePage {
 }
 
 impl DecodedRTreePage {
+    #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         self.ids.len()
     }
@@ -116,7 +117,8 @@ impl DecodedRTreePage {
             let hi = rect.max();
             let (x0, y0, x1, y1) = (lo.x(), lo.y(), hi.x(), hi.y());
             if x0 <= x1 && y0 <= y1 {
-                // Non-inverted, non-NaN bounds match `BoundingBox::new_with_rect` identically.
+                // Non-inverted, non-NaN bounds preserve identical intersection semantics
+                // to `BoundingBox::new_with_rect` (signed-zero bits compare equal).
                 minx.push(x0);
                 miny.push(y0);
                 maxx.push(x1);
